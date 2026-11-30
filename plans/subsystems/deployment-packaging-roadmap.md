@@ -862,3 +862,4 @@ medium-or-higher integrity/ownership finding is unresolved.
 | 9 | closed | `plans/implementation/deployment-packaging/009-dependency-advisory-remediation.md` | `plans/closure/deployment-packaging/009-status.md` | RustSec audit, default/no-default serial suites and locked release build passed |
 | 10 | proposed | — | — | Eggpack contract/tool revision and artifact-ingest compatibility proof; no release authority change before review |
 | 11 | blocked | — | — | M010 closed; accepted ADR for Eggup crate/API/ownership choice; sync commit must preserve async restart rollback |
+| 12 | closed | `plans/implementation/deployment-packaging/012-dependency-advisory-and-upstream-alignment-corrective.md` | `plans/closure/deployment-packaging/012-status.md` | RUSTSEC-2026-0620 resolved by `curve25519-dalek 5.1.0`; `eggfetch-core =0.4.1` with the unchanged profile; default/no-default suites, strict Clippy and the locked release build passed; no advisory ignore |

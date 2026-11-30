@@ -146,7 +146,7 @@ request, and successful client reuse rather than an incidental handshake count.
 
 ## Native dependency boundaries
 
-Direct provider transport uses exact-pinned `eggfetch-core =0.4.0` with
+Direct provider transport uses exact-pinned `eggfetch-core =0.4.1` with
 `native-http1` + `tls-rustls` through the native
 `Client::execute_http_body` API. `native-http1` expands to
 `transport-http1`, `standard-route`, and `advanced-routing`: it supplies the
@@ -177,9 +177,11 @@ native roots, JSON, cookies, and multipart features disabled. EggPool does
 not configure Eggfetch `Timeout.total`; connect and established read/write
 inactivity remain the separate EggPool-owned timeout layers described below.
 
-`eggpass-auth 0.1.1` now depends on the same Eggfetch 0.4.0 pair
-(`native-http1`, `tls-rustls`), so adopting that OAuth library would unify
-with EggPool's transport version without widening Eggfetch's feature profile.
+`eggpass-auth 0.1.1` accepts the same Eggfetch line: its
+`eggfetch-core ^0.4.0` requirement with `native-http1` and `tls-rustls`
+resolves to the 0.4.1 release EggPool pins, so adopting that OAuth library
+would unify with EggPool's transport version without widening Eggfetch's
+feature profile.
 This solves the dependency/transport obstacle, not the separate account
 credential lifecycle and subscription-seat policy questions.
 
@@ -326,8 +328,8 @@ queries for `url`, `idna`, `icu_provider`, `icu_normalizer`,
 `icu_properties`, and `dashmap` report no package, so the former Eggfetch
 URL/IDNA/ICU and DashMap closures are absent from the resolved Eggpool graph.
 The candidate still retains direct Hyper/Rustls dependencies for the updater
-and test-support owners documented above. Eggfetch 0.2.2's typed
-`TransportFailureKind` now owns generic provider connect/TLS/protocol/cancel
+and test-support owners documented above. Eggfetch 0.4.1's typed
+`TransportFailureKind` owns generic provider connect/TLS/protocol/cancel
 classification; EggPool retains precedence for its proxy, timeout, request,
 and custom-dialer categories.
 
