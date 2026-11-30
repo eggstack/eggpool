@@ -15,7 +15,11 @@ pub(super) async fn models_api(
         Err(_) => return degraded("runtime unavailable"),
     };
     let inference = lease.generation().inference();
-    let mut model_ids = inference.discovery_model_ids();
+    let routing_policy = match inference.routing_policy_snapshot().await {
+        Ok(policy) => policy,
+        Err(_) => return degraded("routing policy unavailable"),
+    };
+    let mut model_ids = inference.discovery_model_ids_with(&routing_policy);
     if let Some(user_id) = principal.user_id.as_deref() {
         let Some(policy) = lease.generation().inference().model_policy_service() else {
             return degraded("model policy unavailable");
@@ -24,7 +28,7 @@ pub(super) async fn models_api(
             Ok(snapshot) => snapshot,
             Err(_) => return degraded("model policy unavailable"),
         };
-        model_ids = inference.authorized_discovery_model_ids(&snapshot);
+        model_ids = inference.authorized_discovery_model_ids_with(&routing_policy, &snapshot);
     }
     let data = model_ids
         .into_iter()

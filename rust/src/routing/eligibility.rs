@@ -1,6 +1,6 @@
 //! Stable, read-only routing eligibility gates.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::Serialize;
 
@@ -35,6 +35,12 @@ pub struct RoutingRequestFacts {
     /// Authenticated principal. Absent for a legacy shared key, which cannot
     /// select a personally bound account.
     pub principal_user_id: Option<String>,
+    /// Immutable operator routing policy captured for this request. `None`
+    /// (embedded test callers) means no policy rows, which is the
+    /// configuration baseline; production admission always captures a
+    /// snapshot, and an unreadable store fails the request closed.
+    #[serde(skip)]
+    pub routing_policy: Option<Arc<crate::routing_policy::RoutingPolicySnapshot>>,
 }
 
 /// The wall clock routing facts are stamped with.
@@ -68,6 +74,7 @@ impl RoutingRequestFacts {
             capability_policy: BTreeMap::new(),
             now: 0,
             principal_user_id: None,
+            routing_policy: None,
         }
     }
 
@@ -372,6 +379,15 @@ fn candidate_for_account(
         } else {
             "wrong_provider"
         });
+        return None;
+    }
+    // Operator policy: an explicit disable is checked before the more
+    // expensive catalog, quarantine, and freshness gates so the reported
+    // reason names the operator decision rather than a downstream symptom.
+    if let Some(policy) = facts.routing_policy.as_deref()
+        && !policy.model_enabled(&identity.provider_id, &facts.canonical_model_id)
+    {
+        exclude("model_disabled_for_provider");
         return None;
     }
     if facts.request_surface != "chat_completions"

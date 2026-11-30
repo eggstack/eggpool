@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::BTreeMap;
+
 use axum::{
     Extension, Form,
     extract::{Query, State},
@@ -190,6 +192,45 @@ pub(in crate::server) struct MemberUpstreamRemoveForm {
     csrf: String,
 }
 
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingModeForm {
+    mode: String,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingModelPolicyForm {
+    provider: String,
+    model: String,
+    enabled: Option<String>,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingModelPolicyRemoveForm {
+    provider: String,
+    model: String,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingMetadataForm {
+    model: String,
+    provider: Option<String>,
+    display_name: Option<String>,
+    context_tokens: Option<String>,
+    input_tokens: Option<String>,
+    output_tokens: Option<String>,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingMetadataRemoveForm {
+    model: String,
+    provider: Option<String>,
+    csrf: String,
+}
+
 fn csrf_valid(
     state: &AppState,
     session: &crate::web_session::Principal,
@@ -363,6 +404,222 @@ pub(in crate::server) async fn users_page(
         body,
         "",
     )
+}
+
+pub(in crate::server) async fn routing_policy_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let service = crate::routing_policy::RoutingPolicyService::new(state.database.clone());
+    let snapshot = match service.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(_) => return degraded("routing policy unavailable"),
+    };
+    let audit = match service.recent_audit(50).await {
+        Ok(audit) => audit,
+        Err(_) => return degraded("routing policy unavailable"),
+    };
+    let lease = match state.runtime.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return degraded("runtime unavailable"),
+    };
+    let router = lease.generation().inference().router_handle();
+    let mut catalog_pairs = router.catalog_snapshot().provider_model_keys;
+    catalog_pairs.sort();
+    catalog_pairs.dedup();
+    let model_policy_rows = snapshot.model_policy_rows();
+    let metadata_rows = snapshot.metadata_rows();
+    // Stored rows render beside the effective upstream fact they depart from.
+    // A row whose pair is not in the catalog has no entry here and renders as
+    // orphaned rather than as an invented value.
+    let effective_limits = metadata_rows
+        .iter()
+        .filter_map(|(model_id, provider_id, _)| {
+            router
+                .effective_model_limits(model_id, provider_id.as_deref())
+                .map(|limits| ((model_id.clone(), provider_id.clone()), limits))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let body = render_routing_policy(
+        snapshot.exposure_mode(),
+        &model_policy_rows,
+        &metadata_rows,
+        &catalog_pairs,
+        &effective_limits,
+        &audit,
+        &csrf,
+    );
+    dashboard_page_with_body(
+        &state.server.dashboard_theme,
+        "Routing policy",
+        "routing-policy",
+        Some("24h".to_owned()),
+        None,
+        state.server.dashboard_refresh_interval_s,
+        body,
+        "",
+    )
+}
+
+pub(in crate::server) async fn set_routing_mode(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingModeForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let mode = match form.mode.as_str() {
+        "consolidated" => crate::db::routing_policy::ExposureMode::Consolidated,
+        "separate" => crate::db::routing_policy::ExposureMode::Separate,
+        _ => return bad_request("Invalid exposure mode."),
+    };
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .set_exposure_mode(mode, &session.user_id)
+        .await
+    {
+        Ok(()) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not save the exposure mode."),
+    }
+}
+
+pub(in crate::server) async fn set_routing_model_policy(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingModelPolicyForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let enabled = form.enabled.as_deref() == Some("1");
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .set_model_policy(&form.provider, &form.model, enabled, &session.user_id)
+        .await
+    {
+        Ok(()) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not save the model decision."),
+    }
+}
+
+pub(in crate::server) async fn remove_routing_model_policy(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingModelPolicyRemoveForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .remove_model_policy(&form.provider, &form.model, &session.user_id)
+        .await
+    {
+        Ok(_) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not revert the model decision."),
+    }
+}
+
+pub(in crate::server) async fn set_routing_metadata(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingMetadataForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let context_tokens = match parse_optional_token_limit(form.context_tokens.as_deref()) {
+        Ok(value) => value,
+        Err(message) => return bad_request(message),
+    };
+    let input_tokens = match parse_optional_token_limit(form.input_tokens.as_deref()) {
+        Ok(value) => value,
+        Err(message) => return bad_request(message),
+    };
+    let output_tokens = match parse_optional_token_limit(form.output_tokens.as_deref()) {
+        Ok(value) => value,
+        Err(message) => return bad_request(message),
+    };
+    let overlay = crate::routing_policy::ModelMetadataOverride {
+        display_name: form
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        context_tokens,
+        input_tokens,
+        output_tokens,
+    };
+    let provider = form
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .set_metadata(&form.model, provider, &overlay, &session.user_id)
+        .await
+    {
+        Ok(()) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not save the model metadata."),
+    }
+}
+
+pub(in crate::server) async fn remove_routing_metadata(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingMetadataRemoveForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let provider = form
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .remove_metadata(&form.model, provider, &session.user_id)
+        .await
+    {
+        Ok(_) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not revert the model metadata."),
+    }
+}
+
+fn parse_optional_token_limit(value: Option<&str>) -> Result<Option<u64>, &'static str> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) => value
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| "Token limits must be positive integers."),
+    }
 }
 
 pub(in crate::server) async fn profiles_page(

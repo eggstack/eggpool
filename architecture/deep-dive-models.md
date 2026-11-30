@@ -23,6 +23,9 @@ tuning (`refresh_interval_s`, `expose_mode`, `startup_refresh`, `stale_after_s`,
 `allow_stale_catalog`, `ping_retain_days`, `collapse_models`,
 `catalog_withdrawal_policy`). `RoutingConfig` holds `strategy`, `near_tie_epsilon`,
 `local_quota_mode`, `fairness_mode`, `fairness_epsilon`, and `fairness_scope`.
+`models.expose_mode` stays in `ModelsConfig` for configuration compatibility but
+has no runtime consumer; discovery projection is operator policy owned by
+`rust/src/routing_policy.rs`.
 
 `ModelRouterConfig` declares one virtual model: `selector_model`, `default_model`,
 `routes: BTreeMap<String, ModelRouteConfig>`, `sticky`, `affinity_ttl_s`,

@@ -413,3 +413,77 @@ async fn qualified_ollama_model_returns_live_embedding_vectors_through_eggpool()
     fixture.provider_task.abort();
     fixture.database.close().await.unwrap();
 }
+
+/// Embeddings are an inference surface: a configured disable applies, and an
+/// unreadable policy store fails closed before any provider submission.
+#[tokio::test]
+async fn a_disabled_embedding_pair_is_refused_before_provider_submission() {
+    let fixture = fixture().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let runtime = fixture.runtime;
+    let runtime_handle = runtime.handle();
+    let server_task = tokio::spawn(async move { runtime.serve_listener(listener).await });
+    let body = br#"{"model":"embed-fixture","input":["first"],"dimensions":2}"#;
+    let submissions = Arc::clone(&fixture.requests);
+
+    let (status, response) = request(address, body).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(
+        submissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len(),
+        1
+    );
+
+    eggpool::routing_policy::RoutingPolicyService::new(fixture.database.clone())
+        .set_model_policy("fixture", "embed-fixture", false, "admin-1")
+        .await
+        .expect("the disable saves");
+    let (status, response) = request(address, body).await;
+    assert_eq!(status, 503, "{response}");
+    assert_eq!(
+        submissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len(),
+        1,
+        "a disabled pair is refused before any provider submission"
+    );
+
+    // An unreadable store must not degrade into routing with an empty policy.
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute("DROP TABLE routing_policy_state", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (status, response) = request(address, body).await;
+    assert_eq!(status, 503, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Routing policy")),
+        "the failure names the policy store, not the route: {response}"
+    );
+    assert_eq!(
+        submissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len(),
+        1,
+        "an unreadable store never submits"
+    );
+
+    runtime_handle.request_shutdown(ShutdownReason::Requested);
+    tokio::time::timeout(Duration::from_secs(6), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    fixture.provider_task.abort();
+    fixture.database.close().await.unwrap();
+}

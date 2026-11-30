@@ -69,7 +69,10 @@ candidate builder already constructs as generation-owned objects:
   ``collapse_models``, ``refresh_interval_s``, ``stale_after_s``,
   ``allow_stale_catalog``. Startup-only fields
   (``startup_refresh``, ``ping_retain_days``,
-  ``catalog_withdrawal_policy``) remain ``RESTART_REQUIRED``.
+  ``catalog_withdrawal_policy``) remain ``RESTART_REQUIRED``. The
+  ``expose_mode`` key remains parseable and live-classified but has no
+  runtime effect: discovery mode is operator routing policy stored in
+  SQLite and applied through the per-request policy snapshot.
 `security.persist_redacted_error_detail` remains parseable for configuration
 compatibility but has no runtime effect. Its existing reload classification is
 unchanged and does not imply an active persistence control.

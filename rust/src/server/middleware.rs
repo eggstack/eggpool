@@ -286,6 +286,7 @@ fn requires_browser_session(path: &str) -> bool {
             | "/usage"
             | "/users"
             | "/profiles"
+            | "/routing/policy"
     ) || path.starts_with("/account/tokens")
         || personal_upstream_member_path(path)
         || path.starts_with("/admin/")
@@ -329,6 +330,7 @@ fn html_navigation_page(path: &str) -> bool {
                 | "/usage"
                 | "/users"
                 | "/profiles"
+                | "/routing/policy"
         )
         || path.starts_with("/models/")
         || path.starts_with("/account/tokens")
@@ -382,7 +384,7 @@ pub(super) fn requires_auth(path: &str, method: &http::Method, server: &ServerSt
         || personal_upstream_member_path(path)
         || path.starts_with("/admin/")
         || path == "/api/admin/audit/export"
-        || matches!(path, "/users" | "/profiles")
+        || matches!(path, "/users" | "/profiles" | "/routing/policy")
     {
         return true;
     }

@@ -7,6 +7,7 @@ mod diagnostics;
 mod layout;
 mod models;
 mod overview;
+mod routing_policy;
 mod runtime;
 mod telemetry;
 
@@ -17,6 +18,7 @@ pub(super) use diagnostics::*;
 pub(super) use layout::*;
 pub(super) use models::*;
 pub(super) use overview::*;
+pub(super) use routing_policy::*;
 pub(super) use runtime::*;
 pub(super) use telemetry::*;
 

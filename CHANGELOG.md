@@ -5,6 +5,30 @@ All notable changes to EggPool are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Operator routing policy.** Migration v69 adds a durable policy overlay for
+  the discovery exposure mode, per-provider-model enablement, and model
+  metadata overrides, with a revision-triggered immutable request snapshot.
+  Disables are enforced in eligibility, separate mode advertises
+  provider-qualified ids, and `/routing/policy` provides audited admin
+  controls. Reverting an override deletes the row and restores the inherited
+  value. An installation with no policy rows behaves exactly as before.
+
+### Fixed
+
+- **Routing policy now holds on every request path and in separate-mode
+  discovery.** Separate mode advertised no real provider-model pairs because
+  the discovery projection read the catalog's pair tuple in the wrong order;
+  the admin datalists were swapped the same way. The compact endpoint and the
+  selector's internal dispatch never captured the request snapshot, so a
+  configured disable did not apply to remote compaction and an unreadable
+  policy store did not fail them closed. The routing-policy metadata table now
+  shows the stored input-token override, the effective upstream limit, and its
+  source tag, and reports a row the catalog does not know as orphaned.
+
 ## [0.8.3] - 2026-10-30
 
 ### Changed

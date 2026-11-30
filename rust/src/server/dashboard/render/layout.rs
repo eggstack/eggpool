@@ -11,10 +11,11 @@ pub(in crate::server::dashboard) const DASHBOARD_TABLE_OPEN_COMPACT: &str =
 
 /// The shared navigation destinations. Operator pages render them, so an
 /// operator always has a route back to the overview.
-const DASHBOARD_NAVIGATION: [(&str, &str, &str); 17] = [
+const DASHBOARD_NAVIGATION: [(&str, &str, &str); 18] = [
     ("overview", "/", "Overview"),
     ("reliability", "/reliability", "Reliability"),
     ("routing", "/routing", "Routing"),
+    ("routing-policy", "/routing/policy", "Policy"),
     ("cache", "/cache", "Cache"),
     ("users", "/users", "Users"),
     ("profiles", "/profiles", "Profiles"),
