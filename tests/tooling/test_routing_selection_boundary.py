@@ -7,8 +7,8 @@ I/O and the one-snapshot-per-request invariant is gone. The same file pins the
 snapshot shape so a future edit cannot swap it for a service handle.
 """
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
 ROUTING = ROOT / "rust/src/routing"
@@ -25,9 +25,7 @@ FORBIDDEN_IN_SELECTION = (
 
 SNAPSHOT_FIELD = re.compile(r"pub\s+routing_policy:\s*(?P<type>[^,\n]+),")
 
-EXPECTED_SNAPSHOT_TYPE = (
-    "Option<Arc<crate::routing_policy::RoutingPolicySnapshot>>"
-)
+EXPECTED_SNAPSHOT_TYPE = "Option<Arc<crate::routing_policy::RoutingPolicySnapshot>>"
 
 
 def test_selection_reads_no_policy_service_or_database_handle() -> None:
