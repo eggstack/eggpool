@@ -10,11 +10,11 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-packaging-roadmap.md#12-milestone-status`
 
-Repository baseline reviewed: `b2560b21` plus the uncommitted implementation change set described below.
+Repository baseline reviewed: `b2560b21`.
 
 Implementation commits or pull requests:
 
-- None. The change set is uncommitted on `main`; no commit or push was requested. Every result in §4 is local working-tree evidence, not CI evidence.
+- `2bc79940` — restore the dependency audit and align the eggfetch pin; pushed to `main`.
 
 ## 1. Executive finding
 
@@ -75,6 +75,7 @@ uv run python scripts/validate_release_docs.py
 - Default serial workspace suite: exit 0. No-default serial workspace suite: exit 0. The retained log contains no `test result: FAILED` line and no failed test line. The observed test-binary summaries report 2,553 passed, 0 failed, 4 ignored; because the log is read in pages, that summary count is a lower bound (page boundaries can clip a line), and the exit codes remain the gate. The suites were run once, before the final documentation-only edits below; neither edit touches a compiled input.
 - `cargo build --locked --release`: exit 0 (`release` profile finished in 1m 10s), which is also the lockfile-consistency check.
 - `scripts/validate_release_docs.py`: `status: pass`, `docs_checked: 7`, `production_release: 0.8.3`.
+- Hosted `Dependency audit` run [`46473144556`](https://github.com/eggstack/eggpool/actions/runs/46473144556) on `2bc79940` completed successfully in 31s, so the scheduled gate that failed at baseline is green on `main`. The local matrix above was executed before the commit against the same working-tree content.
 - Cross-repo observation (EggPass worktree, no repository change): `cargo update -p eggfetch-core --precise 0.4.1 --dry-run` moves `eggfetch-core 0.4.0 → 0.4.1` and `eggfetch-http-connect 0.4.0 → 0.4.1` and writes no lockfile. EggPass alignment is therefore a two-crate lockfile edit on its side.
 
 ## 5. Invariant review
