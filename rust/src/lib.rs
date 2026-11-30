@@ -26,6 +26,7 @@ pub mod quota;
 pub mod reload;
 pub mod request;
 pub mod routing;
+pub mod routing_policy;
 mod runtime;
 pub mod runtime_lifecycle;
 mod secret;

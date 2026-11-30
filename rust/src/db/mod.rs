@@ -9,6 +9,7 @@ pub mod migrations;
 #[cfg(feature = "qualification-db-diagnostics")]
 mod qualification;
 pub mod repositories;
+pub mod routing_policy;
 
 pub use connection::{
     Database, DatabaseConfig, DatabaseError, DatabaseStats, DatabaseTransaction,

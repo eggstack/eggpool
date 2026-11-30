@@ -42,6 +42,43 @@ hit and selector repair use the same request snapshot. A policy denial returns
 403 before the concrete provider attempt, while provider eligibility,
 health, quota, and fairness remain owned by this routing module.
 
+## Operator routing policy
+
+An operator policy overlay sits beside configuration, not inside it.
+`rust/src/routing_policy.rs` owns a process-wide `RoutingPolicyService`, and
+`rust/src/db/routing_policy.rs` owns the durable rows introduced by migration
+v69. A policy row is an explicit override; absence means inherit the
+configuration baseline and then the upstream catalog fact, so reverting is a
+row delete rather than a sentinel value.
+
+Precedence is policy row, then configuration, then the upstream catalog entry.
+The overlay currently carries the exposure mode, per-provider-model
+enablement, and metadata overrides. It deliberately has no rank, window, or
+capacity column: those arrive in later milestones.
+
+Every mutating table carries insert, update, and delete triggers that advance a
+singleton revision. Admission calls `RoutingPolicyService::snapshot()`, which
+performs one indexed revision read and returns a cached immutable snapshot when
+it matches; otherwise it rebuilds the snapshot in one transaction. The request
+carries that snapshot as `RoutingRequestFacts::routing_policy`, so selection
+reads policy without I/O and an edit can never change decisions already made.
+An unreadable store fails the request closed with the typed
+`RoutingPolicyUnavailable` outcome instead of silently ignoring a configured
+disable.
+
+`candidate_for_account` checks an explicit provider-model disable immediately
+after the credentials and provider gates, before health, quarantine, catalog,
+and freshness work, and reports `model_disabled_for_provider`. Discovery
+projects the same snapshot: consolidated mode lists canonical ids, separate
+mode lists one `model/provider` id per enabled provider-model pair and keeps
+virtual aliases unqualified. `models.expose_mode` remains parseable and
+classified live, but it has no runtime effect; the stored mode decides.
+
+The admin surface is `/routing/policy` with admin-scoped, CSRF-protected
+`/admin/routing/*` mutations. Each committed mutation writes exactly one
+`routing_policy_audit` row in the same transaction; a refused or no-op
+mutation writes none.
+
 ## Eligibility gates
 
 `eligibility.rs::build_eligible_candidates` is the read-only gate. `EligibilityPolicy::from_config`

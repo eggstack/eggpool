@@ -143,6 +143,8 @@ pub enum EndpointError {
     Finalization,
     #[error("Internal effect application failed")]
     Internal,
+    #[error("Routing policy is unavailable")]
+    RoutingPolicyUnavailable,
 }
 
 impl From<AdmissionError> for EndpointError {
@@ -202,7 +204,9 @@ impl EndpointError {
             Self::PrincipalChanged => StatusCode::UNAUTHORIZED,
             Self::ModelForbidden => StatusCode::FORBIDDEN,
             Self::BudgetExceeded | Self::BudgetNotEnforceable => StatusCode::TOO_MANY_REQUESTS,
-            Self::NoEligibleRoute | Self::Attempt => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NoEligibleRoute | Self::Attempt | Self::RoutingPolicyUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             // The endpoint exists and is implemented, but no eligible provider
             // surface advertises the capability it needs. That is a missing
             // capability, not a temporarily unavailable route, so it carries
@@ -361,6 +365,7 @@ pub struct InferenceState {
     router: RoutingRouter,
     catalog_service: Option<Arc<CatalogService>>,
     model_policy: Option<crate::model_policy::ModelPolicyService>,
+    routing_policy: Option<crate::routing_policy::RoutingPolicyService>,
 }
 
 impl std::fmt::Debug for InferenceState {
@@ -448,6 +453,33 @@ impl InferenceState {
             router,
             catalog_service,
             model_policy,
+            routing_policy: None,
+        }
+    }
+
+    /// Attach the process-owned routing policy service. Production generation
+    /// construction always attaches it; embedded callers that omit it keep the
+    /// configuration baseline.
+    pub fn with_routing_policy(
+        mut self,
+        service: crate::routing_policy::RoutingPolicyService,
+    ) -> Self {
+        self.routing_policy = Some(service);
+        self
+    }
+
+    /// Resolve the immutable policy snapshot for one request.
+    pub async fn routing_policy_snapshot(
+        &self,
+    ) -> Result<Arc<crate::routing_policy::RoutingPolicySnapshot>, EndpointError> {
+        match self.routing_policy.as_ref() {
+            Some(service) => service
+                .snapshot()
+                .await
+                .map_err(|_| EndpointError::RoutingPolicyUnavailable),
+            None => Ok(Arc::new(
+                crate::routing_policy::RoutingPolicySnapshot::default(),
+            )),
         }
     }
 
@@ -540,6 +572,60 @@ impl InferenceState {
             })
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Discovery ids under the requested exposure projection.
+    ///
+    /// Consolidated mode keeps the canonical model ids; separate mode
+    /// advertises one qualified id per enabled provider-model pair plus the
+    /// virtual aliases, which are not provider-owned.
+    pub fn discovery_model_ids_with(
+        &self,
+        policy: &crate::routing_policy::RoutingPolicySnapshot,
+    ) -> Vec<String> {
+        match policy.exposure_mode() {
+            crate::db::routing_policy::ExposureMode::Consolidated => self.discovery_model_ids(),
+            crate::db::routing_policy::ExposureMode::Separate => {
+                let mut models = self.qualified_model_ids(policy, None);
+                models.extend(self.registry.virtual_model_ids().map(str::to_owned));
+                models.sort();
+                models.dedup();
+                models
+            }
+        }
+    }
+
+    /// Authorized discovery ids under the requested exposure projection.
+    pub fn authorized_discovery_model_ids_with(
+        &self,
+        policy: &crate::routing_policy::RoutingPolicySnapshot,
+        snapshot: &crate::model_policy::ModelPolicySnapshot,
+    ) -> Vec<String> {
+        match policy.exposure_mode() {
+            crate::db::routing_policy::ExposureMode::Consolidated => {
+                self.authorized_discovery_model_ids(snapshot)
+            }
+            crate::db::routing_policy::ExposureMode::Separate => {
+                let mut models = self.qualified_model_ids(policy, Some(snapshot));
+                models.extend(self.authorized_virtual_model_ids(snapshot));
+                models.sort();
+                models.dedup();
+                models
+            }
+        }
+    }
+
+    fn qualified_model_ids(
+        &self,
+        policy: &crate::routing_policy::RoutingPolicySnapshot,
+        authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+    ) -> Vec<String> {
+        qualified_model_ids(
+            policy,
+            &self.known_providers,
+            &self.router.catalog_snapshot().provider_model_keys,
+            authorization,
+        )
     }
 
     pub fn max_body_bytes(&self) -> usize {
@@ -1092,6 +1178,7 @@ pub(crate) async fn execute_embeddings_attributed(
     // positive output proof, so reserve one harmless token above the exact 0.
     routing_facts.budget_input_worst_case_tokens = input_bytes;
     routing_facts.budget_requested_output_tokens = Some(1);
+    routing_facts.routing_policy = Some(state.routing_policy_snapshot().await?);
     state
         .finite
         .execute_embedding_admitted(
@@ -1166,6 +1253,7 @@ pub(crate) async fn execute_endpoint_attributed(
     }
     let mut routing_facts = admitted.routing_facts(state.routing_inputs(surface));
     routing_facts.provider_id = resolved.provider_id.clone();
+    routing_facts.routing_policy = Some(state.routing_policy_snapshot().await?);
     if stream {
         let request = StreamRequest::from_admitted(
             proxy_request_id,
@@ -1607,7 +1695,39 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         Some(crate::model_policy::ModelPolicyService::new(
             database.clone(),
         )),
-    ))
+    )
+    .with_routing_policy(crate::routing_policy::RoutingPolicyService::new(
+        database.clone(),
+    )))
+}
+
+/// Provider-qualified discovery ids.
+///
+/// Pure so separate-mode projection is testable without a full generation:
+/// unknown providers, disabled pairs, and unauthorized pairs are dropped, and
+/// the id is always `model/provider` to match `parse_model_provider`.
+fn qualified_model_ids(
+    policy: &crate::routing_policy::RoutingPolicySnapshot,
+    known_providers: &BTreeSet<String>,
+    pairs: &[(String, String)],
+    authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+) -> Vec<String> {
+    let mut models = Vec::new();
+    for (provider_id, model_id) in pairs {
+        if !known_providers.contains(provider_id) {
+            continue;
+        }
+        if !policy.model_enabled(provider_id, model_id) {
+            continue;
+        }
+        if let Some(authorization) = authorization
+            && !authorization.allows(model_id, Some(provider_id))
+        {
+            continue;
+        }
+        models.push(format!("{model_id}/{provider_id}"));
+    }
+    models
 }
 
 /// Compile all immutable provider wire candidates before allocating the
@@ -1727,5 +1847,67 @@ impl AffinityMetrics for crate::model_router::AffinityDecision {
         // and a miss as one logical selection. The exact attempt/repair
         // breakdown is carried on `ModelSelection` for direct selections.
         0
+    }
+}
+#[cfg(test)]
+mod routing_policy_projection_tests {
+    use super::*;
+    use crate::db::routing_policy::{ExposureMode, ProviderModelPolicy, RoutingPolicyRows};
+    use std::collections::BTreeMap;
+
+    fn policy_rows(disabled: &[(&str, &str)]) -> RoutingPolicyRows {
+        let mut model_policy = BTreeMap::new();
+        for (provider, model) in disabled {
+            model_policy.insert(
+                ((*provider).to_owned(), (*model).to_owned()),
+                ProviderModelPolicy { enabled: false },
+            );
+        }
+        RoutingPolicyRows {
+            revision: 7,
+            exposure_mode: ExposureMode::Separate,
+            model_policy,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn separate_projection_formats_qualified_ids_and_drops_disabled_pairs() {
+        let policy = crate::routing_policy::RoutingPolicySnapshot::from_rows(policy_rows(&[(
+            "provider-a",
+            "model-b",
+        )]));
+        let known = BTreeSet::from(["provider-a".to_owned(), "provider-b".to_owned()]);
+        let pairs = vec![
+            ("provider-a".to_owned(), "model-a".to_owned()),
+            ("provider-a".to_owned(), "model-b".to_owned()),
+            ("provider-b".to_owned(), "model-a".to_owned()),
+            ("unknown".to_owned(), "model-a".to_owned()),
+        ];
+        let ids = qualified_model_ids(&policy, &known, &pairs, None);
+        assert_eq!(
+            ids,
+            vec![
+                "model-a/provider-a".to_owned(),
+                "model-a/provider-b".to_owned()
+            ],
+            "disabled and unknown-provider pairs are excluded"
+        );
+    }
+
+    #[test]
+    fn consolidated_rows_do_not_change_the_qualified_projection_helper() {
+        let policy = crate::routing_policy::RoutingPolicySnapshot::from_rows(RoutingPolicyRows {
+            revision: 1,
+            exposure_mode: ExposureMode::Consolidated,
+            ..RoutingPolicyRows::default()
+        });
+        let known = BTreeSet::from(["provider-a".to_owned()]);
+        let pairs = vec![("provider-a".to_owned(), "model-a".to_owned())];
+        assert_eq!(
+            qualified_model_ids(&policy, &known, &pairs, None),
+            vec!["model-a/provider-a".to_owned()],
+            "the helper is projection-only; mode selection happens in the caller"
+        );
     }
 }

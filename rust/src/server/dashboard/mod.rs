@@ -131,7 +131,8 @@ use render::{
     DASHBOARD_TABLE_OPEN, USAGE_ROW_CAP, UserAdminFacts, dashboard_page_with_body,
     dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
     render_dashboard_page_body, render_member_upstream, render_model_detail, render_my_usage,
-    render_overview, render_profiles_admin, render_usage_admin, render_users_admin, summary_json,
+    render_overview, render_profiles_admin, render_routing_policy, render_usage_admin,
+    render_users_admin, summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
@@ -148,10 +149,12 @@ pub(super) use admin::{
     add_member_upstream, assign_user_profile, audit_export, audit_page, create_personal_token,
     create_profile, create_user, delete_profile, issue_admin_token, my_account_page,
     my_models_page, profiles_page, remove_instance_budget, remove_member_upstream,
-    remove_profile_rule, remove_upstream_account, remove_user_override, reset_user_password,
-    revoke_personal_token, revoke_user_tokens, set_default_member_profile, set_instance_budget,
-    set_profile_preference, set_profile_rule, set_upstream_default, set_upstream_grant,
-    set_user_budget, set_user_override, set_user_state, update_profile, usage_page, users_page,
+    remove_profile_rule, remove_routing_metadata, remove_routing_model_policy,
+    remove_upstream_account, remove_user_override, reset_user_password, revoke_personal_token,
+    revoke_user_tokens, routing_policy_page, set_default_member_profile, set_instance_budget,
+    set_profile_preference, set_profile_rule, set_routing_metadata, set_routing_mode,
+    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
+    set_user_override, set_user_state, update_profile, usage_page, users_page,
 };
 pub(super) use api::{
     grouped_timeseries_api, stats_cache_observability, stats_cache_stability,
