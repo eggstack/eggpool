@@ -823,6 +823,7 @@ fn admit_resolved(
 /// Returns the concrete body/model plus optional virtual facts. The selector
 /// runs through the same finite lifecycle with recursion refusal; affinity
 /// is committed only for validated selections per D007.
+#[allow(clippy::too_many_arguments)] // Keeps the one-snapshot-per-request capture explicit.
 async fn resolve_concrete(
     state: &InferenceState,
     surface: ClientSurface,
@@ -830,6 +831,7 @@ async fn resolve_concrete(
     session_header: Option<&str>,
     proxy_request_id: &str,
     attribution: Option<&crate::identity::RequestAttribution>,
+    routing_policy: &Arc<crate::routing_policy::RoutingPolicySnapshot>,
 ) -> Result<ResolvedInference, EndpointError> {
     let model_value = model_field(parsed.object()?)?;
     let policy = match attribution.and_then(|principal| principal.user_id.as_deref()) {
@@ -898,6 +900,7 @@ async fn resolve_concrete(
         proxy_request_id,
         attribution,
         policy.as_deref(),
+        routing_policy,
     )
     .await
 }
@@ -941,6 +944,7 @@ async fn resolve_virtual(
     proxy_request_id: &str,
     attribution: Option<&crate::identity::RequestAttribution>,
     policy: Option<&crate::model_policy::ModelPolicySnapshot>,
+    routing_policy: &Arc<crate::routing_policy::RoutingPolicySnapshot>,
 ) -> Result<ResolvedInference, EndpointError> {
     // Build the early canonical view for the semantic prompt and affinity
     // identity. Admission here is bounded by the same body ceiling.
@@ -951,9 +955,13 @@ async fn resolve_virtual(
     let identity = identity_input.session_identity();
     let known = state.known_providers.clone();
     let registry_virtual = state.registry.clone();
+    // The selector's internal dispatch carries the same snapshot the concrete
+    // request will use: a disable applies to the selector pin without a second
+    // revision read, and a virtual request can never resolve two snapshots.
     let selector = SemanticSelector::new(state.finite.clone(), known)
         .with_virtual_check(move |model| registry_virtual.is_virtual(model))
-        .with_attribution(attribution.map(|principal| principal.selector_child(proxy_request_id)));
+        .with_attribution(attribution.map(|principal| principal.selector_child(proxy_request_id)))
+        .with_routing_policy(Arc::clone(routing_policy));
     ensure_concrete_model_allowed(policy, &router.selector_model, &state.known_providers)?;
     if router.sticky
         && let Some(identity) = identity
@@ -1144,6 +1152,7 @@ pub(crate) async fn execute_embeddings_attributed(
     if state.registry.get(embedding.model.trim()).is_some() {
         return Err(EndpointError::EmbeddingAliasUnsupported);
     }
+    let routing_policy = state.routing_policy_snapshot().await?;
     let resolved = resolve_concrete(
         state,
         ClientSurface::ChatCompletions,
@@ -1151,6 +1160,7 @@ pub(crate) async fn execute_embeddings_attributed(
         None,
         &proxy_request_id,
         attribution.as_ref(),
+        &routing_policy,
     )
     .await?;
     if resolved.virtual_resolution.is_some() {
@@ -1178,7 +1188,7 @@ pub(crate) async fn execute_embeddings_attributed(
     // positive output proof, so reserve one harmless token above the exact 0.
     routing_facts.budget_input_worst_case_tokens = input_bytes;
     routing_facts.budget_requested_output_tokens = Some(1);
-    routing_facts.routing_policy = Some(state.routing_policy_snapshot().await?);
+    routing_facts.routing_policy = Some(routing_policy);
     state
         .finite
         .execute_embedding_admitted(
@@ -1233,6 +1243,9 @@ pub(crate) async fn execute_endpoint_attributed(
             _ => EndpointError::Admission,
         })?;
     let stream = stream_flag(parsed.object()?)?;
+    // One snapshot per request: resolved before the selector so the internal
+    // dispatch and the concrete facts share the same immutable Arc.
+    let routing_policy = state.routing_policy_snapshot().await?;
     let resolved = resolve_concrete(
         state,
         surface,
@@ -1240,6 +1253,7 @@ pub(crate) async fn execute_endpoint_attributed(
         session_header.as_deref(),
         &proxy_request_id,
         attribution.as_ref(),
+        &routing_policy,
     )
     .await?;
     let admitted = admit_resolved(
@@ -1253,7 +1267,7 @@ pub(crate) async fn execute_endpoint_attributed(
     }
     let mut routing_facts = admitted.routing_facts(state.routing_inputs(surface));
     routing_facts.provider_id = resolved.provider_id.clone();
-    routing_facts.routing_policy = Some(state.routing_policy_snapshot().await?);
+    routing_facts.routing_policy = Some(routing_policy);
     if stream {
         let request = StreamRequest::from_admitted(
             proxy_request_id,
@@ -1360,6 +1374,9 @@ pub(crate) async fn execute_compact_finite_attributed(
     if stream_flag(payload)? {
         return Err(EndpointError::Admission);
     }
+    // Compact is an inference surface: it must honour the same disable gate
+    // and fail closed on an unreadable store before anything is submitted.
+    let routing_policy = state.routing_policy_snapshot().await?;
     let resolved = resolve_concrete(
         state,
         SURFACE,
@@ -1367,6 +1384,7 @@ pub(crate) async fn execute_compact_finite_attributed(
         session_header.as_deref(),
         &proxy_request_id,
         attribution.as_ref(),
+        &routing_policy,
     )
     .await?;
     let compact = admit_compact_parsed_request(
@@ -1386,6 +1404,7 @@ pub(crate) async fn execute_compact_finite_attributed(
     }
     let mut routing_facts = compact.routing_facts(state.routing_inputs(SURFACE));
     routing_facts.provider_id = resolved.provider_id.clone();
+    routing_facts.routing_policy = Some(routing_policy);
     let execution = state
         .finite
         .execute_compact_admitted(
@@ -1713,7 +1732,10 @@ fn qualified_model_ids(
     authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
 ) -> Vec<String> {
     let mut models = Vec::new();
-    for (provider_id, model_id) in pairs {
+    // The catalog producer emits `(model_id, provider_id)`; see
+    // `ModelCatalogCache::provider_model_key_pairs`. Do not swap this
+    // destructure: the pre-existing status aggregation reads the same order.
+    for (model_id, provider_id) in pairs {
         if !known_providers.contains(provider_id) {
             continue;
         }
@@ -1871,19 +1893,40 @@ mod routing_policy_projection_tests {
         }
     }
 
+    /// Build pairs exactly the way production builds them: from the catalog
+    /// producer. Hand-writing this vector in the consumer's assumed order is
+    /// what let an inverted destructure pass its own test.
+    fn catalog_pairs(models: &[(&str, &str, &str)]) -> Vec<(String, String)> {
+        let mut cache = crate::catalog::ModelCatalogCache::default();
+        for (account, provider, model) in models {
+            cache.set_account_provider(*account, *provider);
+            let mut input = crate::catalog::ModelInput::new(*model);
+            input.protocol = Some("openai".into());
+            input.protocol_source = Some("fixture".into());
+            input.resolution_status = crate::catalog::ProtocolResolutionStatus::Resolved;
+            cache
+                .seed_from_account(account, provider, std::slice::from_ref(&input))
+                .expect("the fixture seeds one provider model");
+        }
+        cache.snapshot().provider_model_keys
+    }
+
     #[test]
     fn separate_projection_formats_qualified_ids_and_drops_disabled_pairs() {
+        let pairs = catalog_pairs(&[
+            ("account-a", "provider-a", "model-a"),
+            ("account-b", "provider-b", "model-a"),
+            ("account-c", "provider-a", "model-b"),
+        ]);
+        assert!(
+            pairs.contains(&("model-a".to_owned(), "provider-a".to_owned())),
+            "the catalog producer emits (model_id, provider_id), got {pairs:?}"
+        );
         let policy = crate::routing_policy::RoutingPolicySnapshot::from_rows(policy_rows(&[(
             "provider-a",
             "model-b",
         )]));
         let known = BTreeSet::from(["provider-a".to_owned(), "provider-b".to_owned()]);
-        let pairs = vec![
-            ("provider-a".to_owned(), "model-a".to_owned()),
-            ("provider-a".to_owned(), "model-b".to_owned()),
-            ("provider-b".to_owned(), "model-a".to_owned()),
-            ("unknown".to_owned(), "model-a".to_owned()),
-        ];
         let ids = qualified_model_ids(&policy, &known, &pairs, None);
         assert_eq!(
             ids,
@@ -1891,7 +1934,22 @@ mod routing_policy_projection_tests {
                 "model-a/provider-a".to_owned(),
                 "model-a/provider-b".to_owned()
             ],
-            "disabled and unknown-provider pairs are excluded"
+            "only the disabled pair is excluded; both providers of model-a survive"
+        );
+    }
+
+    #[test]
+    fn separate_projection_drops_pairs_whose_provider_is_unknown() {
+        let pairs = catalog_pairs(&[
+            ("account-a", "provider-a", "model-a"),
+            ("account-b", "provider-b", "model-a"),
+        ]);
+        let policy = crate::routing_policy::RoutingPolicySnapshot::from_rows(policy_rows(&[]));
+        let known = BTreeSet::from(["provider-a".to_owned()]);
+        assert_eq!(
+            qualified_model_ids(&policy, &known, &pairs, None),
+            vec!["model-a/provider-a".to_owned()],
+            "an unconfigured provider is dropped even though the catalog holds it"
         );
     }
 
@@ -1903,7 +1961,7 @@ mod routing_policy_projection_tests {
             ..RoutingPolicyRows::default()
         });
         let known = BTreeSet::from(["provider-a".to_owned()]);
-        let pairs = vec![("provider-a".to_owned(), "model-a".to_owned())];
+        let pairs = catalog_pairs(&[("account-a", "provider-a", "model-a")]);
         assert_eq!(
             qualified_model_ids(&policy, &known, &pairs, None),
             vec!["model-a/provider-a".to_owned()],

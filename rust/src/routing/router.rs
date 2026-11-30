@@ -361,6 +361,21 @@ impl RoutingRouter {
             .snapshot()
     }
 
+    /// Effective catalog limits for one model, optionally scoped to a
+    /// provider. Read-only; never performs provider or DB work. The admin
+    /// policy page uses it to show what a stored override departs from.
+    pub fn effective_model_limits(
+        &self,
+        model_id: &str,
+        provider_id: Option<&str>,
+    ) -> Option<crate::catalog::EffectiveModelLimits> {
+        self.state
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_effective_limits(model_id, provider_id)
+    }
+
     /// Return immutable account identities for the active generation.
     pub fn account_identities(&self) -> Vec<crate::accounts::AccountIdentity> {
         self.state.registry.enabled_snapshot()

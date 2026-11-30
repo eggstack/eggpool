@@ -303,6 +303,58 @@ Exit conditions:
 Deferred work: cross-process coordination, admission-level global queueing,
 adaptive or learned caps, per-principal queue priorities beyond round robin.
 
+### Milestone 4 — M001 policy enforcement and discovery projection correction
+
+Class: capability
+
+Objective: make the M001 operator policy hold on every request path and in both
+discovery modes after an independent audit at baseline `69247df7` found that
+separate-mode discovery destructures the catalog pair in the wrong order, the
+compact and selector dispatch paths construct routing facts without the policy
+snapshot, and the metadata page omits a stored field.
+
+Dependencies: no hard dependency. Corrective pass over Milestone 1; interface
+on `RoutingRequestFacts`, `ModelCatalogCache::provider_model_key_pairs`,
+`RoutingRouter::catalog_snapshot`, and the dashboard CSRF/admin helpers.
+Operational: a loopback measurement of the added revision read for the closure
+evidence Milestone 1 named.
+
+Deliverable boundary: the pair-order fix in the discovery projection and the
+admin datalists with a regression test fed by the producer's order; one
+snapshot per request shared by the selector dispatch and the concrete routing
+facts, including the compact path; the metadata page's input column and
+effective-value source tags; the corrected audit sentence; and the acceptance
+tests and guards Milestone 1 claimed but did not execute. No new policy
+capability, no schema change, and no reopen of the recorded freshness
+deviation or the consolidated-mode listing.
+
+User or operator value: separate mode actually advertises provider-qualified
+ids, a disabled pair is refused on every surface including remote compaction
+and the selector's internal call, an operator can see and preserve every stored
+metadata field, and the milestone's evidence is executable rather than
+asserted.
+
+Exit conditions:
+
+- Separate mode lists one `model/provider` id per enabled catalog pair and
+  keeps virtual aliases; the admin datalists hold the right identifiers.
+- A disabled pair is never selected or dispatched on chat, streaming, compact,
+  embeddings, or the selector dispatch, with `model_disabled_for_provider`.
+- An unreadable store fails each inference surface closed with a typed 503.
+- One snapshot is resolved per request and shared by the selector and the
+  concrete request.
+- The metadata page shows all four stored fields, the effective upstream value,
+  and its source tag; an orphaned row says so.
+- The trigger, rollback, same-`Arc`, typed-failure, `Debug`, concurrent-reader,
+  reason-code, and admin-refusal evidence exists; each guard was shown failing
+  on a deliberate perturbation.
+- Discovery end to end for both modes, process stop/start, and the recorded
+  revision-read timing are in the closure record.
+
+Deferred work: rank and active windows (Milestone 2); capacity, queue, and
+overflow (Milestone 3); freshness projection into discovery; consolidated-mode
+enablement filtering.
+
 ## 8. Cross-cutting requirements
 
 - **Storage and migration.** v69 is additive. The SQL file and the
@@ -378,6 +430,7 @@ consequence; and no invariant listed in section 2 has regressed.
 
 | Milestone | Status | Implementation plan | Closure record | Blockers |
 |---|---|---|---|---|
-| 1 | conditionally closed | [001](../implementation/routing-policy-capacity/001-policy-store-and-exposure-modes.md) | [001](../closure/routing-policy-capacity/001-status.md) | — |
-| 2 | blocked | — | — | Hard: M001 closed |
-| 3 | blocked | — | — | Hard: M001 closed |
+| 1 | closed | [001](../implementation/routing-policy-capacity/001-policy-store-and-exposure-modes.md) | [001](../closure/routing-policy-capacity/001-status.md) | None; closed through Milestone 4. |
+| 2 | blocked | — | — | Hard: no outstanding dependency — M001 is closed through Milestone 4; an implementation plan is not written yet, so the milestone is not dependency-ready. |
+| 3 | blocked | — | — | Hard: no outstanding dependency — M001 is closed through Milestone 4; an implementation plan is not written yet. Operational: loopback evidence that the capacity layer does not meaningfully regress the hot path. |
+| 4 | closed | [004](../implementation/routing-policy-capacity/004-policy-enforcement-and-projection-correction.md) | [004](../closure/routing-policy-capacity/004-status.md) | None. |

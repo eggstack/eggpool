@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::BTreeMap;
+
 use axum::{
     Extension, Form,
     extract::{Query, State},
@@ -428,19 +430,29 @@ pub(in crate::server) async fn routing_policy_page(
         Ok(lease) => lease,
         Err(_) => return degraded("runtime unavailable"),
     };
-    let mut catalog_pairs = lease
-        .generation()
-        .inference()
-        .router_handle()
-        .catalog_snapshot()
-        .provider_model_keys;
+    let router = lease.generation().inference().router_handle();
+    let mut catalog_pairs = router.catalog_snapshot().provider_model_keys;
     catalog_pairs.sort();
     catalog_pairs.dedup();
+    let model_policy_rows = snapshot.model_policy_rows();
+    let metadata_rows = snapshot.metadata_rows();
+    // Stored rows render beside the effective upstream fact they depart from.
+    // A row whose pair is not in the catalog has no entry here and renders as
+    // orphaned rather than as an invented value.
+    let effective_limits = metadata_rows
+        .iter()
+        .filter_map(|(model_id, provider_id, _)| {
+            router
+                .effective_model_limits(model_id, provider_id.as_deref())
+                .map(|limits| ((model_id.clone(), provider_id.clone()), limits))
+        })
+        .collect::<BTreeMap<_, _>>();
     let body = render_routing_policy(
         snapshot.exposure_mode(),
-        &snapshot.model_policy_rows(),
-        &snapshot.metadata_rows(),
+        &model_policy_rows,
+        &metadata_rows,
         &catalog_pairs,
+        &effective_limits,
         &audit,
         &csrf,
     );

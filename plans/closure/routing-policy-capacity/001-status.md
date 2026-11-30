@@ -1,6 +1,8 @@
 # Routing Policy and Capacity Milestone M001 — Closure Status
 
-Status: conditionally closed
+Status: corrective pass required
+
+Corrective pass: `plans/closure/routing-policy-capacity/004-status.md` — an independent audit at baseline `69247df7` found that separate-mode discovery destructures the catalog pair as `(provider, model)` although the producer emits `(model, provider)`, so it lists no qualified ids; the compact path and the selector dispatch build routing facts without the snapshot; and the metadata page omits a stored input limit. Milestone 4 corrects these and closes the acceptance-evidence gaps named in section 10 and in the audit. Milestone 4 closes it.
 
 Source implementation plan:
 

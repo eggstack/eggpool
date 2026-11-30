@@ -418,6 +418,9 @@ pub struct SemanticSelector {
     max_response_bytes: usize,
     is_virtual: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
     attribution: Option<crate::identity::RequestAttribution>,
+    /// The caller's request snapshot. Present in production so the internal
+    /// dispatch honours the operator disable without a second revision read.
+    routing_policy: Option<std::sync::Arc<crate::routing_policy::RoutingPolicySnapshot>>,
 }
 
 impl std::fmt::Debug for SemanticSelector {
@@ -427,6 +430,7 @@ impl std::fmt::Debug for SemanticSelector {
             .field("known_providers", &self.known_providers)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("has_attribution", &self.attribution.is_some())
+            .field("has_routing_policy", &self.routing_policy.is_some())
             .finish()
     }
 }
@@ -439,7 +443,19 @@ impl SemanticSelector {
             max_response_bytes: SELECTOR_MAX_RESPONSE_BYTES,
             is_virtual: std::sync::Arc::new(|_| false),
             attribution: None,
+            routing_policy: None,
         }
+    }
+
+    /// Carry the request's immutable policy snapshot into the internal
+    /// dispatch. The caller resolves it once; the selector never reads the
+    /// store itself.
+    pub fn with_routing_policy(
+        mut self,
+        snapshot: std::sync::Arc<crate::routing_policy::RoutingPolicySnapshot>,
+    ) -> Self {
+        self.routing_policy = Some(snapshot);
+        self
     }
 
     pub fn with_attribution(
@@ -687,6 +703,18 @@ impl SemanticSelector {
                 &supplied,
                 &self.known_providers,
             );
+        // An operator disable wins over the compiled selector pin: refuse the
+        // internal call so the selection follows its bounded fallback instead
+        // of dispatching to a disabled pair.
+        // An operator disable wins over the compiled selector pin: refuse the
+        // internal call so the selection follows its bounded fallback instead
+        // of dispatching to a disabled pair.
+        if let (Some(provider_id), Some(policy)) =
+            (provider_pin.as_deref(), self.routing_policy.as_deref())
+            && !policy.model_enabled(provider_id, &dispatch_model)
+        {
+            return Err(SelectorDispatchError::PolicyDisabled);
+        }
         if dispatch_model != supplied {
             body_payload.insert("model".into(), Value::String(dispatch_model.clone()));
         }
@@ -736,6 +764,7 @@ impl SemanticSelector {
         )
         .map_err(|error| SelectorDispatchError::Admission(error.to_string()))?;
         request.routing_facts.provider_id = provider_pin;
+        request.routing_facts.routing_policy = self.routing_policy.clone();
         let execution = match self.attribution.clone() {
             Some(attribution) => {
                 self.coordinator
@@ -845,6 +874,7 @@ impl SemanticSelector {
 enum SelectorDispatchError {
     ModelMismatch,
     Recursive,
+    PolicyDisabled,
     Encode(String),
     Admission(String),
     Dispatch(String),

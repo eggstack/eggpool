@@ -62,9 +62,12 @@ performs one indexed revision read and returns a cached immutable snapshot when
 it matches; otherwise it rebuilds the snapshot in one transaction. The request
 carries that snapshot as `RoutingRequestFacts::routing_policy`, so selection
 reads policy without I/O and an edit can never change decisions already made.
-An unreadable store fails the request closed with the typed
-`RoutingPolicyUnavailable` outcome instead of silently ignoring a configured
-disable.
+Admission resolves the snapshot once per request and shares that `Arc` with the
+selector's internal dispatch and the concrete routing facts, so a virtual-model
+request cannot observe two different policies; the compact and embeddings
+surfaces capture it on the same terms. An unreadable store fails every
+inference surface closed with the typed `RoutingPolicyUnavailable` outcome
+instead of silently ignoring a configured disable.
 
 `candidate_for_account` checks an explicit provider-model disable immediately
 after the credentials and provider gates, before health, quarantine, catalog,
@@ -76,8 +79,12 @@ classified live, but it has no runtime effect; the stored mode decides.
 
 The admin surface is `/routing/policy` with admin-scoped, CSRF-protected
 `/admin/routing/*` mutations. Each committed mutation writes exactly one
-`routing_policy_audit` row in the same transaction; a refused or no-op
-mutation writes none.
+`routing_policy_audit` row in the same transaction. Only a refused mutation, or
+a revert of a row that does not exist, writes nothing; saving an unchanged
+value is an ordinary committed mutation, so it is audited and advances the
+revision. The metadata table shows every stored field beside the effective
+upstream value and the source tag that value came from, and reports a row the
+catalog does not know as `orphaned` rather than inventing a fact.
 
 ## Eligibility gates
 

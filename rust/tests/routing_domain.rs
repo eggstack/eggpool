@@ -662,3 +662,62 @@ async fn a_personal_binding_is_selectable_only_by_its_owner() {
     database.close().await.unwrap();
     fs::remove_file(path).unwrap();
 }
+
+/// Candidate-level guard for the operator disable: absence inherits, an
+/// explicit row excludes the pair with its own bounded reason code, and the
+/// catalog, health, or protocol gates never re-label that decision.
+#[test]
+fn an_operator_disable_excludes_the_pair_with_its_own_reason_code() {
+    use std::sync::Arc;
+
+    use eggpool::{
+        db::routing_policy::{ExposureMode, ProviderModelPolicy, RoutingPolicyRows},
+        routing_policy::RoutingPolicySnapshot,
+    };
+
+    let (router, _health) = health_router();
+    let mut rows = RoutingPolicyRows {
+        revision: 2,
+        exposure_mode: ExposureMode::Consolidated,
+        ..RoutingPolicyRows::default()
+    };
+    rows.model_policy.insert(
+        ("provider-a".to_owned(), "model-a".to_owned()),
+        ProviderModelPolicy { enabled: false },
+    );
+    let mut facts = routing_facts("model-a");
+    facts.routing_policy = Some(Arc::new(RoutingPolicySnapshot::from_rows(rows)));
+
+    let plan = router.build_routing_plan(&facts);
+    assert!(
+        plan.candidates.is_empty(),
+        "a disabled pair is never a candidate: {:?}",
+        plan.candidates
+    );
+    assert!(
+        plan.exclusions.iter().any(|exclusion| {
+            exclusion.account_name == "account-a"
+                && exclusion.reason_code == "model_disabled_for_provider"
+        }),
+        "the exclusion names the operator decision: {:?}",
+        plan.exclusions
+    );
+
+    let inherited = router.build_routing_plan(&routing_facts("model-a"));
+    assert!(
+        inherited
+            .candidates
+            .iter()
+            .any(|candidate| candidate.account_name == "account-a"),
+        "an absent row inherits the catalog: {:?}",
+        inherited.candidates
+    );
+    assert!(
+        !inherited
+            .exclusions
+            .iter()
+            .any(|exclusion| exclusion.reason_code == "model_disabled_for_provider"),
+        "an enabled pair is never excluded as disabled: {:?}",
+        inherited.exclusions
+    );
+}

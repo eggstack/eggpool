@@ -1809,3 +1809,205 @@ async fn personal_upstream_browser_grant_never_echoes_the_key() {
     shutdown(handle, task).await;
     database.close().await.unwrap();
 }
+
+/// Every routing-policy mutation class refuses a forged or missing token and a
+/// non-admin principal, and a refused attempt writes nothing at all.
+#[tokio::test]
+async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _admin_token) =
+        identity::bootstrap_admin(&database, "admin", "M006 strong admin password passphrase")
+            .await
+            .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    let mut config = Config::default();
+    config.server.host = "127.0.0.1".to_owned();
+    config.server.api_key = None;
+    config.dashboard.enabled = true;
+    config.dashboard.public = true;
+    let candidate =
+        RuntimeGenerationFactory::prepare(&process, config.clone(), "routing-admin".into(), 1)
+            .await
+            .expect("runtime generation");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("generation transfer"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("tasks install");
+    let runtime = ServerRuntime::new(process, manager, config);
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = runtime.serve_listener(listener).await;
+    });
+    let origin = format!("http://{address}");
+
+    let login_form = "username=admin&password=M006+strong+admin+password+passphrase";
+    let admin_login = http_request(
+        address,
+        "POST",
+        "/login",
+        login_form,
+        None,
+        Some(&origin),
+        None,
+    )
+    .await;
+    assert!(admin_login.starts_with("HTTP/1.1 303"), "{admin_login}");
+    let (_, admin_csrf, admin_cookies) = session_pair(&admin_login);
+
+    let create_form = format!(
+        "username=member&password=M006+temporary+member+password&profile_id=__none&csrf={admin_csrf}"
+    );
+    let created = http_request(
+        address,
+        "POST",
+        "/admin/users/create",
+        &create_form,
+        Some(&admin_cookies),
+        Some(&origin),
+        None,
+    )
+    .await;
+    assert!(created.starts_with("HTTP/1.1 303"), "{created}");
+    let member_login = http_request(
+        address,
+        "POST",
+        "/login",
+        "username=member&password=M006+temporary+member+password",
+        None,
+        Some(&origin),
+        None,
+    )
+    .await;
+    assert!(member_login.starts_with("HTTP/1.1 303"), "{member_login}");
+    let (_, member_csrf, member_cookies) = session_pair(&member_login);
+
+    let mutations = [
+        ("/admin/routing/mode", "mode=separate"),
+        (
+            "/admin/routing/model-policy",
+            "provider=provider-a&model=model-a&enabled=1",
+        ),
+        (
+            "/admin/routing/model-policy/remove",
+            "provider=provider-a&model=model-a",
+        ),
+        (
+            "/admin/routing/metadata",
+            "model=model-a&display_name=Renamed&context_tokens=4096",
+        ),
+        (
+            "/admin/routing/metadata/remove",
+            "model=model-a&provider=provider-a",
+        ),
+    ];
+    for (path, fields) in mutations {
+        let forged = format!("{fields}&csrf=forged-token");
+        let response = http_request(
+            address,
+            "POST",
+            path,
+            &forged,
+            Some(&admin_cookies),
+            Some(&origin),
+            None,
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{path} accepted a forged token: {response}"
+        );
+        let missing = format!("{fields}&csrf=");
+        let response = http_request(
+            address,
+            "POST",
+            path,
+            &missing,
+            Some(&admin_cookies),
+            Some(&origin),
+            None,
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{path} accepted a missing token: {response}"
+        );
+        let member = format!("{fields}&csrf={member_csrf}");
+        let response = http_request(
+            address,
+            "POST",
+            path,
+            &member,
+            Some(&member_cookies),
+            Some(&origin),
+            None,
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{path} let a non-admin principal mutate policy: {response}"
+        );
+    }
+
+    let revision: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT revision FROM routing_policy_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        revision, 1,
+        "a refused mutation never advances the revision"
+    );
+    let counts: (i64, i64, i64) = database
+        .call(|connection| {
+            let policies =
+                connection.query_row("SELECT COUNT(*) FROM provider_model_policy", [], |row| {
+                    row.get(0)
+                })?;
+            let metadata = connection.query_row(
+                "SELECT COUNT(*) FROM model_metadata_override",
+                [],
+                |row| row.get(0),
+            )?;
+            let audit =
+                connection.query_row("SELECT COUNT(*) FROM routing_policy_audit", [], |row| {
+                    row.get(0)
+                })?;
+            Ok((policies, metadata, audit))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        counts,
+        (0, 0, 0),
+        "a refused mutation writes no policy and no audit row"
+    );
+    let mode: String = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT exposure_mode FROM routing_policy_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(mode, "consolidated");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
