@@ -378,6 +378,6 @@ consequence; and no invariant listed in section 2 has regressed.
 
 | Milestone | Status | Implementation plan | Closure record | Blockers |
 |---|---|---|---|---|
-| 1 | implemented — closure evidence pending | [001](../implementation/routing-policy-capacity/001-policy-store-and-exposure-modes.md) | — | — |
+| 1 | conditionally closed | [001](../implementation/routing-policy-capacity/001-policy-store-and-exposure-modes.md) | [001](../closure/routing-policy-capacity/001-status.md) | — |
 | 2 | blocked | — | — | Hard: M001 closed |
 | 3 | blocked | — | — | Hard: M001 closed |
