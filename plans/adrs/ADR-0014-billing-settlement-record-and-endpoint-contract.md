@@ -1,6 +1,6 @@
 # ADR-0014: Billing settlement record and endpoint contract
 
-Status: proposed
+Status: accepted
 
 Date: 2026-12-01
 

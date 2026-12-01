@@ -15,11 +15,10 @@ Long-term references:
 Related ADRs:
 
 - Accepted: `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`
-- Required before named milestones (see §10): the billing settlement
-  boundary, fixed by ADR-0014 (proposed). Email delivery needs no decision
-  record: it is standard SMTP over operator configuration, and verification is
-  optional (see M006).
-- Proposed: `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md`
+- Accepted: `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md`
+  (the billing settlement boundary). Email delivery needs no decision record: it
+  is standard SMTP over operator configuration, and verification is optional
+  (see M006).
 
 ## 1. Purpose and ownership boundary
 
@@ -420,7 +419,9 @@ Class: capability
 Objective: charge metered usage under a paid plan from immutable settlement
 records.
 
-Dependencies: M003 (hard). Billing provider (operational, ADR required).
+Dependencies: M003 (hard). Billing boundary (interface): ADR-0014 is
+accepted and fixes the contract. The plan is
+`plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` and is `ready`.
 
 Deliverable boundary: a settlement ledger, an idempotent external client,
 reconciliation against stored provider references, and a fail-closed rule when
@@ -509,7 +510,7 @@ focused-target index in the development skill). Scale claims cite
 
 ## 10. Risks and decision points
 
-- **Billing endpoint and ledger contract.** ADR-0014 (proposed) fixes the
+- **Billing endpoint and ledger contract.** ADR-0014 (accepted) fixes the
   endpoint contract, the settlement record, the bearer authentication model,
   the settlement-id idempotency key, one-way reconciliation with a stored
   receiver reference, the retry and terminal-failure rules, and the rule that
@@ -517,8 +518,8 @@ focused-target index in the development skill). Scale claims cite
   upstream cost, explicit free paths, and metered charging from that cost are
   decided, at the revision the request was admitted under; the plan's price
   metadata is never the amount owed. Delivery is a push to an
-  operator-configured endpoint, so the decision names no provider. M007 stays
-  blocked until ADR-0014 is accepted.
+  operator-configured endpoint, so the decision names no provider. With the
+  record accepted, M007 is planned and ready.
 - **Email delivery.** Resolved by explicit direction: no decision record, no
   hardcoded provider, and standard SMTP over operator configuration.
   Verification is optional through an admin setting, and the same link
@@ -561,5 +562,5 @@ record and never to an estimate; and no invariant in §2 regressed.
 | 4 | closed | `plans/implementation/public-deployment/004-upstream-redistribution-attestation-and-profile-eligibility.md` | `plans/closure/public-deployment/004-status.md` | — |
 | 5 | closed | `plans/implementation/public-deployment/005-public-site-surface-and-operator-customization.md` | `plans/closure/public-deployment/005-status.md` | — |
 | 6 | ready | `plans/implementation/public-deployment/006-self-service-registration-with-verification.md` | — | — |
-| 7 | not started | — | — | Needs an implementation plan and the billing ADR (M003 closed) |
+| 7 | ready | `plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` | — | — |
 | 8 | not started | — | — | Needs an implementation plan and representative hardware (M001 closed) |
