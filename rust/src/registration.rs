@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use getrandom::fill as fill_random;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio_rusqlite::rusqlite::OptionalExtension;
 
 use crate::db::{Database, DatabaseError};
 use crate::email::{Mailer, OutboundMessage};
@@ -384,17 +385,20 @@ impl RegistrationService {
         let value = self
             .database
             .call(|connection| {
-                Ok(connection
+                // A missing singleton row is the inherit marker. A read failure
+                // is not: silently inheriting the baseline would turn an
+                // unreadable override into a policy change.
+                connection
                     .query_row(
                         "SELECT registration_verification_required FROM policy_state \
                          WHERE singleton = 1",
                         [],
                         |row| row.get::<_, Option<i64>>(0),
                     )
-                    .unwrap_or(None))
+                    .optional()
             })
             .await?;
-        Ok(value.map(|value| value != 0))
+        Ok(value.flatten().map(|value| value != 0))
     }
 
     /// Persist the verification override. None stores the inherit marker.

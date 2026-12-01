@@ -208,7 +208,11 @@ restart-required, because those belong to the published runtime generation.
 **Recovery.** `/site/recover` mails a 60-minute link that sets a new password,
 revokes the account's web sessions and personal tokens, and bumps its credential
 epoch. It is the member's own path back in; the admin reset still exists and is
-unchanged. Recovery needs the mail section: without a mailer both the form and
+unchanged. Recovery reaches the members who registered themselves, because their
+address is held on the pending registration that created them: `users` has no
+email column. A member an administrator created at the console never had an
+address stored, so the console reset is their only way back in. Recovery needs
+the mail section: without a mailer both the form and
 the submission answer `503` instead of promising a link nothing can send. One
 mail goes out per member per minute regardless of the per-address budget, so a
 repeated submission cannot flood a member's inbox.

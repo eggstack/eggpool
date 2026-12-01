@@ -391,6 +391,13 @@ evicting another client's entry, and the route answers `429` with
 `verification_rejected`, and `recovery_throttled`, which are counts and
 categories only: no address, username, or token is stored.
 
+**Recovery scope.** The only address-to-member link is
+`pending_registrations.consumed_user_id`, because `users` carries no email
+column. Recovery therefore reaches a member who registered themselves, and a
+member an administrator created at the console is reset from the console. A
+consumed pending row outlives its own `expires_at` for exactly this reason and
+retention deletes only rows whose `consumed_at` is still NULL.
+
 **Verification is a stored policy.** `policy_state.registration_verification_required`
 is nullable and `NULL` inherits `[registration].verification_required`, so an
 operator who toggles nothing gets the configured baseline. The admin page
