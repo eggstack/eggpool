@@ -160,14 +160,18 @@ operation, not a Responses alias); discovery and health at `/v1/models`,
 managed-user at `/login`, `/logout`, `/account`, `/account/landing`,
 `/account/password`, `/my-account`, `/my-account/models`,
 `/my-account/upstreams`, `/my-account/upstreams/remove`, `/account/tokens`,
-`/account/tokens/revoke`, `/usage`, `/api/user-budget`; dashboard pages at
+`/account/tokens/revoke`, `/usage`, `/api/user-budget`; operator-public surface at
+`/site`, `/site/pricing`, `/site/static/logo/{digest}`,
+`/site/static/favicon/{digest}` (mounted only under an operator-public deployment
+profile); dashboard pages at
 `/`, `/accounts`, `/models`, `/models/{*model_id}`, `/latency`, `/events`,
 `/timeseries`, `/bandwidth`, `/pings`, `/reliability`, `/routing`,
 `/routing/policy`, `/traces`, `/runtime`, `/cache`, `/users`, `/profiles`,
-`/admin/audit`, `/api/admin/audit/export`;
+`/admin/plans`, `/admin/audit`, `/api/admin/audit/export`;
 admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/users/password`, `/admin/users/token`, `/admin/users/revoke-tokens`,
-`/admin/users/profile`, `/admin/users/override`,
+`/admin/users/profile`, `/admin/users/override`, `/admin/users/plan`,
+`/admin/users/plan/remove`,
 `/admin/users/override/remove`, `/admin/users/budget`,
 `/admin/users/upstream/default`, `/admin/users/upstream/grant`,
 `/admin/users/upstream/remove`,
@@ -362,7 +366,7 @@ is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
 Migrations (`rust/assets/db/migrations/`,
-currently v1–v69 with `checksums.json`) are embedded and immutable; commit or
+currently v1–v71 with `checksums.json`) are embedded and immutable; commit or
 ownership ambiguity fails closed; startup reconciliation repairs only covered
 states. Repositories accept no unbounded diagnostic content and never store
 credentials, prompts, raw bodies, or cache keys.
@@ -611,6 +615,7 @@ Deep dives: [Core](deep-dive-core.md), [Deployment](deep-dive-deployment.md).
 | Config, reload policy, reload | `rust/src/config.rs`, `rust/src/config_reload_policy.rs`, `rust/src/reload.rs`, `rust/build.rs`, `rust/build_support.rs` | [Core](deep-dive-core.md), [Control](deep-dive-control.md), [Runtime](deep-dive-runtime.md) |
 | HTTP adapters | `rust/src/server/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Dashboard](deep-dive-dashboard.md), [Runtime](deep-dive-runtime.md) |
 | On-prem user access | `rust/src/identity.rs`, `rust/src/web_session.rs`, `rust/src/model_policy.rs`, `rust/src/user_budget.rs`, `rust/src/instance_budget.rs`, `rust/src/personal_upstream.rs`, `rust/src/server/auth.rs`, `rust/src/server/dashboard/admin.rs` | [On-prem user access](deep-dive-on-prem-user-access.md) |
+| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot), `rust/src/server/public_site.rs` (the `/site` route group) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md) |
 | Admission | `rust/src/request/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Transcoder](deep-dive-transcoder.md) |
 | Coordinator finite/streaming | `rust/src/coordinator/`, `rust/src/coordinator/streaming/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Retry](deep-dive-retry.md) |
 | Publication/finalization/failure | `rust/src/coordinator/publication.rs`, `rust/src/coordinator/finalization.rs`, `rust/src/coordinator/failure.rs`, `rust/src/coordinator/attempt.rs`, `rust/src/coordinator/wire_resolver.rs` | [Request lifecycle](deep-dive-request-lifecycle.md), [Retry](deep-dive-retry.md) |

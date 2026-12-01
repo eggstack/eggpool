@@ -1237,6 +1237,7 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
                 max_microdollars: Some(1_500_000),
                 max_concurrent: None,
                 enforcement: crate::user_budget::BudgetEnforcement::Estimated,
+                source: crate::user_budget::BudgetRuleSource::Adhoc,
                 version: 1,
             }],
             credentials: vec![crate::identity::CredentialSummary {

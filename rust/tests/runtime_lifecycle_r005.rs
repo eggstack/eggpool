@@ -86,7 +86,7 @@ fn exact_r001_field_dispositions_are_ported() {
         .map(|(path, disposition)| ((*path).to_owned(), disposition.to_string()))
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
-    assert_eq!(actual.len(), 159);
+    assert_eq!(actual.len(), 169);
     assert_eq!(
         actual
             .iter()
@@ -99,7 +99,7 @@ fn exact_r001_field_dispositions_are_ported() {
             .iter()
             .filter(|(_, disposition)| disposition == "restart_required")
             .count(),
-        95
+        105
     );
     assert_eq!(
         actual
@@ -139,6 +139,38 @@ fn unknown_paths_and_dynamic_rules_fail_closed_or_match_oracle() {
         ReloadDisposition::Live
     );
     assert_eq!(dynamic_rules()[6].1, ReloadDisposition::Live);
+}
+
+#[test]
+fn deployment_profile_changes_require_a_restart() {
+    // Exposure posture is a published-generation fact; a live instance cannot
+    // adopt a different profile without rebuilding its candidate.
+    assert_eq!(
+        disposition_for("deployment.profile"),
+        ReloadDisposition::RestartRequired
+    );
+}
+
+#[test]
+fn the_redistribution_attestation_requires_a_restart() {
+    // The attestation is an authorization fact captured in the published
+    // generation: flipping it under a running instance must not change the
+    // eligible account set. The path carries an account id, so it can never
+    // match an exact table row and the prefix arm would otherwise classify
+    // it live.
+    assert_eq!(
+        disposition_for("accounts.provider-a/account-a.redistribution_approved"),
+        ReloadDisposition::RestartRequired
+    );
+    // Every other account leaf stays live.
+    assert_eq!(
+        disposition_for("accounts.provider-a/account-a.enabled"),
+        ReloadDisposition::Live
+    );
+    assert_eq!(
+        disposition_for("providers.provider-a.routing_priority"),
+        ReloadDisposition::Live
+    );
 }
 
 #[test]

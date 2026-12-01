@@ -9,6 +9,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Commercial plans as durable policy bundles.** Migration v71 adds
+  `commercial_plans`, `commercial_plan_limits`, and
+  `user_plan_assignments`, and gives `user_budget_rules` a `source` and a
+  `plan_id` so a plan-sourced rule and an ad-hoc rule may coexist for the
+  same model and window. Assigning a plan materializes ordinary budget rules
+  and a policy-profile assignment in one transaction, so admission keeps
+  exactly one evaluator: a plan can only tighten an existing rule, never
+  loosen it, and clearing a plan removes only the rows the plan created and
+  restores the profile the plan overwrote. Re-assignment is versioned and
+  audited, a stale operator action fails closed, and a plan that is still
+  assigned cannot be deleted. `eggpool users plan` and a dashboard Plans
+  page manage plans; the plan price and interval are display metadata and are
+  never an invoice.
+- **Public site surface and operator branding.** Under an operator-public deployment profile
+  EggPool serves a landing page, a pricing page, and a sign-in entry point under `/site`,
+  rendered from an immutable branding snapshot carried by the published runtime generation.
+  The new `[public_site]` section carries the brand name, tagline, intro, pricing copy, two
+  palette colors, two legal links, and an optional directory of operator images; it has no
+  on/off switch, because the deployment profile is the switch, so a closed profile mounts no
+  public route and reads no operator file. Operator assets are untrusted input: bare file names
+  only, an allowlisted media type, a 512 KiB cap, and an immutable `nosniff` response with a
+  `default-src 'none'` policy. A malformed optional asset falls back to the embedded default
+  with one diagnostic; an asset directory the instance cannot honour fails the generation build.
+  Every `public_site.*` key is restart-required.
+- **Upstream redistribution attestation.** An operator-public deployment profile
+  now declares a prerequisite: at least one enabled upstream account the
+  operator has attested may be redistributed to people the operator did not
+  create offline. `redistribution_approved` is a per-account configuration fact
+  that is absent by default, so absence means not approved, and it is inert
+  under `local`. An unattested operator-public configuration is refused at
+  load and by `eggpool check-config` with a message that names the profile and
+  the exact configuration path but never an account, a key, or an environment
+  value. Under an operator-public policy an unattested account is never offered
+  as a routing candidate and is excluded with `redistribution_unattested`,
+  which is an authorization decision rather than a health signal. The
+  attestation is restart-required, `eggpool check-config` prints the attested
+  account count, and `/accounts` shows the per-account attestation state.
+- **Deployment profile selection.** An additive `[deployment]` section names
+  the deployment posture. `profile = "local"` is the default and the posture
+  every existing installation already runs; `public-invited` and `public-paid`
+  are recognised so a deployment can state its intent, and both are refused at
+  startup and by `eggpool check-config` as not implemented in this release
+  rather than silently running as `local`. An unrecognised value is rejected
+  with the accepted set. The profile is resolved at load and again when a
+  runtime generation is built, is restart-required, and is printed by
+  `eggpool check-config`.
+- **Anchored budget windows.** Migration v70 widens the window vocabulary to
+  `day`, `five_hour`, `week`, and `month` on the per-user and instance budget
+  rules, usage, and audit tables; adds `user_budget_periods` and
+  `instance_budget_periods`; and records nullable `five_hour_start` and
+  `week_start` on both reservation tables. A five-hour period starts at the
+  first admitted request and the next admission after it ends opens a new one,
+  while a weekly period keeps a stable phase advanced in whole weeks, so
+  neither window is a rolling average. `--window` and both admin forms accept
+  all four values, and `/api/user-budget` reports the period start, showing
+  `(not started)` until an anchored rule admits its first request. Periods are
+  keyed per user and window so a model-scoped and a global rule share one
+  period instead of splitting a window the global cap must sum across.
 - **Operator routing policy.** Migration v69 adds a durable policy overlay for
   the discovery exposure mode, per-provider-model enablement, and model
   metadata overrides, with a revision-triggered immutable request snapshot.
@@ -17,8 +75,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controls. Reverting an override deletes the row and restores the inherited
   value. An installation with no policy rows behaves exactly as before.
 
+### Changed
+
+- **Agent model IDs follow the routing-policy exposure mode.** Consolidated
+  mode gives Codex and OpenCode canonical model IDs; separate mode gives one
+  `model/provider` ID per enabled pair. Existing client files may converge to
+  the matching shape on the next `--sync`.
+- **CLI self-description is provider-neutral.** The command's `--about` line now
+  describes EggPool as a self-hosted router that combines authorized LLM
+  provider accounts instead of naming one subscription product. The bundled
+  `opencode-go` provider identity, its profile asset, and its reviewed
+  model-wire hints are unchanged.
+
 ### Fixed
 
+- **A weekly budget period could not advance.** The statement that computes the
+  next seven-day boundary built its SQLite modifier without parenthesizing the
+  offset, so the `||` concatenation bound tighter than the multiplication, the
+  `' seconds'` unit was folded into the product, and `datetime()` received a
+  bare number it rejects. It returned NULL, so the first admission after a
+  weekly period ended failed instead of starting the next period. The offset is
+  now parenthesized and the reset is covered by a boundary test.
 - **Routing policy now holds on every request path and in separate-mode
   discovery.** Separate mode advertised no real provider-model pairs because
   the discovery projection read the catalog's pair tuple in the wrong order;

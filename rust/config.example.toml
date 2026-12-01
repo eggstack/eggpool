@@ -1,3 +1,37 @@
+[deployment]
+# Deployment profile. `local` is canonical and the default: an
+# operator-hosted instance with no public surface, no self-registration, and
+# no billing. The operator-public values (`public-invited`, `public-paid`)
+# are opt-in and inert; this release ships no public capability, so both are
+# rejected at load time and by `eggpool check-config` rather than starting a
+# half-configured instance. Changing this value requires a restart.
+profile = "local"
+
+# Public-site branding. There is no on/off switch here: the deployment profile
+# is the switch. Under the default profile this whole section is inert — no
+# public route is mounted and no file in assets_dir is read. Every key below
+# is restart-required, because the branding snapshot belongs to the published
+# runtime generation.
+[public_site]
+# Optional directory holding the operator's images. Only the bare names
+# "logo" and "favicon" are read, with an .svg, .png, .jpg, .jpeg, .webp, or
+# .ico extension, and a file larger than 512 KiB is refused.
+# assets_dir = "/var/lib/eggpool/site"
+# Displayed product name; empty uses the embedded name. At most 120 characters.
+# brand_name = "Acme Gateway"
+# One line under the name. At most 200 characters.
+# tagline = "One gateway, many upstreams."
+# Landing paragraph. At most 2000 characters.
+# intro = "A single endpoint in front of several upstream providers."
+# Body of the pricing page. At most 4000 characters.
+# pricing_copy = "Ask the operator for the plans and terms that apply to you."
+# Palette. Empty or exactly #rrggbb.
+# primary_color = "#16202c"
+# accent_color = "#2f7d5c"
+# Legal links. Empty or an absolute http(s) URL.
+# terms_url = "https://example.com/terms"
+# privacy_url = "https://example.com/privacy"
+
 [server]
 # Canonical LAN bind default. The server listens on all interfaces. A fresh
 # `eggpool onboard` creates the local administrator and one personal API
@@ -70,6 +104,8 @@ worker_threads = 1
 # Also serves as the provider ping interval — each GET /models call measures
 # latency and records health data.
 refresh_interval_s = 300
+# Accepted for compatibility; inert since migration v69. The live exposure
+# mode is set on the admin /routing/policy page.
 expose_mode = "union"
 startup_refresh = true
 stale_after_s = 7200
@@ -504,6 +540,8 @@ enabled = false
 # Authenticated providers need an `api_key` (inline) or `api_key_env` (env var
 # name). Providers with `auth.mode = "none"` need neither.
 
+# `providers.<id>.kind` remains accepted for compatibility but is reserved:
+# it has no behavioral effect.
 # [providers.opencode-go]
 # id = "opencode-go"
 # base_url = "https://opencode.ai/zen/go/v1"
@@ -523,6 +561,11 @@ enabled = false
 # name = "personal"
 # api_key = "sk-your-opencode-go-key"
 # weight = 1.0  # relative request/token capacity hint; 2.0 is ~double
+# Operator attestation that this upstream's terms permit redistributing the
+# account's traffic to people you did not create offline. Required only by an
+# operator-public deployment profile and inert under `local`. Absent means not
+# approved: the closed posture is the default.
+# redistribution_approved = true
 # # Optional per-key proxy. Omit this field for the default direct connection.
 # # proxy = "residential-us"
 # # proxy_url = "ss://chacha20:password@proxy.example.com:8388"

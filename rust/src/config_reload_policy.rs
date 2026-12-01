@@ -604,6 +604,11 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
         "database.worker_threads",
         ReloadDisposition::RestartRequired,
     ),
+    // Exposure posture is a startup decision: the published generation
+    // carries the resolved profile and server adapters read it from there, so
+    // a change cannot be applied to a live instance. Do not "optimize" this
+    // to Live.
+    ("deployment.profile", ReloadDisposition::RestartRequired),
     ("integrations.advertise_base_url", ReloadDisposition::Live),
     (
         "limits.five_hour_microdollars",
@@ -818,6 +823,29 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("pricing.fallback", ReloadDisposition::RestartRequired),
     ("providers", ReloadDisposition::Live),
     ("proxies", ReloadDisposition::RestartRequired),
+    // The public-site branding snapshot is a published-generation fact, so
+    // every leaf is restart-required. Do not "optimize" these to Live.
+    (
+        "public_site.accent_color",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("public_site.assets_dir", ReloadDisposition::RestartRequired),
+    ("public_site.brand_name", ReloadDisposition::RestartRequired),
+    ("public_site.intro", ReloadDisposition::RestartRequired),
+    (
+        "public_site.primary_color",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "public_site.pricing_copy",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "public_site.privacy_url",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("public_site.tagline", ReloadDisposition::RestartRequired),
+    ("public_site.terms_url", ReloadDisposition::RestartRequired),
     (
         "readiness_probe.enabled",
         ReloadDisposition::RestartRequired,
@@ -985,6 +1013,16 @@ pub fn dynamic_rules() -> &'static [(&'static str, ReloadDisposition)] {
 pub fn disposition_for(path: &str) -> ReloadDisposition {
     if let Some((_, disposition)) = FIELD_DISPOSITIONS.iter().find(|(known, _)| *known == path) {
         return *disposition;
+    }
+    // An account leaf that carries an authorization fact cannot take effect
+    // under a running generation: the attestation is captured in the
+    // published generation, exactly like `deployment.profile`. The `accounts.`
+    // prefix arm below would otherwise classify it `Live`, because a path of
+    // the form `accounts.<provider>/<account>.<field>` carries an account id
+    // and can never match an exact row in the table above. Every other
+    // account leaf stays `Live`.
+    if path.starts_with("accounts.") && path.ends_with(".redistribution_approved") {
+        return ReloadDisposition::RestartRequired;
     }
     for (prefix, disposition) in [
         ("providers.", ReloadDisposition::Live),

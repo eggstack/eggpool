@@ -1088,6 +1088,113 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                 }
             }
         }
+        crate::cli::UsersCommand::Plan(command) => {
+            use crate::cli::UsersPlanCommand as Plan;
+            let service = crate::commercial_plan::CommercialPlanService::new(database.clone());
+            match command {
+                Plan::Create(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let definition = plan_definition(&args)?;
+                    service
+                        .create(&actor, &definition)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} created.", args.plan_id);
+                }
+                Plan::Update(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let definition = plan_definition(&args)?;
+                    service
+                        .update(&actor, &args.plan_id, &definition)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} updated.", args.plan_id);
+                }
+                Plan::List => {
+                    let plans = service
+                        .list()
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    if plans.is_empty() {
+                        println!("No plans are defined.");
+                    }
+                    for plan in plans {
+                        println!(
+                            "{}  {}  price={} microdollars  interval={}  profile={}",
+                            plan.id,
+                            plan.name,
+                            plan.price_microdollars,
+                            plan.interval,
+                            plan.policy_profile_id.as_deref().unwrap_or("-"),
+                        );
+                    }
+                }
+                Plan::Show(args) => {
+                    let detail = service
+                        .show(&args.plan_id)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {}", detail.plan.id);
+                    println!("  name: {}", detail.plan.name);
+                    println!("  description: {}", detail.plan.description);
+                    println!(
+                        "  price: {} microdollars (display metadata, not an invoice)",
+                        detail.plan.price_microdollars
+                    );
+                    println!("  interval: {}", detail.plan.interval);
+                    println!(
+                        "  profile: {}",
+                        detail.plan.policy_profile_id.as_deref().unwrap_or("-")
+                    );
+                    for limit in &detail.limits {
+                        println!(
+                            "  limit: model={} window={} requests={} tokens={} microdollars={} concurrent={} enforcement={}",
+                            limit.model_id.as_deref().unwrap_or("(all models)"),
+                            limit.window.as_str(),
+                            limit
+                                .max_requests
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_tokens
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_microdollars
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_concurrent
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit.enforcement.as_str(),
+                        );
+                    }
+                }
+                Plan::Assign(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let user = plan_user(&database, &args.username).await?;
+                    service
+                        .assign(&actor, &user, &args.plan_id, args.expected_version)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} assigned to {}.", args.plan_id, args.username);
+                }
+                Plan::Unassign(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let user = plan_user(&database, &args.username).await?;
+                    service
+                        .unassign(&actor, &user)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan cleared for {}.", args.username);
+                }
+                Plan::Remove(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    service
+                        .remove(&actor, &args.plan_id)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} removed.", args.plan_id);
+                }
+            }
+        }
         crate::cli::UsersCommand::Budget(command) => {
             use crate::cli::UsersBudgetCommand as Budget;
             match command {
@@ -1100,11 +1207,8 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                         .iter()
                         .find(|user| user.username.eq_ignore_ascii_case(&args.username))
                         .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))?;
-                    let window = match args.window.as_str() {
-                        "day" => crate::user_budget::BudgetWindow::Day,
-                        "month" => crate::user_budget::BudgetWindow::Month,
-                        _ => return Err(command_error(EXIT_VALIDATION, "invalid budget window")),
-                    };
+                    let window = crate::user_budget::BudgetWindow::parse(&args.window)
+                        .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))?;
                     let enforcement = match args.enforcement.as_str() {
                         "hard" => crate::user_budget::BudgetEnforcement::Hard,
                         "estimated" => crate::user_budget::BudgetEnforcement::Estimated,
@@ -1146,11 +1250,8 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                         .iter()
                         .find(|user| user.username.eq_ignore_ascii_case(&args.username))
                         .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))?;
-                    let window = match args.window.as_str() {
-                        "day" => crate::user_budget::BudgetWindow::Day,
-                        "month" => crate::user_budget::BudgetWindow::Month,
-                        _ => return Err(command_error(EXIT_VALIDATION, "invalid budget window")),
-                    };
+                    let window = crate::user_budget::BudgetWindow::parse(&args.window)
+                        .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))?;
                     let removed = crate::user_budget::UserBudgetService::new(database.clone())
                         .remove_rule(&actor, &user.id, args.model_id.as_deref(), window)
                         .await
@@ -1165,10 +1266,9 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
         }
         crate::cli::UsersCommand::GlobalBudget(command) => {
             use crate::cli::UsersGlobalBudgetCommand as GlobalBudget;
-            let window_of = |window: &str| match window {
-                "day" => Ok(crate::user_budget::BudgetWindow::Day),
-                "month" => Ok(crate::user_budget::BudgetWindow::Month),
-                _ => Err(command_error(EXIT_VALIDATION, "invalid budget window")),
+            let window_of = |window: &str| {
+                crate::user_budget::BudgetWindow::parse(window)
+                    .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))
             };
             let enforcement_of = |enforcement: &str| match enforcement {
                 "hard" => Ok(crate::user_budget::BudgetEnforcement::Hard),
@@ -2522,9 +2622,36 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         }
     }
     let digest = config::content_digest(path)?;
+    let enabled_accounts = config
+        .all_accounts()
+        .into_iter()
+        .filter(|account| account.enabled)
+        .count();
+    // The attestation count is printed unconditionally so a `local` operator
+    // can see what would qualify before switching profiles. It is a count:
+    // no account name, key, or environment value is echoed.
+    let attested_accounts = crate::deployment::attested_account_count(&config);
+    // The public-site line reports the resolved mode. The deployment profile
+    // is the switch, so a closed profile reports no public surface even when
+    // the section is fully configured.
+    let public_site_mode = if config.deployment_profile().is_operator_public() {
+        match crate::public_site::resolve(&config, config.deployment_profile()) {
+            Ok(branding) if branding.logo.is_some() || branding.favicon.is_some() => {
+                "enabled (operator assets applied)".to_owned()
+            }
+            Ok(branding) if !branding.diagnostics.is_empty() => {
+                "enabled (operator assets not applied)".to_owned()
+            }
+            Ok(_) => "enabled (embedded defaults)".to_owned(),
+            Err(_) => "enabled (asset directory unavailable)".to_owned(),
+        }
+    } else {
+        "disabled".to_owned()
+    };
     println!(
-        "Configuration loaded successfully from {}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
         path.display(),
+        config.deployment_profile().as_str(),
         config.server.host,
         config.server.port,
         config.all_accounts().len(),
@@ -2535,6 +2662,43 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         println!("Outbound metadata and update sources are off.");
     }
     Ok(())
+}
+
+/// The plan definition an operator wrote on the command line.
+fn plan_definition(
+    args: &crate::cli::UserPlanCreateArgs,
+) -> Result<crate::commercial_plan::PlanDefinition, BootstrapError> {
+    let mut limits = Vec::new();
+    for spec in &args.limits {
+        limits.push(
+            crate::commercial_plan::parse_limit_spec(spec)
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?,
+        );
+    }
+    Ok(crate::commercial_plan::PlanDefinition {
+        id: args.plan_id.clone(),
+        name: args.name.clone(),
+        description: args.description.clone(),
+        policy_profile_id: args.policy_profile_id.clone(),
+        price_microdollars: args.price_microdollars,
+        interval: args.interval.clone(),
+        limits,
+    })
+}
+
+/// The local user id behind a username.
+async fn plan_user(
+    database: &crate::db::Database,
+    username: &str,
+) -> Result<String, BootstrapError> {
+    let users = crate::identity::list_users(database)
+        .await
+        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    users
+        .iter()
+        .find(|user| user.username.eq_ignore_ascii_case(username))
+        .map(|user| user.id.clone())
+        .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))
 }
 
 fn mutation_error(error: config_mutation::MutationError, code: u8) -> BootstrapError {

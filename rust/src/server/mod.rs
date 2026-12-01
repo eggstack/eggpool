@@ -11,26 +11,28 @@ mod dashboard;
 mod health;
 mod inference;
 mod middleware;
+mod public_site;
 
+use crate::server::public_site::{site_favicon, site_landing, site_logo, site_pricing};
 use auth::{
     account_page, login_page, login_submit, logout_submit, member_landing_page, password_change,
 };
 use dashboard::{
-    accounts_page, add_member_upstream, assign_user_profile, audit_export, audit_page,
-    bandwidth_page, cache_page, create_personal_token, create_profile, create_user, delete_profile,
-    events_page, grouped_timeseries_api, issue_admin_token, latency_page, model_detail_page,
-    models_page, my_account_page, my_models_page, overview, pings_page, profiles_page,
-    reliability_page, remove_instance_budget, remove_member_upstream, remove_profile_rule,
-    remove_routing_metadata, remove_routing_model_policy, remove_upstream_account,
-    remove_user_override, reset_user_password, revoke_personal_token, revoke_user_tokens,
-    routing_page, routing_policy_page, runtime_page, set_default_member_profile,
-    set_instance_budget, set_profile_preference, set_profile_rule, set_routing_metadata,
-    set_routing_mode, set_routing_model_policy, set_upstream_default, set_upstream_grant,
-    set_user_budget, set_user_override, set_user_state, static_chart_js, static_css,
-    static_favicon, static_js, stats_cache_observability, stats_cache_stability,
+    accounts_page, add_member_upstream, assign_user_plan, assign_user_profile, audit_export,
+    audit_page, bandwidth_page, cache_page, create_personal_token, create_profile, create_user,
+    delete_profile, events_page, grouped_timeseries_api, issue_admin_token, latency_page,
+    model_detail_page, models_page, my_account_page, my_models_page, overview, pings_page,
+    plans_page, profiles_page, reliability_page, remove_instance_budget, remove_member_upstream,
+    remove_profile_rule, remove_routing_metadata, remove_routing_model_policy,
+    remove_upstream_account, remove_user_override, reset_user_password, revoke_personal_token,
+    revoke_user_tokens, routing_page, routing_policy_page, runtime_page,
+    set_default_member_profile, set_instance_budget, set_profile_preference, set_profile_rule,
+    set_routing_metadata, set_routing_mode, set_routing_model_policy, set_upstream_default,
+    set_upstream_grant, set_user_budget, set_user_override, set_user_state, static_chart_js,
+    static_css, static_favicon, static_js, stats_cache_observability, stats_cache_stability,
     stats_request_segmentation, stats_request_shaping, stats_transcoding, summary, sync_accounts,
-    theme_css, timeseries_api, timeseries_page, traces_page, update_profile, usage_page,
-    users_page,
+    theme_css, timeseries_api, timeseries_page, traces_page, unassign_user_plan, update_profile,
+    usage_page, users_page,
 };
 use health::{
     healthz, integration_profile, models_api, readyz, runtime_status, status_api, update_status,
@@ -166,6 +168,7 @@ use crate::{
     Config,
     coordinator::{InferenceState, endpoint_error_body},
     db,
+    deployment::DeploymentProfile,
     operations::{paths::RuntimePaths, process},
     providers::ProviderClientPool,
     runtime_lifecycle::{
@@ -780,6 +783,14 @@ impl ServerRuntimeHandle {
 #[derive(Clone)]
 pub struct ServerState {
     api_key: Option<String>,
+    /// The instance's exposure posture.
+    ///
+    /// This is not a second authority: the deployment profile is
+    /// restart-required, so the configuration that builds the router and the
+    /// published generation cannot diverge without a restart. The value is
+    /// read here from the same validated configuration the generation was
+    /// built from.
+    deployment_profile: DeploymentProfile,
     dashboard_enabled: bool,
     dashboard_public: bool,
     dashboard_theme: String,
@@ -795,6 +806,7 @@ impl ServerState {
     fn from_config(config: &Config) -> Self {
         Self {
             api_key: config.resolved_server_api_key(),
+            deployment_profile: config.deployment_profile(),
             dashboard_enabled: config.dashboard.enabled,
             dashboard_public: config.dashboard.public,
             dashboard_theme: config.dashboard.theme.clone(),
@@ -868,12 +880,15 @@ impl AppState {
         client_pool: ProviderClientPool,
         inference: Arc<InferenceState>,
     ) -> Self {
+        // This constructor is infallible and exists for embedding and tests,
+        // so it uses the embedded branding and never reads an operator file.
         let generation = RuntimeGeneration::from_inference(
             1,
             config.clone(),
             "runtime-config".to_owned(),
             inference,
             client_pool,
+            Arc::new(crate::public_site::default_for(&config)),
         );
         Self {
             server: ServerState::from_config(&config),
@@ -1276,12 +1291,17 @@ pub async fn serve_listener_with_inference(
             return Err(error.into());
         }
     };
+    let public_site = Arc::new(
+        crate::public_site::resolve(&config, config.deployment_profile())
+            .map_err(|error| ServerError::Generation(error.into()))?,
+    );
     let manager = Arc::new(RuntimeManager::new(RuntimeGeneration::from_inference(
         1,
         config.clone(),
         "runtime-config".to_owned(),
         inference,
         client_pool,
+        public_site,
     )));
     if let Err(error) = process
         .install_initial_tasks((*manager).clone(), &config)
@@ -1302,6 +1322,10 @@ pub async fn serve_listener_with_inference(
 /// Build the testable Axum application for an already-open database.
 pub fn build_router(state: AppState) -> Router {
     let dashboard = state.server.dashboard_enabled;
+    // The public surface is mounted only under an operator-public profile. A
+    // closed profile serves no public path at all, exactly as any unknown
+    // path is served today.
+    let public_site = state.server.deployment_profile.is_operator_public();
     let mut router = Router::new()
         .route("/v1/healthz", get(healthz))
         .route("/v1/readyz", get(readyz))
@@ -1339,6 +1363,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/account/tokens/revoke", post(revoke_personal_token))
         .route("/usage", get(usage_page))
         .route("/logout", post(logout_submit));
+
+    if public_site {
+        router = router
+            .route("/site", get(site_landing))
+            .route("/site/pricing", get(site_pricing))
+            .route("/site/static/logo/{digest}", get(site_logo))
+            .route("/site/static/favicon/{digest}", get(site_favicon));
+    }
 
     if dashboard {
         router = router
@@ -1383,6 +1415,9 @@ pub fn build_router(state: AppState) -> Router {
             .route("/admin/users/override", post(set_user_override))
             .route("/admin/users/override/remove", post(remove_user_override))
             .route("/admin/users/budget", post(set_user_budget))
+            .route("/admin/plans", get(plans_page))
+            .route("/admin/users/plan", post(assign_user_plan))
+            .route("/admin/users/plan/remove", post(unassign_user_plan))
             .route("/admin/users/upstream/default", post(set_upstream_default))
             .route("/admin/users/upstream/grant", post(set_upstream_grant))
             .route(
@@ -1479,6 +1514,7 @@ mod tests {
     fn state_with_dashboard(public: bool) -> ServerState {
         ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
+            deployment_profile: DeploymentProfile::Local,
             dashboard_enabled: true,
             dashboard_public: public,
             dashboard_theme: "default".to_owned(),

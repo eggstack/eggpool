@@ -16,8 +16,8 @@ use eggpool::{
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
     user_budget::{
-        BudgetEnforcement, BudgetLimits, BudgetProof, BudgetWindow, UserBudgetError,
-        UserBudgetService,
+        BudgetEnforcement, BudgetLimits, BudgetProof, BudgetWindow, PERIOD_NOT_STARTED,
+        UserBudgetError, UserBudgetService,
     },
     wire::ir::ClientSurface,
 };
@@ -519,16 +519,181 @@ fn hard_input(
 }
 
 async fn hard_rule(budgets: &UserBudgetService, model_id: Option<&str>, limits: BudgetLimits) {
+    hard_rule_in(budgets, model_id, BudgetWindow::Day, limits).await;
+}
+
+async fn hard_rule_in(
+    budgets: &UserBudgetService,
+    model_id: Option<&str>,
+    window: BudgetWindow,
+    limits: BudgetLimits,
+) {
     budgets
-        .set_rule(
-            "budget-admin",
-            "budget-member",
-            model_id,
-            BudgetWindow::Day,
-            limits,
-        )
+        .set_rule("budget-admin", "budget-member", model_id, window, limits)
         .await
         .expect("admin sets hard budget rule");
+}
+
+/// The durable period row an anchored window is currently accounted against.
+async fn stored_user_period(
+    database: &Database,
+    user_id: &str,
+    window: BudgetWindow,
+) -> Option<(String, String)> {
+    let user_id = user_id.to_owned();
+    let window = window.as_str();
+    database
+        .call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT period_start, period_end FROM user_budget_periods
+                 WHERE user_id = ?1 AND window = ?2",
+            )?;
+            let rows = statement
+                .query_map([user_id.as_str(), window], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows.into_iter().next())
+        })
+        .await
+        .expect("period row reads")
+}
+
+/// The periods a reservation was admitted under, as stored on the hold itself.
+async fn reservation_anchors(
+    database: &Database,
+    request_id: i64,
+) -> (Option<String>, Option<String>) {
+    database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT five_hour_start, week_start
+                 FROM user_budget_reservations WHERE request_id = ?1",
+                [request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+        })
+        .await
+        .expect("reservation anchors read")
+}
+
+async fn aged_period(database: &Database, window: BudgetWindow, start: &str, end: &str) {
+    let window = window.as_str().to_owned();
+    let start = start.to_owned();
+    let end = end.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE user_budget_periods SET period_start = ?1, period_end = ?2
+                 WHERE user_id = 'budget-member' AND window = ?3",
+                [start.as_str(), end.as_str(), window.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("period ages");
+}
+
+async fn publish_five_hour(fixture: &Fixture, proxy: &str) -> String {
+    let outcome = PublicationService::new(fixture.database.clone())
+        .publish_attributed(
+            claim(fixture).await,
+            hard_input(proxy, 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("anchored admission publishes");
+    let PublicationOutcome::Published(published) = outcome else {
+        panic!("anchored admission should publish");
+    };
+    let (five_hour, _) =
+        reservation_anchors(&fixture.database, published.identity.db_request_id).await;
+    five_hour.expect("session start")
+}
+
+async fn publish_week(fixture: &Fixture, proxy: &str) -> String {
+    let outcome = PublicationService::new(fixture.database.clone())
+        .publish_attributed(
+            claim(fixture).await,
+            hard_input(proxy, 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("weekly admission publishes");
+    let PublicationOutcome::Published(published) = outcome else {
+        panic!("weekly admission should publish");
+    };
+    let (_, week) = reservation_anchors(&fixture.database, published.identity.db_request_id).await;
+    week.expect("weekly start")
+}
+
+async fn period_row_count(database: &Database) -> i64 {
+    database
+        .call(|connection| {
+            connection.query_row("SELECT count(*) FROM user_budget_periods", [], |row| {
+                row.get(0)
+            })
+        })
+        .await
+        .expect("period rows count")
+}
+
+async fn set_period_end(database: &Database, window: BudgetWindow, end: &str) {
+    let window = window.as_str().to_owned();
+    let end = end.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE user_budget_periods SET period_end = ?1
+                 WHERE user_id = 'budget-member' AND window = ?2",
+                [end.as_str(), window.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("period end moves");
+}
+
+async fn settled_usage_requests(
+    database: &Database,
+    window: BudgetWindow,
+    window_start: &str,
+) -> i64 {
+    let window = window.as_str().to_owned();
+    let window_start = window_start.to_owned();
+    database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT coalesce(sum(request_count), 0) FROM user_budget_usage
+                 WHERE window = ?1 AND window_start = ?2",
+                [window.as_str(), window_start.as_str()],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("usage rows read")
+}
+
+async fn sql_timestamp(database: &Database, sql: &str, argument: Option<&str>) -> String {
+    let sql = sql.to_owned();
+    let argument = argument.map(str::to_owned);
+    database
+        .call(move |connection| {
+            let value: String = match argument {
+                Some(argument) => {
+                    connection.query_row(&sql, [argument.as_str()], |row| row.get(0))?
+                }
+                None => connection.query_row(&sql, [], |row| row.get(0))?,
+            };
+            Ok(value)
+        })
+        .await
+        .expect("timestamp reads")
 }
 
 fn hard_limits(tokens: Option<i64>, microdollars: Option<i64>) -> BudgetLimits {
@@ -1838,5 +2003,614 @@ async fn usage_windows_are_not_added_and_remaining_subtracts_holds() {
     assert_eq!(current_day, 40);
     assert_eq!(current_month, 40);
     assert_ne!(current_day + current_month, current_day);
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn anchored_five_hour_rule_starts_one_session_and_reuses_it() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::FiveHour,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let mut starts = Vec::new();
+    for proxy in ["budget-session-1", "budget-session-2"] {
+        let outcome = PublicationService::new(fixture.database.clone())
+            .publish_attributed(
+                claim(&fixture).await,
+                hard_input(proxy, 1, 100, Some(50), None),
+                Some(attribution()),
+            )
+            .await
+            .expect("anchored request publishes");
+        let PublicationOutcome::Published(published) = outcome else {
+            panic!("anchored request should publish");
+        };
+        let (five_hour, week) =
+            reservation_anchors(&fixture.database, published.identity.db_request_id).await;
+        assert!(
+            five_hour.is_some(),
+            "the reservation records the session it was admitted under"
+        );
+        assert_eq!(week, None, "a five-hour rule claims no weekly period");
+        starts.push(five_hour.expect("session start"));
+    }
+    assert_eq!(
+        starts[0], starts[1],
+        "a second admission inside the session reuses its start"
+    );
+    let period = stored_user_period(&fixture.database, "budget-member", BudgetWindow::FiveHour)
+        .await
+        .expect("the admitted session is persisted");
+    assert_eq!(period.0, starts[0], "the stored period is the claimed one");
+    assert!(
+        period.1 > starts[0],
+        "a session ends after it starts, got {} then {}",
+        starts[0],
+        period.1
+    );
+    assert_eq!(
+        stored_user_period(&fixture.database, "budget-member", BudgetWindow::Week).await,
+        None,
+        "no weekly period is created for a five-hour rule"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn denied_anchored_admission_never_starts_a_session() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::FiveHour,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let result = PublicationService::new(fixture.database.clone())
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-denied-session", 1, 100, None, None),
+            Some(attribution()),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(PublicationError::BudgetNotEnforceable)),
+        "an unbounded hard request is denied, got {result:?}"
+    );
+    assert_eq!(
+        stored_user_period(&fixture.database, "budget-member", BudgetWindow::FiveHour).await,
+        None,
+        "a denied admission must not start a session"
+    );
+    assert_eq!(table_counts(&fixture.database).await, (0, 0));
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_five_hour_period_restarts_at_the_next_admission() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::FiveHour,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let first = PublicationService::new(fixture.database.clone())
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-restart-1", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("first admission publishes");
+    let PublicationOutcome::Published(first) = first else {
+        panic!("first admission should publish");
+    };
+    // The first admission opened a session; it becomes the aged start below.
+    let (opened, _) = reservation_anchors(&fixture.database, first.identity.db_request_id).await;
+    assert!(opened.is_some(), "first session start");
+    // Age the session past its end without touching the rule: the next
+    // admission must open a fresh one rather than stay inside a dead period.
+    let aged_start = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-2 hours')",
+        None,
+    )
+    .await;
+    let aged_end = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-1 second')",
+        None,
+    )
+    .await;
+    aged_period(
+        &fixture.database,
+        BudgetWindow::FiveHour,
+        &aged_start,
+        &aged_end,
+    )
+    .await;
+    let second = PublicationService::new(fixture.database.clone())
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-restart-2", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("second admission publishes");
+    let PublicationOutcome::Published(second) = second else {
+        panic!("second admission should publish");
+    };
+    let (restarted, _) =
+        reservation_anchors(&fixture.database, second.identity.db_request_id).await;
+    let restarted = restarted.expect("second session start");
+    assert!(
+        restarted > aged_start,
+        "the expired session is replaced, got {restarted} for {aged_start}"
+    );
+    let period = stored_user_period(&fixture.database, "budget-member", BudgetWindow::FiveHour)
+        .await
+        .expect("the restarted session is persisted");
+    assert_eq!(period.0, restarted);
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn weekly_period_advances_on_the_stored_phase() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::Week,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let first = PublicationService::new(fixture.database.clone())
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-week-1", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("weekly admission publishes");
+    let PublicationOutcome::Published(first) = first else {
+        panic!("weekly admission should publish");
+    };
+    let (five_hour, opened) =
+        reservation_anchors(&fixture.database, first.identity.db_request_id).await;
+    assert_eq!(five_hour, None, "a weekly rule claims no five-hour period");
+    let opened = opened.expect("weekly start");
+    // Eight days in, the second week has elapsed, so the next period is the
+    // third week of the same phase: exactly fourteen days after the first
+    // start, never "now plus seven" which would drift the reset instant.
+    let aged_start =
+        sql_timestamp(&fixture.database, "SELECT datetime('now', '-8 days')", None).await;
+    let aged_end = sql_timestamp(&fixture.database, "SELECT datetime('now', '-1 day')", None).await;
+    aged_period(
+        &fixture.database,
+        BudgetWindow::Week,
+        &aged_start,
+        &aged_end,
+    )
+    .await;
+    let expected = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime(?1, '+14 days')",
+        Some(&aged_start),
+    )
+    .await;
+    let second = PublicationService::new(fixture.database.clone())
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-week-2", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("second weekly admission publishes");
+    let PublicationOutcome::Published(second) = second else {
+        panic!("second weekly admission should publish");
+    };
+    let (_, advanced) = reservation_anchors(&fixture.database, second.identity.db_request_id).await;
+    assert_eq!(
+        advanced.expect("advanced weekly start"),
+        expected,
+        "the weekly period advances on the stored phase"
+    );
+    let period = stored_user_period(&fixture.database, "budget-member", BudgetWindow::Week)
+        .await
+        .expect("the advanced week is persisted");
+    assert_eq!(period.0, expected);
+    assert_ne!(period.0, opened);
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unused_anchored_rule_reports_no_period_start() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::Week,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::Day,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let today = sql_timestamp(&fixture.database, "SELECT date('now')", None).await;
+    let allowance = budgets
+        .current_allowance("budget-member")
+        .await
+        .expect("allowance reads");
+    assert_eq!(allowance.len(), 2);
+    let day = allowance
+        .iter()
+        .find(|row| row.window == BudgetWindow::Day)
+        .expect("day rule is listed");
+    assert_eq!(day.window_start, today, "a calendar window keeps its date");
+    let week = allowance
+        .iter()
+        .find(|row| row.window == BudgetWindow::Week)
+        .expect("week rule is listed");
+    assert_eq!(
+        week.window_start, PERIOD_NOT_STARTED,
+        "an anchored rule that never admitted shows no fabricated period"
+    );
+    assert_eq!(week.requests.held, 0);
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn five_hour_period_holds_until_its_end_and_rolls_at_it() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::FiveHour,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let opened = publish_five_hour(&fixture, "budget-bound-1").await;
+    // Strictly inside the period the session is reused. A thirty-second margin
+    // keeps this deterministic: timestamps have one-second resolution, so an
+    // exactly-one-second margin would race the real clock rather than the
+    // comparison under test.
+    let inside = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '+30 seconds')",
+        None,
+    )
+    .await;
+    set_period_end(&fixture.database, BudgetWindow::FiveHour, &inside).await;
+    let reused = publish_five_hour(&fixture, "budget-bound-2").await;
+    assert_eq!(
+        reused, opened,
+        "a request strictly inside the period keeps the session"
+    );
+    // Past the end the period is over: the next admission opens a new one.
+    let aged_start = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-2 hours')",
+        None,
+    )
+    .await;
+    let aged_end = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-1 second')",
+        None,
+    )
+    .await;
+    aged_period(
+        &fixture.database,
+        BudgetWindow::FiveHour,
+        &aged_start,
+        &aged_end,
+    )
+    .await;
+    let rolled = publish_five_hour(&fixture, "budget-bound-3").await;
+    assert!(
+        rolled > aged_start,
+        "a request at or past the end opens the next period, got {rolled} for {aged_start}"
+    );
+    assert_eq!(period_row_count(&fixture.database).await, 1);
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn weekly_period_skips_a_long_idle_gap() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::Week,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let opened = publish_week(&fixture, "budget-idle-1").await;
+    assert!(!opened.is_empty());
+    // Twenty-two days idle is more than three whole weeks, so the next period
+    // is the fourth week of the same phase: exactly twenty-eight days after the
+    // stored start, never "now plus seven".
+    let aged_start = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-22 days')",
+        None,
+    )
+    .await;
+    let aged_end = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-15 days')",
+        None,
+    )
+    .await;
+    aged_period(
+        &fixture.database,
+        BudgetWindow::Week,
+        &aged_start,
+        &aged_end,
+    )
+    .await;
+    let expected = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime(?1, '+28 days')",
+        Some(&aged_start),
+    )
+    .await;
+    let advanced = publish_week(&fixture, "budget-idle-2").await;
+    assert_eq!(
+        advanced, expected,
+        "a long idle gap still lands on the stored phase"
+    );
+    assert_eq!(period_row_count(&fixture.database).await, 1);
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_admissions_open_one_session() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::FiveHour,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let service = PublicationService::new(fixture.database.clone());
+    let (first, second) = tokio::join!(
+        service.publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-race-1", 1, 100, Some(50), None),
+            Some(attribution()),
+        ),
+        service.publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-race-2", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+    );
+    let mut starts = Vec::new();
+    for result in [first, second] {
+        let PublicationOutcome::Published(published) =
+            result.expect("both concurrent admissions publish")
+        else {
+            panic!("concurrent admission should publish");
+        };
+        let (five_hour, _) =
+            reservation_anchors(&fixture.database, published.identity.db_request_id).await;
+        starts.push(five_hour.expect("concurrent session start"));
+    }
+    assert_eq!(
+        starts[0], starts[1],
+        "concurrent admissions agree on one session"
+    );
+    assert_eq!(
+        period_row_count(&fixture.database).await,
+        1,
+        "concurrent admissions create exactly one period row"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_settled_request_stays_in_the_period_it_was_admitted_in() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::FiveHour,
+        BudgetLimits {
+            requests: Some(2),
+            enforcement: BudgetEnforcement::Estimated,
+            ..Default::default()
+        },
+    )
+    .await;
+    let service = PublicationService::new(fixture.database.clone());
+    let settled = service
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-straddle-1", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("first admission publishes");
+    let PublicationOutcome::Published(settled) = settled else {
+        panic!("first admission should publish");
+    };
+    let (opened, _) = reservation_anchors(&fixture.database, settled.identity.db_request_id).await;
+    opened.expect("opened session");
+    // Move the request into an earlier session, which is the straddle this test
+    // is about: the request is admitted in one period and settled after the
+    // period has ended. Rewriting the reservation keeps the anchor and its usage
+    // bucket consistent while making the two periods provably distinct.
+    let older = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-2 hours')",
+        None,
+    )
+    .await;
+    let admitted = settled.identity.db_request_id;
+    let moved = older.clone();
+    fixture
+        .database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE user_budget_reservations SET five_hour_start = ?1
+                 WHERE request_id = ?2",
+                [moved.as_str(), &admitted.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("reservation moves to the earlier session");
+    DurableFinalizer::new(fixture.database.clone())
+        .finalize_request(
+            &settled.identity,
+            FinalizationData {
+                outcome: FinalizationOutcome::Completed,
+                ..FinalizationData::default()
+            },
+            Some(settled.claim),
+        )
+        .await
+        .expect("settlement succeeds");
+    assert_eq!(
+        settled_usage_requests(&fixture.database, BudgetWindow::FiveHour, &older).await,
+        1,
+        "settlement folds into the period the request was admitted in"
+    );
+    // Close that session, then admit again: the new period starts empty while the
+    // settled request stays counted in the one it belongs to.
+    let aged_end = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-1 second')",
+        None,
+    )
+    .await;
+    aged_period(&fixture.database, BudgetWindow::FiveHour, &older, &aged_end).await;
+    let next = service
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-straddle-2", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("second admission publishes in the next period");
+    let PublicationOutcome::Published(next) = next else {
+        panic!("second admission should publish");
+    };
+    let (current, _) = reservation_anchors(&fixture.database, next.identity.db_request_id).await;
+    let current = current.expect("current session");
+    assert!(
+        current > older,
+        "the period reset past the settled session, got {current} for {older}"
+    );
+    let allowance = budgets
+        .current_allowance("budget-member")
+        .await
+        .expect("allowance reads");
+    let five_hour = allowance
+        .iter()
+        .find(|row| row.window == BudgetWindow::FiveHour)
+        .expect("five-hour rule is listed");
+    assert_eq!(five_hour.window_start, current);
+    assert_eq!(five_hour.requests.settled, 0, "the new period starts empty");
+    assert_eq!(
+        settled_usage_requests(&fixture.database, BudgetWindow::FiveHour, &older).await,
+        1,
+        "the settled request still counts in the period it was admitted in"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retry_without_a_stored_anchor_fails_closed() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        BudgetWindow::FiveHour,
+        hard_limits(Some(1_000_000), None),
+    )
+    .await;
+    let service = PublicationService::new(fixture.database.clone());
+    let first = service
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-noanchor", 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("first admission publishes");
+    let PublicationOutcome::Published(first) = first else {
+        panic!("first admission should publish");
+    };
+    DurableFinalizer::new(fixture.database.clone())
+        .finalize_failed_attempt(
+            &first.identity,
+            FinalizationData {
+                outcome: FinalizationOutcome::UpstreamError,
+                status_code: Some(502),
+                ..FinalizationData::default()
+            },
+            Some(first.claim),
+        )
+        .await
+        .expect("failed attempt keeps the logical hold");
+    // Simulate a reservation admitted before the anchored windows existed: it
+    // carries no session, so the retry cannot be evaluated and must not claim a
+    // new one.
+    let admitted = first.identity.db_request_id;
+    fixture
+        .database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE user_budget_reservations SET five_hour_start = NULL
+                 WHERE request_id = ?1",
+                [admitted],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("anchor is cleared");
+    let before = stored_user_period(&fixture.database, "budget-member", BudgetWindow::FiveHour)
+        .await
+        .expect("session exists");
+    let retry = service
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input("budget-noanchor", 2, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await;
+    assert!(
+        matches!(retry, Err(PublicationError::BudgetExceeded)),
+        "a retry without a stored anchor must fail closed, got {retry:?}"
+    );
+    assert_eq!(
+        stored_user_period(&fixture.database, "budget-member", BudgetWindow::FiveHour).await,
+        Some(before),
+        "a denied retry must not re-claim a period"
+    );
+    assert_eq!(period_row_count(&fixture.database).await, 1);
     fixture.database.close().await.unwrap();
 }

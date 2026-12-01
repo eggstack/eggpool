@@ -21,7 +21,9 @@ Every phase MUST:
 4. maintain `--no-default-features` compile/test parity;
 5. run the serial Rust suite (`--test-threads=1`) and the repo lint matrix before claiming closure;
 6. update `architecture/` docs and static guards with code;
-7. record explicit exit evidence in the implementation plan or closure record.
+7. record explicit exit evidence in the implementation plan or closure record;
+8. keep profile-gated behavior inert unless its deployment profile is selected
+   and its declared prerequisites are satisfied (ADR-0013).
 
 ## Phase 0 — Planning-governance bootstrap (this transition)
 
@@ -101,9 +103,10 @@ personal upstream key.
 - Integration edges: preserve generation leases, publication/finalization
   ownership, provider quota eligibility, single SQLite gate/WAL/NORMAL, and
   compatible Chat/Responses/Messages client authentication.
-- Non-goals: multi-organization/tenant hosted management, SaaS billing,
-  mandatory cloud/SSO, native public internet access, and unqualified claims
-  about 50 concurrent generations.
+- Non-goals: multi-organization/tenant hosted management, mandatory cloud/SSO,
+  unqualified claims about 50 concurrent generations, and any public exposure,
+  registration, or paid access under the `local` profile. Public profiles
+  (ADR-0013) belong to Phase 6, not this phase.
 - Completion: legacy upgrade preserves data and access; fresh bootstrap is
   fail closed without defaults; downstream credentials, agent configuration,
   status CLI and browser access work after identity cutover; user policy
@@ -112,6 +115,33 @@ personal upstream key.
   evidence demonstrates light footprint; representative ordinary on-prem
   server evidence scopes team concurrency claims honestly.
 
-Phases 2–5 create NO automatic milestones. Subsystem roadmaps are written on
+## Phase 6 — Optional operator public deployment (opt-in profiles)
+
+Objective: let an operator select a public-facing deployment profile — invited
+users first, paid access later — from the same runtime, without changing the
+`local` default, its threat model, or its measured envelope.
+
+- Authority: `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`;
+  specification §1, invariants 13–14, §5, and §6.
+- Dependencies: Phase 5 (identity, profiles, budgets) for the invited-user
+  slice; Phase 3 (publication bounds) for any paid concurrency guarantee. Hard
+  on an accepted decision before any public surface is exposed.
+- Representative work: a profile selector that is inert unless chosen; a
+  fail-closed startup check for profile prerequisites; per-account upstream
+  redistribution attestation; additional limit windows (session-anchored
+  five-hour, weekly, monthly) and per-plan limits; an operator-customizable
+  public site surface kept separate from the admin dashboard; a billing
+  metering/settlement boundary owning its own immutable record.
+- Exit criteria per slice: `local` behavior and its qualification envelope
+  provably unchanged with every public profile disabled; a public profile
+  refuses to start when a prerequisite is missing; no charge derives from
+  estimates or retained telemetry; and any performance claim is measured under
+  the profile it describes.
+- Non-goals: multi-organization tenancy or IAM/SSO, an in-process TLS
+  terminator, EggPool as merchant of record, storage of payment instruments,
+  and any default that exposes a public surface without explicit operator
+  selection.
+
+Phases 2–6 create NO automatic milestones. Subsystem roadmaps are written on
 demand when a slice is ready to be reasoned about, with typed dependencies
 (hard / interface / soft / operational) and explicit non-goals.

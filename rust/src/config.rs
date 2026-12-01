@@ -171,6 +171,167 @@ impl Default for ReadinessProbeConfig {
     }
 }
 
+/// Deployment posture. `local` is canonical and the default; an
+/// operator-public profile is opt-in and refuses to start unless its declared
+/// prerequisites hold. See [`crate::deployment`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DeploymentConfig {
+    /// Parsed by [`crate::deployment::resolve`]. This module deliberately
+    /// repeats no accepted literal: the vocabulary has one owner.
+    pub profile: String,
+}
+
+impl Default for DeploymentConfig {
+    fn default() -> Self {
+        Self {
+            profile: crate::deployment::DeploymentProfile::default()
+                .as_str()
+                .to_owned(),
+        }
+    }
+}
+
+impl DeploymentConfig {
+    /// Resolve and check the declared profile against the whole configuration.
+    /// This is the only conversion from configuration text to a profile.
+    pub fn resolve(
+        &self,
+        config: &Config,
+    ) -> Result<crate::deployment::DeploymentProfile, ConfigError> {
+        crate::deployment::resolve(&self.profile, config)
+            .map_err(|error| ConfigError::validation(error.to_string()))
+    }
+}
+
+/// Longest operator-supplied brand name.
+const PUBLIC_SITE_BRAND_NAME_MAX: usize = 120;
+/// Longest operator-supplied tagline.
+const PUBLIC_SITE_TAGLINE_MAX: usize = 200;
+/// Longest operator-supplied landing paragraph.
+const PUBLIC_SITE_INTRO_MAX: usize = 2_000;
+/// Longest operator-supplied pricing body.
+const PUBLIC_SITE_PRICING_COPY_MAX: usize = 4_000;
+
+/// Public-site branding.
+///
+/// There is deliberately no on/off switch here: the deployment profile is the
+/// switch. A closed profile mounts no public route and reads no operator
+/// asset, so a fully populated section changes nothing until the profile
+/// allows it. Every leaf is restart-required because the branding snapshot is a
+/// published-generation fact.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PublicSiteConfig {
+    /// Optional directory of operator images. Never read under a closed
+    /// deployment profile.
+    pub assets_dir: Option<String>,
+    /// Displayed product name; empty uses the embedded name.
+    pub brand_name: String,
+    /// One line under the name.
+    pub tagline: String,
+    /// Landing paragraph.
+    pub intro: String,
+    /// Body of the pricing page.
+    pub pricing_copy: String,
+    /// Empty or a #rrggbb color.
+    pub primary_color: String,
+    /// Empty or a #rrggbb color.
+    pub accent_color: String,
+    /// Empty or an absolute http(s) URL.
+    pub terms_url: String,
+    /// Empty or an absolute http(s) URL.
+    pub privacy_url: String,
+}
+
+/// Whether a value is exactly a hash followed by six hexadecimal digits.
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+}
+
+/// Whether a value is an absolute http(s) URL with a host.
+///
+/// A relative path and a non-HTTP scheme such as a script URL are both
+/// refused: the value is rendered into a link the public page emits.
+fn is_absolute_http_url(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && host.contains('.')
+}
+
+/// Validate the public-site section.
+///
+/// The check is pure: it reads no file and touches no filesystem. The
+/// operator-asset directory is checked where IO already happens, at
+/// generation build.
+fn validate_public_site(site: &PublicSiteConfig) -> Result<(), ConfigError> {
+    if let Some(directory) = site.assets_dir.as_deref()
+        && directory.trim().is_empty()
+    {
+        return Err(ConfigError::validation(
+            "public_site.assets_dir must not be empty when it is set",
+        ));
+    }
+    for (name, value, max) in [
+        (
+            "public_site.brand_name",
+            site.brand_name.as_str(),
+            PUBLIC_SITE_BRAND_NAME_MAX,
+        ),
+        (
+            "public_site.tagline",
+            site.tagline.as_str(),
+            PUBLIC_SITE_TAGLINE_MAX,
+        ),
+        (
+            "public_site.intro",
+            site.intro.as_str(),
+            PUBLIC_SITE_INTRO_MAX,
+        ),
+        (
+            "public_site.pricing_copy",
+            site.pricing_copy.as_str(),
+            PUBLIC_SITE_PRICING_COPY_MAX,
+        ),
+    ] {
+        if value.chars().count() > max {
+            return Err(ConfigError::validation(format!(
+                "{name} must be at most {max} characters"
+            )));
+        }
+    }
+    for (name, value) in [
+        ("public_site.primary_color", site.primary_color.as_str()),
+        ("public_site.accent_color", site.accent_color.as_str()),
+    ] {
+        if !value.is_empty() && !is_hex_color(value) {
+            return Err(ConfigError::validation(format!(
+                "{name} must be empty or a #rrggbb color"
+            )));
+        }
+    }
+    for (name, value) in [
+        ("public_site.terms_url", site.terms_url.as_str()),
+        ("public_site.privacy_url", site.privacy_url.as_str()),
+    ] {
+        if !value.is_empty() && !is_absolute_http_url(value) {
+            return Err(ConfigError::validation(format!(
+                "{name} must be empty or an absolute http(s) URL"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ModelsConfig {
@@ -508,6 +669,14 @@ pub struct AccountConfig {
     pub api_key: Option<SecretString>,
     pub api_key_env: String,
     pub enabled: bool,
+    /// Operator attestation that this upstream's terms permit redistributing
+    /// the account's traffic to people the operator did not create offline.
+    ///
+    /// Absence means *not approved*: the closed posture is the default. The
+    /// flag is required only by an operator-public deployment profile and is
+    /// inert under `local`. It is a configuration fact, not a durable record:
+    /// there is no timestamp, actor, or attestation history.
+    pub redistribution_approved: bool,
     pub weight: f64,
     pub five_hour_offset_microdollars: i64,
     pub weekly_offset_microdollars: i64,
@@ -524,6 +693,7 @@ impl std::fmt::Debug for AccountConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("api_key_env", &self.api_key_env)
             .field("enabled", &self.enabled)
+            .field("redistribution_approved", &self.redistribution_approved)
             .field("weight", &self.weight)
             .field(
                 "five_hour_offset_microdollars",
@@ -550,6 +720,7 @@ impl Default for AccountConfig {
             api_key: None,
             api_key_env: String::new(),
             enabled: true,
+            redistribution_approved: false,
             weight: 1.0,
             five_hour_offset_microdollars: 0,
             weekly_offset_microdollars: 0,
@@ -1483,6 +1654,8 @@ fn model_router_policies(
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    pub deployment: DeploymentConfig,
+    pub public_site: PublicSiteConfig,
     pub server: ServerConfig,
     pub upstream: UpstreamConfig,
     pub database: DatabaseConfig,
@@ -1514,6 +1687,22 @@ pub struct Config {
 pub type AppConfig = Config;
 
 impl Config {
+    /// The profile this configuration selects.
+    ///
+    /// An unvalidated configuration whose value is unrecognized falls back to
+    /// `local`, which is the closed posture: an unknown value can never widen
+    /// exposure. Load-time validation rejects it long before this is read.
+    ///
+    /// This answers *which* profile is configured. Whether the instance may
+    /// start under it is a separate question answered by
+    /// [`crate::deployment::resolve`], which configuration validation and the
+    /// generation factory both call. Keeping the two apart is what lets a
+    /// selection policy reason about an operator-public posture before the
+    /// milestone that makes such an instance startable.
+    pub fn deployment_profile(&self) -> crate::deployment::DeploymentProfile {
+        crate::deployment::DeploymentProfile::parse(&self.deployment.profile).unwrap_or_default()
+    }
+
     /// Compile the optional virtual-router registry before publishing a
     /// configuration candidate.  Compilation is structural only and never
     /// queries catalog/provider state.
@@ -1633,6 +1822,11 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), ConfigError> {
+        // Exposure posture first: a configuration that names an unimplemented
+        // profile must never reach account, model, or account-credential work
+        // that assumes an ordinary `local` instance.
+        self.deployment.resolve(self)?;
+        validate_public_site(&self.public_site)?;
         for (name, rate) in [
             (
                 "admission_fairness.requests_per_minute_per_principal",

@@ -250,6 +250,35 @@ requests. When no instance rule exists, publication takes no instance hold and
 writes no instance rows, so a single-administrator workload is unchanged apart
 from the measured lookup overhead.
 
+## Commercial plans
+
+A commercial plan is a named bundle of model authorization and per-window
+limits. It is not a second evaluator: `rust/src/commercial_plan.rs` is the
+only writer of plan-sourced budget rules, and it materializes them into the
+ordinary `user_budget_rules` table, which the existing evaluator already
+reads.
+
+`user_budget_rules` gained a `source` column (`adhoc` or `plan`) and a
+`plan_id`, and the unique scope index widened to
+`(user_id, ifnull(model_id, ''), window, source)` so one ad-hoc and one
+plan rule may coexist for the same model and window. Both rows are evaluated,
+so a plan can only tighten: the tighter cap decides, exactly as an
+instance-global ceiling intersects a user rule. The ad-hoc mutations are
+scoped to `source = 'adhoc'`, so an operator's own rule is never destroyed
+by a plan operation and a plan operation never touches one.
+
+The durable tables are `commercial_plans`, `commercial_plan_limits`, and
+`user_plan_assignments`. Assignment is one transaction: it validates the
+actor and the user, bumps the assignment version by compare-and-swap, removes
+the rows the previous plan created, inserts the new plan's rows, upserts the
+policy-profile assignment, and appends the audit row. A failure at any step
+rolls back all of them together. A plan that references a policy profile
+records the displaced profile so clearing the plan restores the operator's own
+assignment. Deleting a plan that is still assigned is refused, not cascaded.
+
+The plan's price and interval are display metadata. Nothing in admission,
+settlement, or diagnostics treats them as money owed.
+
 ## Admin and member surfaces
 
 `server/dashboard/admin.rs` owns the HTML surfaces and their form handlers.
@@ -318,7 +347,21 @@ Identity, session, policy, budget, upstream, and security-event tables are addit
 | 63 `default_member_profile` | `policy_state.default_member_profile_id` |
 | 66 `personal_upstream` | `personal_upstream_grants`, `personal_upstream_bindings` |
 | 67 `security_events` | `security_events` |
+| 70 `anchored_budget_windows` | `window` CHECK widened on `user_budget_rules`, `user_budget_usage`, `user_budget_rule_audit`, `instance_budget_rules`, `instance_budget_usage`, `instance_budget_rule_audit`; `user_budget_periods`, `instance_budget_periods`; `five_hour_start` and `week_start` on both reservation tables |
 
+Anchored budget windows keep their start in `user_budget_periods` and
+`instance_budget_periods` rather than deriving it from the clock. `BudgetWindow`
+in `user_budget.rs` is the single vocabulary owner: `day` and `month` are
+calendar windows read from SQLite, while `five_hour` and `week` carry an
+`anchor_seconds` length. Admission claims a prospective start read-only and
+persists it only in `insert_reservation`, so a denied request never opens a
+session; `check_retry` reuses the anchors already stored on the reservation and
+fails closed when an anchor for a needed window is missing rather than
+re-claiming. The persistence statement is guarded by
+`WHERE excluded.period_start > …`, so a concurrent or repeated claimant cannot
+move a period backwards. Both reservation tables keep their anchors nullable: a
+row admitted before v70 has no period for windows that did not exist, and the
+projection treats NULL as not applicable, never as an epoch.
 `requests.user_id` is a nullable column without a foreign key, so disabling
 or removing a local user cannot erase request attribution. Internal semantic
 selector rows carry a parent proxy request id and are excluded from logical
@@ -342,6 +385,12 @@ digests only, plus the environment file when the backup includes it.
   disablement fails closed at commit time.
 - A policy snapshot is immutable for the request that admitted it.
 - Downstream user budgets and upstream provider quota remain independent.
+- An anchored budget period starts only from an admitted request: a denial
+  leaves no period, a retry reuses its request's periods, a request keeps
+  counting against the period it was admitted in, and a period never moves
+  backwards. Usage rows are keyed by `window_start`, so one period is shared
+  per user and window (and per window at instance scope) rather than per rule
+  scope.
 - A personal upstream account is selectable only by its owner. No binding
   means the account stays shared. The instance grant defaults to deny and
   does not change routing. Disabling a user withdraws that user's active

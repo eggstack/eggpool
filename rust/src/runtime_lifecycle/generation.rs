@@ -16,6 +16,7 @@ use crate::{
         build_inference_state_with_shared_and_accounts, compile_provider_profiles,
     },
     db::{Account, DatabaseError},
+    deployment::DeploymentProfile,
     providers::{ProviderClientPool, ProviderClientPoolCloseReport, ProviderClientPoolError},
     wire::WireSurface,
 };
@@ -49,12 +50,22 @@ pub enum GenerationBuildError {
     },
     #[error("generation database precondition failed: {0}")]
     Database(#[from] DatabaseError),
+    #[error("generation public site branding resolution failed: {0}")]
+    PublicSite(#[from] crate::public_site::PublicSiteError),
     #[error("process update service construction failed: {0}")]
     Update(#[from] crate::operations::update::UpdateError),
 }
 pub struct RuntimeGeneration {
     generation_id: u64,
     config: Config,
+    /// Resolved once from the candidate configuration. Server adapters read
+    /// this instead of re-reading raw config, so request-time posture cannot
+    /// diverge from the published candidate.
+    deployment_profile: DeploymentProfile,
+    /// Resolved once from the candidate configuration. The public surface
+    /// renders from this snapshot, so a request never reads configuration or
+    /// the operator's filesystem.
+    public_site: Arc<crate::public_site::PublicSiteBranding>,
     content_digest: String,
     inference: Arc<InferenceState>,
     resources: Arc<GenerationResources>,
@@ -82,10 +93,14 @@ impl RuntimeGeneration {
         inference: InferenceState,
         provider_clients: ProviderClientPool,
         finalization: FinalizationSupervisor,
+        public_site: Arc<crate::public_site::PublicSiteBranding>,
     ) -> Self {
+        let deployment_profile = config.deployment_profile();
         Self {
             generation_id,
             config,
+            deployment_profile,
+            public_site,
             content_digest,
             inference: Arc::new(inference),
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
@@ -100,11 +115,15 @@ impl RuntimeGeneration {
         content_digest: String,
         inference: Arc<InferenceState>,
         provider_clients: ProviderClientPool,
+        public_site: Arc<crate::public_site::PublicSiteBranding>,
     ) -> Arc<Self> {
         let finalization = inference.finalization_supervisor();
+        let deployment_profile = config.deployment_profile();
         Arc::new(Self {
             generation_id,
             config,
+            deployment_profile,
+            public_site,
             content_digest,
             inference,
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
@@ -117,6 +136,16 @@ impl RuntimeGeneration {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The profile this generation was published under.
+    pub fn deployment_profile(&self) -> DeploymentProfile {
+        self.deployment_profile
+    }
+
+    /// The public-site branding this generation was published with.
+    pub fn public_site(&self) -> &Arc<crate::public_site::PublicSiteBranding> {
+        &self.public_site
     }
 
     pub fn content_digest(&self) -> &str {
@@ -608,6 +637,19 @@ impl RuntimeGenerationFactory {
         if digest.trim().is_empty() {
             return Err(GenerationBuildError::EmptyDigest);
         }
+        // Fail closed before any candidate resource exists. Load-time
+        // validation normally rejects an unsupported profile first; this gate
+        // covers direct Rust callers that hand the factory an unvalidated
+        // snapshot, so an operator-public profile can never become a
+        // publishable generation without its declared prerequisites.
+        let deployment_profile = config.deployment.resolve(&config)?;
+        // The branding snapshot is resolved before any candidate resource
+        // exists, so an operator declaration the instance cannot honour fails
+        // the candidate rather than a half-built generation.
+        let public_site = Arc::new(
+            crate::public_site::resolve(&config, deployment_profile)
+                .map_err(GenerationBuildError::PublicSite)?,
+        );
 
         // CLI/file startup already supplies a fully validated snapshot.  The
         // factory repeats the generation-specific structural checks below so
@@ -704,6 +746,7 @@ impl RuntimeGenerationFactory {
             inference,
             provider_clients,
             finalization,
+            public_site,
         ));
         Ok(PreparedGeneration::new(
             generation,

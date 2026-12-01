@@ -11,6 +11,14 @@ pub(super) async fn authenticate(
     if is_unconditionally_public(&path) {
         return next.run(request).await;
     }
+    // The public site is unauthenticated under an operator-public profile.
+    // The check is state-aware and happens before the access-state read, so
+    // a public page never performs a SQLite lookup. The profile-blind
+    // unconditional-public list cannot express "this path exists only under
+    // a public profile", so the gate cannot live there.
+    if state.server.deployment_profile.is_operator_public() && is_public_site_path(&path) {
+        return next.run(request).await;
+    }
     let supplied_key = provided_api_key(request.headers());
     let token_candidate = supplied_key
         .filter(|_| personal_credential_allowed(&path))
@@ -342,6 +350,17 @@ fn is_unconditionally_public(path: &str) -> bool {
         || path == "/v1/readyz"
         || path.starts_with("/static/")
         || path == "/login"
+}
+
+/// Whether a path belongs to the public site surface.
+///
+/// The public site is deliberately absent from `is_unconditionally_public`,
+/// which takes no state and therefore cannot express the profile gate.
+fn is_public_site_path(path: &str) -> bool {
+    path == "/site"
+        || path == "/site/pricing"
+        || path.starts_with("/site/static/logo/")
+        || path.starts_with("/site/static/favicon/")
 }
 
 fn is_unsafe_method(method: &http::Method) -> bool {
@@ -815,8 +834,8 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        fixed_key, legacy_server_key_allowed, personal_credential_allowed, provided_api_key,
-        requires_auth, sign_in_handoff_applies, verify_api_key,
+        DeploymentProfile, fixed_key, legacy_server_key_allowed, personal_credential_allowed,
+        provided_api_key, requires_auth, sign_in_handoff_applies, verify_api_key,
     };
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -937,6 +956,7 @@ mod tests {
     fn unknown_and_encoded_api_paths_never_inherit_public_dashboard_access() {
         let public = ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
+            deployment_profile: DeploymentProfile::Local,
             dashboard_enabled: true,
             dashboard_public: true,
             dashboard_theme: "default".to_owned(),

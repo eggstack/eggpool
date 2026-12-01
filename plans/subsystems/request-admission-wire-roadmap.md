@@ -401,6 +401,7 @@ The roadmap reopened again on repository evidence gathered at baseline `e6822d8f
 | 007 — terminal detail scrubbing and transport robustness corrections | closed | `plans/implementation/request-admission-wire/007-terminal-detail-scrubbing-and-transport-robustness.md` | `plans/closure/request-admission-wire/007-status.md` | none; closed through M009 |
 | 008 — remote compaction capability contract | closed | `plans/implementation/request-admission-wire/008-remote-compaction-capability-contract.md` | `plans/closure/request-admission-wire/008-status.md` | none; ADR-0003 accepted |
 | 009 — terminal detail redaction coverage correction | closed | `plans/implementation/request-admission-wire/009-terminal-detail-redaction-coverage-correction.md` | `plans/closure/request-admission-wire/009-status.md` | none |
+| 010 — provider family identity and surface vocabulary disposition | closed | `plans/implementation/request-admission-wire/010-provider-family-identity-and-surface-vocabulary-disposition.md` | `plans/closure/request-admission-wire/010-status.md` | none; closed. The Gemini rejection work package was refuted at implementation time and the plan records the revised disposition. |
 
 
 ## 13. Wire-kernel extraction extension

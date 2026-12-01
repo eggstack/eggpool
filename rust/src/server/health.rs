@@ -75,10 +75,27 @@ pub(super) async fn integration_profile(
             );
         }
     };
+    // The effective exposure mode is the projection's id authority; an
+    // unreadable store fails the profile closed like `/v1/models`.
+    let exposure = match lease
+        .generation()
+        .inference()
+        .routing_policy_snapshot()
+        .await
+    {
+        Ok(policy) => policy.exposure_mode(),
+        Err(_) => {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail": "integration profile unavailable"}),
+            );
+        }
+    };
     let mut profile = match crate::operations::integrations::build_integration_profile(
         &config,
         &state.database,
         &base_url,
+        Some(exposure),
     )
     .await
     {

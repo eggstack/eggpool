@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(in crate::server::dashboard) struct UserAdminFacts {
     pub profile_id: Option<String>,
@@ -108,7 +109,7 @@ pub(in crate::server::dashboard) fn render_users_admin(
                 html_escape(csrf), html_escape(&user.id)
             );
             let budget_form = format!(
-                "<details><summary>Set budget</summary><form method=\"post\" action=\"/admin/users/budget\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars (integer microdollars) <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Save budget</button></form></details><p>Hard token rules admit only requests with an explicit caller output cap and reserve a worst-case bound; hard USD rules additionally require an operator tariff in provider configuration. Estimated rules use approximate holds and are never a hard ceiling. The stored unit is microdollars.</p>",
+                "<details><summary>Set budget</summary><form method=\"post\" action=\"/admin/users/budget\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"five_hour\">5-hour session</option><option value=\"week\">Weekly session</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars (integer microdollars) <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Save budget</button></form></details><p>Hard token rules admit only requests with an explicit caller output cap and reserve a worst-case bound; hard USD rules additionally require an operator tariff in provider configuration. Estimated rules use approximate holds and are never a hard ceiling. The stored unit is microdollars.</p>",
                 html_escape(csrf), html_escape(&user.id)
             );
             let override_list = if facts.overrides.is_empty() {
@@ -233,7 +234,7 @@ pub(in crate::server::dashboard) fn render_users_admin(
         })
         .collect::<String>();
     let instance_section = format!(
-        "<section class=\"panel\"><h2>Instance budget ceilings</h2><p>One instance-wide ceiling intersected with every per-user rule: an admitted call must satisfy all applicable instance and user limits. Absent rules mean no additional cap. Members never see other users' usage here. Hard token rules need an explicit caller output cap; hard USD rules need an operator tariff in provider configuration.</p><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Instance budget rules\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Model</th><th>Window</th><th>Mode</th><th>Max requests</th><th>Max tokens</th><th>Max microdollars</th><th>Max concurrent</th><th>Actions</th></tr></thead><tbody>{instance_rows}</tbody></table></div><details><summary>Set instance ceiling</summary><form method=\"post\" action=\"/admin/budget/instance\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Save instance ceiling</button></form></details></section>",
+        "<section class=\"panel\"><h2>Instance budget ceilings</h2><p>One instance-wide ceiling intersected with every per-user rule: an admitted call must satisfy all applicable instance and user limits. Absent rules mean no additional cap. Members never see other users' usage here. Hard token rules need an explicit caller output cap; hard USD rules need an operator tariff in provider configuration.</p><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Instance budget rules\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Model</th><th>Window</th><th>Mode</th><th>Max requests</th><th>Max tokens</th><th>Max microdollars</th><th>Max concurrent</th><th>Actions</th></tr></thead><tbody>{instance_rows}</tbody></table></div><details><summary>Set instance ceiling</summary><form method=\"post\" action=\"/admin/budget/instance\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"five_hour\">5-hour session</option><option value=\"week\">Weekly session</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Save instance ceiling</button></form></details></section>",
         html_escape(csrf)
     );
     let grant_section = format!(
@@ -306,6 +307,97 @@ pub(in crate::server::dashboard) fn render_member_upstream(
     format!(
         "<section><h2>Personal upstream account</h2><p>The key is written to the operator environment file and is not stored in the database. The account is selectable only by you.</p><form method=\"post\" action=\"/my-account/upstreams\"><label>Provider <select name=\"provider\" required>{options}</select></label><label>Account name <input name=\"name\" minlength=\"1\" maxlength=\"96\" required autocomplete=\"off\"></label><label>API key <input type=\"password\" name=\"secret\" maxlength=\"4096\" required autocomplete=\"off\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Add personal account</button></form>{listed}</section>",
         html_escape(csrf)
+    )
+}
+
+/// The plans administration page.
+///
+/// A plan bundles model authorization with per-window limits. Assigning one
+/// materializes ordinary budget rules and a policy-profile assignment, so a
+/// plan can only tighten an existing rule. The price shown here is display
+/// metadata and is never an invoice.
+pub(in crate::server::dashboard) fn render_plans_admin(
+    plans: &[crate::commercial_plan::CommercialPlanDetail],
+    assignments: &[crate::commercial_plan::PlanAssignment],
+    users: &BTreeMap<String, String>,
+    csrf: &str,
+) -> String {
+    let plan_options = plans
+        .iter()
+        .map(|detail| {
+            format!(
+                "<option value=\"{}\">{}</option>",
+                html_escape(&detail.plan.id),
+                html_escape(&detail.plan.name)
+            )
+        })
+        .collect::<String>();
+    let user_options = users
+        .iter()
+        .map(|(user_id, username)| {
+            format!(
+                "<option value=\"{}\">{}</option>",
+                html_escape(user_id),
+                html_escape(username)
+            )
+        })
+        .collect::<String>();
+    let plan_sections = plans
+        .iter()
+        .map(|detail| {
+            let limits = detail
+                .limits
+                .iter()
+                .map(|limit| {
+                    format!(
+                        "<li>model {} · window {} · requests {} · tokens {} · microdollars {} · concurrent {} · {}</li>",
+                        html_escape(limit.model_id.as_deref().unwrap_or("(all models)")),
+                        limit.window.as_str(),
+                        limit.max_requests.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.max_tokens.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.max_microdollars.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.max_concurrent.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.enforcement.as_str(),
+                    )
+                })
+                .collect::<String>();
+            format!(
+                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · interval: {} · profile: {}</p><p>{}</p><ul>{limits}</ul></section>",
+                html_escape(&detail.plan.name),
+                html_escape(&detail.plan.id),
+                detail.plan.price_microdollars,
+                html_escape(&detail.plan.interval),
+                html_escape(detail.plan.policy_profile_id.as_deref().unwrap_or("-")),
+                html_escape(&detail.plan.description),
+            )
+        })
+        .collect::<String>();
+    let assignment_rows = assignments
+        .iter()
+        .map(|assignment| {
+            format!(
+                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/admin/users/plan/remove\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Clear plan</button></form></td></tr>",
+                html_escape(
+                    users
+                        .get(&assignment.user_id)
+                        .map(String::as_str)
+                        .unwrap_or(assignment.user_id.as_str())
+                ),
+                html_escape(&assignment.plan_id),
+                assignment.version,
+                html_escape(assignment.displaced_profile_id.as_deref().unwrap_or("-")),
+                html_escape(csrf),
+                html_escape(&assignment.user_id),
+            )
+        })
+        .collect::<String>();
+    format!(
+        "<h2>Plans</h2><p>A plan bundles model authorization with per-window limits. Assigning a plan materializes ordinary budget rules and a policy-profile assignment, so a plan can only tighten a rule and never loosens one. The price is display metadata and is never an invoice.</p><section class=\"panel\"><h3>Assign a plan</h3><form method=\"post\" action=\"/admin/users/plan\"><label>Plan <select name=\"plan_id\" required>{plan_options}</select></label><label>User <select name=\"user_id\" required>{user_options}</select></label><label>Expected version <input name=\"expected_version\" inputmode=\"numeric\"></label><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button type=\"submit\">Assign plan</button></form></section><section class=\"panel\"><h3>Current assignments</h3>{DASHBOARD_TABLE_OPEN}<thead><tr><th>User</th><th>Plan</th><th>Version</th><th>Displaced profile</th><th>Actions</th></tr></thead><tbody>{assignment_rows}</tbody></table></section><section class=\"panel\"><h3>Defined plans</h3>{plan_sections}</section>",
+        plan_options = plan_options,
+        user_options = user_options,
+        csrf = html_escape(csrf),
+        assignment_rows = assignment_rows,
+        plan_sections = plan_sections,
     )
 }
 

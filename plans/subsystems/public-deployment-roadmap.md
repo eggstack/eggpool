@@ -1,0 +1,528 @@
+# Public Deployment Roadmap
+
+Status: active
+
+Long-term references:
+
+- `plans/000-long-term-specification.md#1-product-definition`
+- `plans/000-long-term-specification.md#2-end-state-invariants-normative`
+  (invariants 13–14)
+- `plans/000-long-term-specification.md#5-performance-posture`
+- `plans/000-long-term-specification.md#6-non-goals`
+- `plans/001-terminology-and-domain-model.md#identity-and-lifecycle-terms`
+- `plans/002-long-term-roadmap.md#phase-6--optional-operator-public-deployment-opt-in-profiles`
+
+Related ADRs:
+
+- Accepted: `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`
+- Required before named milestones (see §10): billing settlement boundary,
+  email delivery for registration.
+
+## 1. Purpose and ownership boundary
+
+This subsystem owns the operator-visible path from a `local`-profile
+installation to an opt-in public deployment: the profile selector and its
+fail-closed prerequisites, downstream limit windows that can express
+subscription-style periods, plans as durable commercial policy bundles,
+per-account redistribution attestation, a public site surface with operator
+customization, self-service registration, and the metering/settlement boundary
+that a paid profile charges from.
+
+It consumes, and does not own:
+
+- `rust/src/identity.rs` — human identity, credentials, admin audit, and the
+  admin-fenced mutation semantics. A public creation path extends this module's
+  authority model; it does not bypass the fence.
+- `rust/src/user_budget.rs` and `rust/src/instance_budget.rs` — durable holds,
+  settlement, and the intersection rule. New windows extend the existing
+  admission and settlement path rather than adding a second one.
+- `rust/src/model_policy.rs` — reusable authorization profiles. A plan
+  references a profile; it does not redefine one.
+- `rust/src/quota/` — upstream provider-account capacity and scoring. This
+  subsystem must not read provider quota state to decide a downstream user's
+  entitlement, and must not express access denial as provider unhealthiness
+  (invariant 12).
+- `rust/src/routing/`, `rust/src/wire/`, `rust/src/providers/` — selection,
+  codecs, and transport. Untouched.
+
+It must not own: TLS termination or ingress (operator-owned, ADR-0013
+decision 6), payment instruments or merchant-of-record duties (decision 4),
+multi-organization tenancy or IAM/SSO (§6), or any change to the single SQLite
+gate, streaming bridge, or `current_thread` runtime (§5).
+
+## 2. Work classification
+
+### Invariants
+
+- `local` is default; every optional profile is inert unless selected **and**
+  fully configured (invariant 13).
+- A public profile refuses to start when a declared prerequisite is absent.
+  "Starts degraded" is not an outcome.
+- An account without a redistribution attestation is ineligible for a public
+  profile (invariant 13, ADR-0013 decision 3).
+- Charges derive only from an immutable settlement record; estimates,
+  telemetry, and dashboard totals are never billable (invariant 14).
+- Payment instruments never enter EggPool storage.
+
+### Capabilities
+
+- Operator selects a deployment profile; `local` behavior is unchanged when a
+  public profile is off.
+- Downstream limits express a session-anchored five-hour period, a weekly
+  period with a stable per-account reset, and a monthly period.
+- Plans bundle model access and limits, assigned to users.
+- A public site renders operator branding and a public entry point separate
+  from the admin dashboard.
+- Self-service registration with email verification, for operators who enable
+  it.
+- Paid access with usage metered and settled through a billing boundary.
+
+### Infrastructure
+
+- Profile resolution inside the runtime generation with fail-closed startup
+  validation.
+- Schema additions for the new windows and plans (append-only migrations).
+- Runtime asset/branding layer replacing compile-time-only assets.
+- Settlement ledger and external billing client with idempotent delivery.
+- Per-IP abuse controls for unauthenticated surfaces.
+
+### Polish
+
+- Long-lived stream concurrency qualification above the current 16-stream
+  envelope.
+- Operator documentation for enabling, configuring, and reverting a public
+  profile.
+
+## 3. Non-goals
+
+- Multi-organization tenancy, organizations/teams nesting, and IAM/SSO.
+- An in-process TLS terminator, ACME client, or built-in VPN.
+- EggPool acting as merchant of record, computing tax, issuing invoices, or
+  storing payment instruments.
+- Serving upstream accounts that lack explicit redistribution approval.
+- Replacing the single SQLite gate or the `current_thread` runtime, or
+  introducing multi-node clustering. Any such change is a separate decision
+  under §5.
+- Changing any `local`-profile default, including bind address, auth mode,
+  dashboard exposure, or the measured envelope.
+- A general-purpose CMS. Customization is a bounded branding and content
+  surface.
+
+## 4. Current state
+
+Baseline: branch `feat/routing-exposure-provider-family-correction` at
+`3ac4f8b8` plus an uncommitted change set (M005/M010) and the ADR-0013
+amendment.
+
+**Identity and access.** Creation is operator-only: `create_member*` and the
+fenced variants in `rust/src/identity.rs`, surfaced as `POST /admin/users/create`
+and `eggpool users add`. There is no registration route, no email delivery of
+any kind, and no CAPTCHA or proof-of-work. `rust/src/web_session.rs` throttles
+`/login` per username and per IP over a 15-minute window; nothing throttles an
+unauthenticated signup. Admin mutations carry a session fence and write admin
+audit rows; a public path has no actor to fence on and needs its own authority
+statement.
+
+**Downstream limits.** `BudgetWindow` (`rust/src/user_budget.rs`) is
+`Day | Month`. Migration `0059_user_budgets.sql` enforces
+`CHECK (window IN ('day','month'))` on `user_budget_rules`,
+`user_budget_usage`, and `user_budget_rule_audit`, and
+`user_budget_reservations` carries fixed
+`day_start`/`month_start` anchor columns with indexes keyed on them. Changing
+a CHECK vocabulary in SQLite requires the table-rebuild pattern; migration
+`0068_security_events_legacy_key_rejection.sql` is the in-repo precedent
+(create `*_vNN`, copy, drop, rename). Concurrency is already window-spanning
+by design. Per-user/concurrency/token/cost dimensions, hard/estimated modes,
+and instance-global intersection all exist and are qualified.
+
+**A five-hour/weekly/monthly vocabulary already exists upstream.**
+`rust/src/quota/state.rs` defines `QuotaWindowName { FiveHour, Weekly,
+Monthly }`, a `QuotaPolicy` carrying capacities and offsets per window ×
+{requests, tokens, microdollars}, a rolling `QuotaWindow` fallback
+(`18_000` s for five hours), and `PersistedWindowSnapshot` with
+`cost_5h`/`cost_7d`/`cost_30d` plus request and token counts.
+`rust/src/db/repositories.rs` supplies `UsageWindowSnapshot` from a batched
+durable query. Defaults exist (`DEFAULT_REQUEST_CAPACITY_5H = 2_500`,
+`_7D = 35_000`, `_30D = 150_000`, `DEFAULT_TOKEN_CAPACITY_5H = 500_000_000`).
+Operator `[[accounts]].*_offset_microdollars` are wired into
+`QuotaPolicy` offsets in `coordinator/endpoints.rs`, while
+`QuotaPolicy.capacity_*` is never assigned from configuration and
+`[limits].{five_hour,weekly,monthly}_microdollars` is validated at load and
+read by nothing. This is **provider-account** capacity, not downstream
+entitlement: it scores accounts for routing. It is the vocabulary and the
+durable-window pattern to reuse, not a user-facing limit.
+
+**Plans.** `policy_profiles` (migration `0058_model_policy.sql`) already
+carries `default_effect`, `preferred_model_id`, and an unread
+`quota_policy_id` column. Budget rules are per-user ad-hoc rows;
+`docs/deployment.md` states no budget template is copied. There is no
+commercial object, no price, and no assignment that materializes limits.
+
+**Metering.** Usage is durable but advisory: `BudgetEnforcement::Estimated`
+is the default, hard USD budgets require an operator tariff, and
+`unknown_token_requests`/`unknown_cost_requests` are first-class counters.
+The admin page states estimated USD "is not an invoice"
+(`rust/src/server/dashboard/render/admin.rs`). Request rows are subject to
+retention cleanup.
+
+**Site.** `rust/src/server/dashboard/assets.rs` embeds CSS/JS/favicon with
+`include_bytes!`. `[dashboard].theme` selects one of ~51 hardcoded names in
+`rust/src/server/dashboard/theme.rs`; `[dashboard].themes_dir` is deprecated
+and inert. `/login`, `/account/*`, and the admin dashboard are the only HTML
+surfaces; `/` is the admin overview. No unauthenticated public page exists.
+
+**Edge and exposure.** No in-process TLS. `[security].trusted_proxies`
+accepts a single `X-Forwarded-Proto: https` from literal peer IPs;
+`allow_insecure_web_auth` gates loopback-or-trusted-proxy browser sign-in.
+`[server].host` defaults to `0.0.0.0` and there is no profile concept
+distinguishing that from a public posture.
+
+**Admission fairness.** `rust/src/request/admission_fairness.rs` is a
+process-local 60-second token bucket with optional per-principal and global
+rates, configured only in TOML, ephemeral across restart. It is a rate limiter,
+not a quota, and not per-plan.
+
+**Measured envelope.** `plans/closure/on-prem-concurrency-performance/002-status.md`
+records the only measured matrix: i9-9900K, 16 logical CPUs, NVMe, 1,000
+requests per cell. Throughput plateaus at 341 req/s at concurrency 16 (+1.8%
+over concurrency 8), and at concurrency 1 the rate is flat at ~42 req/s across
+1, 5, 10, 25, and 49 principals. The envelope covers at most 16 concurrent
+streams; long-lived stream concurrency above that is unmeasured.
+
+## 5. Target architecture
+
+**Profile resolution.** A `[deployment]` section selects the profile
+(`local` default; `public-invited`; `public-paid`). Resolution and
+prerequisite validation happen during generation construction, so a bad profile
+fails the candidate rather than the first request. The resolved profile is an
+immutable field on the runtime generation and is readable by server adapters
+without a second config read. Prerequisites are declared per profile and
+checked as a set, in the same spirit as `config_reload_policy::classify_transition`
+being the single reload authority: one validator, no scattered `if` checks.
+
+**Windows.** `BudgetWindow` gains `FiveHour` (session-anchored) and `Week`
+(account-stable reset) alongside `Month`, reusing `QuotaWindowName`'s
+vocabulary so the two layers read alike without sharing state. Reservations
+carry the anchor they were admitted under, so a request straddling a reset
+still occupies the period it started in — the same rule the current
+day/month projection already implements. Anchors are computed once per
+admission from a single clock read.
+
+**Plans.** A durable `plans` row holds an id, display name, optional price
+and interval metadata, a referenced `policy_profiles.id`, and the limit values
+for each window. Assignment is a user→plan reference. Assignment materializes
+ordinary `user_budget_rules` rows and a policy-profile assignment, so
+enforcement stays on the existing path and no second enforcement engine
+appears. Changing a plan re-materializes with an audited version bump;
+it never rewrites history in place.
+
+**Attestation.** `[[accounts]]` gains an explicit redistribution approval
+field. It is operator config, matching §3 ownership (provider topology stays in
+TOML). A public profile filters eligible accounts by it at generation build and
+fails admission closed if none remains.
+
+**Public surface.** A separate public router namespace serves branding, terms,
+pricing, and the entry point to registration or sign-in, gated by the profile.
+A runtime asset layer replaces compile-time-only branding: a bounded set of
+operator-supplied files (name, logo, palette, legal links, copy) resolved with
+content hashing and cache headers, validated at load, and failing closed on a
+malformed asset. The admin dashboard keeps its own embedded assets.
+
+**Registration.** A public creation path with email verification, an
+unauthenticated per-IP budget, and a bounded pending-registration store.
+Verification tokens are single-use and expiring. Creation lands in the existing
+users table with an explicit non-admin authority path and its own audit rows.
+
+**Settlement.** A billing boundary module emits immutable settlement records
+from completed requests under a paid profile, with idempotent delivery to an
+external provider and reconciliation against a stored provider reference.
+Nothing in the request hot path waits on the billing provider.
+
+**Scale.** Extend the existing Q008 qualification harness to long-lived stream
+concurrency at 64/256/1,024 with realistic provider latency, then let evidence
+choose interventions. Cheapest first: allow concurrent readers through the
+existing WAL gate, take diagnostics off the hot path by default, batch
+publication writes. A multi-thread runtime invalidates the whole measured
+envelope and needs its own decision.
+
+## 6. Dependency graph
+
+- M001 → M004 (hard): attestation eligibility requires a resolved profile.
+- M001 → M005 (hard): the public surface is profile-gated.
+- M001 → M008 (hard): measurement is per-profile.
+- M002 → M003 (hard): plan limits need the windows to express them.
+- M001 → M006 (hard): registration is a public-profile capability.
+- M005 → M006 (hard): registration needs a public entry point.
+- M003 → M007 (hard): settlement bills against a plan.
+- M005 → dashboard asset modules (interface): reuses layout/format helpers
+  without changing admin rendering.
+- M002 → existing budget admission/settlement (interface): stable internal
+  contract; no public shape change.
+- M006 → email delivery (operational): requires an accepted ADR and a
+  reachable provider in the qualification environment.
+- M007 → billing provider (operational): requires an accepted ADR, sandbox
+  credentials, and webhook reachability.
+- M008 → representative hardware (operational): a claim about a profile needs
+  measurements on hardware that can run it.
+
+## 7. Milestones
+
+### Milestone 1 — Deployment profile selection and fail-closed prerequisites
+
+Class: infrastructure
+
+Objective: introduce the profile concept and its validation with zero behavior
+change at the default.
+
+Dependencies: none (hard). Interface on `rust/src/config.rs` validation and
+`config_reload_policy.rs` classification for the new keys.
+
+Deliverable boundary: a `[deployment]` section, a validated profile enum, a
+prerequisite validator that fails generation construction, and the profile
+exposed on the runtime generation. Every optional profile is rejected as
+unimplemented rather than silently accepted.
+
+User or operator value: an operator can see and select a profile, and cannot
+accidentally create a half-configured public instance.
+
+Exit conditions: `local` is default and unchanged; an unimplemented or
+prerequisite-incomplete profile fails closed with a typed error; reload
+classification is correct for each new key; no route or schema change.
+
+Deferred work: the actual public capabilities.
+
+### Milestone 2 — Downstream limit windows: five-hour session, week, month
+
+Class: capability
+
+Objective: let per-user limits express a session-anchored five-hour period, a
+weekly period with a stable reset, and a monthly period.
+
+Dependencies: none (hard). Interface on `user_budget.rs` admission/settlement
+and `instance_budget.rs` window projection.
+
+Deliverable boundary: expanded `BudgetWindow`, rebuilt CHECK vocabularies via
+append-only migration, reservation anchors for the new windows, correct
+window-spanning concurrency, and admin/CLI surfaces able to set them.
+
+User or operator value: an operator can express subscription-shaped periods
+without a plan object.
+
+Exit conditions: a request straddling a reset occupies the period it began in;
+concurrency still spans windows; day/month behavior is identical for existing
+rows; migration is idempotent under interrupt and recovers.
+
+Deferred work: plans and pricing.
+
+### Milestone 3 — Plans as durable commercial policy bundles
+
+Class: capability
+
+Objective: a named plan that bundles model authorization and per-window limits,
+assignable to users.
+
+Dependencies: M002 (hard).
+
+Deliverable boundary: `plans` storage, assignment, materialization into
+existing budget rules and policy-profile assignment, audited versioning, admin
+and CLI surfaces.
+
+User or operator value: assign one bundle instead of hand-building rules per
+user.
+
+Exit conditions: assignment is atomic; re-assignment is audited and does not
+rewrite history; a user with no plan keeps ad-hoc rules; enforcement uses the
+existing path.
+
+Deferred work: pricing, billing, and public display of plans.
+
+### Milestone 4 — Upstream redistribution attestation and profile eligibility
+
+Class: invariant
+
+Objective: make "this upstream may be resold" an explicit per-account operator
+attestation that a public profile enforces.
+
+Dependencies: M001 (hard).
+
+Deliverable boundary: an attestation field on `[[accounts]]`, generation-build
+filtering for public profiles, and a fail-closed outcome when no attested
+account is eligible.
+
+User or operator value: the operator cannot accidentally serve paid traffic
+from an unauthorized upstream.
+
+Exit conditions: an unattested account is never selected by a public profile;
+`local` selection is unchanged; the refusal is a typed, secret-free diagnostic.
+
+Deferred work: none.
+
+### Milestone 5 — Public site surface and operator customization
+
+Class: capability
+
+Objective: a public-facing page set and a bounded branding surface an operator
+can change without rebuilding.
+
+Dependencies: M001 (hard). Interface on the dashboard asset and layout modules.
+
+Deliverable boundary: a public route group separate from the admin dashboard, a
+runtime asset layer with validation and cache headers, branding fields (name,
+logo, palette, legal links, copy), and a safe fallback to embedded defaults.
+
+User or operator value: the instance can look like the operator's product.
+
+Exit conditions: malformed assets fail closed to defaults with a diagnostic;
+no unauthenticated route reaches admin data; `local` serves no new public page.
+
+Deferred work: registration wiring, localisation.
+
+### Milestone 6 — Self-service registration with verification and abuse control
+
+Class: capability
+
+Objective: an operator-enabled public signup that creates a real, non-admin
+user after email verification.
+
+Dependencies: M001, M005 (hard). Email delivery (operational, ADR required).
+
+Deliverable boundary: a registration route and flow, a verified-email record,
+single-use expiring verification tokens, an unauthenticated per-IP budget, a
+bounded pending store, and audit rows.
+
+User or operator value: users can join without the operator creating each one.
+
+Exit conditions: unverified accounts cannot authenticate; token replay fails;
+abuse budget throttles rather than silently dropping; the admin path is
+unchanged; no credential or token in diagnostics.
+
+Deferred work: paid onboarding.
+
+### Milestone 7 — Billing metering and settlement boundary
+
+Class: capability
+
+Objective: charge a paid plan from immutable settlement records.
+
+Dependencies: M003 (hard). Billing provider (operational, ADR required).
+
+Deliverable boundary: a settlement ledger, an idempotent external client,
+reconciliation against stored provider references, and a fail-closed rule when
+the boundary is unavailable.
+
+User or operator value: usage converts to money without an invoice built from
+estimates.
+
+Exit conditions: every charge traces to a settlement record and a plan; a
+retried delivery does not double-charge; unavailable billing does not corrupt
+request success; no payment instrument is stored.
+
+Deferred work: tax, refunds, proration policy.
+
+### Milestone 8 — Public-profile scale qualification
+
+Class: polish
+
+Objective: measure and bound long-lived stream concurrency per profile.
+
+Dependencies: M001 (hard). Representative hardware (operational).
+
+Deliverable boundary: extended Q008 coverage for open-stream counts above 16
+with realistic provider latency, a documented per-profile envelope, and
+publishing-admission/concurrency-limit response at the new scale.
+
+User or operator value: an operator knows what a public profile can carry.
+
+Exit conditions: evidence recorded per profile; no claim beyond measurement;
+any runtime change is separately decided and re-qualified.
+
+Deferred work: multi-node.
+
+## 8. Cross-cutting requirements
+
+**Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
+vocabularies change by table rebuild following `0068`. Every new migration
+needs its checksums entry. No edit to v1–v69.
+
+**Protocol and compatibility.** Public `FiniteRequest`/`CompactAdmittedRequest`
+shapes and the `/v1/models` response are unchanged. Inference surfaces stay as
+they are; a public profile changes who may call them, not what they are.
+
+**Security and auth.** Unauthenticated surfaces arrive with per-IP budgets,
+bounded state, and no credential in diagnostics. Admin authority is unchanged.
+Session and CSRF behaviour for existing paths is untouched. Rate limiting for
+unauthenticated paths must be bounded in memory and fail closed at capacity.
+
+**Concurrency, cancellation, recovery.** New reservations join the existing
+one-settlement rule: a retry extends the logical hold, a cancellation releases
+the slot, and restart reconciliation converges to zero pending requests and
+reservations. No new writer, no second gate.
+
+**Observability.** Profile, plan, and settlement facts are visible to the
+operator without exposing credentials or payment identifiers. Diagnostics stay
+secret-free per invariant 8.
+
+**Performance.** §5's gate holds. A public profile does not by itself justify
+architectural change; measurement decides.
+
+**Docs and ops.** Every profile needs enable, verify, and revert instructions,
+including what the operator owns at the edge.
+
+## 9. Verification strategy
+
+Subsystem integration through the existing Rust targets plus new focused ones;
+property tests for window arithmetic (anchor boundaries, straddling requests,
+DST-free UTC handling); contention and cancellation tests synchronized on an
+observable fixture boundary, never on sleeps; restart/recovery convergence for
+pending registrations, settlements, and reservations; migration tests including
+interrupt and re-run; negative security tests for unauthenticated surfaces,
+token replay, and cross-plan access; end-to-end evidence per profile with the
+operator surface exercised. Rust suites run serial (`--test-threads=1`;
+focused-target index in the development skill). Scale claims cite
+`scripts/qualification_sbc.py` output under a named profile.
+
+## 10. Risks and decision points
+
+- **Billing provider and ledger contract.** Needs an accepted ADR before M007:
+  which provider, what the settlement record contains, how idempotency and
+  reconciliation work, and what happens when the provider is unreachable.
+- **Email delivery.** Needs an accepted ADR before M006: provider, failure
+  behaviour, and whether an installation can run verified signup without
+  outbound email at all.
+- **Public-surface threat model.** Registration, sign-in, and password reset on
+  an internet-facing surface need a security review before M006, not after.
+- **Unauthenticated rate limiting.** The current limiter keys on an
+  authenticated principal. A public profile needs a per-IP budget with bounded
+  memory; the existing 2,048-bucket login throttle is a starting point, not a
+  design.
+- **Window anchoring semantics.** "Session-anchored five hours" and "weekly at
+  a stable account reset" are provider conventions. The ADR-0013 amendment
+  authorises the periods; the exact anchor rule needs to be pinned in M002 and
+  documented, because a rolling five-hour window and a session-anchored one
+  produce different remaining-quota answers.
+- **Scale.** The measured envelope covers 16 concurrent streams. A paid profile
+  with a concurrency guarantee needs evidence first.
+- **Payment-instrument adjacency.** Even refusing to store instruments, a
+  billing integration may receive them. The design must state where they are
+  handled and that they never reach EggPool storage.
+
+## 11. Completion definition
+
+The roadmap closes when: `local` is provably unchanged with every optional
+profile disabled; each shipped profile has documented prerequisites, a
+fail-closed startup check, and a measured envelope; attestation is enforced;
+plans and windows are qualified end to end; a charge traces to a settlement
+record and never to an estimate; and no invariant in §2 regressed.
+
+## 12. Milestone status
+
+| Milestone | Status | Implementation plan | Closure record | Blockers |
+|---|---|---|---|---|
+| 1 | closed | `plans/implementation/public-deployment/001-deployment-profile-selection-and-fail-closed-prerequisites.md` | `plans/closure/public-deployment/001-status.md` | — |
+| 2 | closed | `plans/implementation/public-deployment/002-downstream-limit-windows-session-week-month.md` | `plans/closure/public-deployment/002-status.md` | — |
+| 3 | closed | `plans/implementation/public-deployment/003-plans-as-durable-policy-bundles.md` | `plans/closure/public-deployment/003-status.md` | — |
+| 4 | closed | `plans/implementation/public-deployment/004-upstream-redistribution-attestation-and-profile-eligibility.md` | `plans/closure/public-deployment/004-status.md` | — |
+| 5 | closed | `plans/implementation/public-deployment/005-public-site-surface-and-operator-customization.md` | `plans/closure/public-deployment/005-status.md` | — |
+| 6 | not started | — | — | Hard: M005; operational: email ADR |
+| 7 | not started | — | — | Hard: M003; operational: billing ADR |
+| 8 | not started | — | — | Operational: representative hardware (M001 closed) |

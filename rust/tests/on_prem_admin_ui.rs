@@ -2011,3 +2011,108 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
     shutdown(handle, task).await;
     database.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn the_accounts_page_shows_the_redistribution_attestation_state() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", ADMIN_PASSWORD)
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id)
+                 VALUES (1, 'attested-account', 'UNUSED', 1, 'provider-a')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id)
+                 VALUES (2, 'plain-account', 'UNUSED', 1, 'provider-a')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    let mut config = Config::default();
+    config.server.host = "127.0.0.1".to_owned();
+    config.server.api_key = None;
+    config.dashboard.enabled = true;
+    config.dashboard.public = true;
+    config.models.startup_refresh = false;
+    let mut provider = eggpool::config::ProviderConfig {
+        id: "provider-a".into(),
+        base_url: "https://provider-a.invalid/v1".into(),
+        protocols: vec!["openai".into()],
+        auth: eggpool::config::ProviderAuthConfig {
+            mode: "none".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider.accounts.push(eggpool::config::AccountConfig {
+        name: "attested-account".into(),
+        redistribution_approved: true,
+        ..Default::default()
+    });
+    provider.accounts.push(eggpool::config::AccountConfig {
+        name: "plain-account".into(),
+        ..Default::default()
+    });
+    config.providers.insert("provider-a".into(), provider);
+    let candidate =
+        RuntimeGenerationFactory::prepare(&process, config.clone(), "attestation-ui".into(), 1)
+            .await
+            .expect("runtime generation");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("generation transfer"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("tasks install");
+    let runtime = ServerRuntime::new(process, manager, config);
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = runtime.serve_listener(listener).await;
+    });
+    let origin = format!("http://{address}");
+
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        "username=admin&password=M024+strong+admin+password+passphrase",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (_session, _csrf, admin_cookies) = session_pair(&signed_in);
+
+    let page = http_request(
+        address,
+        "GET",
+        "/accounts",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains(">Attested</th>"), "{page}");
+    assert!(page.contains("attested-account"), "{page}");
+    assert!(page.contains("plain-account"), "{page}");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}

@@ -684,6 +684,7 @@ mod tests {
     fn test_server() -> ServerState {
         ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1077,6 +1078,7 @@ mod tests {
     fn forwarded_https_is_accepted_only_from_the_configured_proxy_socket() {
         let mut server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1120,6 +1122,7 @@ mod tests {
     fn login_throttle_uses_forwarded_client_ip_only_from_a_trusted_proxy() {
         let server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1158,6 +1161,7 @@ mod tests {
     fn login_throttle_rejects_ambiguous_forwarded_client_ip() {
         let server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),

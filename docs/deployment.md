@@ -9,6 +9,129 @@ macOS arm64; Windows and other unqualified targets are unsupported. See
 [Upgrade and rollback](upgrading.md) for exact cross-era transitions and the
 standalone raw-binary authority.
 
+## Deployment profile
+
+`[deployment].profile` states what an installation serves, and each profile
+owns its prerequisites. It defaults to `local`, which is the posture every
+existing installation already runs:
+
+```toml
+[deployment]
+profile = "local"
+```
+
+| Profile | Serves | Availability |
+|---|---|---|
+| `local` | The operator, over loopback or a trusted LAN | Available |
+| `public-invited` | Invited users who sign in, behind the public prerequisites | Recognised, not implemented |
+| `public-paid` | Paying customers, behind the public prerequisites plus a settlement record | Recognised, not implemented |
+
+`local` stays the default and changes nothing: no public route is mounted and
+`/v1` keeps its existing authentication. The two operator-public values are
+recognised so an installation can state its intent, but both are refused with a
+'not implemented in this release' message instead of silently running as
+`local`. A public profile can never widen exposure by being mistyped: an
+unrecognised value is refused and lists the accepted ones.
+
+The profile is checked twice - by `Config::validate` at load and again when a
+runtime generation is built - so a caller that constructs a generation directly
+cannot publish a profile that was never resolved. It is restart-required:
+`eggpool rehash` classifies `deployment.profile` as a restart because the
+profile decides which routes and prerequisites exist at startup.
+
+`eggpool check-config` prints the resolved profile as its first detail line. It also
+prints `Attested accounts: {attested} of {enabled}` so a `local` operator can see what would
+qualify before switching profiles. The line is a count: no account name, key, or environment
+value is echoed.
+
+### Upstream redistribution attestation
+
+An operator-public profile requires at least one upstream account the operator has attested may
+be redistributed to people the operator did not create offline. The attestation is a per-account
+configuration fact, not a durable record: there is no timestamp, actor, or attestation history,
+and configuration is the authority.
+
+```toml
+[[providers.opencode-go.accounts]]
+name = "personal"
+redistribution_approved = true
+```
+
+The key is absent by default, and absence means *not approved*: the closed posture is the default.
+It is inert under `local`, which never requires an attestation and never filters an account
+because of it.
+
+Under an operator-public profile the key is a startup prerequisite. A configuration with no
+enabled attested account is refused with a message that names the profile and the exact
+configuration path:
+
+```
+deployment profile "public-invited" requires at least one enabled upstream account with `redistribution_approved = true` under `[[providers.<id>.accounts]]`
+```
+
+An attested account is still refused in this release, because no operator-public capability ships
+yet. The refusal never names an account, a key, or an environment value: it is a count-based
+statement about the configuration.
+
+When an operator-public profile does start, an account without the attestation is never offered as
+a routing candidate, and the exclusion is recorded as `redistribution_unattested`. That is an
+authorization decision, not a health signal: the account keeps its health, quota, and dashboard
+rows, and it is excluded before scoring rather than ranked lower. Flipping the key is
+restart-required, so a running instance keeps the eligible set it was published with.
+
+## Public site
+
+Under an operator-public deployment profile, EggPool serves a small public page set: a landing
+page at `/site`, a pricing page at `/site/pricing`, and an entry point to sign-in. The pages
+are unauthenticated, set no cookie, and carry no admin data, no model list, and no usage figure.
+
+The pages are branded from the `[public_site]` section:
+
+```toml
+[public_site]
+assets_dir = "/var/lib/eggpool/site"
+brand_name = "Acme Gateway"
+tagline = "One gateway, many upstreams."
+intro = "A single endpoint in front of several upstream providers."
+pricing_copy = "Ask the operator for the plans and terms that apply to you."
+primary_color = "#16202c"
+accent_color = "#2f7d5c"
+terms_url = "https://example.com/terms"
+privacy_url = "https://example.com/privacy"
+```
+
+There is deliberately no on/off switch in this section: the deployment profile is the switch. Under
+the default profile the section is inert, no public route is mounted, and no file in `assets_dir`
+is read.
+
+| Key | Bound |
+|---|---|
+| `assets_dir` | Optional directory of operator images. Never read under a closed profile. |
+| `brand_name` | At most 120 characters. Empty uses the embedded name. |
+| `tagline` | At most 200 characters. |
+| `intro` | At most 2000 characters. |
+| `pricing_copy` | At most 4000 characters. |
+| `primary_color`, `accent_color` | Empty or exactly `#rrggbb`. |
+| `terms_url`, `privacy_url` | Empty or an absolute `http`/`https` URL. |
+
+Every key is restart-required: the branding belongs to the published runtime generation.
+
+**Operator assets.** `assets_dir` may contain a `logo` and a `favicon`, with an `svg`, `png`,
+`jpg`, `jpeg`, `webp`, or `ico` extension. The file name must be a bare name: a name with a
+path separator, a parent-directory sequence, or a leading dot is refused, as is a file larger than
+512 KiB. A refused asset does not fail the instance: that one slot falls back to the embedded
+default and the operator gets a diagnostic. An asset directory that is missing, is not a directory,
+or cannot be listed *is* an error, because the instance cannot honour what the operator declared.
+
+Assets are served from a digest-qualified URL, so a stale link never shows another generation's
+branding. The response is immutable, `nosniff`, and carries a `default-src 'none'` content
+security policy so a hostile SVG cannot act as a document.
+
+**The apex is yours.** EggPool serves the public pages under `/site`. Presenting them at the apex
+is an edge concern: terminate TLS and route the apex to `/site` in the proxy you already own.
+EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
+the edge.
+
 ## Personal Use (Recommended for LAN/Raspberry Pi)
 
 Runs under your current user with your existing config. Not intended

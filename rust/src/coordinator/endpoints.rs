@@ -854,8 +854,12 @@ async fn resolve_concrete(
         ),
         None => None,
     };
-    let (requested_model, requested_provider) =
-        parse_provider_qualified_model(&model_value, &state.known_providers);
+    // An exact catalog id wins over the `model/provider` qualifier, so a model
+    // whose own id ends in a configured provider id is not silently
+    // reinterpreted as a different model on that provider.
+    let (requested_model, requested_provider) = state
+        .router
+        .resolve_model_reference(&model_value, &state.known_providers);
     ensure_model_allowed(
         policy.as_deref(),
         &requested_model,
@@ -1171,6 +1175,9 @@ pub(crate) async fn execute_embeddings_attributed(
     let mut routing_facts =
         RoutingRequestFacts::from_model_id(&embedding.model, &state.known_providers);
     routing_facts.provider_id = resolved.provider_id;
+    // Route exactly the model the resolver chose: an exact catalog id keeps
+    // its full spelling even when its final segment names a provider.
+    routing_facts.canonical_model_id = embedding.model.clone();
     routing_facts.requested_protocol = Some("openai".into());
     routing_facts.client_protocol = Some("openai_embeddings".into());
     // Routing still selects an OpenAI-compatible account. The operation label
@@ -1266,6 +1273,10 @@ pub(crate) async fn execute_endpoint_attributed(
         return Err(EndpointError::Admission);
     }
     let mut routing_facts = admitted.routing_facts(state.routing_inputs(surface));
+    // Route exactly the model the resolver chose, with the provider pin it
+    // chose: re-parsing the concrete id could re-split an exact catalog id
+    // whose final segment names a provider.
+    routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
     if stream {
@@ -1403,6 +1414,8 @@ pub(crate) async fn execute_compact_finite_attributed(
         return Err(EndpointError::BodyTooLarge);
     }
     let mut routing_facts = compact.routing_facts(state.routing_inputs(SURFACE));
+    // Same rule as the ordinary path: the resolver's own model and pin.
+    routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
     let execution = state

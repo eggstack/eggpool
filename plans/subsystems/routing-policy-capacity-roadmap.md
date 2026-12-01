@@ -434,3 +434,4 @@ consequence; and no invariant listed in section 2 has regressed.
 | 2 | blocked | — | — | Hard: no outstanding dependency — M001 is closed through Milestone 4; an implementation plan is not written yet, so the milestone is not dependency-ready. |
 | 3 | blocked | — | — | Hard: no outstanding dependency — M001 is closed through Milestone 4; an implementation plan is not written yet. Operational: loopback evidence that the capacity layer does not meaningfully regress the hot path. |
 | 4 | closed | [004](../implementation/routing-policy-capacity/004-policy-enforcement-and-projection-correction.md) | [004](../closure/routing-policy-capacity/004-status.md) | None. |
+| 5 | closed | [005](../implementation/routing-policy-capacity/005-exposure-model-identity-and-projection-vocabulary-correction.md) | [005](../closure/routing-policy-capacity/005-status.md) | None; closed. |

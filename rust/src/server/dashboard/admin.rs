@@ -105,6 +105,21 @@ pub(in crate::server) struct UserOverrideRemoveForm {
 }
 
 #[derive(Deserialize)]
+pub(in crate::server) struct UserPlanForm {
+    user_id: String,
+    plan_id: String,
+    /// Optional so an operator can guard against a concurrent assignment.
+    expected_version: Option<String>,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct UserPlanUnassignForm {
+    user_id: String,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
 pub(in crate::server) struct UserBudgetForm {
     user_id: String,
     model_id: String,
@@ -480,10 +495,10 @@ pub(in crate::server) async fn set_routing_mode(
     if !admin_only(&session) {
         return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
     }
-    let mode = match form.mode.as_str() {
-        "consolidated" => crate::db::routing_policy::ExposureMode::Consolidated,
-        "separate" => crate::db::routing_policy::ExposureMode::Separate,
-        _ => return bad_request("Invalid exposure mode."),
+    // One owner for the exposure vocabulary: the stored mode's own parser.
+    let mode = match crate::db::routing_policy::ExposureMode::parse(&form.mode) {
+        Some(mode) => mode,
+        None => return bad_request("Invalid exposure mode."),
     };
     match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
         .set_exposure_mode(mode, &session.user_id)
@@ -1306,6 +1321,110 @@ fn parse_optional_limit(value: &str) -> Result<Option<i64>, ()> {
     }
 }
 
+pub(in crate::server) async fn plans_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let service = crate::commercial_plan::CommercialPlanService::new(state.database.clone());
+    let plans = match service.list().await {
+        Ok(plans) => plans,
+        Err(_) => return degraded("plan administration unavailable"),
+    };
+    let mut details = Vec::new();
+    for plan in plans {
+        match service.show(&plan.id).await {
+            Ok(detail) => details.push(detail),
+            Err(_) => return degraded("plan administration unavailable"),
+        }
+    }
+    let assignments = match service.assignments().await {
+        Ok(assignments) => assignments,
+        Err(_) => return degraded("plan administration unavailable"),
+    };
+    let users = match crate::identity::list_users(&state.database).await {
+        Ok(users) => users,
+        Err(_) => return degraded("plan administration unavailable"),
+    };
+    let names: BTreeMap<String, String> = users
+        .into_iter()
+        .map(|user| (user.id, user.username))
+        .collect();
+    let body = render_plans_admin(&details, &assignments, &names, &csrf);
+    dashboard_page_with_body(
+        &state.server.dashboard_theme,
+        "Plans",
+        "plans",
+        Some("24h".to_owned()),
+        None,
+        state.server.dashboard_refresh_interval_s,
+        body,
+        "",
+    )
+}
+
+pub(in crate::server) async fn assign_user_plan(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<UserPlanForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let expected_version = match form.expected_version.as_deref() {
+        Some(value) if !value.trim().is_empty() => match value.trim().parse::<i64>() {
+            Ok(version) => Some(version),
+            Err(_) => return bad_request("The expected version must be an integer."),
+        },
+        _ => None,
+    };
+    match crate::commercial_plan::CommercialPlanService::new(state.database.clone())
+        .with_browser_admin_session(&session)
+        .assign(
+            &session.user_id,
+            &form.user_id,
+            &form.plan_id,
+            expected_version,
+        )
+        .await
+    {
+        Ok(_) => mutation_redirect("/admin/plans"),
+        Err(error) => mutation_error(error, "Could not assign the plan."),
+    }
+}
+
+pub(in crate::server) async fn unassign_user_plan(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<UserPlanUnassignForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    match crate::commercial_plan::CommercialPlanService::new(state.database.clone())
+        .with_browser_admin_session(&session)
+        .unassign(&session.user_id, &form.user_id)
+        .await
+    {
+        Ok(_) => mutation_redirect("/admin/plans"),
+        Err(error) => mutation_error(error, "Could not clear the plan."),
+    }
+}
+
 pub(in crate::server) async fn set_user_budget(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
@@ -1344,10 +1463,8 @@ pub(in crate::server) async fn set_user_budget(
         enforcement,
         ..limits
     };
-    let window = match form.window.as_str() {
-        "day" => crate::user_budget::BudgetWindow::Day,
-        "month" => crate::user_budget::BudgetWindow::Month,
-        _ => return bad_request("Invalid budget window."),
+    let Some(window) = crate::user_budget::BudgetWindow::parse(&form.window) else {
+        return bad_request("Invalid budget window.");
     };
     let model_id = (!form.model_id.trim().is_empty()).then_some(form.model_id.as_str());
     match crate::user_budget::UserBudgetService::new(state.database.clone())
@@ -1392,11 +1509,7 @@ fn parse_instance_limits(
 }
 
 fn parse_instance_window(window: &str) -> Result<crate::user_budget::BudgetWindow, &'static str> {
-    match window {
-        "day" => Ok(crate::user_budget::BudgetWindow::Day),
-        "month" => Ok(crate::user_budget::BudgetWindow::Month),
-        _ => Err("Invalid budget window."),
-    }
+    crate::user_budget::BudgetWindow::parse(window).ok_or("Invalid budget window.")
 }
 
 pub(in crate::server) async fn set_instance_budget(
