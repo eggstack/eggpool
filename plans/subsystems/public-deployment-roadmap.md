@@ -15,8 +15,11 @@ Long-term references:
 Related ADRs:
 
 - Accepted: `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`
-- Required before named milestones (see §10): billing settlement boundary,
-  email delivery for registration.
+- Required before named milestones (see §10): the billing settlement
+  boundary, fixed by ADR-0014 (proposed). Email delivery needs no decision
+  record: it is standard SMTP over operator configuration, and verification is
+  optional (see M006).
+- Proposed: `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md`
 
 ## 1. Purpose and ownership boundary
 
@@ -258,10 +261,14 @@ envelope and needs its own decision.
   without changing admin rendering.
 - M002 → existing budget admission/settlement (interface): stable internal
   contract; no public shape change.
-- M006 → email delivery (operational): requires an accepted ADR and a
-  reachable provider in the qualification environment.
-- M007 → billing provider (operational): requires an accepted ADR, sandbox
-  credentials, and webhook reachability.
+- M006 → email delivery (interface): standard SMTP over operator
+  configuration, with no provider hardcoded and no decision record required.
+  Verification is optional, so a profile must also work with no outbound mail
+  server at all.
+- M007 → billing delivery (interface): settlement records are pushed to an
+  operator-configured endpoint, so the ADR fixes the endpoint contract,
+  authentication, idempotency, reconciliation, and unreachable behaviour
+  rather than naming a provider, and qualification needs a reachable endpoint.
 - M008 → representative hardware (operational): a claim about a profile needs
   measurements on hardware that can run it.
 
@@ -384,17 +391,25 @@ Class: capability
 Objective: an operator-enabled public signup that creates a real, non-admin
 user after email verification.
 
-Dependencies: M001, M005 (hard). Email delivery (operational, ADR required).
+Dependencies: M001, M005 (hard). Email delivery (interface): standard SMTP
+over operator configuration, with no ADR and no hardcoded provider.
 
 Deliverable boundary: a registration route and flow, a verified-email record,
 single-use expiring verification tokens, an unauthenticated per-IP budget, a
-bounded pending store, and audit rows.
+bounded pending store, and audit rows. Verification is an admin setting: when
+it is off, a registration is active without a delivered link; when it is on,
+the user completes registration from an emailed link. Resend and password
+recovery reuse the same token machinery, and recovery is a self-service path
+that does not loosen the administrator's fenced reset.
 
 User or operator value: users can join without the operator creating each one.
 
-Exit conditions: unverified accounts cannot authenticate; token replay fails;
-abuse budget throttles rather than silently dropping; the admin path is
-unchanged; no credential or token in diagnostics.
+Exit conditions: with verification enabled an unverified account cannot
+authenticate; with it disabled a registration is active without a link; token
+replay fails for verification, resend, and recovery; a resend respects a
+cooldown and does not extend an existing token's life; the abuse budget
+throttles rather than silently dropping; the admin path is unchanged; no
+credential or token in diagnostics.
 
 Deferred work: paid onboarding.
 
@@ -402,20 +417,31 @@ Deferred work: paid onboarding.
 
 Class: capability
 
-Objective: charge a paid plan from immutable settlement records.
+Objective: charge metered usage under a paid plan from immutable settlement
+records.
 
 Dependencies: M003 (hard). Billing provider (operational, ADR required).
 
 Deliverable boundary: a settlement ledger, an idempotent external client,
 reconciliation against stored provider references, and a fail-closed rule when
-the boundary is unavailable.
+the boundary is unavailable. The operator sets a per-token upstream cost in
+the admin settings so a settled request is accounted at the price it was
+admitted under, and a model path can be marked explicitly free. The settled
+charge is metered from that cost; the plan's price metadata remains a
+description of entitlement, never the amount owed. Delivery pushes those
+records to an operator-configured endpoint.
 
 User or operator value: usage converts to money without an invoice built from
 estimates.
 
-Exit conditions: every charge traces to a settlement record and a plan; a
-retried delivery does not double-charge; unavailable billing does not corrupt
-request success; no payment instrument is stored.
+Exit conditions: every charge traces to a settlement record and a plan; the
+settled amount is the metered cost at the admission revision and the plan's
+price metadata is never the amount owed; a retried delivery does not
+double-charge; a request admitted under one cost setting is not repriced by a
+later admin edit; an explicitly free path is a stored zero, distinct from a
+path with no cost set and from an `unknown_cost_requests` observation;
+unavailable billing does not corrupt request success; no payment instrument is
+stored.
 
 Deferred work: tax, refunds, proration policy.
 
@@ -483,12 +509,23 @@ focused-target index in the development skill). Scale claims cite
 
 ## 10. Risks and decision points
 
-- **Billing provider and ledger contract.** Needs an accepted ADR before M007:
-  which provider, what the settlement record contains, how idempotency and
-  reconciliation work, and what happens when the provider is unreachable.
-- **Email delivery.** Needs an accepted ADR before M006: provider, failure
-  behaviour, and whether an installation can run verified signup without
-  outbound email at all.
+- **Billing endpoint and ledger contract.** ADR-0014 (proposed) fixes the
+  endpoint contract, the settlement record, the bearer authentication model,
+  the settlement-id idempotency key, one-way reconciliation with a stored
+  receiver reference, the retry and terminal-failure rules, and the rule that
+  an unreachable endpoint never reaches a request. The operator-set per-token
+  upstream cost, explicit free paths, and metered charging from that cost are
+  decided, at the revision the request was admitted under; the plan's price
+  metadata is never the amount owed. Delivery is a push to an
+  operator-configured endpoint, so the decision names no provider. M007 stays
+  blocked until ADR-0014 is accepted.
+- **Email delivery.** Resolved by explicit direction: no decision record, no
+  hardcoded provider, and standard SMTP over operator configuration.
+  Verification is optional through an admin setting, and the same link
+  machinery serves resend and password recovery. An installation with no mail
+  server still runs registration when verification is off, and when it is on
+  a delivery failure is reported to the registrant rather than silently
+  dropping the account.
 - **Public-surface threat model.** Registration, sign-in, and password reset on
   an internet-facing surface need a security review before M006, not after.
 - **Unauthenticated rate limiting.** The current limiter keys on an
@@ -523,6 +560,6 @@ record and never to an estimate; and no invariant in §2 regressed.
 | 3 | closed | `plans/implementation/public-deployment/003-plans-as-durable-policy-bundles.md` | `plans/closure/public-deployment/003-status.md` | — |
 | 4 | closed | `plans/implementation/public-deployment/004-upstream-redistribution-attestation-and-profile-eligibility.md` | `plans/closure/public-deployment/004-status.md` | — |
 | 5 | closed | `plans/implementation/public-deployment/005-public-site-surface-and-operator-customization.md` | `plans/closure/public-deployment/005-status.md` | — |
-| 6 | not started | — | — | Hard: M005; operational: email ADR |
-| 7 | not started | — | — | Hard: M003; operational: billing ADR |
-| 8 | not started | — | — | Operational: representative hardware (M001 closed) |
+| 6 | ready | `plans/implementation/public-deployment/006-self-service-registration-with-verification.md` | — | — |
+| 7 | not started | — | — | Needs an implementation plan and the billing ADR (M003 closed) |
+| 8 | not started | — | — | Needs an implementation plan and representative hardware (M001 closed) |
