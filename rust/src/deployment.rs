@@ -67,26 +67,69 @@ impl DeploymentProfile {
 
     /// The declared prerequisite set for this profile.
     ///
-    /// `local` has no prerequisite and never inspects an account. An
-    /// operator-public profile declares one: at least one enabled upstream
-    /// account the operator has attested may be redistributed. This release
-    /// still ships no public capability, so an operator-public profile fails
-    /// closed here rather than starting a half-configured instance. A later
-    /// milestone that implements one adds its prerequisites to this match —
-    /// never to a second `if` chain.
+    /// Each profile's startup prerequisites are declared here so the
+    /// configuration validator, CLI, and generation builder share one gate.
     fn check_prerequisites(self, config: &Config) -> Result<(), DeploymentProfileError> {
         match self {
             Self::Local => Ok(()),
-            Self::PublicInvited | Self::PublicPaid => {
+            Self::PublicInvited => {
                 if attested_account_count(config) == 0 {
                     return Err(DeploymentProfileError::MissingPrerequisite {
                         profile: self.as_str(),
                         prerequisite: REDISTRIBUTION_APPROVAL_PREREQUISITE,
                     });
                 }
-                Err(DeploymentProfileError::Unimplemented {
-                    profile: self.as_str(),
-                })
+                // Registration is the only way a stranger becomes a member, so
+                // an invited instance without it would serve a public site
+                // whose only action is a sign-in nobody can be issued.
+                if !config.registration.enabled {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: REGISTRATION_ENABLED_PREREQUISITE,
+                    });
+                }
+                if config.registration.base_url.trim().is_empty() {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: REGISTRATION_BASE_URL_PREREQUISITE,
+                    });
+                }
+                // A verification link that cannot be sent leaves every
+                // registration unfinished, so the requirement is checked here
+                // rather than discovered by the first visitor.
+                if config.registration.verification_required
+                    && !matches!(
+                        crate::email::EmailSettings::from_config(&config.email),
+                        Ok(Some(_))
+                    )
+                {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: EMAIL_PREREQUISITE,
+                    });
+                }
+                Ok(())
+            }
+            Self::PublicPaid => {
+                if attested_account_count(config) == 0 {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: REDISTRIBUTION_APPROVAL_PREREQUISITE,
+                    });
+                }
+                if !config.billing.endpoint_is_usable() {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: BILLING_ENDPOINT_PREREQUISITE,
+                    });
+                }
+                if config.billing.resolved_token().is_none() {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: BILLING_TOKEN_PREREQUISITE,
+                    });
+                }
+                Ok(())
             }
         }
     }
@@ -97,6 +140,22 @@ impl DeploymentProfile {
 /// diagnostic must not become a topology disclosure.
 const REDISTRIBUTION_APPROVAL_PREREQUISITE: &str = "at least one enabled upstream account with \
 `redistribution_approved = true` under `[[providers.<id>.accounts]]`";
+
+/// The registration declaration an invited instance needs.
+const REGISTRATION_ENABLED_PREREQUISITE: &str =
+    "`[registration].enabled = true` (self-service registration)";
+
+/// The link base an invited instance needs.
+const REGISTRATION_BASE_URL_PREREQUISITE: &str = "a `[registration].base_url` absolute http(s) URL";
+
+/// The mail declaration a verifying instance needs.
+const EMAIL_PREREQUISITE: &str = "a usable `[email]` section (host, sender, and a resolved \
+`password` or `password_env`), because `[registration].verification_required` is true";
+
+const BILLING_ENDPOINT_PREREQUISITE: &str =
+    "a valid `[billing].endpoint` HTTPS URL (or loopback HTTP)";
+const BILLING_TOKEN_PREREQUISITE: &str =
+    "a resolved `[billing].token` or `[billing].token_env` credential";
 
 /// The number of configured accounts an operator has attested may be
 /// redistributed.
@@ -118,11 +177,6 @@ pub fn attested_account_count(config: &Config) -> usize {
 pub enum DeploymentProfileError {
     #[error("unknown deployment profile {value:?}; accepted values are {accepted}")]
     Unknown { value: String, accepted: String },
-    #[error(
-        "deployment profile {profile:?} is not implemented in this release: no operator-public \
-         capability ships yet, so the instance must run the local profile"
-    )]
-    Unimplemented { profile: &'static str },
     #[error("deployment profile {profile:?} requires {prerequisite}")]
     MissingPrerequisite {
         profile: &'static str,
@@ -148,11 +202,8 @@ impl DeploymentProfileError {
 /// 2. `local` resolves, because it has no prerequisite;
 /// 3. an operator-public profile with no enabled attested account is
 ///    `MissingPrerequisite`, which is the operator's first actionable fact;
-/// 4. an operator-public profile with at least one enabled attested account
-///    is `Unimplemented`, unchanged.
-///
-/// `MissingPrerequisite` precedes `Unimplemented` because it stays the live
-/// gate once a later milestone removes the not-implemented arm.
+/// 4. `public-paid` additionally requires its configured delivery endpoint
+///    and resolved bearer credential.
 pub fn resolve(value: &str, config: &Config) -> Result<DeploymentProfile, DeploymentProfileError> {
     let profile =
         DeploymentProfile::parse(value).ok_or_else(|| DeploymentProfileError::unknown(value))?;
@@ -258,25 +309,99 @@ mod tests {
         }
     }
 
+    /// A configuration an invited instance can start under.
+    fn config_for_invited() -> Config {
+        let mut config = config_with_attested_accounts(1);
+        config.registration.enabled = true;
+        config.registration.base_url = "https://pool.example.test".to_owned();
+        config.registration.verification_required = false;
+        config
+    }
+
     #[test]
-    fn an_attested_operator_public_profile_still_fails_closed_as_unimplemented() {
-        let config = config_with_attested_accounts(1);
-        for profile in [
-            DeploymentProfile::PublicInvited,
-            DeploymentProfile::PublicPaid,
-        ] {
-            let error = resolve(profile.as_str(), &config)
-                .expect_err("an unimplemented profile fails closed");
-            assert_eq!(
-                error,
-                DeploymentProfileError::Unimplemented {
-                    profile: profile.as_str()
-                }
-            );
-            let message = error.to_string();
-            assert!(message.contains(profile.as_str()), "{message}");
-            assert!(message.contains("not implemented"), "{message}");
-        }
+    fn paid_profile_requires_billing_declarations_without_printing_the_secret() {
+        let mut config = config_with_attested_accounts(1);
+        let endpoint_error = resolve("public-paid", &config).expect_err("endpoint is missing");
+        assert_eq!(
+            endpoint_error,
+            DeploymentProfileError::MissingPrerequisite {
+                profile: "public-paid",
+                prerequisite: BILLING_ENDPOINT_PREREQUISITE,
+            }
+        );
+
+        config.billing.endpoint = "https://billing.example.test/settlements".to_owned();
+        let token_error = resolve("public-paid", &config).expect_err("token is missing");
+        assert_eq!(
+            token_error,
+            DeploymentProfileError::MissingPrerequisite {
+                profile: "public-paid",
+                prerequisite: BILLING_TOKEN_PREREQUISITE,
+            }
+        );
+        assert!(!token_error.to_string().contains("billing-test-secret"));
+
+        config.billing.token = Some(crate::config::SecretString::from(
+            "billing-test-secret".to_owned(),
+        ));
+        assert_eq!(
+            resolve("public-paid", &config),
+            Ok(DeploymentProfile::PublicPaid)
+        );
+    }
+
+    #[test]
+    fn an_attested_invited_profile_names_each_missing_registration_fact() {
+        let mut config = config_with_attested_accounts(1);
+        let error = resolve("public-invited", &config).expect_err("registration is missing");
+        assert_eq!(
+            error,
+            DeploymentProfileError::MissingPrerequisite {
+                profile: "public-invited",
+                prerequisite: REGISTRATION_ENABLED_PREREQUISITE,
+            }
+        );
+
+        config.registration.enabled = true;
+        let error = resolve("public-invited", &config).expect_err("the base URL is missing");
+        assert_eq!(
+            error,
+            DeploymentProfileError::MissingPrerequisite {
+                profile: "public-invited",
+                prerequisite: REGISTRATION_BASE_URL_PREREQUISITE,
+            }
+        );
+
+        config.registration.base_url = "https://pool.example.test".to_owned();
+        // Verification is the fail-safe baseline, so an instance that does not
+        // need mail says so explicitly.
+        config.registration.verification_required = false;
+        assert_eq!(
+            resolve("public-invited", &config),
+            Ok(DeploymentProfile::PublicInvited),
+            "verification is off, so no mail section is needed"
+        );
+
+        config.registration.verification_required = true;
+        let error = resolve("public-invited", &config).expect_err("email is missing");
+        assert_eq!(
+            error,
+            DeploymentProfileError::MissingPrerequisite {
+                profile: "public-invited",
+                prerequisite: EMAIL_PREREQUISITE,
+            }
+        );
+
+        config.email = crate::config::EmailConfig {
+            enabled: true,
+            host: "smtp.example.test".to_owned(),
+            from_address: "noreply@example.test".to_owned(),
+            ..crate::config::EmailConfig::default()
+        };
+        assert_eq!(
+            resolve("public-invited", &config),
+            Ok(DeploymentProfile::PublicInvited)
+        );
     }
 
     #[test]
@@ -293,9 +418,16 @@ mod tests {
             resolve("public-invited", &Config::default()),
             Err(DeploymentProfileError::MissingPrerequisite { .. })
         ));
+        assert_eq!(
+            resolve("public-invited", &config_for_invited()),
+            Ok(DeploymentProfile::PublicInvited)
+        );
         assert!(matches!(
-            resolve("public-invited", &config_with_attested_accounts(1)),
-            Err(DeploymentProfileError::Unimplemented { .. })
+            resolve("public-paid", &config_with_attested_accounts(1)),
+            Err(DeploymentProfileError::MissingPrerequisite {
+                prerequisite: BILLING_ENDPOINT_PREREQUISITE,
+                ..
+            })
         ));
     }
 

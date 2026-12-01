@@ -342,9 +342,7 @@ impl DurableFinalizer {
             move |connection| {
             let request = crate::db::hot_statements::query_row(
                 connection,
-                    "SELECT account_id, model_id, provider_id, protocol, streamed, status,
-                            user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id
-                     FROM requests WHERE id = ?1",
+                    crate::db::hot_statements::BILLING_FINALIZATION_REQUEST_SQL,
                     [identity.db_request_id],
                     |row| {
                         Ok((
@@ -360,6 +358,9 @@ impl DurableFinalizer {
                             row.get::<_, String>(9)?,
                             row.get::<_, String>(10)?,
                             row.get::<_, Option<String>>(11)?,
+                            row.get::<_, Option<i64>>(12)?,
+                            row.get::<_, Option<String>>(13)?,
+                            row.get::<_, Option<i64>>(14)?,
                         ))
                     },
                 )
@@ -377,6 +378,9 @@ impl DurableFinalizer {
                 principal_kind,
                 request_kind,
                 parent_proxy_request_id,
+                tariff_revision,
+                plan_id,
+                plan_assignment_version,
             )) = request
             else {
                 return Ok(TxnResult::Invariant {
@@ -610,6 +614,75 @@ impl DurableFinalizer {
                     return Ok(TxnResult::Invariant { entity: "reservation", id: identity.reservation_id, reason: "zero-row reservation transition did not converge".into() });
                 }
             }
+            // A billable settlement is a local fact committed with this first
+            // logical completion. Estimates and defaulted missing token counts
+            // never enter this path.
+            if request_transitioned
+                && attempt_changed == 1
+                && terminalize_request
+                && data.outcome == FinalizationOutcome::Completed
+                && request_kind == "logical"
+                && tariff_revision.is_some()
+                && user_id.is_some()
+            {
+                let applied: Option<(i64, i64, i64, i64, i64)> =
+                    crate::db::hot_statements::query_row(
+                        connection,
+                        crate::db::hot_statements::BILLING_SETTLEMENT_PRICE_SQL,
+                        tokio_rusqlite::rusqlite::params![tariff_revision, provider_id, model_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    ).optional()?;
+                if let Some((input_price, output_price, cache_read_price, cache_write_price, free)) = applied {
+                    let price = crate::billing::tariff::TariffPrice {
+                        provider_id: provider_id.clone(), model_id: model_id.clone(), input_price,
+                        output_price, cache_read_price, cache_write_price, free: free != 0,
+                    };
+                    let reported = crate::billing::settlement::ReportedCounts {
+                        input: data.input_tokens_reported.is_some(),
+                        output: data.output_tokens_reported.is_some(),
+                        cache_read: data.cache_read_input_tokens.is_some(),
+                        cache_write: data.cache_write_input_tokens.is_some(),
+                    };
+                    if crate::billing::settlement::has_required_counts(&price, reported) {
+                        let tokens = crate::billing::settlement::SettlementTokens {
+                            input: data.input_tokens, output: data.output_tokens,
+                            cache_read: data.cache_read_tokens, cache_write: data.cache_write_tokens,
+                            reasoning: data.reasoning_tokens,
+                        };
+                        let amount = match crate::billing::settlement::amount_microdollars(&price, tokens) {
+                            Ok(amount) => amount,
+                            Err(_) => return Ok(TxnResult::Invariant {
+                                entity: "settlement", id: identity.db_request_id,
+                                reason: "billable amount is outside the supported integer range".into(),
+                            }),
+                        };
+                        let mut id_bytes = [0_u8; 16];
+                        if getrandom::fill(&mut id_bytes).is_err() {
+                            return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                        }
+                        let settlement_id = id_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                        let inserted = crate::db::hot_statements::execute(
+                            connection,
+                            crate::db::hot_statements::BILLING_SETTLEMENT_INSERT_SQL,
+                            tokio_rusqlite::rusqlite::params![
+                                settlement_id, identity.proxy_request_id, user_id, plan_id,
+                                plan_assignment_version, tariff_revision, tokens.input, tokens.output,
+                                tokens.cache_read, tokens.cache_write, tokens.reasoning,
+                                price.input_price, price.output_price, price.cache_read_price,
+                                price.cache_write_price, amount, i64::from(price.free),
+                            ],
+                        )?;
+                        if inserted == 1 {
+                            crate::db::hot_statements::execute(
+                                connection,
+                                crate::db::hot_statements::BILLING_DELIVERY_INSERT_SQL,
+                                [settlement_id],
+                            )?;
+                        }
+                    }
+                }
+            }
+
             crate::user_budget::record_attempt_and_maybe_settle(
                 connection,
                 crate::user_budget::BudgetAttemptSettlement {

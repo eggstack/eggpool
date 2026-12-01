@@ -233,6 +233,16 @@ pages for `/users`, `/profiles`, `/usage`, `/admin/audit`, `/my-account`, and
 `/my-account/models`. Mutations use same-origin, CSRF-protected form posts
 under `/admin/users/*`, `/admin/profiles/*`, `/admin/budget/instance*`, and
 `/account/tokens*`.
+Billing under `public-paid`: `GET /admin/billing` is the tariff table with its
+revision, the recent settlements bounded to 200 with state, attempts, and last
+outcome, and the pending, delivered, failed, and unbillable counts.
+`POST /admin/billing/tariff` writes one tariff revision and one
+`billing_tariff_update` audit row naming the revision;
+`POST /admin/billing/settlements/{settlement_id}/retry` reopens one failed record with a
+fresh delivery cycle, keeps the original settlement id and body, and writes one
+`billing_settlement_retry` audit row. `eggpool settlements export` projects the
+records themselves. Neither the endpoint URL path nor the bearer secret appears
+in any page, export, log, or diagnostic.
 Administrator pages and writes require an active admin browser session;
 members can read only their own usage, model access, and credentials. Agent
 tokens never authenticate these pages. A newly issued token is returned once

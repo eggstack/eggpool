@@ -99,6 +99,9 @@ pub async fn run(cli: Cli) -> Result<(), BootstrapError> {
         Some(Command::Audit(crate::cli::AuditCommand::Export(args))) => {
             audit_export(&config_path, args).await?
         }
+        Some(Command::Settlements(crate::cli::SettlementsCommand::Export(args))) => {
+            settlements_export(&config_path, args).await?
+        }
         Some(Command::Deploy(args)) => deploy(&config_path, args).await?,
         Some(Command::Uninstall(args)) => uninstall(&config_path, args).await?,
         None => {
@@ -129,6 +132,30 @@ async fn audit_export(
     let _ = database.close().await;
     let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
     print!("{}", export.to_json_lines());
+    Ok(())
+}
+
+async fn settlements_export(
+    path: &Path,
+    args: crate::cli::SettlementsExportArgs,
+) -> Result<(), BootstrapError> {
+    let config = config::Config::from_toml(path)?;
+    let database = open_operational_database(&config, true).await?;
+    let export = crate::billing::delivery::export_jsonl_range(
+        &database,
+        args.limit.clamp(1, 2000),
+        args.since.as_deref(),
+        args.until.as_deref(),
+    )
+    .await;
+    let _ = database.close().await;
+    let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    if args.out == "-" {
+        print!("{export}");
+    } else {
+        fs::write(&args.out, export)
+            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -2606,6 +2633,32 @@ fn lifecycle_error(error: lifecycle::LifecycleError) -> BootstrapError {
     command_error(EXIT_VALIDATION, error.to_string())
 }
 
+fn billing_config_line(config: &config::Config) -> String {
+    if !config.billing.is_deliverable() {
+        return "not configured".to_owned();
+    }
+    let Some((origin, _)) = config.billing.endpoint_parts() else {
+        return "not configured".to_owned();
+    };
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return "not configured".to_owned();
+    };
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or_default()
+    } else {
+        authority
+            .rsplit_once(':')
+            .filter(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or(authority, |(host, _)| host)
+    };
+    let transport = if scheme == "https" {
+        "TLS on"
+    } else {
+        "loopback http"
+    };
+    format!("configured (host={host}, {transport})")
+}
+
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
@@ -2648,8 +2701,27 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     } else {
         "disabled".to_owned()
     };
+    // Both lines describe resolution, not intent: a declared section that the
+    // profile does not mount says so, so an operator is never told a surface
+    // exists that the running process will not serve.
+    let registration_mode = if !config.registration.enabled {
+        "disabled".to_owned()
+    } else if !config.deployment_profile().is_operator_public() {
+        "declared, not mounted (the deployment profile is not operator-public)".to_owned()
+    } else if config.registration.verification_required {
+        "enabled (verification required)".to_owned()
+    } else {
+        "enabled (no verification)".to_owned()
+    };
+    // Endpoint, transport, and sender only. No credential is read to print it.
+    let email_mode = match crate::email::EmailSettings::from_config(&config.email) {
+        Ok(Some(settings)) => format!("configured ({})", settings.describe()),
+        Ok(None) => "not configured".to_owned(),
+        Err(_) => "configured but unusable".to_owned(),
+    };
+    let billing_mode = billing_config_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
         config.server.host,
@@ -3988,6 +4060,27 @@ fn print_status_human(snapshot: &Value, config: &config::Config) {
     println!(
         "EggPool {version}  {proxy_status}  {base_url}  uptime={uptime}  models={models}  accounts={routable}/{enabled}"
     );
+    let billing = snapshot.get("billing").unwrap_or(&Value::Null);
+    let configured = billing
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| config.billing.is_deliverable());
+    let count = |name| {
+        billing
+            .get(name)
+            .and_then(Value::as_i64)
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+    };
+    println!(
+        "Billing: {} pending={} failed={}",
+        if configured {
+            "configured"
+        } else {
+            "not configured"
+        },
+        count("pending"),
+        count("failed"),
+    );
     if let Some(providers) = snapshot.get("providers").and_then(Value::as_array) {
         for provider in providers {
             let id = provider
@@ -4066,6 +4159,14 @@ fn print_offline_status_human(snapshot: &Value, config: &config::Config) {
         config,
     );
     println!("EggPool {version}  unavailable  {base_url}");
+    println!(
+        "Billing: {} pending=unknown failed=unknown",
+        if config.billing.is_deliverable() {
+            "configured"
+        } else {
+            "not configured"
+        },
+    );
     if let Some(providers) = snapshot.get("providers").and_then(Value::as_array) {
         for provider in providers {
             let id = provider

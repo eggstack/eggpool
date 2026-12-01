@@ -56,6 +56,18 @@ Command list verified against `eggpool help` (0.8.3).
 The same fields are available to an administrator browser session at
 `GET /api/admin/audit/export`. See the [API reference](api-reference.md).
 
+## Billing settlements
+
+| Command | Description |
+|---------|-------------|
+| `eggpool settlements export` | Write immutable settlement records as JSON lines, one per record, each with the contract-1 body plus its delivery state, attempts, reference, and timestamps. `--since` and `--until` bound the window. `--out` writes to a path, or `-` for stdout (the default). `--limit` defaults to 500 and cannot exceed 2000 |
+
+The export is the authoritative statement of what EggPool charged: it carries
+opaque ids, token counts, applied prices, and integer USD microdollar amounts,
+and never a prompt, a response, a credential, or the bearer secret. Stdout is
+never mixed with diagnostics. See [Deployment](deployment.md) for the receiver
+contract and the retry rules.
+
 ## Config & keys
 
 | Command | Description |

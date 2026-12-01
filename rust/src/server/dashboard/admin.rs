@@ -246,7 +246,7 @@ pub(in crate::server) struct RoutingMetadataRemoveForm {
     csrf: String,
 }
 
-fn csrf_valid(
+pub(super) fn csrf_valid(
     state: &AppState,
     session: &crate::web_session::Principal,
     headers: &HeaderMap,
@@ -266,7 +266,7 @@ fn csrf_valid(
     valid
 }
 
-fn admin_only(session: &crate::web_session::Principal) -> bool {
+pub(super) fn admin_only(session: &crate::web_session::Principal) -> bool {
     session.role == "admin" && !session.must_change_password
 }
 
@@ -1885,4 +1885,141 @@ fn upstream_failure(error: crate::personal_upstream::PersonalUpstreamError) -> R
     };
     tracing::warn!(error = error.kind(), "personal upstream mutation failed");
     (status, message).into_response()
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RegistrationSettingsForm {
+    /// inherit, on, or off.
+    verification: String,
+    csrf: String,
+}
+
+/// GET /admin/registration
+///
+/// The page states the effective policy, what configuration decides it, and
+/// what the operator owns. It renders no secret: the email summary carries a
+/// host, a port, a TLS mode, and a sender, never the credential.
+pub(in crate::server) async fn registration_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let Some(service) = state.server.registration() else {
+        let body = "<h2>Self-service registration</h2>\
+                    <p>Registration is not mounted on this instance. It requires an \
+                    operator-public deployment profile and <code>[registration].enabled = true</code> \
+                    with a <code>registration.base_url</code>. Both are restart-required.</p>"
+            .to_owned();
+        return dashboard_page_with_body(
+            &state.server.dashboard_theme,
+            "Registration",
+            "registration",
+            Some("24h".to_owned()),
+            None,
+            state.server.dashboard_refresh_interval_s,
+            body,
+            "",
+        );
+    };
+    let effective = service.effective_verification().await;
+    let pending = service.pending_count().await.unwrap_or(0);
+    let mail = service
+        .email_summary()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "not configured".to_owned());
+    let body = format!(
+        "<h2>Self-service registration</h2>\
+         <p>Registration is mounted because the deployment profile is operator-public and \
+         <code>[registration].enabled</code> is true. Links are built from \
+         <code>{base}</code>, never from the request's Host header.</p>\
+         <table class=\"data\"><tbody>\
+         <tr><th>Effective verification</th><td>{effective}</td></tr>\
+         <tr><th>Configured baseline</th><td>{baseline}</td></tr>\
+         <tr><th>Email</th><td>{mail}</td></tr>\
+         <tr><th>Pending registrations</th><td>{pending}</td></tr>\
+         </tbody></table>\
+         <h3>Verification policy</h3>\
+         <p>The stored override wins. Inherit uses the configured baseline \
+         (<code>[registration].verification_required</code>). Turning verification on requires \
+         a configured email section, because a link that cannot be sent would leave every \
+         registration unfinished.</p>\
+         <p class=\"status\">The stored override applies to the next registration: it is \
+         read from the instance settings on every request. The configured baseline \
+         (<code>[registration].verification_required</code>) is restart-required.</p>\
+         <form method=\"post\" action=\"/admin/registration\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <p><label>Mode \
+         <select name=\"verification\">\
+         <option value=\"inherit\">Inherit the configured baseline</option>\
+         <option value=\"on\">Require verification</option>\
+         <option value=\"off\">Create accounts immediately</option>\
+         </select></label></p>\
+         <p><button type=\"submit\">Save</button></p></form>",
+        base = html_escape(service.base_url()),
+        effective = if effective {
+            "required"
+        } else {
+            "not required"
+        },
+        baseline = if service.configured_verification() {
+            "required"
+        } else {
+            "not required"
+        },
+        mail = html_escape(&mail),
+        pending = pending,
+        csrf = html_escape(&csrf),
+    );
+    dashboard_page_with_body(
+        &state.server.dashboard_theme,
+        "Registration",
+        "registration",
+        Some("24h".to_owned()),
+        None,
+        state.server.dashboard_refresh_interval_s,
+        body,
+        "",
+    )
+}
+
+/// POST /admin/registration
+pub(in crate::server) async fn set_registration_settings(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RegistrationSettingsForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Some(service) = state.server.registration() else {
+        return bad_request("Self-service registration is not mounted on this instance.");
+    };
+    let value = match form.verification.as_str() {
+        "inherit" => None,
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => return bad_request("Invalid verification mode."),
+    };
+    if value == Some(true) && !service.mail_configured() {
+        return bad_request(
+            "Verification cannot be required while email is not configured: no link could be sent.",
+        );
+    }
+    match service
+        .set_verification_override(value, &session.user_id)
+        .await
+    {
+        Ok(()) => mutation_redirect("/admin/registration"),
+        Err(error) => mutation_error(error, "Could not save the registration setting."),
+    }
 }

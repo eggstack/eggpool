@@ -70,6 +70,9 @@
     "0068_security_events_legacy_key_rejection.sql": "08f20493e5c9a5c77e2288f5dd0abfdabd442ec40a3bd98c32611717141b726e",
     "0069_routing_policy.sql": "7f27c02069225b9fb3e1964e789e1ce0b403f26d015f0ce99076c23ad42747ae",
     "0070_anchored_budget_windows.sql": "4fd2fd6b0d232cc59422958d2813973e1729a43a4a312dc186eea80b0db74f28",
-    "0071_commercial_plans.sql": "6b9bdbd06bbc35b2ee06b34a41929306c435689e83459b20438860eb81bb3fe7"
+    "0071_commercial_plans.sql": "6b9bdbd06bbc35b2ee06b34a41929306c435689e83459b20438860eb81bb3fe7",
+    "0072_registration.sql": "b6a2604165a4999a5beb6190e2073bcbd643ce1ef749384d94dbec135841b7d5",
+    "0073_security_event_registration_codes.sql": "9daa1695d6971a89b24e9004280594a460d05b24300aa037e8d73726f4c54c8b",
+    "0074_billing_settlement.sql": "84aadc143845a12dafc5dac6ee61cb0c7b05447d716e3a914f881608a1880cab"
   }
 }

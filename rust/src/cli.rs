@@ -54,6 +54,9 @@ pub enum Command {
     /// Export content-free gateway administration and inference facts.
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Export durable billing settlement facts as bounded JSON Lines.
+    #[command(subcommand)]
+    Settlements(SettlementsCommand),
     Onboard(OnboardArgs),
     Croncheck,
     EnsureRunning,
@@ -124,6 +127,27 @@ pub struct AuditExportArgs {
     /// Active administrator that authorizes the local export.
     #[arg(long, default_value = "admin")]
     pub actor: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SettlementsCommand {
+    Export(SettlementsExportArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SettlementsExportArgs {
+    /// Inclusive lower timestamp (ISO date or time).
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Inclusive upper timestamp (ISO date or time).
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Maximum rows to export (clamped to 1..=2000).
+    #[arg(long, default_value_t = 500)]
+    pub limit: u32,
+    /// Output path, or `-` for stdout.
+    #[arg(long, default_value = "-", value_name = "PATH|->")]
+    pub out: String,
 }
 
 #[derive(Debug, clap::Args)]
@@ -873,6 +897,7 @@ impl Command {
             Self::Stats(_) => "stats",
             Self::Users(_) => "users",
             Self::Audit(_) => "audit",
+            Self::Settlements(_) => "settlements",
             Self::Onboard(_) => "onboard",
             Self::Croncheck => "croncheck",
             Self::EnsureRunning => "ensure-running",

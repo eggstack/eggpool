@@ -2,6 +2,7 @@ use super::*;
 
 mod accounts;
 mod admin;
+mod billing;
 mod cache;
 mod diagnostics;
 mod layout;
@@ -13,6 +14,7 @@ mod telemetry;
 
 pub(super) use accounts::*;
 pub(super) use admin::*;
+pub(super) use billing::*;
 pub(super) use cache::*;
 pub(super) use diagnostics::*;
 pub(super) use layout::*;

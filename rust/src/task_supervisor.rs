@@ -99,7 +99,7 @@ pub(crate) fn validate_qualification_checkpoint_interval() -> Result<(), crate::
 }
 
 /// The canonical task names frozen by R001.
-pub const RUNTIME_TASK_NAMES: [&str; 7] = [
+pub const RUNTIME_TASK_NAMES: [&str; 8] = [
     "catalog_refresh",
     "retention_cleanup",
     "checkpoint",
@@ -107,6 +107,7 @@ pub const RUNTIME_TASK_NAMES: [&str; 7] = [
     "security_events",
     "update_checker",
     "automatic_backup",
+    "billing_delivery",
 ];
 
 /// Whether a task is bound to process state or leases generation state per
@@ -311,6 +312,17 @@ pub fn runtime_task_inventory() -> Vec<RuntimeTaskSpec> {
             &[],
             &["db"],
         ),
+        spec(
+            "billing_delivery",
+            15.0,
+            None,
+            false,
+            TaskOwnership::ActiveGenerationLeased,
+            "Deliver due immutable billing settlements",
+            &[],
+            &["billing"],
+            &["db"],
+        ),
     ]
 }
 
@@ -342,6 +354,11 @@ pub fn runtime_task_specs_for_config(
                 task.interval_s = config.backup.interval_s as f64;
                 task.initial_delay_s = Some(config.backup.startup_delay_s as f64);
                 task.enabled = config.backup.enabled && task.interval_s > 0.0;
+            }
+            "billing_delivery" => {
+                task.enabled = config.deployment_profile()
+                    == crate::deployment::DeploymentProfile::PublicPaid
+                    && config.billing.is_deliverable();
             }
             _ => {}
         }
@@ -515,6 +532,31 @@ impl TaskCallbackRegistry {
     pub fn with_generation_maintenance(database: Database) -> Self {
         let mut registry = Self::with_checkpoint(database.clone());
         registry.register(
+            "billing_delivery",
+            task_callback({
+                let database = database.clone();
+                move |context| {
+                    let database = database.clone();
+                    async move {
+                        let TaskTickContext::Generation(lease) = context else {
+                            return Err(TaskCallbackError::Failed);
+                        };
+                        if lease.generation().deployment_profile()
+                            != crate::deployment::DeploymentProfile::PublicPaid
+                        {
+                            return Ok(());
+                        }
+                        let Some(billing) = lease.generation().billing_delivery_client() else {
+                            return Err(TaskCallbackError::Failed);
+                        };
+                        crate::billing::delivery::run_pass(&database, billing)
+                            .await
+                            .map_err(|_| TaskCallbackError::Failed)
+                    }
+                }
+            }),
+        );
+        registry.register(
             "catalog_refresh",
             task_callback(|context| async move {
                 let TaskTickContext::Generation(lease) = context else {
@@ -686,6 +728,7 @@ impl TaskCallbackRegistry {
                         "security_events" => "M003 authentication event audit",
                         "update_checker" => "M9 operational update capability",
                         "automatic_backup" => "M9 backup/recovery capability",
+                        "billing_delivery" => "M007 billing settlement delivery",
                         _ => "future runtime maintenance plan",
                     };
                     (

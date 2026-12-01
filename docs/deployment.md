@@ -132,6 +132,197 @@ is an edge concern: terminate TLS and route the apex to `/site` in the proxy you
 EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
 the edge.
 
+## Email and self-registration
+
+Under an operator-public profile you can let people create their own account
+instead of issuing one at the admin console. Registration is off by default and
+is inert under the `local` profile: no route is mounted, no mail is attempted,
+and no file in this section is read.
+
+```toml
+[registration]
+enabled = true
+verification_required = true
+base_url = "https://pool.example.com"
+
+[email]
+enabled = true
+host = "smtp.example.com"
+port = 587
+tls = "starttls"
+username = "eggpool"
+password_env = "EGGPOOL_SMTP_PASSWORD"
+from_address = "no-reply@example.com"
+from_name = "Acme Gateway"
+timeout_s = 15
+```
+
+Registration is mounted only when the profile is operator-public **and**
+`[registration].enabled` is true. Enabling it under `local` changes nothing;
+selecting an operator-public profile without it is refused at start-up with a
+diagnostic naming the missing key, because a public site whose only action is a
+sign-in nobody can be issued is a half-configured instance.
+
+`base_url` is required and must be an absolute `http`/`https` URL. It is where
+verification and recovery links point; a link is never built from the request's
+`Host` header, which the client controls.
+
+| Key | Bound |
+|---|---|
+| `registration.enabled` | Boolean. Off by default. |
+| `registration.verification_required` | Boolean. The configured baseline; the operator's stored choice on the admin page wins. Defaults to `true`. |
+| `registration.base_url` | Required when enabled. Absolute `http`/`https` URL, no credentials, no query, no fragment, at most 2048 bytes. |
+| `email.enabled` | Boolean. Off by default. |
+| `email.host` | Submission host or IP literal, at most 255 bytes. |
+| `email.port` | 1-65535. |
+| `email.tls` | `starttls`, `implicit`, or `none`. `none` is accepted only for a loopback host. |
+| `email.username` | Set together with `password` or `password_env`. |
+| `email.password`, `email.password_env` | The SMTP password. Prefer the environment variable: it keeps the secret out of the file. |
+| `email.from_address` | Required when enabled. One address with exactly one at-sign. |
+| `email.from_name` | Display name; empty falls back to the address. |
+| `email.timeout_s` | 1-60 seconds. |
+
+The section is plain SMTP submission. There is no provider integration and no
+vendor SDK, so any SMTP relay you already run is the transport.
+
+**Verification.** With `verification_required = true` a registration creates
+nothing usable: it stores a pending record and sends a link that expires in 24
+hours. Visiting the link creates the account. With verification off the account
+is created immediately and no mail is sent, which is why the profile gate
+refuses to start under `public-invited` with verification on and no usable mail
+section: every registration would otherwise be stuck unfinished. "Usable" means
+the section resolves to a mailer - a host, a sender, and a password when a
+username is set - not merely that `enabled`, `host`, and `from_address` are
+present. A service that cannot build a mailer refuses the registration outright
+instead of accepting one and dropping the link.
+
+The admin page at `/admin/registration` shows the effective and configured
+values, the pending count, and a one-line mail summary (host, port, transport,
+sender - never the credential). It can turn verification on or off and refuses
+to turn it on while no mailer is configured. The stored choice applies to the
+**next** registration: it is read from the instance settings on every request,
+so no restart is needed. The configured baseline
+(`[registration].verification_required`), the routes, and the mail settings are
+restart-required, because those belong to the published runtime generation.
+
+**Recovery.** `/site/recover` mails a 60-minute link that sets a new password,
+revokes the account's web sessions and personal tokens, and bumps its credential
+epoch. It is the member's own path back in; the admin reset still exists and is
+unchanged. Recovery needs the mail section: without a mailer both the form and
+the submission answer `503` instead of promising a link nothing can send. One
+mail goes out per member per minute regardless of the per-address budget, so a
+repeated submission cannot flood a member's inbox.
+
+**Resend.** `/site/register/resend` serves the form and takes an address; the
+pending page links to it, because a visitor whose link never arrived cannot use
+password recovery. A consumed registration is kept after retention, since it is
+the only durable address-to-member link recovery can follow; only an expired
+registration nobody completed is reclaimed.
+
+**Abuse handling.** Each route carries a sessionless double-submit CSRF cookie,
+and each action is bounded per client address: 5 registrations, 10 verifies, 5
+recoveries, and 10 resends per 15 minutes, then `429` with `Retry-After: 900`.
+Registration, resend, and recovery answer identically for a known and an unknown
+address, so the routes cannot be used to enumerate accounts. Throttles,
+rejections, and CSRF failures are recorded as security events carrying a count
+and a category - never an address, a username, or a token.
+
+**What you own.** Deliverability: SPF, DKIM, and DMARC for `from_address` are
+yours, and a relay that silently drops mail looks exactly like a person who did
+not click. That is why the pending count on the admin page matters. The token
+lifetime, the per-action limits, and the cooldown are fixed, not configurable.
+
+**Reverting.** Set `[registration].enabled = false` and restart: the routes
+unmount and existing accounts keep working. Nothing is deleted, and no
+migration is reversed.
+
+## Billing settlement
+
+`public-paid` is the only profile that produces a charge. It starts when its
+declarations hold: an attested upstream account and a resolved `[billing]`
+endpoint with a resolved bearer credential. A missing item is refused at
+start-up with a diagnostic naming the configuration path, never the secret.
+
+```toml
+[deployment]
+profile = "public-paid"
+
+[billing]
+endpoint = "https://billing.example.com/ingest"
+token_env = "EGGPOOL_BILLING_TOKEN"
+timeout_s = 10
+batch_size = 32
+```
+
+`local` and `public-invited` write no settlement row, add no query to their
+request path, and build no client. That is not a switch you can forget: the
+profile is the switch.
+
+| Key | Bound |
+|---|---|
+| `endpoint` | Absolute URL. `https`, or `http` only for a loopback host. No userinfo, no query, no fragment. At most 2048 bytes. |
+| `token`, `token_env` | Exactly one. The bearer credential, held as a configuration secret. |
+| `timeout_s` | 1-60 seconds per attempt. |
+| `batch_size` | 1-128 records attempted per delivery pass. |
+
+Every key is restart-required: the client is built with the published runtime
+generation.
+
+**The tariff.** An operator prices upstream model paths; a path with no price is
+unbillable and reported rather than charged at zero. `/admin/billing` shows the
+current table and its revision. Each edit writes a complete new revision, and a
+request settles at the revision captured when it was **admitted**, so an edit
+during a request never changes what that request costs. An explicit free marker
+is a different thing from a missing price: free is a stored zero, unbillable is
+a gap with no record.
+
+**What a record is.** One completed logical request produces at most one
+immutable record: the opaque user id, the plan and its version when one applies,
+the admission tariff revision, the five token counts, the four applied prices,
+an integer USD microdollar amount, the free marker, and a UTC timestamp. No
+prompt, response, credential, or address is in it, so the export can leave the
+instance. A record is never amended, deleted, or replaced; contract 1 has no
+correction, refund, or proration record, and those stay your ledger's business.
+
+**What your receiver must do.** Accept a single-record `POST` with
+`Authorization: Bearer <credential>`, `Content-Type: application/json`,
+`Idempotency-Key: <settlement_id>`, and `EggPool-Contract: 1`, and answer with a
+JSON body carrying a non-empty `reference` of at most 128 characters. Treat two
+requests with the same key as one record: a retry re-sends a byte-identical body
+under the same key, so an idempotent receiver cannot double-charge, and a
+receiver that ignores the key will.
+
+A `2xx` **without** a reference is a contract violation and is recorded as a
+terminal failure - without the reference you cannot reconcile. A `409` is
+accepted as a duplicate and the record is marked delivered. A `408`, `425`,
+`429`, any `5xx`, a timeout, or an unreachable endpoint stays pending and is
+retried with capped backoff from 30 seconds to 24 hours, for at most 10 attempts
+or 7 days, after which it becomes failed. Any other `4xx` fails immediately,
+because repeating a request the receiver rejected as malformed or unauthorized
+only hides a misconfiguration. Those four numbers are fixed, not configuration.
+
+**It never touches a request.** Delivery runs outside every request, publication,
+and finalization transaction. An unreachable endpoint never delays or fails a
+request; the durable local row is the boundary of record and the network is a
+courier. The backlog survives a restart, and a failed record is visible on
+`/admin/billing` with a manual retry that reuses the original id and body and
+writes one audit row.
+
+**Reconciling.** `eggpool settlements export` writes the records and their
+delivery facts as JSON lines, and `/admin/billing` shows the pending, delivered,
+failed, and unbillable counts. `eggpool status` prints one secret-free billing
+line. Reconciliation is one-way by design: EggPool can state what it sent and
+what the receiver acknowledged, not what the receiver stored, and contract 1
+offers no query API that would pretend otherwise.
+
+**What you own.** The endpoint, its credential, its storage, its idempotent
+receiver, and every tax, invoice, refund, and proration duty. EggPool stores no
+payment instrument and no cardholder datum, and neither the contract nor the
+database has a field for one.
+
+**Reverting.** Select a different profile and restart. Records already written
+stay; nothing is deleted, no migration is reversed, and no request path changes.
+
 ## Personal Use (Recommended for LAN/Raspberry Pi)
 
 Runs under your current user with your existing config. Not intended

@@ -43,7 +43,10 @@ pub(in crate::server) async fn site_landing(State(state): State<AppState>) -> Re
     let Some(branding) = branding(&state).await else {
         return public_site_unavailable();
     };
-    html_response(render_landing(&branding))
+    html_response(render_landing(
+        &branding,
+        state.server.registration().is_some(),
+    ))
 }
 
 /// The pricing page.
@@ -123,8 +126,17 @@ fn public_site_unavailable() -> Response {
 }
 
 /// The landing page body.
-fn render_landing(branding: &PublicSiteBranding) -> String {
+///
+/// The registration action appears only when the registration surface is
+/// mounted, so a public site without self-service never advertises a route
+/// that answers 404.
+fn render_landing(branding: &PublicSiteBranding, registration_available: bool) -> String {
     let brand = html_escape(&branding.brand_name);
+    let register = if registration_available {
+        "<a class=\"site-button alt\" href=\"/site/register\">Create an account</a>         "
+    } else {
+        ""
+    };
     let logo = branding
         .logo
         .as_ref()
@@ -136,11 +148,12 @@ fn render_landing(branding: &PublicSiteBranding) -> String {
         })
         .unwrap_or_default();
     let body = format!(
-        "<header class=\"site-header\">{logo}<div><h1 class=\"site-brand\">{brand}</h1>         <p class=\"site-tagline\">{tagline}</p></div></header>         <section class=\"site-card\"><p>{intro}</p></section>         <div class=\"site-actions\"><a class=\"site-button\" href=\"/login\">Sign in</a>         <a class=\"site-button alt\" href=\"/site/pricing\">Pricing</a></div>{legal}",
+        "<header class=\"site-header\">{logo}<div><h1 class=\"site-brand\">{brand}</h1>         <p class=\"site-tagline\">{tagline}</p></div></header>         <section class=\"site-card\"><p>{intro}</p></section>         <div class=\"site-actions\">{register}<a class=\"site-button\" href=\"/login\">Sign in</a>         <a class=\"site-button alt\" href=\"/site/pricing\">Pricing</a></div>{legal}",
         logo = logo,
         brand = brand,
         tagline = html_escape(&branding.tagline),
         intro = html_escape(&branding.intro),
+        register = register,
         legal = legal_links(branding),
     );
     render_shell(&brand, &body, branding)

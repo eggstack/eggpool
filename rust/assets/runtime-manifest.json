@@ -5,7 +5,7 @@
       "path": "db/migrations/checksums.json",
       "category": "sqlite-migrations",
       "source": "rust/assets/db/migrations/checksums.json",
-      "sha256": "135514180270d49613172b530fe45d0ef024cb14d02a457b2775380598d730db",
+      "sha256": "14d3c96e0e6a3a9a9a8b58dec0728dad9e88d499ffcdcad288df9f5a7d2afbab",
       "identity": "exact"
     },
     {
@@ -26,7 +26,7 @@
       "path": "config/config.example.toml",
       "category": "configuration-template",
       "source": "rust/config.example.toml",
-      "sha256": "1b7cc5441ffa09d094b9b1d4bf75da87006fbb16c300d4d56f9d30275474abed",
+      "sha256": "5d7ea6f70c8f60a13bc83b388a3eaff6a3e9e3b453c3cc93ae85e0e6c9b36c56",
       "identity": "exact"
     },
     {
@@ -51,7 +51,7 @@
       "identity": "exact"
     }
   ],
-  "schema_migration_count": 71,
+  "schema_migration_count": 74,
   "schema_change": true,
   "ownership": "Rust build/runtime embeds these assets; source paths are canonical repository inputs",
   "rollback": "restore the source tree from Git history"

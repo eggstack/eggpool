@@ -268,6 +268,7 @@ enum TransactionOutcome {
 pub struct PublicationService {
     database: Database,
     fault_injector: Option<PublicationFaultInjector>,
+    billing_enabled: bool,
 }
 
 impl PublicationService {
@@ -275,7 +276,13 @@ impl PublicationService {
         Self {
             database,
             fault_injector: None,
+            billing_enabled: false,
         }
+    }
+
+    pub fn with_billing_enabled(mut self, enabled: bool) -> Self {
+        self.billing_enabled = enabled;
+        self
     }
 
     pub fn with_fault_injector(mut self, injector: PublicationFaultInjector) -> Self {
@@ -493,6 +500,7 @@ impl PublicationService {
         let projected_cost = claim.projected_cost_microdollars();
         let injector = self.fault_injector.clone();
         let transaction_injector = injector.clone();
+        let billing_enabled = self.billing_enabled;
         let result = database
             .with_named_transaction(crate::db::TransactionKind::Publication, move |connection| {
                 if let Some(user_id) = attribution.user_id.as_deref() {
@@ -812,33 +820,48 @@ impl PublicationService {
                     permit.map(|permit| (permit, hold))
                 };
 
+                let (tariff_revision, plan_id, plan_assignment_version) = if billing_enabled {
+                    let (revision, input_price, output_price, cache_read_price, cache_write_price, free) =
+                        crate::db::hot_statements::query_row(
+                            connection,
+                            crate::db::hot_statements::BILLING_TARIFF_SNAPSHOT_SQL,
+                            params![provider_id, model_id],
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?,
+                                row.get::<_, Option<i64>>(4)?, row.get::<_, Option<i64>>(5)?)),
+                        )?;
+                    let prices = [input_price, output_price, cache_read_price, cache_write_price, free];
+                    let priced = prices.iter().filter(|value| value.is_some()).count();
+                    if priced != 0 && priced != prices.len() {
+                        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                    }
+                    let assignment = if let Some(user_id) = attribution.user_id.as_deref() {
+                        crate::db::hot_statements::query_row(
+                            connection,
+                            crate::db::hot_statements::BILLING_PLAN_ASSIGNMENT_SQL,
+                            [user_id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                        ).optional()?
+                    } else { None };
+                    ((priced == prices.len()).then_some(revision), assignment.as_ref().map(|value| value.0.clone()),
+                        assignment.map(|value| value.1))
+                } else { (None, None, None) };
+
                 fail_sql(
                     transaction_injector.as_ref(),
                     PublicationStage::RequestInsert,
                 )?;
-                crate::db::hot_statements::execute(connection,
-                    "INSERT INTO requests\n\
-                     (account_id, model_id, status, protocol, streamed,\n\
-                      reserved_microdollars, proxy_request_id, provider_id, first_attempt_at,\n\
-                      user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id)\n\
-                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7,\n\
-                             CASE WHEN ?8 = 1 THEN CURRENT_TIMESTAMP ELSE NULL END,\n\
-                             ?9, ?10, ?11, ?12, ?13, ?14)",
+                crate::db::hot_statements::execute(
+                    connection,
+                    crate::db::hot_statements::BILLING_REQUEST_INSERT_SQL,
                     params![
-                        account_id,
-                        model_id,
-                        input.client_protocol,
-                        i64::from(input.streamed),
-                        projected_cost,
-                        input.proxy_request_id,
-                        provider_id,
-                        i64::from(input.attempt_number == 1),
-                        attribution.user_id,
-                        attribution.credential_id,
-                        attribution.auth_epoch,
-                        attribution.principal_kind.as_str(),
-                        attribution.request_kind.as_str(),
-                        attribution.parent_proxy_request_id,
+                        account_id, model_id, input.client_protocol, i64::from(input.streamed),
+                        projected_cost, input.proxy_request_id, provider_id,
+                        i64::from(input.attempt_number == 1), attribution.user_id,
+                        attribution.credential_id, attribution.auth_epoch,
+                        attribution.principal_kind.as_str(), attribution.request_kind.as_str(),
+                        attribution.parent_proxy_request_id, tariff_revision, plan_id,
+                        plan_assignment_version,
                     ],
                 )?;
                 let request_id = connection.last_insert_rowid();

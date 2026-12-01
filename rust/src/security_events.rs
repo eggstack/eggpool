@@ -40,10 +40,13 @@ pub(crate) enum SecurityEventCode {
     TransportRejected,
     AdminAccessDenied,
     ScopeDenied,
+    RegistrationThrottled,
+    VerificationRejected,
+    RecoveryThrottled,
 }
 
 impl SecurityEventCode {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::SignInSucceeded,
         Self::SignInFailed,
         Self::SignInThrottled,
@@ -56,6 +59,9 @@ impl SecurityEventCode {
         Self::TransportRejected,
         Self::AdminAccessDenied,
         Self::ScopeDenied,
+        Self::RegistrationThrottled,
+        Self::VerificationRejected,
+        Self::RecoveryThrottled,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -72,6 +78,9 @@ impl SecurityEventCode {
             Self::TransportRejected => "transport_rejected",
             Self::AdminAccessDenied => "admin_access_denied",
             Self::ScopeDenied => "scope_denied",
+            Self::RegistrationThrottled => "registration_throttled",
+            Self::VerificationRejected => "verification_rejected",
+            Self::RecoveryThrottled => "recovery_throttled",
         }
     }
 

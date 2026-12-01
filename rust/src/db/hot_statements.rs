@@ -12,7 +12,7 @@ use tokio_rusqlite::rusqlite::{CachedStatement, Connection, Params, Row};
 /// `TransactionKind::Finalization`, including user and instance budget SQL.
 /// `hot_statement_census_fits_the_cache` fails when a newly listed statement
 /// would exceed this constant.
-pub(crate) const HOT_STATEMENT_CACHE_CAPACITY: usize = 54;
+pub(crate) const HOT_STATEMENT_CACHE_CAPACITY: usize = 61;
 
 pub(crate) const HOT_STATEMENTS: &[&str] = &[
     "INSERT INTO instance_budget_periods(window, period_start, period_end)\n                 VALUES (?1, ?2, datetime(?2, '+' || ?3 || ' seconds'))\n                 ON CONFLICT(window) DO UPDATE SET\n                     period_start = excluded.period_start,\n                     period_end = excluded.period_end\n                 WHERE excluded.period_start > instance_budget_periods.period_start",
@@ -69,7 +69,23 @@ pub(crate) const HOT_STATEMENTS: &[&str] = &[
     "UPDATE reservations SET status = 'released', released_at = CURRENT_TIMESTAMP,\n                     release_reason = ?1 WHERE id = ?2 AND status = 'active'",
     "UPDATE user_budget_reservations SET held_tokens = held_tokens + ?1,\n             held_microdollars = held_microdollars + ?2\n         WHERE request_id = ?3 AND status = 'active'",
     "UPDATE user_budget_reservations SET status = 'settled', settled_at = CURRENT_TIMESTAMP,\n             observed_tokens = ?1, observed_microdollars = ?2,\n             token_usage_complete = ?3, cost_usage_complete = ?4\n         WHERE request_id = ?5 AND status = 'active'",
+    BILLING_TARIFF_SNAPSHOT_SQL,
+    BILLING_PLAN_ASSIGNMENT_SQL,
+    BILLING_REQUEST_INSERT_SQL,
+    BILLING_FINALIZATION_REQUEST_SQL,
+    BILLING_SETTLEMENT_PRICE_SQL,
+    BILLING_SETTLEMENT_INSERT_SQL,
+    BILLING_DELIVERY_INSERT_SQL,
 ];
+
+pub(crate) const BILLING_TARIFF_SNAPSHOT_SQL: &str = "SELECT s.revision, t.input_price, t.output_price, t.cache_read_price, t.cache_write_price, t.free FROM billing_tariff_state AS s LEFT JOIN billing_tariff_revisions AS t ON t.revision = s.revision AND t.provider_id = ?1 AND t.model_id = ?2 WHERE s.id = 1";
+pub(crate) const BILLING_PLAN_ASSIGNMENT_SQL: &str =
+    "SELECT plan_id, version FROM user_plan_assignments WHERE user_id = ?1";
+pub(crate) const BILLING_REQUEST_INSERT_SQL: &str = "INSERT INTO requests (account_id, model_id, status, protocol, streamed, reserved_microdollars, proxy_request_id, provider_id, first_attempt_at, user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id, tariff_revision, plan_id, plan_assignment_version) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, CASE WHEN ?8 = 1 THEN CURRENT_TIMESTAMP ELSE NULL END, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)";
+pub(crate) const BILLING_FINALIZATION_REQUEST_SQL: &str = "SELECT account_id, model_id, provider_id, protocol, streamed, status, user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id, tariff_revision, plan_id, plan_assignment_version FROM requests WHERE id = ?1";
+pub(crate) const BILLING_SETTLEMENT_PRICE_SQL: &str = "SELECT input_price, output_price, cache_read_price, cache_write_price, free FROM billing_tariff_revisions WHERE revision = ?1 AND provider_id = ?2 AND model_id = ?3";
+pub(crate) const BILLING_SETTLEMENT_INSERT_SQL: &str = "INSERT INTO billing_settlements (settlement_id, request_id, user_id, plan_id, plan_assignment_version, tariff_revision, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, input_price, output_price, cache_read_price, cache_write_price, amount_microdollars, currency, free, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'USD', ?17, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ON CONFLICT(request_id) DO NOTHING";
+pub(crate) const BILLING_DELIVERY_INSERT_SQL: &str = "INSERT INTO billing_settlement_delivery (settlement_id, state, attempts, cycle_started_at, next_attempt_at) VALUES (?1, 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)";
 
 pub(crate) fn execute(
     connection: &Connection,

@@ -332,6 +332,521 @@ fn validate_public_site(site: &PublicSiteConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Longest accepted SMTP host name or IP literal.
+const EMAIL_HOST_MAX: usize = 255;
+/// Longest accepted address in a From header.
+const EMAIL_ADDRESS_MAX: usize = 320;
+/// Longest accepted local part of an address.
+const EMAIL_LOCAL_PART_MAX: usize = 64;
+/// Longest accepted operator base URL for a registration link.
+const REGISTRATION_BASE_URL_MAX: usize = 2_048;
+
+/// Whether a value is one bounded address: exactly one at-sign, a non-empty
+/// local part, and a non-empty domain, with no whitespace or control byte.
+pub(crate) fn is_email_address(value: &str) -> bool {
+    if value.is_empty() || value.len() > EMAIL_ADDRESS_MAX {
+        return false;
+    }
+    if value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+    let mut parts = value.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !local.is_empty()
+        && local.len() <= EMAIL_LOCAL_PART_MAX
+        && !domain.is_empty()
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+/// Outbound email delivery over standard SMTP.
+///
+/// There is deliberately no provider here: the section describes a plain SMTP
+/// submission, so no vendor SDK, endpoint, or provider-specific field exists.
+/// The password is a configuration secret and never reaches SQLite; the
+/// section is inert unless email is enabled.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EmailConfig {
+    /// Whether outbound mail may be attempted at all.
+    pub enabled: bool,
+    /// SMTP server host or IP literal.
+    pub host: String,
+    /// SMTP submission port.
+    pub port: u16,
+    /// starttls, implicit, or none (loopback only).
+    pub tls: String,
+    /// SMTP username. Present with a password reference or absent.
+    pub username: String,
+    /// SMTP password, held as a configuration secret.
+    pub password: Option<SecretString>,
+    /// Environment variable naming the SMTP password.
+    pub password_env: String,
+    /// Envelope and header sender.
+    pub from_address: String,
+    /// Display name in the From header; empty uses the address.
+    pub from_name: String,
+    /// Connect and send timeout in seconds.
+    pub timeout_s: u64,
+}
+
+impl std::fmt::Debug for EmailConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("password_env", &self.password_env)
+            .field("from_address", &self.from_address)
+            .field("from_name", &self.from_name)
+            .field("timeout_s", &self.timeout_s)
+            .finish()
+    }
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 587,
+            tls: "starttls".into(),
+            username: String::new(),
+            password: None,
+            password_env: String::new(),
+            from_address: String::new(),
+            from_name: String::new(),
+            timeout_s: 10,
+        }
+    }
+}
+
+impl EmailConfig {
+    /// Resolve the SMTP password, inline value first, then the environment.
+    ///
+    /// The value is returned only to the mailer that must present it.
+    #[must_use]
+    pub fn resolved_password(&self) -> Option<String> {
+        self.password
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.password_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.password_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether every leaf a send needs is present.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.enabled && !self.host.trim().is_empty() && is_email_address(&self.from_address)
+    }
+
+    /// The display name for the From header.
+    #[must_use]
+    pub fn sender_name(&self) -> &str {
+        let name = self.from_name.trim();
+        if name.is_empty() {
+            self.from_address.as_str()
+        } else {
+            name
+        }
+    }
+}
+
+/// Self-service registration.
+///
+/// Inert by default and inert under a closed deployment profile. The base URL
+/// exists because a verification link must not be built from the request's
+/// Host header, which is attacker-controlled.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RegistrationConfig {
+    /// Whether the registration routes are mounted.
+    pub enabled: bool,
+    /// The configured verification baseline; the stored override wins.
+    pub verification_required: bool,
+    /// Absolute base URL used to build links. Required when enabled.
+    pub base_url: String,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            verification_required: true,
+            base_url: String::new(),
+        }
+    }
+}
+
+impl RegistrationConfig {
+    /// Whether this section declares a usable registration surface.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled && !self.base_url.trim().is_empty()
+    }
+}
+
+/// Longest accepted settlement endpoint URL.
+const BILLING_ENDPOINT_MAX: usize = 2_048;
+
+/// Settlement delivery to one operator-configured endpoint.
+///
+/// The section is inert unless the deployment profile is the paid one: a
+/// closed or invited instance never reads it, resolves its
+/// credential, or builds a client, so an absent section changes nothing.
+///
+/// The bearer credential is a configuration secret. It is held as
+/// [`SecretString`], never stored in SQLite, never exported, and never rendered
+/// by `Debug`.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BillingConfig {
+    /// Absolute endpoint URL: https, or http only for a loopback host.
+    pub endpoint: String,
+    /// Bearer credential, held as a configuration secret.
+    pub token: Option<SecretString>,
+    /// Environment variable naming the bearer credential.
+    pub token_env: String,
+    /// Per-attempt request timeout in seconds.
+    pub timeout_s: u64,
+    /// Settlement records attempted per delivery pass.
+    pub batch_size: u32,
+}
+
+impl std::fmt::Debug for BillingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BillingConfig")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("timeout_s", &self.timeout_s)
+            .field("batch_size", &self.batch_size)
+            .finish()
+    }
+}
+
+impl Default for BillingConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            token: None,
+            token_env: String::new(),
+            timeout_s: 10,
+            batch_size: 32,
+        }
+    }
+}
+
+impl BillingConfig {
+    /// Resolve the bearer credential, inline value first, then the environment.
+    ///
+    /// The value is returned only to the client that must present it. An empty
+    /// or unset variable yields `None` rather than an empty header, so an
+    /// unresolved credential can never become a request that the receiver
+    /// rejects as unauthenticated while looking configured here.
+    #[must_use]
+    pub fn resolved_token(&self) -> Option<String> {
+        self.token
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.token_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.token_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether this section declares a destination at all.
+    #[must_use]
+    pub fn has_endpoint(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+    }
+
+    /// Whether the section can actually deliver: a destination and a resolved
+    /// credential.
+    ///
+    /// This is the question the paid profile's prerequisite asks. It reads the
+    /// environment when `token_env` is used, which is why it is not part of
+    /// [`Config::validate`]: an inert section must never make an unrelated
+    /// `local` configuration fail to load.
+    #[must_use]
+    pub fn is_deliverable(&self) -> bool {
+        self.has_endpoint() && self.resolved_token().is_some()
+    }
+
+    /// The endpoint split into the origin a transport is built from and the
+    /// path one record is posted to.
+    ///
+    /// The transport appends the target to the base path, so an endpoint with
+    /// no path yields target `/` and reproduces the configured URL exactly.
+    /// Returns `None` when no endpoint is configured.
+    #[must_use]
+    pub fn endpoint_parts(&self) -> Option<(String, String)> {
+        let (scheme, authority, path) = split_endpoint(&self.endpoint)?;
+        let origin = format!("{scheme}://{authority}");
+        let target = if path.is_empty() {
+            "/".to_owned()
+        } else {
+            path.to_owned()
+        };
+        Some((origin, target))
+    }
+
+    /// Whether the endpoint is both shaped correctly and secured the way the
+    /// contract requires: `https`, or `http` only for a loopback host.
+    ///
+    /// The paid profile's prerequisite uses this so a refusal names the
+    /// endpoint rule instead of surfacing a generic validation error.
+    #[must_use]
+    pub fn endpoint_is_usable(&self) -> bool {
+        match split_endpoint(&self.endpoint) {
+            Some((scheme, authority, _path)) => {
+                scheme == "https" || is_loopback_host(authority_host(authority))
+            }
+            None => false,
+        }
+    }
+}
+
+/// Split an absolute endpoint into scheme, authority, and path.
+///
+/// Returns `None` for anything that is not an absolute http(s) URL: a
+/// relative path, another scheme, an empty authority, and any query or
+/// fragment are all refused. The check is textual and resolves no name.
+fn split_endpoint(value: &str) -> Option<(&str, &str, &str)> {
+    let value = value.trim();
+    if value.len() > BILLING_ENDPOINT_MAX || value.contains(['?', '#']) {
+        return None;
+    }
+    let (scheme, rest) = value.split_once("://")?;
+    if !matches!(scheme, "https" | "http") {
+        return None;
+    }
+    if rest.contains('@') {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, path))
+}
+
+/// The host part of an authority, without a port and without IPv6 brackets.
+fn authority_host(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or_default();
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => authority,
+    }
+}
+
+/// Validate the billing section.
+///
+/// The check is pure: it reads no file and resolves no name. Credential
+/// resolution happens at the paid profile's prerequisite, which is the only
+/// place the section is used, so an unresolved environment variable is a
+/// refusal to start rather than a silently empty header.
+fn validate_billing(billing: &BillingConfig) -> Result<(), ConfigError> {
+    if !(1..=60).contains(&billing.timeout_s) {
+        return Err(ConfigError::validation(
+            "billing.timeout_s must be between 1 and 60",
+        ));
+    }
+    if !(1..=128).contains(&billing.batch_size) {
+        return Err(ConfigError::validation(
+            "billing.batch_size must be between 1 and 128",
+        ));
+    }
+    // A blank inline secret is a half-written leaf, not a configured
+    // credential: `resolved_token` drops it, so treating it as present here
+    // would let validation pass and then refuse the profile for a token the
+    // operator believes they set.
+    let inline_token = billing
+        .token
+        .as_ref()
+        .map(|secret| secret.expose_secret().trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if billing.token.is_some() && inline_token.is_none() {
+        return Err(ConfigError::validation("billing.token must not be empty"));
+    }
+    let has_inline = inline_token.is_some();
+    let has_env = !billing.token_env.trim().is_empty();
+    if has_inline && has_env {
+        return Err(ConfigError::validation(
+            "billing.token and billing.token_env are mutually exclusive",
+        ));
+    }
+    if !billing.has_endpoint() {
+        // A credential with no destination is a half-written section, not an
+        // inert one: it is refused so the operator notices before a public
+        // profile is selected.
+        if has_inline || has_env {
+            return Err(ConfigError::validation(
+                "billing.endpoint must be set when a bearer credential is configured",
+            ));
+        }
+        return Ok(());
+    }
+    if !has_inline && !has_env {
+        return Err(ConfigError::validation(
+            "billing.endpoint requires billing.token or billing.token_env",
+        ));
+    }
+    let Some((scheme, authority, _path)) = split_endpoint(&billing.endpoint) else {
+        return Err(ConfigError::validation(
+            "billing.endpoint must be an absolute http(s) URL with a host and no query or fragment",
+        ));
+    };
+    if scheme == "http" && !is_loopback_host(authority_host(authority)) {
+        return Err(ConfigError::validation(
+            "billing.endpoint must use https unless the host is loopback: a bearer credential on              a cleartext connection is a configuration defect",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the email section.
+///
+/// The check is pure: it reads no file, resolves no name, and opens no socket.
+/// A credential on a cleartext non-loopback connection is refused as a
+/// configuration defect rather than accepted as a choice.
+fn validate_email(email: &EmailConfig) -> Result<(), ConfigError> {
+    if email.host.len() > EMAIL_HOST_MAX {
+        return Err(ConfigError::validation(format!(
+            "email.host must be at most {EMAIL_HOST_MAX} bytes"
+        )));
+    }
+    if email.port == 0 {
+        return Err(ConfigError::validation(
+            "email.port must be between 1 and 65535",
+        ));
+    }
+    if !(1..=60).contains(&email.timeout_s) {
+        return Err(ConfigError::validation(
+            "email.timeout_s must be between 1 and 60",
+        ));
+    }
+    validate_enum(&email.tls, &["starttls", "implicit", "none"], "email.tls")?;
+    let has_username = !email.username.trim().is_empty();
+    // The same rule as the billing token: an empty inline secret resolves to
+    // nothing, so it is refused here instead of producing a mailer that cannot
+    // authenticate while the section looks complete.
+    let inline_password = email
+        .password
+        .as_ref()
+        .map(|secret| !secret.expose_secret().trim().is_empty())
+        .unwrap_or(false);
+    if email.password.is_some() && !inline_password {
+        return Err(ConfigError::validation("email.password must not be empty"));
+    }
+    let has_password = inline_password || !email.password_env.trim().is_empty();
+    if has_username != has_password {
+        return Err(ConfigError::validation(
+            "email.username and email.password or email.password_env must be set together",
+        ));
+    }
+    if !email.from_address.is_empty() && !is_email_address(&email.from_address) {
+        return Err(ConfigError::validation(
+            "email.from_address must be one bounded address with exactly one at-sign",
+        ));
+    }
+    if !email.enabled {
+        return Ok(());
+    }
+    if email.host.trim().is_empty() {
+        return Err(ConfigError::validation(
+            "email.host must not be empty when email.enabled is true",
+        ));
+    }
+    if !is_email_address(&email.from_address) {
+        return Err(ConfigError::validation(
+            "email.from_address must be one bounded address when email.enabled is true",
+        ));
+    }
+    if email.tls == "none" && !is_loopback_host(&email.host) {
+        return Err(ConfigError::validation(
+            "email.tls = \"none\" is accepted only for a loopback email.host: a credential on a \
+             cleartext non-loopback connection is a configuration defect",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the registration section.
+fn validate_registration(registration: &RegistrationConfig) -> Result<(), ConfigError> {
+    if !registration.base_url.is_empty() {
+        if registration.base_url.len() > REGISTRATION_BASE_URL_MAX {
+            return Err(ConfigError::validation(format!(
+                "registration.base_url must be at most {REGISTRATION_BASE_URL_MAX} bytes"
+            )));
+        }
+        if !is_absolute_http_url(&registration.base_url) {
+            return Err(ConfigError::validation(
+                "registration.base_url must be an absolute http(s) URL with a host",
+            ));
+        }
+        let rest = registration
+            .base_url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or_default();
+        if registration.base_url.contains('#') {
+            return Err(ConfigError::validation(
+                "registration.base_url must not carry a fragment",
+            ));
+        }
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority.contains('@') {
+            return Err(ConfigError::validation(
+                "registration.base_url must not carry credentials",
+            ));
+        }
+        // A query is refused anywhere in the value, not just in the
+        // authority: `https://host/path?x=1` would otherwise pass and then
+        // produce a link with two question marks.
+        if registration.base_url.contains('?') {
+            return Err(ConfigError::validation(
+                "registration.base_url must not carry a query",
+            ));
+        }
+    }
+    if registration.enabled && registration.base_url.trim().is_empty() {
+        return Err(ConfigError::validation(
+            "registration.base_url must be set when registration.enabled is true",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ModelsConfig {
@@ -1656,6 +2171,9 @@ fn model_router_policies(
 pub struct Config {
     pub deployment: DeploymentConfig,
     pub public_site: PublicSiteConfig,
+    pub email: EmailConfig,
+    pub registration: RegistrationConfig,
+    pub billing: BillingConfig,
     pub server: ServerConfig,
     pub upstream: UpstreamConfig,
     pub database: DatabaseConfig,
@@ -1827,6 +2345,9 @@ impl Config {
         // that assumes an ordinary `local` instance.
         self.deployment.resolve(self)?;
         validate_public_site(&self.public_site)?;
+        validate_email(&self.email)?;
+        validate_registration(&self.registration)?;
+        validate_billing(&self.billing)?;
         for (name, rate) in [
             (
                 "admission_fairness.requests_per_minute_per_principal",

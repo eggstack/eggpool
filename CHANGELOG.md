@@ -33,6 +33,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `default-src 'none'` policy. A malformed optional asset falls back to the embedded default
   with one diagnostic; an asset directory the instance cannot honour fails the generation build.
   Every `public_site.*` key is restart-required.
+- **Self-service registration with optional verification.** Under an
+  operator-public deployment profile EggPool now serves five unauthenticated
+  routes - `/site/register`, `/site/register/resend`, `/site/verify`,
+  `/site/recover`, `/site/reset` - so a stranger can create an account without
+  an administrator. Migration v72 adds `pending_registrations` and
+  `email_tokens` with a stored verification override on `policy_state`, and v73
+  rebuilds `security_events` to add `registration_throttled`,
+  `verification_rejected`, and `recovery_throttled`. A verification link
+  creates one `member`/`active` user with the default profile; with
+  verification off the account is created immediately and no mail is attempted.
+  Only a token selector and a SHA-256 digest are stored, a token is single-use,
+  purpose-bound, and expiring, and recovery revokes sessions and personal
+  credentials and bumps `auth_epoch`. Every route carries a sessionless
+  double-submit CSRF cookie and a bounded per-address budget that answers
+  `429` with `Retry-After`, and registration, resend, and recovery answer
+  identically for known and unknown addresses. Mail goes out over plain SMTP
+  from a new `[email]` section whose password is a configuration secret held
+  only in memory; `[registration]` is inert under `local`, and
+  `public-invited` now starts when its declarations hold and otherwise refuses
+  with the named missing prerequisite. The admin page `/admin/registration`
+  toggles verification and refuses to enable it without a working mailer; the
+  stored choice applies to the next registration, while the configured baseline
+  stays restart-required. A consumed `pending_registrations` row survives
+  retention so recovery keeps resolving the member, an expired abandoned one is
+  reclaimed, and `/site/register/resend` serves the form the pending page links
+  to.
+- **Billing metering and the settlement boundary.** Under `public-paid` only,
+  every completed logical request with a tariff and reported usage now produces
+  exactly one immutable settlement record: the opaque user id, the plan and its
+  version when one applies, the tariff revision captured at admission, the five
+  token counts, the four applied prices, an integer USD microdollar amount, an
+  explicit free marker, and a UTC timestamp. Migration v74 adds
+  `billing_tariff_state`, `billing_tariff_revisions`, `billing_settlements`,
+  `billing_settlement_delivery`, and three nullable request columns. The insert
+  rides the existing finalization transaction, so a charge is durable before any
+  delivery is attempted, and `UNIQUE(request_id)` with
+  `ON CONFLICT DO NOTHING` makes a repeated finalization a no-op. A count that
+  is unknown for a component with a non-zero applied price makes the whole
+  request unbillable instead of undercharging, and no amount is ever derived
+  from `cost_microdollars`, a budget row, or a plan price. Delivery is an
+  asynchronous HTTPS POST with a bearer credential from a new `[billing]`
+  section, the settlement id as the idempotency key, capped exponential backoff
+  from 30 seconds to 24 hours for at most 10 attempts or 7 days, and terminal
+  failure on any other `4xx` or a `2xx` without a reference; a `409` is accepted
+  as a duplicate. A terminal record always keeps the numeric status
+  (`http_status_<status>`, `missing_reference_<status>`, or
+  `http_unexpected_<status>`), so a rejection is diagnosable from the row alone.
+  It runs as the eighth leased runtime task and never delays or fails a request.
+  `/admin/billing` shows the tariff, the bounded settlement list, and the
+  pending, delivered, failed, and unbillable counts; the unbillable count covers
+  only requests that captured a tariff revision, so it stays zero under `local`
+  and `public-invited`. The tariff page writes one revision with a
+  compare-and-swap and trims both path ids before storing them, a failed record
+  can be retried under its original id (`404` for an unknown id, `409` when the
+  record is not failed), and `eggpool settlements export` streams the records as
+  JSONL. `public-paid` now starts when its attestation and billing
+  declarations hold and otherwise refuses with the named prerequisite, which
+  retires `DeploymentProfileError::Unimplemented`; `local` and `public-invited`
+  write no row and add no query to their request path.
 - **Upstream redistribution attestation.** An operator-public deployment profile
   now declares a prerequisite: at least one enabled upstream account the
   operator has attested may be redistributed to people the operator did not

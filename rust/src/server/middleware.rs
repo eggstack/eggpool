@@ -361,6 +361,13 @@ fn is_public_site_path(path: &str) -> bool {
         || path == "/site/pricing"
         || path.starts_with("/site/static/logo/")
         || path.starts_with("/site/static/favicon/")
+        // Self-service registration. The five paths are listed exactly: a
+        // prefix rule would make every future /site route public by accident.
+        || path == "/site/register"
+        || path == "/site/register/resend"
+        || path == "/site/verify"
+        || path == "/site/recover"
+        || path == "/site/reset"
 }
 
 fn is_unsafe_method(method: &http::Method) -> bool {
@@ -966,6 +973,7 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         for path in [
             "/api/unknown",

@@ -694,6 +694,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         }
     }
 
@@ -1088,6 +1089,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -1132,6 +1134,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         let connection = |remote_addr| {
             eggserve_primitives::connection_info::ConnectionInfo::new(
@@ -1171,6 +1174,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         let trusted_peer = eggserve_primitives::connection_info::ConnectionInfo::new(
             None,

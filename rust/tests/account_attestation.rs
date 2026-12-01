@@ -207,16 +207,20 @@ fn an_operator_public_profile_without_attestation_names_the_missing_prerequisite
 }
 
 #[test]
-fn an_attested_operator_public_profile_still_fails_closed_as_unimplemented() {
+fn an_attested_paid_profile_without_a_billing_endpoint_names_it() {
     let config = config_with(vec![account("account-a", true)]);
-    let error = resolve("public-paid", &config).expect_err("an unimplemented profile fails closed");
+    let error = resolve("public-paid", &config).expect_err("a paid profile needs a destination");
     assert_eq!(
         error,
-        DeploymentProfileError::Unimplemented {
-            profile: "public-paid"
+        DeploymentProfileError::MissingPrerequisite {
+            profile: "public-paid",
+            prerequisite: "a valid `[billing].endpoint` HTTPS URL (or loopback HTTP)",
         }
     );
-    assert!(error.to_string().contains("not implemented"));
+    let message = error.to_string();
+    assert!(message.contains("public-paid"), "{message}");
+    assert!(message.contains("[billing].endpoint"), "{message}");
+    assert!(!message.contains("account-a"), "{message}");
 }
 
 #[test]
@@ -246,7 +250,7 @@ fn the_attested_account_count_counts_only_enabled_attested_accounts() {
 }
 
 #[test]
-fn the_precedence_is_unknown_then_local_then_prerequisite_then_unimplemented() {
+fn the_precedence_is_unknown_then_local_then_prerequisite() {
     let attested = config_with(vec![account("account-a", true)]);
     let unattested = config_with(vec![account("account-a", false)]);
     assert!(matches!(
@@ -258,10 +262,17 @@ fn the_precedence_is_unknown_then_local_then_prerequisite_then_unimplemented() {
         resolve("public-invited", &unattested),
         Err(DeploymentProfileError::MissingPrerequisite { .. })
     ));
+    // An attested account satisfies the attestation arm, so the invited
+    // refusal is now the registration declaration that follows it.
+    let invited = resolve("public-invited", &attested).expect_err("registration is missing");
     assert!(matches!(
-        resolve("public-invited", &attested),
-        Err(DeploymentProfileError::Unimplemented { .. })
+        invited,
+        DeploymentProfileError::MissingPrerequisite { .. }
     ));
+    assert!(
+        invited.to_string().contains("[registration].enabled"),
+        "{invited}"
+    );
 }
 
 #[test]

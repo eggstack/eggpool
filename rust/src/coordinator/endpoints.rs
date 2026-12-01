@@ -1676,7 +1676,9 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     ));
     let wire = WireRuntime::embedded().map_err(|error| format!("wire runtime failed: {error}"))?;
     let attempts = AttemptBuilder::new(client_pool, wire.clone());
-    let publication = PublicationService::new(database.clone());
+    let publication = PublicationService::new(database.clone()).with_billing_enabled(
+        config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid,
+    );
     let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database.clone()));
     let mut providers: BTreeMap<String, ProviderConfig> = BTreeMap::new();
     for (provider_id, provider) in &config.providers {

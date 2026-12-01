@@ -570,6 +570,14 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("backup.interval_s", ReloadDisposition::Live),
     ("backup.retain_count", ReloadDisposition::Live),
     ("backup.startup_delay_s", ReloadDisposition::Live),
+    // Settlement delivery is built with the generation: the client, its
+    // endpoint, and its credential are all process-fixed, so a change under a
+    // running instance is not available.
+    ("billing.batch_size", ReloadDisposition::RestartRequired),
+    ("billing.endpoint", ReloadDisposition::RestartRequired),
+    ("billing.timeout_s", ReloadDisposition::RestartRequired),
+    ("billing.token", ReloadDisposition::RestartRequired),
+    ("billing.token_env", ReloadDisposition::RestartRequired),
     ("dashboard.enabled", ReloadDisposition::RestartRequired),
     ("dashboard.public", ReloadDisposition::RestartRequired),
     (
@@ -609,6 +617,20 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     // a change cannot be applied to a live instance. Do not "optimize" this
     // to Live.
     ("deployment.profile", ReloadDisposition::RestartRequired),
+    // Email delivery and registration are published-generation facts: the
+    // mailer and the route mount are built with the generation, so a change
+    // under a running instance is not available. Both sections are inert
+    // unless the deployment profile allows them.
+    ("email.enabled", ReloadDisposition::RestartRequired),
+    ("email.from_address", ReloadDisposition::RestartRequired),
+    ("email.from_name", ReloadDisposition::RestartRequired),
+    ("email.host", ReloadDisposition::RestartRequired),
+    ("email.password", ReloadDisposition::RestartRequired),
+    ("email.password_env", ReloadDisposition::RestartRequired),
+    ("email.port", ReloadDisposition::RestartRequired),
+    ("email.timeout_s", ReloadDisposition::RestartRequired),
+    ("email.tls", ReloadDisposition::RestartRequired),
+    ("email.username", ReloadDisposition::RestartRequired),
     ("integrations.advertise_base_url", ReloadDisposition::Live),
     (
         "limits.five_hour_microdollars",
@@ -864,6 +886,15 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ),
     (
         "readiness_probe.timeout_s",
+        ReloadDisposition::RestartRequired,
+    ),
+    // Registration is a route-mount and generation fact: the routes are
+    // mounted from the published generation's configuration, so a change
+    // under a running instance is not available.
+    ("registration.base_url", ReloadDisposition::RestartRequired),
+    ("registration.enabled", ReloadDisposition::RestartRequired),
+    (
+        "registration.verification_required",
         ReloadDisposition::RestartRequired,
     ),
     ("routing.fairness_epsilon", ReloadDisposition::Live),

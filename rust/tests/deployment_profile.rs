@@ -2,8 +2,8 @@
 //! prerequisites.
 //!
 //! The profile is a load-time posture decision. These tests cover the
-//! configuration contract, the typed rejection of every operator-public
-//! profile in this release, and the operator-visible `check-config` outcome.
+//! configuration contract, paid-profile prerequisites, and the operator-visible
+//! `check-config` outcome.
 
 use std::{fs, path::Path, process::Command};
 
@@ -61,22 +61,29 @@ name = "account-a"
 
 [providers.provider-a.auth]
 mode = "none"
+
+[registration]
+enabled = true
+base_url = "http://127.0.0.1:11300"
+verification_required = false
+
+[billing]
+endpoint = "http://127.0.0.1:11300/billing"
+token = "fixture-billing-token"
 "#
     )
 }
 
 #[test]
-fn operator_public_profiles_fail_closed_naming_the_profile() {
+fn attested_operator_public_profiles_resolve_with_their_prerequisites() {
     let directory = tempdir().expect("temporary directory");
     for profile in ["public-invited", "public-paid"] {
         let path = config_path(
             directory.path(),
-            &format!("[deployment]\nprofile = \"{profile}\"\n"),
+            &provider_config_body(profile, "redistribution_approved = true\n"),
         );
-        let error = load(&path).expect_err("an operator-public profile is rejected");
-        let message = error.to_string();
-        assert!(message.contains(profile), "{message}");
-        assert!(!message.contains("unknown deployment profile"), "{message}");
+        let config = load(&path).expect("declared public-profile prerequisites resolve");
+        assert_eq!(config.deployment_profile().as_str(), profile);
     }
 }
 
@@ -98,19 +105,16 @@ fn an_unattested_operator_public_profile_names_the_missing_prerequisite() {
 }
 
 #[test]
-fn an_attested_operator_public_profile_still_fails_closed_as_unimplemented() {
+fn paid_profile_requires_a_resolved_billing_credential() {
     let directory = tempdir().expect("temporary directory");
-    for profile in ["public-invited", "public-paid"] {
-        let path = config_path(
-            directory.path(),
-            &provider_config_body(profile, "redistribution_approved = true\n"),
-        );
-        let error = load(&path).expect_err("an unimplemented profile is rejected");
-        let message = error.to_string();
-        assert!(message.contains(profile), "{message}");
-        assert!(message.contains("not implemented"), "{message}");
-        assert!(!message.contains("unknown deployment profile"), "{message}");
-    }
+    let body = provider_config_body("public-paid", "redistribution_approved = true\n")
+        .replace("token = \"fixture-billing-token\"\n", "");
+    let path = config_path(directory.path(), &body);
+    let error = load(&path).expect_err("a paid profile without a credential fails closed");
+    let message = error.to_string();
+    assert!(message.contains("public-paid"), "{message}");
+    assert!(message.contains("billing].token"), "{message}");
+    assert!(!message.contains("fixture-billing-token"), "{message}");
 }
 
 #[test]
@@ -142,6 +146,7 @@ fn check_config_reports_the_resolved_profile() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Deployment profile: local"), "{stdout}");
+    assert!(stdout.contains("Billing: not configured"), "{stdout}");
 }
 
 #[test]
@@ -215,7 +220,7 @@ fn check_config_fails_for_an_unattested_operator_public_profile() {
 }
 
 #[test]
-fn check_config_fails_for_an_attested_operator_public_profile() {
+fn check_config_accepts_a_fully_configured_paid_profile() {
     let directory = tempdir().expect("temporary directory");
     let path = config_path(
         directory.path(),
@@ -228,16 +233,21 @@ fn check_config_fails_for_an_attested_operator_public_profile() {
         .output()
         .expect("check-config runs");
     assert!(
-        !output.status.success(),
-        "an unimplemented profile must fail"
-    );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
+        output.status.success(),
+        "check-config failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(combined.contains("public-paid"), "{combined}");
-    assert!(combined.contains("not implemented"), "{combined}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Deployment profile: public-paid"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Billing: configured (host=127.0.0.1, loopback http)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("/billing"), "{stdout}");
+    assert!(!stdout.contains("fixture-billing-token"), "{stdout}");
 }
 
 #[test]

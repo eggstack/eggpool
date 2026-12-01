@@ -32,6 +32,69 @@ profile = "local"
 # terms_url = "https://example.com/terms"
 # privacy_url = "https://example.com/privacy"
 
+[email]
+# Outbound SMTP submission for verification and recovery links. Inert unless
+# [registration].enabled and the deployment profile is operator-public, and
+# required only while verification is in effect. Uses plain SMTP; there is no
+# provider SDK anywhere in the tree.
+# enabled = true
+# Submission host. At most 255 characters.
+# host = "smtp.example.com"
+# port = 587
+# Transport: "starttls" (port 587), "implicit" (port 465), or "none".
+# "none" is refused for a non-loopback host, and refused for any host when
+# credentials are set.
+# tls = "starttls"
+# Optional submission credentials. Both or neither; the password may come
+# from password_env instead of this file, which keeps it out of the
+# repository. Whatever the source, it is held as a secret and never stored in
+# the database, logged, or rendered in a diagnostic.
+# username = "eggpool"
+# password = "…"
+# password_env = "EGGPOOL_SMTP_PASSWORD"
+# Envelope sender, required: an operator owns the domain that sends the mail.
+# from_address = "no-reply@example.com"
+# Display name; empty falls back to from_address. At most 120 characters.
+# from_name = "Acme Gateway"
+# Per-send ceiling in seconds; 1 through 120.
+# timeout_s = 15
+
+[registration]
+# Self-service registration. Off by default and inert unless the deployment
+# profile is operator-public, so a local instance serves no public routes.
+# enabled = false
+# Whether a new address must confirm control of it before the account
+# becomes usable. This is the configured baseline; the operator's stored
+# choice on the admin page wins. True is the fail-safe default: enabling
+# registration without a working [email] section then fails closed at
+# check-config and startup instead of admitting unverified accounts.
+# verification_required = true
+# Absolute http(s) base URL for links in those messages. Required when
+# enabled, because a link is never built from the request Host header. At
+# most 2048 characters.
+# base_url = "https://pool.example.com"
+
+[billing]
+# Settlement delivery for a public-paid instance. Inert under local and
+# public-invited: the section is never read, and no client is built.
+# The endpoint receives one JSON record per completed request. It must accept
+# an idempotent POST keyed by the Idempotency-Key header and answer with a
+# non-empty "reference"; a 2xx without one is treated as a contract violation.
+# https is required; plain http is accepted only for a loopback host, for local
+# qualification. No query, fragment, or userinfo is accepted. At most 2048
+# bytes.
+# endpoint = "https://billing.example.com/ingest"
+# Bearer credential sent on every delivery. Set exactly one of token and
+# token_env; the credential is held as a secret, never stored in the database,
+# never exported, and never logged.
+# token = "…"
+# token_env = "EGGPOOL_BILLING_TOKEN"
+# Per-attempt timeout in seconds; 1 through 60.
+# timeout_s = 10
+# Records attempted per delivery pass; 1 through 128. The retry schedule, the
+# attempt ceiling, and the backoff cap are fixed, not configurable.
+# batch_size = 32
+
 [server]
 # Canonical LAN bind default. The server listens on all interfaces. A fresh
 # `eggpool onboard` creates the local administrator and one personal API

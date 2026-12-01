@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accounts;
+pub mod billing;
 pub mod catalog;
 mod cli;
 pub mod commercial_plan;
@@ -14,6 +15,7 @@ pub mod config_reload_policy;
 pub mod coordinator;
 pub mod db;
 pub mod deployment;
+pub mod email;
 mod error;
 pub mod health;
 pub mod identity;
@@ -26,6 +28,7 @@ pub mod provider_profile;
 pub mod providers;
 pub mod public_site;
 pub mod quota;
+pub mod registration;
 pub mod reload;
 pub mod request;
 pub mod routing;

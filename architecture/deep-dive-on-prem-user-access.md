@@ -330,6 +330,78 @@ The local CLI surface is `eggpool users`, whose subcommands are `bootstrap`,
 `defaults`, and `upstream`. `upstream add` reads the key from a TTY or
 `--secret-stdin` and writes it only to the config-adjacent `.env`.
 
+## Self-service registration and recovery
+
+A stranger becomes a member through one path, and it is not the admin's. The
+five routes in `rust/src/server/registration.rs` (`/site/register`,
+`/site/register/resend`, `/site/verify`, `/site/recover`, `/site/reset`) are
+mounted only when the deployment profile is operator-public *and*
+`[registration].enabled` is set, so a `local` instance registers no handler
+and answers 404 for every one of them. `server/middleware.rs::is_public_site_path`
+lets them through `authenticate` before any access state is read; that list is
+exact-path and profile-blind on purpose, and the profile gate is the router
+mount, not the middleware.
+
+`rust/src/registration.rs` owns the flow and nothing else writes
+`pending_registrations` or `email_tokens`. A registration writes the pending
+row and an email token in one transaction, commits, and only then spawns the
+bounded send (`email::MAIL_CONCURRENCY`), so a cancelled request leaves either
+a redeemable pending row or nothing — never a partial user. A `pending_registrations`
+row is written even when verification is off and is consumed in the same
+transaction that creates the member, because it is the only durable
+address-to-member link recovery can follow: the schema has no `users.email`.
+
+The member a registration creates is an ordinary `member`/`active` user with
+the default profile assignment and `must_change_password = 0` (the person chose
+their own password). The two defects that made the admin creation path
+unusable for this are that it sets `must_change_password = 1` and that it
+requires an administrator actor. Registration therefore calls
+`identity::hash_password` and `identity::transition_to_managed` directly and
+writes its own audit rows under the reserved actor `registration`
+(`REGISTRATION_ACTOR`). That literal is not a user id and no user may be
+created with that name; admin-created members keep their genuine admin actor.
+
+**Tokens.** A raw token is 32 CSPRNG bytes rendered as 64 lowercase hex
+characters and exists only in the message and in the handler's stack frame.
+Only two derived values are stored: `selector` (the first 16 hex characters,
+unique, the lookup key) and `digest` (SHA-256 of the whole token). Redemption
+is a single statement that requires `consumed_at IS NULL AND expires_at >
+datetime('now')` on the matching selector *and* a digest match, so a replay, an
+expired token, a wrong-purpose token, and another user's token all fail without
+a side effect. Verification tokens live 24 hours, recovery tokens 60 minutes,
+and a resend invalidates the previous token and is refused inside a 60-second
+cooldown.
+
+**Recovery** revokes the user's web sessions and personal credentials, bumps
+`auth_epoch`, and replaces the password hash in one transaction — the same set
+the admin reset performs, reached through a token instead of an administrator.
+A recovery token is accepted only for its own purpose; a verification token
+presented at `/site/reset` is refused exactly like an unknown selector.
+
+**Enumeration and abuse.** Registration, resend, and recovery answer
+identically for a known and an unknown address, and a duplicate username or
+address is refused without creating anything. Each unauthenticated route
+carries a sessionless double-submit CSRF cookie (`eggpool_public_csrf`,
+`HttpOnly`, `SameSite=Lax`, 30-minute lifetime, `Secure` on a secure
+transport), compared in constant time; a missing or wrong value is refused and
+recorded as `csrf_rejected`. `RegistrationThrottle` bounds each action per
+client address in a fixed 15-minute bucket, denies at capacity instead of
+evicting another client's entry, and the route answers `429` with
+`Retry-After: 900`. Rejections are recorded as `registration_throttled`,
+`verification_rejected`, and `recovery_throttled`, which are counts and
+categories only: no address, username, or token is stored.
+
+**Verification is a stored policy.** `policy_state.registration_verification_required`
+is nullable and `NULL` inherits `[registration].verification_required`, so an
+operator who toggles nothing gets the configured baseline. The admin page
+(`GET /admin/registration`) shows the effective value, the configured value,
+the pending count, and a secret-free one-line mail summary, and
+`POST /admin/registration` writes one `registration_settings` audit row. It
+refuses to turn verification on while no mailer is configured. The stored
+override applies to the next registration because `effective_verification` reads
+it per call; only the configured baseline and the routes themselves are
+restart-required, and the page says exactly that.
+
 ## Durable tables
 
 Identity, session, policy, budget, upstream, and security-event tables are additive migrations of the embedded chain:
@@ -348,6 +420,8 @@ Identity, session, policy, budget, upstream, and security-event tables are addit
 | 66 `personal_upstream` | `personal_upstream_grants`, `personal_upstream_bindings` |
 | 67 `security_events` | `security_events` |
 | 70 `anchored_budget_windows` | `window` CHECK widened on `user_budget_rules`, `user_budget_usage`, `user_budget_rule_audit`, `instance_budget_rules`, `instance_budget_usage`, `instance_budget_rule_audit`; `user_budget_periods`, `instance_budget_periods`; `five_hour_start` and `week_start` on both reservation tables |
+| 72 `registration` | `policy_state.registration_verification_required`, `pending_registrations`, `email_tokens` |
+| 73 `security_event_registration_codes` | `security_events` rebuilt to add `registration_throttled`, `verification_rejected`, `recovery_throttled` |
 
 Anchored budget windows keep their start in `user_budget_periods` and
 `instance_budget_periods` rather than deriving it from the clock. `BudgetWindow`
