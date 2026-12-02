@@ -19,6 +19,8 @@ Related ADRs:
   (the billing settlement boundary). Email delivery needs no decision record: it
   is standard SMTP over operator configuration, and verification is optional
   (see M006).
+- Accepted: `plans/adrs/ADR-0015-prepaid-balance-plan-allowance-and-operator-payment-boundary.md`
+  (prepaid balance, plan allowance, and the operator payment boundary).
 
 ## 1. Purpose and ownership boundary
 

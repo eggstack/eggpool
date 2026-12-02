@@ -389,6 +389,28 @@ subsystem roadmap, implementation plan, schema change, or migration is
 registered against Phase 6 yet, and no closed milestone or accepted ADR is
 reopened or changed.
 
+Prepaid balance and plan allowance (2026-12-02): the product direction is that
+an account may hold a prepaid balance and a plan allowance, that usage debits
+the plan first and the prepaid balance second unless the account disables
+overflow, and that payments happen only in round dollar amounts - a recurring
+plan and an occasional top-up - rather than per request.
+[ADR-0015](adrs/ADR-0015-prepaid-balance-plan-allowance-and-operator-payment-boundary.md)
+is accepted and records that the balance is EggPool's own double-entry ledger
+(integer microdollars, a plan-allowance bucket and a prepaid bucket, postings
+idempotent by source), that the plan/prepaid split is snapshotted at admission
+so the overflow toggle cannot race a request, that a plan grant is the
+admin-set dollar quota (expressible as a multiple of the plan price) and is
+treated as a discount rather than as money, and that the payment processor's
+credential stays with the operator's billing service. Four remaining defaults -
+no rollover, a mid-cycle change deferred to the next period, a non-negative
+prepaid floor, and no retry after a failed off-session charge - are recorded as
+assumptions that a later ADR may revise. EggPool holds no instrument, no cardholder datum,
+and no processor credential; the boundary is a signed checkout redirect, an
+authenticated idempotent credit-grant endpoint, and a bounded outbound top-up
+request. ADR-0014 is not superseded: the settlement record and its delivery
+contract are unchanged and remain `public-paid` only. No implementation plan is
+registered yet, and no closed milestone is reopened.
+
 Public deployment planning (2026-12-01, baseline `3ac4f8b8` plus the
 uncommitted M005/M010 change set): a research pass over the profile, window,
 plan, exposure, and scale surfaces registered the
