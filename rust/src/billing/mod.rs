@@ -597,17 +597,16 @@ mod write_path_tests {
                     None,
                     None,
                 )?;
-                Ok(payment_writes::maybe_enqueue_topup(
+                payment_writes::maybe_enqueue_topup(
                     connection,
                     &account_id,
                     posting,
                     20_000_000,
                     5_000_000,
-                )?)
+                )
             })
             .await
-            .expect("the crossing reads")
-            ;
+            .expect("the crossing reads");
         assert!(enqueued, "one crossing raises one request");
     }
 
@@ -747,7 +746,7 @@ mod write_path_tests {
             .expect("the preference stores");
         let refused = database
             .with_transaction(|connection| {
-                Ok(ledger::admission_split(connection, "user-2", 5_000_000, None)?)
+                ledger::admission_split(connection, "user-2", 5_000_000, None)
             })
             .await
             .expect("the split reads");
@@ -766,7 +765,7 @@ mod write_path_tests {
             .expect("the preference stores");
         let funded = database
             .with_transaction(|connection| {
-                Ok(ledger::admission_split(connection, "user-2", 5_000_000, None)?)
+                ledger::admission_split(connection, "user-2", 5_000_000, None)
             })
             .await
             .expect("the split reads");
