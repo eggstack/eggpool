@@ -325,6 +325,7 @@ record is `plans/closure/deployment-packaging/008-status.md`.
 | Public deployment | M005 — public site surface and operator customization | implemented | [M005](implementation/public-deployment/005-public-site-surface-and-operator-customization.md) | Closed through `plans/closure/public-deployment/005-status.md`: the new `[public_site]` section, a `/site` route group gated at mount time, and nine restart-required reload rows. |
 | Public deployment | M006 — self-service registration with verification | implemented | [M006](implementation/public-deployment/006-self-service-registration-with-verification.md) | Closed through `plans/closure/public-deployment/006-status.md`: `[email]` and `[registration]` sections with 13 restart-required rows, migrations v72–v73, digest-only single-use tokens, resend and self-service recovery, the sessionless double-submit token, and the `public-invited` prerequisite set. |
 | Public deployment | M007 — billing metering and settlement boundary | implemented | [M007](implementation/public-deployment/007-billing-metering-and-settlement-boundary.md) | Closed through `plans/closure/public-deployment/007-status.md`: five restart-required `[billing]` rows, migration v74, the admission tariff snapshot, the settlement and delivery writes inside the finalization transaction, the generation-leased delivery task, and the tariff/retry/export surfaces. |
+| Public deployment | M009 — prepaid allowance ledger and admission debit | ready | [M009](implementation/public-deployment/009-prepaid-allowance-ledger-and-admission-debit.md) | Hard deps M003 and M007 are closed. One append-only migration (v75), a new restart-required `[billing]` accounting leaf, the admission split with a `402` refusal, finalization postings, period expiry, and the grant/adjustment surfaces. No payment processor is involved. |
 | Security hardening | M001 — provider request credential-header exclusion | ready | [M001](implementation/security-hardening/001-provider-request-credential-header-exclusion.md) | No dependencies; two header filters plus an observed-upstream test. |
 | Security hardening | M002 — security configuration truthfulness | ready | [M002](implementation/security-hardening/002-security-configuration-truthfulness.md) | No dependencies; keeps serde compatibility and reload classification unchanged. |
 | Security hardening | M003 — authentication event audit | ready | [M003](implementation/security-hardening/003-authentication-event-audit.md) | No hard dependencies; soft on M004 for the denial vocabulary; one additive migration. |
@@ -408,8 +409,9 @@ assumptions that a later ADR may revise. EggPool holds no instrument, no cardhol
 and no processor credential; the boundary is a signed checkout redirect, an
 authenticated idempotent credit-grant endpoint, and a bounded outbound top-up
 request. ADR-0014 is not superseded: the settlement record and its delivery
-contract are unchanged and remain `public-paid` only. No implementation plan is
-registered yet, and no closed milestone is reopened.
+contract are unchanged and remain `public-paid` only. Two implementation plans are now registered: M009 (the ledger, the admission
+split, and the debit) is ready, and M010 (the payment boundary) is blocked on
+it. No closed milestone is reopened.
 
 Public deployment planning (2026-12-01, baseline `3ac4f8b8` plus the
 uncommitted M005/M010 change set): a research pass over the profile, window,
@@ -444,6 +446,7 @@ Unblock audit (on-prem member access, 2026-11-10): M001–M005 are closed by the
 | Subsystem | Milestone | Blocker |
 |---|---|---|
 | Public deployment | M008 — public-profile scale qualification | Operational: representative hardware. The current measured envelope covers at most 16 concurrent streams at 341 req/s on a 16-vCPU host. Planned and blocked through `plans/implementation/public-deployment/008-public-profile-scale-qualification.md`. |
+| Public deployment | M010 — operator payment boundary and auto top-up | Hard: M009, because the boundary credits a ledger that does not exist yet. Interface: the operator's billing service, which this repository does not ship; ADR-0015 decision 4 fixes the contract, so implementation may proceed against a test double while closure needs one operator-side run or a recorded substitute. Planned and blocked through `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md`. |
 | Security hardening | M006 — release artifact signature authority | Hard: an accepted ADR for the signature mechanism, key custody, rotation, and installer behavior. Operational: signing-key provisioning in the release environment. |
 | Security hardening | M008 — russh advisory resolution | Hard: an Eggress release permitting `russh >=0.65`, or an accepted ADR for vendoring a patched `0.62.x` or for removing the default `ssh` feature. No advisory exception is an acceptable path. |
 | Deployment and packaging | M011 — Eggup staged standalone update | Hard: M010's manifest mapping, an accepted ADR selecting the exact Eggup API/dependencies and ownership boundary, and proof that rollback evidence can span EggPool's async restart without blocking the current-thread runtime. |

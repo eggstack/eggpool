@@ -67,6 +67,10 @@ gate, streaming bridge, or `current_thread` runtime (§5).
 - Charges derive only from an immutable settlement record; estimates,
   telemetry, and dashboard totals are never billable (invariant 14).
 - Payment instruments never enter EggPool storage.
+- A balance is derived from immutable postings, and a cached bucket value
+  equals the sum of its postings.
+- A spend order is fixed at admission, so a later toggle, grant, or expiry
+  cannot retroactively change what a request was charged against.
 
 ### Capabilities
 
@@ -242,6 +246,20 @@ from completed requests under a paid profile, with idempotent delivery to an
 external provider and reconciliation against a stored provider reference.
 Nothing in the request hot path waits on the billing provider.
 
+**Ledger and payment boundary.** Balances are EggPool's own double-entry
+records: signed integer-microdollar postings into a period-scoped
+`plan_allowance` bucket and an unscoped `prepaid` bucket, idempotent by source,
+with a cached bucket value that must reconcile to its postings (ADR-0015
+decision 1). Admission snapshots the plan/prepaid split with the request so a
+toggle changed in flight cannot produce an ambiguous charge (decision 2), and a
+plan grant is the operator-set dollar quota, frozen into a period when the
+period opens (decision 3). The processor stays outside EggPool, behind three
+interfaces - a signed checkout redirect, an authenticated idempotent credit
+grant, and a bounded top-up request - and no instrument, cardholder datum, or
+processor credential enters the tree (decision 4). Accounting is enabled by
+configuration rather than by profile, and it widens exactly one existing gate:
+the admission price snapshot (decision 5).
+
 **Scale.** Extend the existing Q008 qualification harness to long-lived stream
 concurrency at 64/256/1,024 with realistic provider latency, then let evidence
 choose interventions. Cheapest first: allow concurrent readers through the
@@ -258,6 +276,12 @@ envelope and needs its own decision.
 - M001 → M006 (hard): registration is a public-profile capability.
 - M005 → M006 (hard): registration needs a public entry point.
 - M003 → M007 (hard): settlement bills against a plan.
+- M003 and M007 → M009 (hard): a ledger grant names a plan product, and a
+  ledger debit names a priced completion.
+- M009 → M010 (hard): a credit has no destination until the ledger exists.
+- M010 → the operator's billing service (interface): ADR-0015 decision 4 fixes
+  the three interfaces, so implementation proceeds against a test double while
+  closure needs one operator-side run or a recorded substitute.
 - M005 → dashboard asset modules (interface): reuses layout/format helpers
   without changing admin rendering.
 - M002 → existing budget admission/settlement (interface): stable internal
@@ -469,6 +493,62 @@ any runtime change is separately decided and re-qualified.
 
 Deferred work: multi-node.
 
+### Milestone 9 — Prepaid allowance ledger and admission debit
+
+Class: capability
+
+Objective: an account can hold a plan allowance and a prepaid balance;
+admission refuses an unfunded request, and a completed request is debited
+exactly its settled amount against the split fixed when it was admitted.
+
+Dependencies: M003 and M007 (hard).
+
+Deliverable boundary: migration v75 (postings, cached balances, per-account
+overflow, plan periods, admission splits, and the plan grant columns), the
+admission split with a `402` refusal, finalization postings, period expiry,
+operator grant and adjustment surfaces, and a member balance with the overflow
+toggle.
+
+Identifier: `plans/implementation/public-deployment/009-prepaid-allowance-ledger-and-admission-debit.md`.
+
+User or operator value: usage is accounted against money that was actually
+granted, and an account cannot spend a balance it does not hold.
+
+Exit conditions: a debit realizes exactly the settlement amount across the
+snapshotted split; a replay realizes nothing; no bucket goes negative; a cached
+balance equals the sum of its postings; with accounting disabled nothing
+changes.
+
+Deferred work: everything that touches a payment processor (M010).
+
+### Milestone 10 — Operator payment boundary and auto top-up
+
+Class: capability
+
+Objective: a member raises their balance or opens a plan period through the
+operator's billing service, in round dollar amounts, with no instrument
+entering EggPool.
+
+Dependencies: M009 (hard). The operator's billing service (interface).
+
+Deliverable boundary: a `[payments]` section with secret handling, a signed
+checkout redirect, one authenticated idempotent credit-grant endpoint, auto
+top-up on a threshold crossing with disable-on-failure, recorded consent, and
+the member and operator surfaces.
+
+Identifier: `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md`.
+
+User or operator value: money can enter the system without the operator's
+processor becoming an EggPool dependency.
+
+Exit conditions: a credit applies only on an authenticated confirmation; a
+replay changes nothing and a conflicting replay is refused; auto top-up fires
+once per crossing and never re-enables itself; no secret is displayed, logged,
+stored, or exported; an absent `[payments]` section behaves exactly as today.
+
+Deferred work: tax, invoicing, rail refunds, and the operator's regulatory
+posture.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -547,6 +627,16 @@ focused-target index in the development skill). Scale claims cite
 - **Payment-instrument adjacency.** Even refusing to store instruments, a
   billing integration may receive them. The design must state where they are
   handled and that they never reach EggPool storage.
+- **Margin on a granted quota.** A plan grant is list-equivalent usage while
+  the tariff is wholesale cost, so a multiplier above the list-to-wholesale
+  ratio loses money on every token. ADR-0015 decision 3 requires the grant to
+  be shown against tariff cost before a plan is sold; it does not make the
+  comparison automatic.
+- **Resolved: the ledger and the payment boundary.** ADR-0015 (accepted) fixes
+  the buckets, the spend order, the grant, the three payment interfaces, and
+  the rule that the processor's credential stays with the operator's billing
+  service. M009 and M010 are planned against it; neither is implemented, so no
+  balance exists yet.
 
 ## 11. Completion definition
 
@@ -554,7 +644,9 @@ The roadmap closes when: `local` is provably unchanged with every optional
 profile disabled; each shipped profile has documented prerequisites, a
 fail-closed startup check, and a measured envelope; attestation is enforced;
 plans and windows are qualified end to end; a charge traces to a settlement
-record and never to an estimate; and no invariant in §2 regressed.
+record and never to an estimate; every balance movement traces to a posting
+with a source, and a settled debit equals its settlement amount; and no
+invariant in §2 regressed.
 
 ## 12. Milestone status
 
@@ -568,3 +660,5 @@ record and never to an estimate; and no invariant in §2 regressed.
 | 6 | closed | `plans/implementation/public-deployment/006-self-service-registration-with-verification.md` | `plans/closure/public-deployment/006-status.md` | — |
 | 7 | closed | `plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` | `plans/closure/public-deployment/007-status.md` | — |
 | 8 | blocked | `plans/implementation/public-deployment/008-public-profile-scale-qualification.md` | — | Operational: representative hardware. The measured envelope covers at most 16 concurrent streams. |
+| 9 | ready | `plans/implementation/public-deployment/009-prepaid-allowance-ledger-and-admission-debit.md` | — | — |
+| 10 | blocked | `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md` | — | Hard: M009. |
