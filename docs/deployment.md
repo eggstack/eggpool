@@ -9,6 +9,409 @@ macOS arm64; Windows and other unqualified targets are unsupported. See
 [Upgrade and rollback](upgrading.md) for exact cross-era transitions and the
 standalone raw-binary authority.
 
+## Deployment profile
+
+`[deployment].profile` states what an installation serves, and each profile
+owns its prerequisites. It defaults to `local`, which is the posture every
+existing installation already runs:
+
+```toml
+[deployment]
+profile = "local"
+```
+
+| Profile | Serves | Availability |
+|---|---|---|
+| `local` | The operator, over loopback or a trusted LAN | Available |
+| `public-invited` | Invited users who sign in, behind the public prerequisites | Available with its prerequisites |
+| `public-paid` | Paying customers, behind the public prerequisites plus a settlement record | Available with its prerequisites |
+
+`local` stays the default and changes nothing: no public route is mounted and
+`/v1` keeps its existing authentication. The two operator-public values are
+opt-in, and each starts only when its own prerequisites hold. `public-invited`
+requires at least one enabled attested account, `[registration].enabled`, and a
+configured `[email]` section while verification is in effect. `public-paid`
+requires an attested account and a usable `[billing]` endpoint with a resolved
+secret. A missing item is refused, naming the configuration key, instead of
+starting a half-configured instance. A public profile can never widen exposure
+by being mistyped: an unrecognised value is refused and lists the accepted ones.
+
+The profile is checked twice - by `Config::validate` at load and again when a
+runtime generation is built - so a caller that constructs a generation directly
+cannot publish a profile that was never resolved. It is restart-required:
+`eggpool rehash` classifies `deployment.profile` as a restart because the
+profile decides which routes and prerequisites exist at startup.
+
+`eggpool check-config` prints the resolved profile as its first detail line. It also
+prints `Attested accounts: {attested} of {enabled}` so a `local` operator can see what would
+qualify before switching profiles. The line is a count: no account name, key, or environment
+value is echoed.
+
+### Upstream redistribution attestation
+
+An operator-public profile requires at least one upstream account the operator has attested may
+be redistributed to people the operator did not create offline. The attestation is a per-account
+configuration fact, not a durable record: there is no timestamp, actor, or attestation history,
+and configuration is the authority.
+
+```toml
+[[providers.opencode-go.accounts]]
+name = "personal"
+redistribution_approved = true
+```
+
+The key is absent by default, and absence means *not approved*: the closed posture is the default.
+It is inert under `local`, which never requires an attestation and never filters an account
+because of it.
+
+Under an operator-public profile the key is a startup prerequisite. A configuration with no
+enabled attested account is refused with a message that names the profile and the exact
+configuration path:
+
+```
+deployment profile "public-invited" requires at least one enabled upstream account with `redistribution_approved = true` under `[[providers.<id>.accounts]]`
+```
+
+An attested account is still refused in this release, because no operator-public capability ships
+yet. The refusal never names an account, a key, or an environment value: it is a count-based
+statement about the configuration.
+
+When an operator-public profile does start, an account without the attestation is never offered as
+a routing candidate, and the exclusion is recorded as `redistribution_unattested`. That is an
+authorization decision, not a health signal: the account keeps its health, quota, and dashboard
+rows, and it is excluded before scoring rather than ranked lower. Flipping the key is
+restart-required, so a running instance keeps the eligible set it was published with.
+
+## Public site
+
+Under an operator-public deployment profile, EggPool serves a small public page set: a landing
+page at `/site`, a pricing page at `/site/pricing`, and an entry point to sign-in. The pages
+are unauthenticated, set no cookie, and carry no admin data, no model list, and no usage figure.
+
+The pages are branded from the `[public_site]` section:
+
+```toml
+[public_site]
+assets_dir = "/var/lib/eggpool/site"
+brand_name = "Acme Gateway"
+tagline = "One gateway, many upstreams."
+intro = "A single endpoint in front of several upstream providers."
+pricing_copy = "Ask the operator for the plans and terms that apply to you."
+primary_color = "#16202c"
+accent_color = "#2f7d5c"
+terms_url = "https://example.com/terms"
+privacy_url = "https://example.com/privacy"
+```
+
+There is deliberately no on/off switch in this section: the deployment profile is the switch. Under
+the default profile the section is inert, no public route is mounted, and no file in `assets_dir`
+is read.
+
+| Key | Bound |
+|---|---|
+| `assets_dir` | Optional directory of operator images. Never read under a closed profile. |
+| `brand_name` | At most 120 characters. Empty uses the embedded name. |
+| `tagline` | At most 200 characters. |
+| `intro` | At most 2000 characters. |
+| `pricing_copy` | At most 4000 characters. |
+| `primary_color`, `accent_color` | Empty or exactly `#rrggbb`. |
+| `terms_url`, `privacy_url` | Empty or an absolute `http`/`https` URL. |
+
+Every key is restart-required: the branding belongs to the published runtime generation.
+
+**Operator assets.** `assets_dir` may contain a `logo` and a `favicon`, with an `svg`, `png`,
+`jpg`, `jpeg`, `webp`, or `ico` extension. The file name must be a bare name: a name with a
+path separator, a parent-directory sequence, or a leading dot is refused, as is a file larger than
+512 KiB. A refused asset does not fail the instance: that one slot falls back to the embedded
+default and the operator gets a diagnostic. An asset directory that is missing, is not a directory,
+or cannot be listed *is* an error, because the instance cannot honour what the operator declared.
+
+Assets are served from a digest-qualified URL, so a stale link never shows another generation's
+branding. The response is immutable, `nosniff`, and carries a `default-src 'none'` content
+security policy so a hostile SVG cannot act as a document.
+
+**The apex is yours.** EggPool serves the public pages under `/site`. Presenting them at the apex
+is an edge concern: terminate TLS and route the apex to `/site` in the proxy you already own.
+EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
+the edge.
+
+## Email and self-registration
+
+Under an operator-public profile you can let people create their own account
+instead of issuing one at the admin console. Registration is off by default and
+is inert under the `local` profile: no route is mounted, no mail is attempted,
+and no file in this section is read.
+
+```toml
+[registration]
+enabled = true
+verification_required = true
+base_url = "https://pool.example.com"
+
+[email]
+enabled = true
+host = "smtp.example.com"
+port = 587
+tls = "starttls"
+username = "eggpool"
+password_env = "EGGPOOL_SMTP_PASSWORD"
+from_address = "no-reply@example.com"
+from_name = "Acme Gateway"
+timeout_s = 15
+```
+
+Registration is mounted only when the profile is operator-public **and**
+`[registration].enabled` is true. Enabling it under `local` changes nothing;
+selecting an operator-public profile without it is refused at start-up with a
+diagnostic naming the missing key, because a public site whose only action is a
+sign-in nobody can be issued is a half-configured instance.
+
+`base_url` is required and must be an absolute `http`/`https` URL. It is where
+verification and recovery links point; a link is never built from the request's
+`Host` header, which the client controls.
+
+| Key | Bound |
+|---|---|
+| `registration.enabled` | Boolean. Off by default. |
+| `registration.verification_required` | Boolean. The configured baseline; the operator's stored choice on the admin page wins. Defaults to `true`. |
+| `registration.base_url` | Required when enabled. Absolute `http`/`https` URL, no credentials, no query, no fragment, at most 2048 bytes. |
+| `email.enabled` | Boolean. Off by default. |
+| `email.host` | Submission host or IP literal, at most 255 bytes. |
+| `email.port` | 1-65535. |
+| `email.tls` | `starttls`, `implicit`, or `none`. `none` is accepted only for a loopback host. |
+| `email.username` | Set together with `password` or `password_env`. |
+| `email.password`, `email.password_env` | The SMTP password. Prefer the environment variable: it keeps the secret out of the file. |
+| `email.from_address` | Required when enabled. One address with exactly one at-sign. |
+| `email.from_name` | Display name; empty falls back to the address. |
+| `email.timeout_s` | 1-60 seconds. |
+
+The section is plain SMTP submission. There is no provider integration and no
+vendor SDK, so any SMTP relay you already run is the transport.
+
+**Verification.** With `verification_required = true` a registration creates
+nothing usable: it stores a pending record and sends a link that expires in 24
+hours. Visiting the link creates the account. With verification off the account
+is created immediately and no mail is sent, which is why the profile gate
+refuses to start under `public-invited` with verification on and no usable mail
+section: every registration would otherwise be stuck unfinished. "Usable" means
+the section resolves to a mailer - a host, a sender, and a password when a
+username is set - not merely that `enabled`, `host`, and `from_address` are
+present. A service that cannot build a mailer refuses the registration outright
+instead of accepting one and dropping the link.
+
+The admin page at `/admin/registration` shows the effective and configured
+values, the pending count, and a one-line mail summary (host, port, transport,
+sender - never the credential). It can turn verification on or off and refuses
+to turn it on while no mailer is configured. The stored choice applies to the
+**next** registration: it is read from the instance settings on every request,
+so no restart is needed. The configured baseline
+(`[registration].verification_required`), the routes, and the mail settings are
+restart-required, because those belong to the published runtime generation.
+
+**Recovery.** `/site/recover` mails a 60-minute link that sets a new password,
+revokes the account's web sessions and personal tokens, and bumps its credential
+epoch. It is the member's own path back in; the admin reset still exists and is
+unchanged. Recovery reaches the members who registered themselves, because their
+address is held on the pending registration that created them: `users` has no
+email column. A member an administrator created at the console never had an
+address stored, so the console reset is their only way back in. Recovery needs
+the mail section: without a mailer both the form and
+the submission answer `503` instead of promising a link nothing can send. One
+mail goes out per member per minute regardless of the per-address budget, so a
+repeated submission cannot flood a member's inbox.
+
+**Resend.** `/site/register/resend` serves the form and takes an address; the
+pending page links to it, because a visitor whose link never arrived cannot use
+password recovery. A consumed registration is kept after retention, since it is
+the only durable address-to-member link recovery can follow; only an expired
+registration nobody completed is reclaimed.
+
+**Abuse handling.** Each route carries a sessionless double-submit CSRF cookie,
+and each action is bounded per client address: 5 registrations, 10 verifies, 5
+recoveries, and 10 resends per 15 minutes, then `429` with `Retry-After: 900`.
+Registration, resend, and recovery answer identically for a known and an unknown
+address, so the routes cannot be used to enumerate accounts. Throttles,
+rejections, and CSRF failures are recorded as security events carrying a count
+and a category - never an address, a username, or a token.
+
+**What you own.** Deliverability: SPF, DKIM, and DMARC for `from_address` are
+yours, and a relay that silently drops mail looks exactly like a person who did
+not click. That is why the pending count on the admin page matters. The token
+lifetime, the per-action limits, and the cooldown are fixed, not configurable.
+
+**Reverting.** Set `[registration].enabled = false` and restart: the routes
+unmount and existing accounts keep working. Nothing is deleted, and no
+migration is reversed.
+
+## Billing settlement
+
+`public-paid` is the only profile that produces a charge. It starts when its
+declarations hold: an attested upstream account and a resolved `[billing]`
+endpoint with a resolved bearer credential. A missing item is refused at
+start-up with a diagnostic naming the configuration path, never the secret.
+
+```toml
+[deployment]
+profile = "public-paid"
+
+[billing]
+endpoint = "https://billing.example.com/ingest"
+token_env = "EGGPOOL_BILLING_TOKEN"
+timeout_s = 10
+batch_size = 32
+```
+
+`local` and `public-invited` write no settlement row, add no query to their
+request path, and build no client. That is not a switch you can forget: the
+profile is the switch.
+
+| Key | Bound |
+|---|---|
+| `endpoint` | Absolute URL. `https`, or `http` only for a loopback host. No userinfo, no query, no fragment. At most 2048 bytes. |
+| `token`, `token_env` | Exactly one. The bearer credential, held as a configuration secret. |
+| `timeout_s` | 1-60 seconds per attempt. |
+| `batch_size` | 1-128 records attempted per delivery pass. |
+
+Every key is restart-required: the client is built with the published runtime
+generation.
+
+**The tariff.** An operator prices upstream model paths; a path with no price is
+unbillable and reported rather than charged at zero. `/admin/billing` shows the
+current table and its revision. Each edit writes a complete new revision, and a
+request settles at the revision captured when it was **admitted**, so an edit
+during a request never changes what that request costs. An explicit free marker
+is a different thing from a missing price: free is a stored zero, unbillable is
+a gap with no record.
+
+**What a record is.** One completed logical request produces at most one
+immutable record: the opaque user id, the plan and its version when one applies,
+the admission tariff revision, the five token counts, the four applied prices,
+an integer USD microdollar amount, the free marker, and a UTC timestamp. No
+prompt, response, credential, or address is in it, so the export can leave the
+instance. A record is never amended, deleted, or replaced; contract 1 has no
+correction, refund, or proration record, and those stay your ledger's business.
+
+**What your receiver must do.** Accept a single-record `POST` with
+`Authorization: Bearer <credential>`, `Content-Type: application/json`,
+`Idempotency-Key: <settlement_id>`, and `EggPool-Contract: 1`, and answer with a
+JSON body carrying a non-empty `reference` of at most 128 characters. Treat two
+requests with the same key as one record: a retry re-sends a byte-identical body
+under the same key, so an idempotent receiver cannot double-charge, and a
+receiver that ignores the key will.
+
+A `2xx` **without** a reference is a contract violation and is recorded as a
+terminal failure - without the reference you cannot reconcile. A `409` is
+accepted as a duplicate and the record is marked delivered. A `408`, `425`,
+`429`, any `5xx`, a timeout, or an unreachable endpoint stays pending and is
+retried with capped backoff from 30 seconds to 24 hours, for at most 10 attempts
+or 7 days, after which it becomes failed. Any other `4xx` fails immediately,
+because repeating a request the receiver rejected as malformed or unauthorized
+only hides a misconfiguration. Those four numbers are fixed, not configuration.
+
+**It never touches a request.** Delivery runs outside every request, publication,
+and finalization transaction. An unreachable endpoint never delays or fails a
+request; the durable local row is the boundary of record and the network is a
+courier. The backlog survives a restart, and a failed record is visible on
+`/admin/billing` with a manual retry that reuses the original id and body and
+writes one audit row.
+
+**Reconciling.** `eggpool settlements export` writes the records and their
+delivery facts as JSON lines, and `/admin/billing` shows the pending, delivered,
+failed, and unbillable counts. `eggpool status` prints one secret-free billing
+line. Reconciliation is one-way by design: EggPool can state what it sent and
+what the receiver acknowledged, not what the receiver stored, and contract 1
+offers no query API that would pretend otherwise.
+
+**What you own.** The endpoint, its credential, its storage, its idempotent
+receiver, and every tax, invoice, refund, and proration duty. EggPool stores no
+payment instrument and no cardholder datum, and neither the contract nor the
+database has a field for one.
+
+**Reverting.** Select a different profile and restart. Records already written
+stay; nothing is deleted, no migration is reversed, and no request path changes.
+
+## Allowance Accounting and the Payment Boundary
+
+Ledger accounting is a different switch from settlement recording. Set
+`[billing].allowance_accounting = true` and admission debits a plan allowance
+and a prepaid balance instead of running free: a funded request proceeds, and a
+request the two buckets cannot fund is refused with `402` and the code
+`insufficient_balance` before any request row exists or any provider attempt is
+consumed. Accounting is profile-independent - it is not tied to `public-paid` -
+while the settlement record above stays `public-paid` only. Under a different
+profile with accounting on, the ledger posts and no settlement row is written.
+
+```toml
+[billing]
+allowance_accounting = true
+
+[payments]
+checkout_base_url = "https://billing.example.com/checkout"
+signing_key_env = "EGGPOOL_PAYMENTS_SIGNING_KEY"
+grant_token_env = "EGGPOOL_PAYMENTS_GRANT_TOKEN"
+topup_url = "https://billing.example.com/topup"
+default_amount_microdollars = 20000000
+max_amount_microdollars = 50000000
+auto_topup_threshold_microdollars = 5000000
+```
+
+`[payments]` is the operator payment boundary, and it is inert when absent.
+EggPool stores no payment instrument, no cardholder datum, and no processor
+credential, runs no processor SDK, and serves no card form: the browser leaves
+for your checkout URL, and money becomes balance only when your service
+confirms the credit on `POST /payments/credit`. A redirect is never evidence of
+payment. [The payment boundary](payment-boundary.md) is the contract your
+service implements; the summary is here.
+
+| Key | Bound |
+|---|---|
+| `checkout_base_url` | Absolute URL. `https`, or `http` only for a loopback host. No query, no fragment, no userinfo. At most 2048 bytes. Requires a signing key. |
+| `signing_key`, `signing_key_env` | Exactly one. The HMAC key for the signed checkout link and the top-up body, held as a configuration secret. |
+| `grant_token`, `grant_token_env` | Exactly one. The bearer credential your service presents on the credit route, compared in constant time. Absent means the route is not mounted at all. |
+| `topup_url` | Where an automatic top-up request is delivered. Same URL rules. Requires a signing key. |
+| `default_amount_microdollars` | Integer microdollars, whole dollars only. The default a member is offered. |
+| `max_amount_microdollars` | At least the default. Bounds a typed amount and rejects an inbound credit confirmation above it. |
+| `auto_topup_threshold_microdollars` | Between zero and the ceiling. The prepaid level at or below which an account with consent on file raises one top-up request. |
+
+Every leaf is restart-required, and a malformed value fails the configuration
+rather than being clamped: a non-whole-dollar amount, a ceiling below the
+default, a threshold above the ceiling, two secrets in one pair, or an `http`
+URL to a non-loopback host is refused with a diagnostic naming the leaf and
+never the value. `eggpool check-config` adds one `Accounting:` line and one
+`Payments:` line that report which interfaces resolved - checkout, grants,
+top-ups - and nothing else: no URL, no amount, no credential.
+
+**Member surface.** The billing panel on `/my-account` shows both balances and
+the period end, the overflow toggle, a plan purchase, a top-up, the auto top-up
+setting, the consent state for on-behalf-of charges, and the last 20 postings.
+The account is always the session's, never a form field, so a member cannot
+address another account's ledger. The forms post to `/account/billing/*` and
+are unmounted when accounting is off.
+
+**Operator surface.** `/admin/billing` adds both balances per account, a
+reconciliation view that reports drift and repairs nothing, the grant form, the
+adjustment form, the payment-boundary summary, and the pending and failed
+top-up rows. `POST /admin/billing/grant` opens a plan period, bounded to
+100,000 dollars of frozen quota; `POST /admin/billing/adjustment` posts one
+audited credit or debit bounded to 10,000 dollars and refuses a debit that
+would take a bucket below zero; `POST /admin/billing/topup/reenable` clears a
+top-up failure and requires current consent.
+
+**Automatic top-up.** A member with consent may ask for a top-up when the
+prepaid bucket falls to the threshold. One threshold crossing raises one
+request, delivered to `topup_url` under the same fixed retry policy as
+settlement delivery: capped backoff from 30 seconds to 24 hours, at most 10
+attempts, then failed. A terminal failure or an exhausted retry budget disables
+auto top-up for that account instead of asking again. Delivery is not a credit:
+the credit arrives only when your service confirms the payment.
+
+**Reverting.** Set `allowance_accounting = false`, remove `[payments]`, and
+restart. No balance is consulted, no `402` is reachable, the credit route
+unmounts, and the billing panels render nothing new. Postings, plan periods,
+consent rows, and top-up requests stay readable and are never deleted or
+rewritten.
+
+
 ## Personal Use (Recommended for LAN/Raspberry Pi)
 
 Runs under your current user with your existing config. Not intended

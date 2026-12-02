@@ -177,6 +177,15 @@ impl FinalizationError {
 pub struct DurableFinalizer {
     database: Database,
     fault_injector: Option<CoordinatorFaultInjector>,
+    /// Whether a completed billable request writes a settlement record. This is
+    /// the paid profile, and it stays exactly as closed in ADR-0014.
+    settlement_enabled: bool,
+    /// Whether the ledger is authoritative: a completed request debits the
+    /// split captured at admission.
+    accounting_enabled: bool,
+    /// Auto top-up defaults, present only when the payment boundary is
+    /// configured to deliver a request.
+    topup_defaults: Option<(i64, i64)>,
 }
 
 impl DurableFinalizer {
@@ -184,7 +193,21 @@ impl DurableFinalizer {
         Self {
             database,
             fault_injector: None,
+            settlement_enabled: false,
+            accounting_enabled: false,
+            topup_defaults: None,
         }
+    }
+
+    pub fn with_settlement_enabled(mut self, enabled: bool) -> Self {
+        self.settlement_enabled = enabled;
+        self
+    }
+
+    pub fn with_accounting(mut self, enabled: bool, topup_defaults: Option<(i64, i64)>) -> Self {
+        self.accounting_enabled = enabled;
+        self.topup_defaults = topup_defaults;
+        self
     }
 
     /// Attach a test-only crash fault injector. `None` (the default) keeps
@@ -337,14 +360,15 @@ impl DurableFinalizer {
         let data = data.clone();
         let target_status = data.outcome.request_status().to_owned();
         let detail = data.error_detail.as_deref().map(sanitize_detail);
+        let settlement_enabled = self.settlement_enabled;
+        let accounting_enabled = self.accounting_enabled;
+        let topup_defaults = self.topup_defaults;
         let result = self.database.with_named_transaction(
             crate::db::TransactionKind::Finalization,
             move |connection| {
             let request = crate::db::hot_statements::query_row(
                 connection,
-                    "SELECT account_id, model_id, provider_id, protocol, streamed, status,
-                            user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id
-                     FROM requests WHERE id = ?1",
+                    crate::db::hot_statements::BILLING_FINALIZATION_REQUEST_SQL,
                     [identity.db_request_id],
                     |row| {
                         Ok((
@@ -360,6 +384,9 @@ impl DurableFinalizer {
                             row.get::<_, String>(9)?,
                             row.get::<_, String>(10)?,
                             row.get::<_, Option<String>>(11)?,
+                            row.get::<_, Option<i64>>(12)?,
+                            row.get::<_, Option<String>>(13)?,
+                            row.get::<_, Option<i64>>(14)?,
                         ))
                     },
                 )
@@ -377,6 +404,9 @@ impl DurableFinalizer {
                 principal_kind,
                 request_kind,
                 parent_proxy_request_id,
+                tariff_revision,
+                plan_id,
+                plan_assignment_version,
             )) = request
             else {
                 return Ok(TxnResult::Invariant {
@@ -610,6 +640,129 @@ impl DurableFinalizer {
                     return Ok(TxnResult::Invariant { entity: "reservation", id: identity.reservation_id, reason: "zero-row reservation transition did not converge".into() });
                 }
             }
+            // A billable settlement is a local fact committed with this first
+            // logical completion. Estimates and defaulted missing token counts
+            // never enter this path.
+            let mut billable: Option<(crate::billing::settlement::SettlementTokens, i64)> = None;
+            let mut settlement_source: Option<String> = None;
+            if request_transitioned
+                && attempt_changed == 1
+                && terminalize_request
+                && data.outcome == FinalizationOutcome::Completed
+                && request_kind == "logical"
+                && tariff_revision.is_some()
+                && user_id.is_some()
+            {
+                let applied: Option<(i64, i64, i64, i64, i64)> =
+                    crate::db::hot_statements::query_row(
+                        connection,
+                        crate::db::hot_statements::BILLING_SETTLEMENT_PRICE_SQL,
+                        tokio_rusqlite::rusqlite::params![tariff_revision, provider_id, model_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    ).optional()?;
+                if let Some((input_price, output_price, cache_read_price, cache_write_price, free)) = applied {
+                    let price = crate::billing::tariff::TariffPrice {
+                        provider_id: provider_id.clone(), model_id: model_id.clone(), input_price,
+                        output_price, cache_read_price, cache_write_price, free: free != 0,
+                    };
+                    let reported = crate::billing::settlement::ReportedCounts {
+                        input: data.input_tokens_reported.is_some(),
+                        output: data.output_tokens_reported.is_some(),
+                        cache_read: data.cache_read_input_tokens.is_some(),
+                        cache_write: data.cache_write_input_tokens.is_some(),
+                    };
+                    if crate::billing::settlement::has_required_counts(&price, reported) {
+                        let tokens = crate::billing::settlement::SettlementTokens {
+                            input: data.input_tokens, output: data.output_tokens,
+                            cache_read: data.cache_read_tokens, cache_write: data.cache_write_tokens,
+                            reasoning: data.reasoning_tokens,
+                        };
+                        let amount = match crate::billing::settlement::amount_microdollars(&price, tokens) {
+                            Ok(amount) => amount,
+                            Err(_) => return Ok(TxnResult::Invariant {
+                                entity: "settlement", id: identity.db_request_id,
+                                reason: "billable amount is outside the supported integer range".into(),
+                            }),
+                        };
+                        billable = Some((tokens, amount));
+                        // Settlement recording stays owned by the paid profile:
+                        // accounting widens the admission snapshot only, so a
+                        // profile that writes no settlement still writes none.
+                        if settlement_enabled {
+                            let mut id_bytes = [0_u8; 16];
+                            if getrandom::fill(&mut id_bytes).is_err() {
+                                return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                            }
+                            let settlement_id = id_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                            let inserted = crate::db::hot_statements::execute(
+                                connection,
+                                crate::db::hot_statements::BILLING_SETTLEMENT_INSERT_SQL,
+                                tokio_rusqlite::rusqlite::params![
+                                    settlement_id, identity.proxy_request_id, user_id, plan_id,
+                                    plan_assignment_version, tariff_revision, tokens.input, tokens.output,
+                                    tokens.cache_read, tokens.cache_write, tokens.reasoning,
+                                    price.input_price, price.output_price, price.cache_read_price,
+                                    price.cache_write_price, amount, i64::from(price.free),
+                                ],
+                            )?;
+                            if inserted == 1 {
+                                crate::db::hot_statements::execute(
+                                    connection,
+                                    crate::db::hot_statements::BILLING_DELIVERY_INSERT_SQL,
+                                    [settlement_id.as_str()],
+                                )?;
+                                settlement_source = Some(settlement_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Accounting debits the settled amount against the split fixed at
+            // admission. A terminal request that settled nothing releases its
+            // hold, so a cancelled request never leaves money committed. The
+            // posting shares this transaction, so the ledger and the request
+            // either both move or neither does.
+            if accounting_enabled && terminalize_request {
+                match billable {
+                    Some((_tokens, amount)) => {
+                        let (source_kind, source_id) = match settlement_source {
+                            Some(settlement_id) => ("settlement", settlement_id),
+                            None => ("request", identity.db_request_id.to_string()),
+                        };
+                        let account_id = user_id.clone().unwrap_or_default();
+                        if let Some(outcome) = crate::billing::ledger::settle_usage(
+                            connection,
+                            identity.db_request_id,
+                            &account_id,
+                            amount,
+                            source_kind,
+                            &source_id,
+                        )? {
+                            if outcome.shortfall_microdollars > 0 {
+                                tracing::error!(
+                                    request_id = identity.db_request_id,
+                                    shortfall_microdollars = outcome.shortfall_microdollars,
+                                    "billing ledger shortfall: settled cost exceeded both buckets"
+                                );
+                            }
+                            if let Some((default_amount, default_threshold)) = topup_defaults {
+                                crate::billing::payments::maybe_enqueue_topup(
+                                    connection,
+                                    &account_id,
+                                    outcome.prepaid_posting_id,
+                                    default_amount,
+                                    default_threshold,
+                                )?;
+                            }
+                        }
+                    }
+                    None => {
+                        crate::billing::ledger::release_split(connection, identity.db_request_id)?;
+                    }
+                }
+            }
+
             crate::user_budget::record_attempt_and_maybe_settle(
                 connection,
                 crate::user_budget::BudgetAttemptSettlement {

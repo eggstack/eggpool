@@ -335,6 +335,22 @@ impl RoutingRouter {
             .exposed_model_ids()
     }
 
+    /// Resolve a requested model reference against the live catalog.
+    ///
+    /// Read-only: one catalog lock and no provider or database work. An exact
+    /// catalog id wins over a `model/provider` qualifier.
+    pub fn resolve_model_reference(
+        &self,
+        model_id: &str,
+        known_providers: &std::collections::BTreeSet<String>,
+    ) -> (String, Option<String>) {
+        self.state
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .resolve_model_reference(model_id, known_providers)
+    }
+
     /// Clone the generation-owned health manager for read-only status
     /// observation. The clone shares the underlying synchronous map; no
     /// probe is acquired and no breaker state is mutated.

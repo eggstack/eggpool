@@ -5,13 +5,95 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use eggpool::operations::integrations::{
     IntegrationContext, IntegrationModel, LifecycleAction, LifecycleOptions, ModelLimits,
     SnippetOptions, Target, aggregate_projections, apply_overrides, build_codex_catalog_json,
-    build_integration_context, build_integration_context_with_credential, build_remote_context,
-    codex_lifecycle, deliver, opencode_lifecycle, parse_remote_target, paste_hint,
-    project_context_models, project_model, remote_connection_token, render_remote_json,
-    render_target, resolve_advertised_base_url, resolve_model, validate_codex_catalog_json,
+    build_integration_context, build_integration_context_with_credential,
+    build_integration_profile, build_remote_context, codex_lifecycle, deliver, opencode_lifecycle,
+    parse_remote_target, paste_hint, project_context_models, project_model,
+    remote_connection_token, render_remote_json, render_target, resolve_advertised_base_url,
+    resolve_model, validate_codex_catalog_json,
 };
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
+
+/// The agent projection takes its id shape from the effective exposure mode,
+/// not from `models.collapse_models`; the legacy setting is only the fallback
+/// when no policy snapshot is available.
+#[tokio::test(flavor = "current_thread")]
+async fn projection_ids_follow_the_exposure_mode() {
+    use eggpool::Config;
+    use eggpool::config::{AccountConfig, ProviderConfig, ProviderStaticModelConfig};
+    use eggpool::db::routing_policy::ExposureMode;
+    use eggpool::db::{Database, DatabaseConfig, MigrationRunner};
+
+    let dir = tempdir().expect("temp dir");
+    let db_path = dir.path().join("eggpool.sqlite3");
+    let database = Database::open(DatabaseConfig {
+        path: db_path.to_string_lossy().into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations apply");
+
+    let mut config = Config::default();
+    config.database.path = db_path.to_string_lossy().into_owned();
+    let mut provider = ProviderConfig {
+        id: "provider-a".into(),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        protocols: vec!["openai".into()],
+        ..Default::default()
+    };
+    provider.accounts.push(AccountConfig {
+        name: "account-a".into(),
+        ..Default::default()
+    });
+    provider.static_models.push(ProviderStaticModelConfig {
+        id: "static-model".into(),
+        protocol: Some("openai".into()),
+        ..Default::default()
+    });
+    config.providers.insert("provider-a".into(), provider);
+
+    let base = "http://127.0.0.1:11300/v1";
+    let ids_for = |profile: eggpool_client_config::AgentIntegrationProfileV1| {
+        profile
+            .models
+            .into_iter()
+            .map(|model| model.public_id)
+            .collect::<Vec<_>>()
+    };
+
+    let consolidated =
+        build_integration_profile(&config, &database, base, Some(ExposureMode::Consolidated))
+            .await
+            .expect("consolidated profile");
+    assert_eq!(
+        ids_for(consolidated),
+        vec!["static-model".to_owned()],
+        "consolidated mode publishes canonical ids"
+    );
+
+    let separate =
+        build_integration_profile(&config, &database, base, Some(ExposureMode::Separate))
+            .await
+            .expect("separate profile");
+    assert_eq!(
+        ids_for(separate),
+        vec!["static-model/provider-a".to_owned()],
+        "separate mode qualifies every provider-model pair"
+    );
+
+    let legacy = build_integration_profile(&config, &database, base, None)
+        .await
+        .expect("fallback profile");
+    assert_eq!(
+        ids_for(legacy),
+        vec!["static-model/provider-a".to_owned()],
+        "no snapshot falls back to the legacy collapse_models=false shape"
+    );
+}
 
 fn context() -> IntegrationContext {
     IntegrationContext {

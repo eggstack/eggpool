@@ -5,21 +5,66 @@ use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
 use crate::db::{Database, DatabaseError};
 
+/// Durable downstream limit period.
+///
+/// `day` and `month` are UTC calendar periods derived from one clock read.
+/// `five_hour` and `week` are anchored periods kept in
+/// `user_budget_periods`/`instance_budget_periods`: the five-hour period is
+/// session-anchored (it starts at the first admitted request of a new
+/// session), and the weekly period preserves a stable per-account reset
+/// instant. An anchored window is deliberately *not* rolling — a rolling
+/// window answers "remaining" differently at the boundary and would silently
+/// change admission outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetWindow {
     Day,
+    FiveHour,
+    Week,
     Month,
 }
 
 impl BudgetWindow {
+    /// Every accepted value, in parsing order.
+    pub const ALL: [Self; 4] = [Self::Day, Self::FiveHour, Self::Week, Self::Month];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Day => "day",
+            Self::FiveHour => "five_hour",
+            Self::Week => "week",
             Self::Month => "month",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|window| window.as_str() == value)
+    }
+
+    /// Period length for an anchored window; `None` for the calendar windows
+    /// whose start comes from SQLite's date projection.
+    pub const fn anchor_seconds(self) -> Option<i64> {
+        match self {
+            Self::FiveHour => Some(FIVE_HOUR_SECONDS),
+            Self::Week => Some(WEEK_SECONDS),
+            Self::Day | Self::Month => None,
+        }
+    }
+
+    pub const fn is_anchored(self) -> bool {
+        self.anchor_seconds().is_some()
+    }
 }
+
+/// Five hours, matching the provider session convention this period models.
+const FIVE_HOUR_SECONDS: i64 = 18_000;
+const WEEK_SECONDS: i64 = 604_800;
+
+/// Displayed when an anchored rule has never admitted a request, so no period
+/// exists yet. It is a window-start placeholder, never a stored period.
+pub const PERIOD_NOT_STARTED: &str = "(not started)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +91,40 @@ impl BudgetEnforcement {
     }
 }
 
+/// Where a budget rule came from.
+///
+/// The two sources intersect: a plan-sourced cap and an ad-hoc cap for the
+/// same model and window are both evaluated, and the tighter one decides. A
+/// plan can therefore only tighten an operator's own rule, never loosen it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetRuleSource {
+    /// Written directly by an operator.
+    Adhoc,
+    /// Materialized from an assigned plan.
+    Plan,
+}
+
+impl BudgetRuleSource {
+    /// Every accepted value, in parsing order.
+    pub const ALL: [Self; 2] = [Self::Adhoc, Self::Plan];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adhoc => "adhoc",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "adhoc" => Some(Self::Adhoc),
+            "plan" => Some(Self::Plan),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UserBudgetRule {
     pub id: i64,
@@ -56,6 +135,8 @@ pub struct UserBudgetRule {
     pub max_microdollars: Option<i64>,
     pub max_concurrent: Option<i64>,
     pub enforcement: BudgetEnforcement,
+    /// Whether this rule was written directly or materialized from a plan.
+    pub source: BudgetRuleSource,
     pub version: i64,
 }
 
@@ -71,6 +152,8 @@ pub struct BudgetDimensionAllowance {
 pub struct UserBudgetAllowance {
     pub model_id: Option<String>,
     pub window: BudgetWindow,
+    /// Whether the ceiling came from an ad-hoc rule or from a plan.
+    pub source: BudgetRuleSource,
     pub window_start: String,
     pub requests: BudgetDimensionAllowance,
     pub tokens: BudgetDimensionAllowance,
@@ -220,9 +303,9 @@ impl UserBudgetService {
                 connection.execute(
                     "INSERT INTO user_budget_rules(
                         user_id, model_id, window, max_requests, max_tokens,
-                        max_microdollars, max_concurrent, enforcement, updated_by)
-                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                      ON CONFLICT(user_id, ifnull(model_id, ''), window) DO UPDATE SET
+                        max_microdollars, max_concurrent, enforcement, updated_by, source)
+                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'adhoc')
+                      ON CONFLICT(user_id, ifnull(model_id, ''), window, source) DO UPDATE SET
                          max_requests = excluded.max_requests,
                          max_tokens = excluded.max_tokens,
                          max_microdollars = excluded.max_microdollars,
@@ -249,7 +332,7 @@ impl UserBudgetService {
                         max_tokens, max_microdollars, max_concurrent, enforcement, rule_version)
                       SELECT user_id, updated_by, model_id, window, 'set', max_requests,
                              max_tokens, max_microdollars, max_concurrent, enforcement, version
-                      FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3",
+                      FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3 AND source = 'adhoc'",
                     params![user_id, model_id, window],
                 )?;
                 Ok(MutationResult::Updated)
@@ -293,7 +376,7 @@ impl UserBudgetService {
                 let previous = connection
                     .query_row(
                         "SELECT max_requests, max_tokens, max_microdollars, max_concurrent, enforcement, version
-                          FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3",
+                          FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3 AND source = 'adhoc'",
                         params![user_id, model_id, window],
                         |row| {
                             Ok((
@@ -308,7 +391,7 @@ impl UserBudgetService {
                     )
                     .optional()?;
                 let removed = connection.execute(
-                    "DELETE FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3",
+                    "DELETE FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3 AND source = 'adhoc'",
                     params![user_id, model_id, window],
                 )? == 1;
                 if let Some((requests, tokens, cost, concurrent, enforcement, version)) = previous {
@@ -350,7 +433,7 @@ impl UserBudgetService {
             .call(move |connection| {
                 let mut statement = connection.prepare(
                     "SELECT id, model_id, window, max_requests, max_tokens,
-                            max_microdollars, max_concurrent, enforcement, version
+                            max_microdollars, max_concurrent, enforcement, source, version
                       FROM user_budget_rules WHERE user_id = ?1
                       ORDER BY model_id IS NOT NULL, model_id, window",
                 )?;
@@ -358,6 +441,7 @@ impl UserBudgetService {
                     .query_map([user_id], |row| {
                         let window: String = row.get(2)?;
                         let enforcement: String = row.get(7)?;
+                        let source: String = row.get(8)?;
                         Ok(UserBudgetRule {
                             id: row.get(0)?,
                             model_id: row.get(1)?,
@@ -368,7 +452,9 @@ impl UserBudgetService {
                             max_concurrent: row.get(6)?,
                             enforcement: BudgetEnforcement::parse(&enforcement)
                                 .unwrap_or(BudgetEnforcement::Estimated),
-                            version: row.get(8)?,
+                            source: BudgetRuleSource::parse(&source)
+                                .unwrap_or(BudgetRuleSource::Adhoc),
+                            version: row.get(9)?,
                         })
                     })?
                     .collect()
@@ -439,12 +525,13 @@ impl UserBudgetService {
                 )?;
                 let mut statement = connection.prepare(
                     "SELECT model_id, window, max_requests, max_tokens,
-                            max_microdollars, max_concurrent
+                            max_microdollars, max_concurrent, source
                      FROM user_budget_rules WHERE user_id = ?1
                      ORDER BY model_id IS NOT NULL, model_id, window",
                 )?;
                 let rules = statement
                     .query_map([&user_id], |row| {
+                        let source: String = row.get(6)?;
                         Ok((
                             row.get::<_, Option<String>>(0)?,
                             row.get::<_, String>(1)?,
@@ -452,6 +539,7 @@ impl UserBudgetService {
                             row.get::<_, Option<i64>>(3)?,
                             row.get::<_, Option<i64>>(4)?,
                             row.get::<_, Option<i64>>(5)?,
+                            BudgetRuleSource::parse(&source).unwrap_or(BudgetRuleSource::Adhoc),
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -464,31 +552,42 @@ impl UserBudgetService {
                     max_tokens,
                     max_microdollars,
                     max_concurrent,
+                    source,
                 ) in rules
                 {
-                    let window_start = if window == "day" {
-                        day_start.clone()
-                    } else {
-                        month_start.clone()
+                    let window = parse_window(&window);
+                    let window_start = match window {
+                        BudgetWindow::Day => day_start.clone(),
+                        BudgetWindow::Month => month_start.clone(),
+                        // An anchored rule that never admitted a request has no
+                        // period yet: show that, never a fabricated date.
+                        BudgetWindow::FiveHour | BudgetWindow::Week => {
+                            stored_period(connection, PeriodScope::User(&user_id), window)?
+                                .map_or_else(
+                                    || PERIOD_NOT_STARTED.to_owned(),
+                                    |period| period.start,
+                                )
+                        }
                     };
                     let (settled_requests, settled_tokens, settled_cost) = settled_window(
                         connection,
                         &user_id,
                         model_id.as_deref(),
-                        &window,
+                        window.as_str(),
                         &window_start,
                     )?;
                     let (held_requests, held_tokens, held_cost, active_count) = held_window(
                         connection,
                         &user_id,
                         model_id.as_deref(),
-                        &window,
+                        window.as_str(),
                         &window_start,
                     )?;
                     allowances.push(UserBudgetAllowance {
-                        window: parse_window(&window),
+                        window,
                         window_start,
                         model_id,
+                        source,
                         requests: dimension(max_requests, settled_requests, held_requests),
                         tokens: dimension(max_tokens, settled_tokens, held_tokens),
                         microdollars: dimension(max_microdollars, settled_cost, held_cost),
@@ -596,29 +695,45 @@ fn held_window(
     let sql = if model_id.is_some() {
         "SELECT coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                   OR (?3 = 'month' AND month_start = ?4)
+                                  OR (?3 = 'five_hour' AND five_hour_start = ?4)
+                                  OR (?3 = 'week' AND week_start = ?4)
                              THEN held_requests ELSE 0 END), 0),
                 coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                   OR (?3 = 'month' AND month_start = ?4)
+                                  OR (?3 = 'five_hour' AND five_hour_start = ?4)
+                                  OR (?3 = 'week' AND week_start = ?4)
                              THEN held_tokens ELSE 0 END), 0),
                 coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                   OR (?3 = 'month' AND month_start = ?4)
+                                  OR (?3 = 'five_hour' AND five_hour_start = ?4)
+                                  OR (?3 = 'week' AND week_start = ?4)
                              THEN held_microdollars ELSE 0 END), 0),
                 coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                   OR (?3 = 'month' AND month_start = ?4)
+                                  OR (?3 = 'five_hour' AND five_hour_start = ?4)
+                                  OR (?3 = 'week' AND week_start = ?4)
                              THEN 1 ELSE 0 END), 0)
          FROM user_budget_reservations WHERE user_id = ?1 AND model_id = ?2 AND status = 'active'"
     } else {
         "SELECT coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                   OR (?2 = 'month' AND month_start = ?3)
+                                  OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                  OR (?2 = 'week' AND week_start = ?3)
                              THEN held_requests ELSE 0 END), 0),
                 coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                   OR (?2 = 'month' AND month_start = ?3)
+                                  OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                  OR (?2 = 'week' AND week_start = ?3)
                              THEN held_tokens ELSE 0 END), 0),
                 coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                   OR (?2 = 'month' AND month_start = ?3)
+                                  OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                  OR (?2 = 'week' AND week_start = ?3)
                              THEN held_microdollars ELSE 0 END), 0),
                 coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                   OR (?2 = 'month' AND month_start = ?3)
+                                  OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                  OR (?2 = 'week' AND week_start = ?3)
                              THEN 1 ELSE 0 END), 0)
          FROM user_budget_reservations WHERE user_id = ?1 AND status = 'active'"
     };
@@ -640,6 +755,184 @@ pub(crate) struct BudgetPermit {
     pub policy_version: i64,
     pub day_start: String,
     pub month_start: String,
+    /// Anchored period starts claimed by this admission. `None` means no
+    /// matching rule uses that window, so the reservation records NULL and the
+    /// projection treats it as "not applicable", never as "epoch".
+    pub five_hour_start: Option<String>,
+    pub week_start: Option<String>,
+}
+
+impl BudgetPermit {
+    /// The period start a rule's window is evaluated in.
+    ///
+    /// `None` means this admission claimed no period for that window, so the
+    /// cap cannot be evaluated. Callers fail closed instead of skipping it.
+    pub(crate) fn window_start(&self, window: BudgetWindow) -> Option<&str> {
+        match window {
+            BudgetWindow::Day => Some(&self.day_start),
+            BudgetWindow::Month => Some(&self.month_start),
+            BudgetWindow::FiveHour => self.five_hour_start.as_deref(),
+            BudgetWindow::Week => self.week_start.as_deref(),
+        }
+    }
+}
+
+/// One anchored window period, as stored or as it would be claimed now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BudgetPeriod {
+    pub start: String,
+    pub end: String,
+}
+
+/// Which durable period table an anchored window is read from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PeriodScope<'a> {
+    User(&'a str),
+    Instance,
+}
+
+/// The period start an admission at `now` belongs to. Reads only: the claim
+/// is persisted by [`persist_period`] in the same transaction once the request
+/// is admitted, so a denied request never starts a session.
+pub(crate) fn claimed_start(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+    scope: PeriodScope<'_>,
+    window: BudgetWindow,
+    now: &str,
+) -> Result<Option<String>, tokio_rusqlite::rusqlite::Error> {
+    if window.anchor_seconds().is_none() {
+        return Ok(None);
+    }
+    let Some(stored) = stored_period(connection, scope, window)? else {
+        return Ok(Some(now.to_owned()));
+    };
+    // A request inside the stored period keeps it, including after a backwards
+    // clock jump: a period never moves backwards.
+    if now < stored.end.as_str() {
+        return Ok(Some(stored.start));
+    }
+    // A five-hour session restarts at this admission. A weekly period advances
+    // on whole multiples of seven days from its first start, so the reset
+    // instant stays stable for the life of the account.
+    if matches!(window, BudgetWindow::Week) {
+        next_week_boundary(connection, &stored.start, now).map(Some)
+    } else {
+        Ok(Some(now.to_owned()))
+    }
+}
+
+const READ_USER_PERIOD: &str = "SELECT period_start, period_end FROM user_budget_periods
+                 WHERE user_id = ?1 AND window = ?2";
+const READ_INSTANCE_PERIOD: &str =
+    "SELECT period_start, period_end FROM instance_budget_periods WHERE window = ?1";
+
+fn stored_period(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+    scope: PeriodScope<'_>,
+    window: BudgetWindow,
+) -> Result<Option<BudgetPeriod>, tokio_rusqlite::rusqlite::Error> {
+    match scope {
+        PeriodScope::User(user_id) => crate::db::hot_statements::query_row(
+            connection,
+            READ_USER_PERIOD,
+            params![user_id, window.as_str()],
+            |row| {
+                Ok(BudgetPeriod {
+                    start: row.get(0)?,
+                    end: row.get(1)?,
+                })
+            },
+        )
+        .optional(),
+        PeriodScope::Instance => crate::db::hot_statements::query_row(
+            connection,
+            READ_INSTANCE_PERIOD,
+            params![window.as_str()],
+            |row| {
+                Ok(BudgetPeriod {
+                    start: row.get(0)?,
+                    end: row.get(1)?,
+                })
+            },
+        )
+        .optional(),
+    }
+}
+
+/// The period end is derived in SQLite from the start it is stored with, so
+/// the persisted row and the arithmetic that produced the start can never
+/// disagree.
+const PERSIST_USER_PERIOD: &str =
+    "INSERT INTO user_budget_periods(user_id, window, period_start, period_end)
+                 VALUES (?1, ?2, ?3, datetime(?3, '+' || ?4 || ' seconds'))
+                 ON CONFLICT(user_id, window) DO UPDATE SET
+                     period_start = excluded.period_start,
+                     period_end = excluded.period_end
+                 WHERE excluded.period_start > user_budget_periods.period_start";
+const PERSIST_INSTANCE_PERIOD: &str =
+    "INSERT INTO instance_budget_periods(window, period_start, period_end)
+                 VALUES (?1, ?2, datetime(?2, '+' || ?3 || ' seconds'))
+                 ON CONFLICT(window) DO UPDATE SET
+                     period_start = excluded.period_start,
+                     period_end = excluded.period_end
+                 WHERE excluded.period_start > instance_budget_periods.period_start";
+
+/// Persist the period this admission was evaluated against.
+///
+/// The guard keeps the stored start monotonic: a concurrent or repeated
+/// claimant can never move a period backwards, and the row that won the race
+/// is the one every later read sees.
+pub(crate) fn persist_period(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+    scope: PeriodScope<'_>,
+    window: BudgetWindow,
+    start: &str,
+) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+    let Some(seconds) = window.anchor_seconds() else {
+        return Ok(());
+    };
+    match scope {
+        PeriodScope::User(user_id) => {
+            crate::db::hot_statements::execute(
+                connection,
+                PERSIST_USER_PERIOD,
+                params![user_id, window.as_str(), start, seconds],
+            )?;
+        }
+        PeriodScope::Instance => {
+            crate::db::hot_statements::execute(
+                connection,
+                PERSIST_INSTANCE_PERIOD,
+                params![window.as_str(), start, seconds],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The smallest `anchor + k*7d` strictly after `now`, as one SQLite modifier.
+///
+/// The whole offset is parenthesized before concatenating the unit: `||`
+/// binds tighter than `*`, so an unparenthesized product would fold the
+/// `' seconds'` unit into the multiplication and leave a bare number that
+/// `datetime()` rejects, returning NULL.
+const NEXT_WEEK_BOUNDARY: &str =
+    "SELECT datetime(?1, '+' || ((CAST((julianday(?2) - julianday(?1)) * 86400 / ?3
+                             AS INTEGER) + 1) * ?3) || ' seconds')";
+
+/// The smallest `anchor + k*7d` strictly after `now`. Computed in SQLite so
+/// the database stays the only clock and calendar authority.
+fn next_week_boundary(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+    anchor: &str,
+    now: &str,
+) -> Result<String, tokio_rusqlite::rusqlite::Error> {
+    crate::db::hot_statements::query_row(
+        connection,
+        NEXT_WEEK_BOUNDARY,
+        params![anchor, now, WEEK_SECONDS],
+        |row| row.get(0),
+    )
 }
 
 /// Conservative price provenance recorded with each held reservation.
@@ -753,7 +1046,7 @@ struct BudgetCheckRequest<'a> {
 
 struct LoadedBudgetRule {
     scope_model: Option<String>,
-    window: String,
+    window: BudgetWindow,
     max_requests: Option<i64>,
     max_tokens: Option<i64>,
     max_cost: Option<i64>,
@@ -793,19 +1086,47 @@ pub(crate) fn check_initial(
     microdollars: i64,
     proof: Option<&BudgetProof>,
 ) -> Result<(BudgetCheck, BudgetPermit, BudgetHold), tokio_rusqlite::rusqlite::Error> {
-    let (policy_version, day_start, month_start): (i64, String, String) =
+    // One clock read per admission: every window, anchored or calendar, is
+    // evaluated against the same instant.
+    let (policy_version, day_start, month_start, now): (i64, String, String, String) =
         crate::db::hot_statements::query_row(
             connection,
-            "SELECT revision, date('now'), strftime('%Y-%m-01', 'now') FROM policy_state WHERE singleton = 1",
+            "SELECT revision, date('now'), strftime('%Y-%m-01', 'now'), datetime('now') \
+             FROM policy_state WHERE singleton = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
+    let rules = load_matching_rules(connection, user_id, model_id)?;
+    let five_hour_start = if rules
+        .iter()
+        .any(|rule| rule.window == BudgetWindow::FiveHour)
+    {
+        claimed_start(
+            connection,
+            PeriodScope::User(user_id),
+            BudgetWindow::FiveHour,
+            &now,
+        )?
+    } else {
+        None
+    };
+    let week_start = if rules.iter().any(|rule| rule.window == BudgetWindow::Week) {
+        claimed_start(
+            connection,
+            PeriodScope::User(user_id),
+            BudgetWindow::Week,
+            &now,
+        )?
+    } else {
+        None
+    };
     let permit = BudgetPermit {
         policy_version,
         day_start,
         month_start,
+        five_hour_start,
+        week_start,
     };
-    let rules = load_matching_rules(connection, user_id, model_id)?;
     let hard_token = rules
         .iter()
         .any(|rule| rule.enforcement == BudgetEnforcement::Hard && rule.max_tokens.is_some());
@@ -958,7 +1279,8 @@ pub(crate) fn check_retry(
 ) -> Result<(BudgetCheck, BudgetHold), tokio_rusqlite::rusqlite::Error> {
     let reservation = crate::db::hot_statements::query_row(
         connection,
-        "SELECT user_id, model_id, policy_version, day_start, month_start
+        "SELECT user_id, model_id, policy_version, day_start, month_start,
+                    five_hour_start, week_start
              FROM user_budget_reservations WHERE request_id = ?1 AND status = 'active'",
         [request_id],
         |row| {
@@ -968,17 +1290,34 @@ pub(crate) fn check_retry(
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         },
     )
     .optional()?;
-    let Some((user_id, model_id, policy_version, day_start, month_start)) = reservation else {
+    let Some((
+        user_id,
+        model_id,
+        policy_version,
+        day_start,
+        month_start,
+        five_hour_start,
+        week_start,
+    )) = reservation
+    else {
         return Ok((BudgetCheck::Exceeded, BudgetHold::empty()));
     };
+    // A retry reuses the periods the request was admitted under. A reservation
+    // that recorded no anchor for a window it now needs (a row admitted before
+    // the anchored windows existed) cannot be evaluated, and failing closed is
+    // the only safe answer: re-claiming would silently re-account the request.
     let permit = BudgetPermit {
         policy_version,
         day_start,
         month_start,
+        five_hour_start,
+        week_start,
     };
     // Hard flags come from the current rules, not the original permit: a
     // rule promoted to hard after admission must still gate the retry.
@@ -1019,14 +1358,34 @@ pub(crate) fn insert_reservation(
     spec: BudgetReservationSpec<'_>,
     permit: &BudgetPermit,
 ) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+    // Claim the anchored periods in this transaction, immediately before the
+    // hold that depends on them. The claim is written only for an admitted
+    // request: a denied request never starts a session.
+    if let Some(start) = permit.five_hour_start.as_deref() {
+        persist_period(
+            connection,
+            PeriodScope::User(spec.user_id),
+            BudgetWindow::FiveHour,
+            start,
+        )?;
+    }
+    if let Some(start) = permit.week_start.as_deref() {
+        persist_period(
+            connection,
+            PeriodScope::User(spec.user_id),
+            BudgetWindow::Week,
+            start,
+        )?;
+    }
     crate::db::hot_statements::execute(
         connection,
         "INSERT INTO user_budget_reservations(
             request_id, user_id, model_id, policy_version, day_start, month_start,
             held_tokens, held_microdollars, status, expires_at,
-            enforcement, bound_tokens, bound_microdollars, price_source)
+            enforcement, bound_tokens, bound_microdollars, price_source,
+            five_hour_start, week_start)
           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active',
-                  datetime('now', '+' || ?9 || ' seconds'), ?10, ?11, ?12, ?13)",
+                  datetime('now', '+' || ?9 || ' seconds'), ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             spec.request_id,
             spec.user_id,
@@ -1041,6 +1400,8 @@ pub(crate) fn insert_reservation(
             spec.hold.bound_tokens,
             spec.hold.bound_microdollars,
             spec.hold.price_source.map(BudgetPriceSource::as_str),
+            permit.five_hour_start,
+            permit.week_start,
         ],
     )?;
     Ok(())
@@ -1081,9 +1442,10 @@ fn load_matching_rules(
     statement
         .query_map(params![user_id, model_id], |row| {
             let enforcement: String = row.get(6)?;
+            let window: String = row.get(1)?;
             Ok(LoadedBudgetRule {
                 scope_model: row.get(0)?,
-                window: row.get(1)?,
+                window: parse_window(&window),
                 max_requests: row.get(2)?,
                 max_tokens: row.get(3)?,
                 max_cost: row.get(4)?,
@@ -1104,10 +1466,10 @@ fn rules_exceeded(
     estimate_microdollars: i64,
 ) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
     for rule in rules {
-        let window_start = if rule.window == "day" {
-            &check.permit.day_start
-        } else {
-            &check.permit.month_start
+        let Some(window_start) = check.permit.window_start(rule.window) else {
+            // This admission claimed no period for the rule's window, so the
+            // cap cannot be evaluated. Fail closed instead of skipping a limit.
+            return Ok(true);
         };
         let window = rule.window.as_str();
         // A hard row enforces its token/cost caps against the worst-case
@@ -1153,12 +1515,18 @@ fn rules_exceeded(
                     connection,
                     "SELECT coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                               OR (?3 = 'month' AND month_start = ?4)
+                                              OR (?3 = 'five_hour' AND five_hour_start = ?4)
+                                              OR (?3 = 'week' AND week_start = ?4)
                                          THEN held_requests ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                               OR (?3 = 'month' AND month_start = ?4)
+                                              OR (?3 = 'five_hour' AND five_hour_start = ?4)
+                                              OR (?3 = 'week' AND week_start = ?4)
                                          THEN held_tokens ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                               OR (?3 = 'month' AND month_start = ?4)
+                                              OR (?3 = 'five_hour' AND five_hour_start = ?4)
+                                              OR (?3 = 'week' AND week_start = ?4)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
                      FROM user_budget_reservations WHERE user_id = ?1 AND model_id = ?2
                        AND status = 'active'",
@@ -1170,12 +1538,18 @@ fn rules_exceeded(
                     connection,
                     "SELECT coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                               OR (?2 = 'month' AND month_start = ?3)
+                                              OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                              OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_requests ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                               OR (?2 = 'month' AND month_start = ?3)
+                                              OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                              OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_tokens ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                               OR (?2 = 'month' AND month_start = ?3)
+                                              OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                              OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
                      FROM user_budget_reservations WHERE user_id = ?1 AND status = 'active'",
                     params![check.user_id, window, window_start],
@@ -1293,7 +1667,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
     let reservation = crate::db::hot_statements::query_row(
         connection,
         "SELECT user_id, model_id, day_start, month_start, held_tokens,
-                    held_microdollars, status
+                    held_microdollars, status, five_hour_start, week_start
              FROM user_budget_reservations WHERE request_id = ?1",
         [request_id],
         |row| {
@@ -1305,12 +1679,23 @@ pub(crate) fn record_attempt_and_maybe_settle(
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         },
     )
     .optional()?;
-    let Some((user_id, model_id, day_start, month_start, held_tokens, held_cost, status)) =
-        reservation
+    let Some((
+        user_id,
+        model_id,
+        day_start,
+        month_start,
+        held_tokens,
+        held_cost,
+        status,
+        five_hour_start,
+        week_start,
+    )) = reservation
     else {
         return Ok(());
     };
@@ -1361,7 +1746,20 @@ pub(crate) fn record_attempt_and_maybe_settle(
         observed_cost
     };
     let fallback_cost = (charged_cost - provider_cost - local_cost).max(0);
-    for (window, start) in [("day", day_start.as_str()), ("month", month_start.as_str())] {
+    // Anchored buckets are written only when this request actually recorded an
+    // anchor, so a rule-free or day/month-only workload writes exactly the two
+    // rows it wrote before.
+    let mut windows = vec![
+        (BudgetWindow::Day, day_start.as_str()),
+        (BudgetWindow::Month, month_start.as_str()),
+    ];
+    if let Some(start) = five_hour_start.as_deref() {
+        windows.push((BudgetWindow::FiveHour, start));
+    }
+    if let Some(start) = week_start.as_deref() {
+        windows.push((BudgetWindow::Week, start));
+    }
+    for (window, start) in windows {
         crate::db::hot_statements::execute(connection,
             "INSERT INTO user_budget_usage(
                 user_id, model_id, window, window_start, request_count, token_count,
@@ -1382,7 +1780,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
             params![
                 user_id,
                 model_id,
-                window,
+                window.as_str(),
                 start,
                 charged_tokens,
                 charged_cost,
@@ -1415,12 +1813,11 @@ pub(crate) fn exceeds(limit: i64, first: i64, second: i64, third: i64) -> bool {
     i128::from(first) + i128::from(second) + i128::from(third) > i128::from(limit)
 }
 
-fn parse_window(value: &str) -> BudgetWindow {
-    if value == "month" {
-        BudgetWindow::Month
-    } else {
-        BudgetWindow::Day
-    }
+/// Database rows are constrained by a CHECK vocabulary, so an unknown value
+/// can only come from a row this build cannot interpret. Keep the historical
+/// day projection rather than inventing a period.
+pub(crate) fn parse_window(value: &str) -> BudgetWindow {
+    BudgetWindow::parse(value).unwrap_or(BudgetWindow::Day)
 }
 
 #[cfg(test)]

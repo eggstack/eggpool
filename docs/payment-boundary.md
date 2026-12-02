@@ -1,0 +1,231 @@
+# The Payment Boundary
+
+Status: describes the operator payment boundary accepted in
+[ADR-0015](../plans/adrs/ADR-0015-prepaid-balance-plan-allowance-and-operator-payment-boundary.md).
+Deployment switches for it are in [Deployment](deployment.md).
+
+EggPool is not a payment processor. It never learns a card number, never talks
+to a processor, and never treats a browser redirect as money. This page is the
+contract an operator implements on the other side: a service that takes
+payment however it likes and then **confirms the credit** to EggPool over an
+authenticated machine route.
+
+## What EggPool never holds
+
+| Never | Why it matters |
+|---|---|
+| A payment instrument, token, or cardholder datum | There is no column, no route parameter, and no export field for one, so no breach can disclose one. |
+| A processor credential or SDK | No dependency, no outbound call to a processor, no webhook parser. The only payment-adjacent peer is the operator's own service. |
+| A card form or hosted payment page | The browser leaves for the operator's URL. EggPool never sees the payment leg. |
+| Evidence of payment from a redirect | A return trip through a browser is a claim, not a fact. Only the authenticated confirmation credits anything. |
+
+## How money becomes balance
+
+A balance is the sum of immutable ledger postings in one of two buckets:
+`plan_allowance`, the frozen grant of the member's current plan period, and
+`prepaid`, service credit the account holds. Money enters a bucket through one
+of exactly two doors:
+
+1. **A plan grant.** An administrator opens a plan period at
+   `/admin/billing/grant`, or the operator's service confirms a plan payment on
+   the credit route. Either way one immutable `grant` posting credits the plan
+   bucket with the plan's frozen quota, not the amount the rail happened to
+   charge.
+2. **A top-up.** An administrator adjusts a balance, or the operator's service
+   confirms a top-up payment, which credits the prepaid bucket.
+
+Nothing else credits. A top-up request that EggPool sends to the operator is an
+outbound ask; its delivery is not a credit. Settlement debits, period expiry,
+refunds, chargebacks, and adjustments are the only other posting kinds, and
+every posting is idempotent on `(source kind, source id, bucket, kind)` so a
+replayed confirmation posts nothing.
+
+## Configuration
+
+The boundary is inert without `[payments]`: no route is mounted, no link is
+signed, and no top-up is delivered.
+
+```toml
+[billing]
+allowance_accounting = true
+
+[payments]
+checkout_base_url = "https://billing.example.com/checkout"
+signing_key_env = "EGGPOOL_PAYMENTS_SIGNING_KEY"
+grant_token_env = "EGGPOOL_PAYMENTS_GRANT_TOKEN"
+topup_url = "https://billing.example.com/topup"
+default_amount_microdollars = 20000000
+max_amount_microdollars = 50000000
+auto_topup_threshold_microdollars = 5000000
+```
+
+| Key | Bound |
+|---|---|
+| `checkout_base_url` | Absolute URL the browser is sent to. `https`, or `http` only for a loopback host. No query, no fragment, no userinfo. At most 2048 bytes. Requires a signing key. |
+| `signing_key`, `signing_key_env` | Exactly one. The HMAC key for the checkout link and the top-up body. Held as a configuration secret: never in SQLite, never exported, never logged, never printed. |
+| `grant_token`, `grant_token_env` | Exactly one. The bearer credential the operator's service presents. Compared in constant time. Absent means the credit route is not mounted at all. |
+| `topup_url` | Where an automatic top-up request is delivered. Same URL rules. Requires a signing key. |
+| three amount keys | Integer microdollars, `1000000` is one dollar, and every value must be whole dollars. The default must be positive, the ceiling at least the default, and the threshold between zero and the ceiling. The ceiling bounds a typed amount and rejects an inbound confirmation above it. |
+
+Every leaf is restart-required. Amounts are money in integer microdollars and
+no floating-point value is parsed, stored, or multiplied anywhere in the path.
+`eggpool check-config` prints one `Accounting:` line and one `Payments:` line
+that name which of the three interfaces resolved and nothing else: no URL, no
+amount, no credential.
+
+## The inbound credit confirmation
+
+`POST /payments/credit` is the only route in the tree whose caller is an
+external service rather than a browser session, an agent credential, or the
+shared inference key. The router mounts it only when a grant credential is
+configured, and the handler authorizes the request itself, so the path is not
+part of the unauthenticated public surface and stays unmounted otherwise.
+
+```json
+{
+  "reference": "pay_2f9c",
+  "account_id": "0f6c1d0a4f3f4d2e",
+  "amount_microdollars": 20000000,
+  "purpose": "topup",
+  "plan_id": null,
+  "period_start": null,
+  "period_end": null
+}
+```
+
+The body is capped at 4 KiB before it is parsed, unknown fields are denied, and
+every refusal names a category without echoing a field.
+
+| Field | Rule |
+|---|---|
+| `reference` | The operator's own payment reference. It is the idempotency key: the same reference with the same amount is a successful no-op, and the same reference with any other amount is a `409` that posts nothing. |
+| `account_id` | An existing opaque account id. An unknown account is refused; nothing is created. |
+| `amount_microdollars` | Positive whole dollars, at most `max_amount_microdollars`. |
+| `purpose` | `topup` credits the prepaid bucket. `plan` opens a plan period and requires `plan_id` plus the period the rail reports. |
+| `plan_id`, `period_start`, `period_end` | Required for `plan`, absent for `topup`. The period comes from the rail, never from a local calendar assumption. |
+
+| Answer | Meaning |
+|---|---|
+| `200` `{"status":"applied","period_id":...,"credited_microdollars":...}` | One posting was written. A `topup` answers `period_id: null`. |
+| `200` `{"status":"replayed"}` | That reference is already this amount. Nothing was written. |
+| `401` | The credential is missing or wrong. One `payment_grant_rejected` security event is recorded with the `operator_service` principal. |
+| `400` | The body is malformed, the account is unknown, the purpose is unknown, or the amount is out of bounds. |
+| `409` | The reference was already credited for a different amount. |
+
+## The signed checkout redirect
+
+A member who chooses a plan or an amount is redirected to the operator's
+`checkout_base_url` with a signed query. The canonical string is
+version-prefixed so a later field order cannot be confused with this one:
+
+```text
+v1|account_id|purpose|plan_id|amount_microdollars|issued_at|expires_at
+```
+
+The signature is `HMAC-SHA256(signing_key, canonical)` as lowercase hex and
+travels as a query parameter beside the fields it covers. The query carries
+`account`, `purpose`, `plan`, `amount`, `issued`, `expires`, and `sig`; the
+values are percent-encoded and `sig` is the digest. The rule the operator's
+service implements is `verify_checkout` in
+`rust/src/billing/payments.rs`: the link is valid only when `expires_at` is
+after `issued_at`, the lifetime is at most 15 minutes, the link has not
+expired, the amount is not negative, and the signature matches. EggPool never
+receives a return leg and never verifies one.
+
+A redirect is not evidence of payment. The operator's service verifies the
+signature and the expiry, takes the payment, and then confirms the credit on
+`POST /payments/credit` above. That confirmation, and only that confirmation,
+is what credits a balance. A tampered amount, a foreign account, an expired
+link, or an unknown purpose fails verification and reaches no signature.
+
+## Consent and automatic top-up
+
+An account may ask EggPool to raise top-up requests on its behalf. That is a
+charge the member did not initiate at the moment it happens, so it is gated on
+recorded consent: `POST /account/billing/consent` stores one row per
+`(account, terms version)` naming the on-behalf-of charges, the unscheduled
+top-ups, and the cancellation route the member actually read. A top-up request
+is enqueued only while the current terms version has consent on file, and an
+operator who re-enables auto top-up after a failure needs that consent too.
+
+A request is raised by a **threshold crossing**: when a settled request debits
+the prepaid bucket and the remaining balance is at or below the account's
+threshold, one row is written to `billing_topup_requests` keyed by the posting
+that crossed it, so one crossing enqueues exactly once and a retry cannot
+enqueue a second. The request is delivered to `topup_url` as a signed body over
+the same single outbound transport owner the settlement delivery uses, with a
+10 second timeout, at most 16 rows per pass, and a 60 second pass deadline. It
+reuses the settlement delivery retry policy: capped backoff from 30 seconds to
+24 hours, at most 10 attempts, then `failed`. A terminal failure, or an
+exhausted retry budget, **disables auto top-up for that account** rather than
+asking again, and `/admin/billing` shows the pending and failed rows with a
+re-enable action.
+
+A delivered request is still not a credit. It is a message that says "this
+account is below its threshold"; the credit arrives only if the operator's
+service answers by confirming a payment on the credit route.
+
+## Member and operator surfaces
+
+The member surface is the billing panel on `/my-account`: both bucket balances
+and the period end, the overflow toggle, a plan purchase and a top-up link,
+the auto top-up setting, the consent state, and the last 20 postings. The
+account identity always comes from the session, never from a form field, so a
+member cannot address another account's ledger. The forms post to
+`/account/billing/overflow`, `/account/billing/topup`, `/account/billing/plan`,
+`/account/billing/consent`, and `/account/billing/auto-topup`; all five are
+mounted only when accounting is enabled.
+
+`/admin/billing` adds both balances per account, a reconciliation view, the
+grant form, the adjustment form, the payment-boundary summary, and the pending
+and failed top-up rows. The actions are `POST /admin/billing/grant`,
+`POST /admin/billing/adjustment`, and `POST /admin/billing/topup/reenable`. A
+single adjustment is bounded to 10,000 dollars and a single plan grant to
+100,000 dollars, both audited. A negative adjustment that would take a bucket
+below zero is refused instead of posting: a balance has a floor of zero, and a
+clawback beyond the balance is a receivable the operator records by hand, not
+a negative wallet.
+
+## Reconciliation
+
+Balances are derived, never authoritative. `billing_balance_cache` exists so
+admission is one indexed read; its rows are maintained from postings inside
+the same transaction, and the reconciliation view recomputes every balance
+from the postings themselves. When the two disagree the view reports the
+drift and repairs nothing: a silent repair would destroy the evidence of the
+programming error that produced it. The cache carries a `>= 0` floor, so a
+posting that would take a bucket negative aborts its transaction instead of
+storing a number no operator could explain.
+
+Three outbound facts are visible for reconciliation: the settlement record and
+its delivery state (owning page in the settlement deep dive), the top-up
+request rows with their attempts and last outcome, and the posting history per
+account. EggPool can state what it asked for and what the operator confirmed.
+It cannot read the operator's ledger, and it does not pretend to.
+
+## Failure modes
+
+| Condition | Behaviour |
+|---|---|
+| No `[payments]` section | No credit route, no checkout link, no top-up delivery. Accounting can still be enabled; grants and adjustments are the only credit doors. |
+| Grant credential missing or empty | The route is not mounted. A request for it is a `404`, never an unauthenticated credit. |
+| Signing key missing | No checkout link and no top-up body is built; the member form is refused rather than redirected unsigned. |
+| Accounting disabled | No balance is read at admission, no `402` is reachable, no ledger row is written, and the member panel renders nothing. |
+| A malformed optional URL | Config load fails closed with a diagnostic naming the leaf and never the value. |
+| Operator unreachable | The request path is unaffected. Top-up requests stay pending and are retried on the lease; nothing blocks a member request. |
+
+## What the operator owns
+
+The checkout page, its processor relationship, the payment leg, the credit
+confirmation, the top-up receiver, the tax and invoice duty, and every refund
+and proration decision. EggPool owns the ledger it can prove from its own
+postings and the audit trail of every grant, adjustment, and consent it
+recorded.
+
+## Reverting
+
+Remove `[payments]`, set `allowance_accounting = false`, and restart: the
+credit route unmounts, no balance is consulted, no `402` is reachable, and the
+member and admin billing surfaces render nothing new. Existing postings, plan
+periods, consent rows, and top-up requests remain readable in SQLite and are
+never deleted or rewritten. No migration is reversed.

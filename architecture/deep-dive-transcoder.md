@@ -88,6 +88,15 @@ first while keeping the other candidates as fallbacks unless a preference is
 explicitly `fixed`. `coordinator_boundaries.rs` locks that advisory behavior for
 the bundled OpenCode Go hints.
 
+**Configuration-facing vocabulary.** The kernel owns five surface ids and the
+configuration validator accepts the same five. Two of them,
+`gemini_interactions` and `gemini_generate_content`, come from the bundled
+`gemini-native` provider profile rather than from a `protocols` entry: the
+`protocols` vocabulary is still exactly `openai` and `anthropic`, so a Gemini
+surface is a declarable advisory candidate, not a protocol. Naming either one
+in `wire_surfaces` or in a `model_wire` preference stays valid, and the
+request qualification of such a surface is not yet proven.
+
 ## Adaptation policy and fidelity preflight
 
 Shared pure policy lives in `adaptation`: `request_notices` and `native_summary_notices` evaluate loss

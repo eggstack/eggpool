@@ -25,7 +25,8 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
 
 - Runtime (authority): `rust/src/` — `main.rs`/`cli.rs`/`lib.rs` entry,
   `runtime.rs` CLI adapter, `config.rs` + `secret.rs` +
-  `config_reload_policy.rs` typed config and reload classification, `error.rs` exit codes, `version.rs`
+  `config_reload_policy.rs` typed config and reload classification, `deployment.rs`
+  deployment-profile vocabulary and fail-closed prerequisites, `error.rs` exit codes, `version.rs`
   package version, `server/` thin HTTP adapters, `coordinator/` +
   `coordinator/streaming/` (`coordinator.rs`, `execution.rs`, `terminal.rs`,
   `timeout.rs`, `types.rs`, `diagnostics.rs` behind `mod.rs`) request lifecycle,
@@ -34,9 +35,14 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   `catalog/` + `quota/` + `health/` selection, `model_router.rs` affinity,
   `identity.rs` + `web_session.rs` + `user_budget.rs` + `instance_budget.rs` +
   `model_policy.rs` + `routing_policy.rs` + `personal_upstream.rs` on-prem user access, `providers/` transport,
+  `commercial_plan.rs` durable commercial plan bundles,
+  `public_site.rs` public-site branding snapshot,
+  `email.rs` outbound SMTP + `registration.rs` pending registrations,
+  tokens, and throttles (the non-admin authority path), `billing/` tariff,
+  settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v69 immutable.
+  `rust/assets/db/migrations/` v1–v76 immutable.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
 - Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
@@ -103,6 +109,29 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   restart-required; diagnostics stay secret-free. `[integrations].advertise_base_url`
   is live-reloadable profile output only and never changes the listen socket;
   do not overload `[server].host` for client advertisement.
+- An `accounts.*` leaf that carries an authorization fact must pin a suffix
+  rule inside `config_reload_policy::disposition_for`. The `accounts.` prefix
+  arm is `Live`, and an exact `FIELD_DISPOSITIONS` row can never match a path
+  that carries an account id, so the redistribution attestation leaf is
+  classified there instead.
+- The public site is gated twice: the router mounts `/site` only under an
+  operator-public deployment profile, and `server/middleware.rs::authenticate`
+  returns early for a public path before the access-state read. Do not add
+  `/site` to `is_unconditionally_public`, which is profile-blind. Operator
+  assets are untrusted input: bare file names, an allowlisted media type, a
+  512 KiB cap, and `nosniff` plus `default-src 'none'` on the response.
+- Self-service registration is the only unauthenticated write surface, and it
+  is fenced four ways: the router mounts the five `/site/*` routes only when
+  the profile is operator-public *and* `[registration].enabled`; each handler
+  demands the sessionless `eggpool_public_csrf` double-submit cookie; each
+  action passes `RegistrationThrottle` and answers `429` at capacity; and only
+  a `selector`+`digest` pair is stored, never a raw token. A `pending_registrations`
+  row is written even when verification is off, because it is the only durable
+  address-to-member link recovery can follow — retention therefore deletes only
+  rows whose `consumed_at` is still NULL, and a consumed row outlives its
+  `expires_at` on purpose. The reserved audit actor
+  `REGISTRATION_ACTOR` (`registration`) is not a user id — never create a user
+  with that name. Do not add these paths to `is_unconditionally_public`.
 - `rust/src/error.rs` owns process exit codes only (`AppError`/`BootstrapError`).
   HTTP/status mappings live with their owners: `coordinator/endpoints.rs`
   (`EndpointError::status`), `coordinator/finite.rs` (provider-failure

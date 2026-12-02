@@ -218,10 +218,64 @@ async fn set_global(
     model_id: Option<&str>,
     limits: BudgetLimits,
 ) {
+    set_global_in(budgets, actor, model_id, BudgetWindow::Day, limits).await;
+}
+
+async fn set_global_in(
+    budgets: &InstanceBudgetService,
+    actor: &str,
+    model_id: Option<&str>,
+    window: BudgetWindow,
+    limits: BudgetLimits,
+) {
     budgets
-        .set_rule(actor, model_id, BudgetWindow::Day, limits)
+        .set_rule(actor, model_id, window, limits)
         .await
         .expect("admin sets global rule");
+}
+
+/// The instance-wide period row an anchored window is accounted against.
+async fn stored_instance_period(
+    database: &Database,
+    window: BudgetWindow,
+) -> Option<(String, String)> {
+    let window = window.as_str();
+    database
+        .call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT period_start, period_end FROM instance_budget_periods WHERE window = ?1",
+            )?;
+            let rows = statement
+                .query_map([window], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows.into_iter().next())
+        })
+        .await
+        .expect("instance period row reads")
+}
+
+async fn instance_reservation_anchors(
+    database: &Database,
+    request_id: i64,
+) -> (Option<String>, Option<String>) {
+    database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT five_hour_start, week_start
+                 FROM instance_budget_reservations WHERE request_id = ?1",
+                [request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+        })
+        .await
+        .expect("instance reservation anchors read")
 }
 
 async fn instance_counts(database: &Database) -> (i64, i64, i64) {
@@ -1449,5 +1503,63 @@ async fn member_allowance_excludes_other_users_and_instance_usage() {
         .await
         .expect("instance usage");
     assert!(usage.iter().any(|row| row.request_count == 80));
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn anchored_global_session_is_one_instance_period_across_members() {
+    let fixture = fixture().await;
+    let budgets = InstanceBudgetService::new(fixture.database.clone());
+    set_global_in(
+        &budgets,
+        "budget-admin",
+        None,
+        BudgetWindow::FiveHour,
+        estimated_limits(Some(100), None, None, None),
+    )
+    .await;
+    let service = PublicationService::new(fixture.database.clone());
+    let mut starts = Vec::new();
+    for (proxy, user) in [
+        ("global-session-a", "budget-member"),
+        ("global-session-b", "budget-member-2"),
+    ] {
+        let outcome = service
+            .publish_attributed(
+                claim_for(&fixture, "model-a").await,
+                estimated_input(proxy, 1),
+                Some(attribution_for(user)),
+            )
+            .await
+            .expect("anchored global request publishes");
+        let PublicationOutcome::Published(published) = outcome else {
+            panic!("anchored global request should publish");
+        };
+        let (five_hour, week) =
+            instance_reservation_anchors(&fixture.database, published.identity.db_request_id).await;
+        assert!(
+            five_hour.is_some(),
+            "the instance reservation records its session"
+        );
+        assert_eq!(week, None, "a five-hour rule claims no weekly period");
+        starts.push(five_hour.expect("instance session start"));
+    }
+    assert_eq!(
+        starts[0], starts[1],
+        "the instance session is one period shared by every member, not one per member"
+    );
+    let period = stored_instance_period(&fixture.database, BudgetWindow::FiveHour)
+        .await
+        .expect("the instance session is persisted");
+    assert_eq!(period.0, starts[0]);
+    assert!(
+        period.1 > starts[0],
+        "an instance session ends after it starts"
+    );
+    assert_eq!(
+        stored_instance_period(&fixture.database, BudgetWindow::Week).await,
+        None,
+        "no weekly instance period is created for a five-hour rule"
+    );
     fixture.database.close().await.unwrap();
 }

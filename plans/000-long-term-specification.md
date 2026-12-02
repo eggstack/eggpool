@@ -39,7 +39,20 @@ server with durable storage, sharing operator-controlled routing to authorized
 provider APIs/subscriptions and self-hosted models. Named users are not
 simultaneous generations; any team throughput/concurrency claim requires
 representative ordinary-server hardware, workload and storage measurements.
-This is not a SaaS, enterprise IAM, or multi-organization hosting product.
+
+EggPool ships one runtime with named deployment profiles selected explicitly
+by operator configuration. The `local` profile described above is canonical,
+is the default, and is the only profile with a qualified operating envelope. An
+operator MAY additionally select an opt-in public-facing profile — serving
+invited users, or paid access — that reaches downstream users beyond the local
+administrative domain. A public profile MUST serve only upstream accounts whose
+terms explicitly permit the intended redistribution and for which the operator
+holds approval; self-use accounts remain valid under `local` and are not
+eligible for a public profile. EggPool remains software an operator runs: the
+project does not operate a hosted service, act as merchant of record, or store
+payment instruments. Every profile is one administrative domain, so the product
+is not a multi-organization IAM or tenancy layer. See accepted
+`plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`.
 Provider topology, upstream credentials, and routing configuration remain in
 operator-owned TOML/environment files. A member whose personal-upstream grant
 allows it may submit one bundled-provider secret through the server process;
@@ -99,6 +112,17 @@ and accepted `plans/adrs/ADR-0010-personal-upstream-account-custody.md`.
     aliases, concrete selection, retries, streaming, publication, and finalization.
     User budget enforcement is separate from provider-account quota scoring;
     access denial is never expressed as upstream provider unhealthiness.
+13. **Profile separation and fail-closed exposure.** The `local` deployment
+    profile is canonical and default. Selecting an optional public profile MUST
+    NOT change `local` behavior, defaults, or qualification claims. A public
+    profile fails closed — it refuses to start — when its declared prerequisites
+    (ingress trust, abuse controls, upstream redistribution attestation) are
+    absent; it never starts degraded.
+14. **Billable usage is settlement evidence.** Charges under a paid profile
+    derive from an immutable settlement record owned by the billing boundary.
+    Advisory cost estimates, retained request telemetry, and dashboard totals
+    MUST NOT be a basis for charging, and payment instruments MUST NOT enter
+    EggPool storage.
 
 ## 3. Ownership boundaries (normative)
 
@@ -136,12 +160,28 @@ SQLite gate, streaming mpsc bridge, Tokio `current_thread` runtime, and
 routing selection lock unless comparable loopback measurements justify a
 narrowly scoped change.
 
+Deployment-profile selection does not relax this gate. An optional public
+profile MUST NOT by itself introduce a second SQLite writer, a multi-thread
+runtime, or a different streaming bridge; any such change requires measurements
+taken under the profile that motivates it and a separate accepted decision. The
+`local` profile's measured envelope stays the reference claim until a
+profile-specific envelope is measured.
+
 ## 6. Non-goals
 
-No hosted organization/tenant service, public self-registration, built-in VPN,
-built-in internet exposure, remote IAM/SSO requirement, or billing service.
-Off-LAN access is an operator-owned TLS reverse-proxy/VPN concern.
-No second HTTP abstraction or retry owner; no new restart/reload key lists;
-no buffering of arbitrary native streams; no EggPool SSH executor fallback
+The `local` profile MUST NOT require public exposure, hosted tenancy, public
+self-registration, remote IAM/SSO, or a billing service. Off-LAN access under
+`local` remains an operator-owned TLS reverse-proxy/VPN concern, and no VPN is
+built in. Public exposure, registration, and paid access exist only as
+explicit, opt-in, operator-selected profiles (ADR-0013); they are never a
+default, never an implicit consequence of binding a non-loopback host, and
+never a requirement on `local`.
+
+Under any profile EggPool does not operate a hosted service, act as merchant of
+record, store payment instruments, serve upstream accounts lacking explicit
+redistribution approval, or treat estimated cost as a billable fact. No
+multi-organization IAM or tenancy layer. No second HTTP abstraction or retry
+owner; no new restart/reload key lists; no buffering of arbitrary native
+streams; no EggPool SSH executor fallback
 (the exact-pinned Eggress outbound crate owns proxy transport); no Windows proxy support
 implied by the `eggpool-connect` helper.

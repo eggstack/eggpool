@@ -135,6 +135,11 @@ pub enum EndpointError {
         "Hard budget cannot be enforced: include a positive output cap supported by this API, and configure an operator tariff when a hard USD limit applies"
     )]
     BudgetNotEnforceable,
+    #[error("Insufficient prepaid balance or plan allowance")]
+    InsufficientFunds {
+        /// The account's default top-up amount, when one is configured.
+        topup_hint_microdollars: Option<i64>,
+    },
     #[error("Routing claim failed")]
     Claim,
     #[error("Provider attempt failed")]
@@ -204,6 +209,9 @@ impl EndpointError {
             Self::PrincipalChanged => StatusCode::UNAUTHORIZED,
             Self::ModelForbidden => StatusCode::FORBIDDEN,
             Self::BudgetExceeded | Self::BudgetNotEnforceable => StatusCode::TOO_MANY_REQUESTS,
+            // Funded accounting is a payment condition, not a rate limit: the
+            // client can resolve it by adding balance and retrying.
+            Self::InsufficientFunds { .. } => StatusCode::PAYMENT_REQUIRED,
             Self::NoEligibleRoute | Self::Attempt | Self::RoutingPolicyUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -247,6 +255,38 @@ pub fn endpoint_error_body(surface: ClientSurface, message: &str) -> Vec<u8> {
 /// Render stable machine-readable codes for budget and capability decisions
 /// while keeping the generic envelope used by other endpoint errors.
 pub fn endpoint_error_body_for(surface: ClientSurface, error: &EndpointError) -> Vec<u8> {
+    // The refusal carries one machine-readable fact the client acts on: how
+    // much the account would top up by default. It is a configuration amount,
+    // never an account balance, and it is omitted when nothing is configured.
+    if let EndpointError::InsufficientFunds {
+        topup_hint_microdollars,
+    } = error
+    {
+        let mut error_body = serde_json::Map::new();
+        error_body.insert(
+            "message".to_owned(),
+            json!("Insufficient prepaid balance or plan allowance"),
+        );
+        error_body.insert("code".to_owned(), json!("insufficient_balance"));
+        if let Some(hint) = topup_hint_microdollars {
+            error_body.insert("topup_hint_microdollars".to_owned(), json!(hint));
+        }
+        let value = if surface == ClientSurface::Messages {
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "Insufficient prepaid balance or plan allowance",
+                    "code": "insufficient_balance",
+                    "topup_hint_microdollars": topup_hint_microdollars,
+                }
+            })
+        } else {
+            json!({ "error": Value::Object(error_body) })
+        };
+        return serde_json::to_vec(&value)
+            .unwrap_or_else(|_| b"{\"error\":{\"type\":\"upstream_error\"}}".to_vec());
+    }
     let stable_code = match error {
         EndpointError::BudgetExceeded => Some(("budget_exceeded", "User budget limit reached")),
         EndpointError::BudgetNotEnforceable => Some((
@@ -731,6 +771,11 @@ fn map_publication_error(error: super::PublicationError) -> EndpointError {
         super::PublicationError::PrincipalChanged => EndpointError::PrincipalChanged,
         super::PublicationError::BudgetExceeded => EndpointError::BudgetExceeded,
         super::PublicationError::BudgetNotEnforceable => EndpointError::BudgetNotEnforceable,
+        super::PublicationError::InsufficientFunds {
+            topup_hint_microdollars,
+        } => EndpointError::InsufficientFunds {
+            topup_hint_microdollars,
+        },
         super::PublicationError::InvalidInput(_) => EndpointError::Admission,
         super::PublicationError::ClaimIdentity(_)
         | super::PublicationError::Claim(_)
@@ -854,8 +899,12 @@ async fn resolve_concrete(
         ),
         None => None,
     };
-    let (requested_model, requested_provider) =
-        parse_provider_qualified_model(&model_value, &state.known_providers);
+    // An exact catalog id wins over the `model/provider` qualifier, so a model
+    // whose own id ends in a configured provider id is not silently
+    // reinterpreted as a different model on that provider.
+    let (requested_model, requested_provider) = state
+        .router
+        .resolve_model_reference(&model_value, &state.known_providers);
     ensure_model_allowed(
         policy.as_deref(),
         &requested_model,
@@ -1171,6 +1220,9 @@ pub(crate) async fn execute_embeddings_attributed(
     let mut routing_facts =
         RoutingRequestFacts::from_model_id(&embedding.model, &state.known_providers);
     routing_facts.provider_id = resolved.provider_id;
+    // Route exactly the model the resolver chose: an exact catalog id keeps
+    // its full spelling even when its final segment names a provider.
+    routing_facts.canonical_model_id = embedding.model.clone();
     routing_facts.requested_protocol = Some("openai".into());
     routing_facts.client_protocol = Some("openai_embeddings".into());
     // Routing still selects an OpenAI-compatible account. The operation label
@@ -1266,6 +1318,10 @@ pub(crate) async fn execute_endpoint_attributed(
         return Err(EndpointError::Admission);
     }
     let mut routing_facts = admitted.routing_facts(state.routing_inputs(surface));
+    // Route exactly the model the resolver chose, with the provider pin it
+    // chose: re-parsing the concrete id could re-split an exact catalog id
+    // whose final segment names a provider.
+    routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
     if stream {
@@ -1403,6 +1459,8 @@ pub(crate) async fn execute_compact_finite_attributed(
         return Err(EndpointError::BodyTooLarge);
     }
     let mut routing_facts = compact.routing_facts(state.routing_inputs(SURFACE));
+    // Same rule as the ordinary path: the resolver's own model and pin.
+    routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
     let execution = state
@@ -1663,8 +1721,29 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     ));
     let wire = WireRuntime::embedded().map_err(|error| format!("wire runtime failed: {error}"))?;
     let attempts = AttemptBuilder::new(client_pool, wire.clone());
-    let publication = PublicationService::new(database.clone());
-    let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database.clone()));
+    let paid_profile =
+        config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
+    let accounting_enabled = config.billing.allowance_accounting;
+    // Settlement recording stays owned by the paid profile; accounting only
+    // widens the admission price snapshot (ADR-0015 decision 5).
+    let topup_defaults = config.payments.topup_configured().then_some((
+        config.payments.default_amount_microdollars,
+        config.payments.auto_topup_threshold_microdollars,
+    ));
+    let publication = PublicationService::new(database.clone())
+        .with_billing_enabled(paid_profile)
+        .with_accounting(
+            accounting_enabled,
+            config
+                .payments
+                .checkout_configured()
+                .then_some(config.payments.default_amount_microdollars),
+        );
+    let supervisor = FinalizationSupervisor::new(
+        DurableFinalizer::new(database.clone())
+            .with_settlement_enabled(paid_profile)
+            .with_accounting(accounting_enabled, topup_defaults),
+    );
     let mut providers: BTreeMap<String, ProviderConfig> = BTreeMap::new();
     for (provider_id, provider) in &config.providers {
         providers.insert(provider_id.clone(), provider.clone());
@@ -1967,5 +2046,51 @@ mod routing_policy_projection_tests {
             vec!["model-a/provider-a".to_owned()],
             "the helper is projection-only; mode selection happens in the caller"
         );
+    }
+}
+
+#[cfg(test)]
+mod insufficient_funds_refusal_tests {
+    use super::{ClientSurface, EndpointError, endpoint_error_body_for};
+    use axum::http::StatusCode;
+    use serde_json::Value;
+
+    fn body(surface: ClientSurface, error: &EndpointError) -> Value {
+        serde_json::from_slice(&endpoint_error_body_for(surface, error))
+            .expect("the refusal body is JSON")
+    }
+
+    /// An unfunded admission is a payment condition, not a rate limit and not a
+    /// provider failure: it answers `402`, names one stable code, and carries
+    /// the configured default top-up amount only when one exists.
+    #[test]
+    fn the_refusal_is_a_402_with_a_stable_code_and_an_optional_hint() {
+        let funded_error = EndpointError::InsufficientFunds {
+            topup_hint_microdollars: Some(20_000_000),
+        };
+        assert_eq!(funded_error.status(), StatusCode::PAYMENT_REQUIRED);
+        let chat = body(ClientSurface::ChatCompletions, &funded_error);
+        assert_eq!(chat["error"]["code"], "insufficient_balance");
+        assert_eq!(chat["error"]["topup_hint_microdollars"], 20_000_000);
+        assert_eq!(
+            chat["error"]["message"],
+            "Insufficient prepaid balance or plan allowance"
+        );
+
+        let bare = EndpointError::InsufficientFunds {
+            topup_hint_microdollars: None,
+        };
+        assert_eq!(bare.status(), StatusCode::PAYMENT_REQUIRED);
+        let bare_body = body(ClientSurface::ChatCompletions, &bare);
+        assert_eq!(bare_body["error"]["code"], "insufficient_balance");
+        assert!(
+            bare_body["error"].get("topup_hint_microdollars").is_none(),
+            "an unconfigured amount is omitted, never zero-filled: {bare_body}"
+        );
+
+        let messages = body(ClientSurface::Messages, &funded_error);
+        assert_eq!(messages["type"], "error");
+        assert_eq!(messages["error"]["code"], "insufficient_balance");
+        assert_eq!(messages["error"]["topup_hint_microdollars"], 20_000_000);
     }
 }

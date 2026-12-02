@@ -102,6 +102,12 @@ async fn maintenance_capabilities_are_registered_or_explicitly_deferred() {
     }
     assert!(by_name["update_checker"].registered);
     assert!(by_name["update_checker"].future_owner.is_none());
+    assert!(by_name["billing_delivery"].registered);
+    assert!(by_name["billing_delivery"].future_owner.is_none());
+    assert_eq!(
+        by_name["billing_delivery"].ownership,
+        eggpool::task_supervisor::TaskOwnership::ActiveGenerationLeased
+    );
 
     let candidate = RuntimeGenerationFactory::prepare(
         &process,

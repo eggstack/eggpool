@@ -202,6 +202,11 @@ pub enum PublicationError {
     BudgetExceeded,
     #[error("user budget hard limit is not enforceable for this request")]
     BudgetNotEnforceable,
+    #[error("insufficient prepaid balance or plan allowance")]
+    InsufficientFunds {
+        /// The account's default top-up amount, when one is configured.
+        topup_hint_microdollars: Option<i64>,
+    },
     #[error("replacement attempt cannot publish before the prior attempt converges")]
     PriorAttemptNotFinalized,
     #[error("claim transition failed: {0}")]
@@ -260,6 +265,9 @@ enum TransactionOutcome {
     PrincipalChanged,
     BudgetExceeded,
     BudgetNotEnforceable,
+    InsufficientFunds {
+        topup_hint_microdollars: Option<i64>,
+    },
     PriorAttemptNotFinalized,
 }
 
@@ -268,6 +276,9 @@ enum TransactionOutcome {
 pub struct PublicationService {
     database: Database,
     fault_injector: Option<PublicationFaultInjector>,
+    billing_enabled: bool,
+    accounting_enabled: bool,
+    default_topup_microdollars: Option<i64>,
 }
 
 impl PublicationService {
@@ -275,7 +286,27 @@ impl PublicationService {
         Self {
             database,
             fault_injector: None,
+            billing_enabled: false,
+            accounting_enabled: false,
+            default_topup_microdollars: None,
         }
+    }
+
+    pub fn with_billing_enabled(mut self, enabled: bool) -> Self {
+        self.billing_enabled = enabled;
+        self
+    }
+
+    /// Enable ledger accounting for admission. Widens the tariff snapshot gate
+    /// only: settlement recording stays owned by the paid profile.
+    pub fn with_accounting(
+        mut self,
+        enabled: bool,
+        default_topup_microdollars: Option<i64>,
+    ) -> Self {
+        self.accounting_enabled = enabled;
+        self.default_topup_microdollars = default_topup_microdollars;
+        self
     }
 
     pub fn with_fault_injector(mut self, injector: PublicationFaultInjector) -> Self {
@@ -357,6 +388,17 @@ impl PublicationService {
         if matches!(transaction, TransactionOutcome::BudgetNotEnforceable) {
             return self.rollback_after_error(claim, PublicationError::BudgetNotEnforceable);
         }
+        if let TransactionOutcome::InsufficientFunds {
+            topup_hint_microdollars,
+        } = &transaction
+        {
+            return self.rollback_after_error(
+                claim,
+                PublicationError::InsufficientFunds {
+                    topup_hint_microdollars: *topup_hint_microdollars,
+                },
+            );
+        }
 
         let TransactionOutcome::Created {
             request_id,
@@ -390,6 +432,14 @@ impl PublicationService {
                 TransactionOutcome::BudgetNotEnforceable => {
                     self.rollback_after_error(claim, PublicationError::BudgetNotEnforceable)
                 }
+                TransactionOutcome::InsufficientFunds {
+                    topup_hint_microdollars,
+                } => self.rollback_after_error(
+                    claim,
+                    PublicationError::InsufficientFunds {
+                        topup_hint_microdollars,
+                    },
+                ),
                 TransactionOutcome::Created { .. } => Err(PublicationError::InvalidInput(
                     "unexpected created outcome after duplicate-publication branch".to_owned(),
                 )),
@@ -493,6 +543,11 @@ impl PublicationService {
         let projected_cost = claim.projected_cost_microdollars();
         let injector = self.fault_injector.clone();
         let transaction_injector = injector.clone();
+        // Accounting widens the tariff snapshot gate, and nothing else: a
+        // profile that writes no settlement still records no settlement.
+        let billing_enabled = self.billing_enabled || self.accounting_enabled;
+        let accounting_enabled = self.accounting_enabled;
+        let default_topup_microdollars = self.default_topup_microdollars;
         let result = database
             .with_named_transaction(crate::db::TransactionKind::Publication, move |connection| {
                 if let Some(user_id) = attribution.user_id.as_deref() {
@@ -812,36 +867,92 @@ impl PublicationService {
                     permit.map(|permit| (permit, hold))
                 };
 
+                let (tariff_revision, plan_id, plan_assignment_version) = if billing_enabled {
+                    let (revision, input_price, output_price, cache_read_price, cache_write_price, free) =
+                        crate::db::hot_statements::query_row(
+                            connection,
+                            crate::db::hot_statements::BILLING_TARIFF_SNAPSHOT_SQL,
+                            params![provider_id, model_id],
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?,
+                                row.get::<_, Option<i64>>(4)?, row.get::<_, Option<i64>>(5)?)),
+                        )?;
+                    let prices = [input_price, output_price, cache_read_price, cache_write_price, free];
+                    let priced = prices.iter().filter(|value| value.is_some()).count();
+                    if priced != 0 && priced != prices.len() {
+                        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                    }
+                    let assignment = if let Some(user_id) = attribution.user_id.as_deref() {
+                        crate::db::hot_statements::query_row(
+                            connection,
+                            crate::db::hot_statements::BILLING_PLAN_ASSIGNMENT_SQL,
+                            [user_id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                        ).optional()?
+                    } else { None };
+                    ((priced == prices.len()).then_some(revision), assignment.as_ref().map(|value| value.0.clone()),
+                        assignment.map(|value| value.1))
+                } else { (None, None, None) };
+
+                // The split is fixed against money that exists, inside this
+                // same transaction, before the request row is written. An
+                // unfunded request returns here, so the rollback leaves no
+                // request row and consumes no provider attempt.
+                let ledger_split = if accounting_enabled {
+                    match attribution.user_id.as_deref() {
+                        Some(user_id) => {
+                            let hold_microdollars = budget_hold
+                                .as_ref()
+                                .map_or(projected_cost, |(_, hold)| hold.microdollars);
+                            let split = crate::billing::ledger::admission_split(
+                                connection,
+                                user_id,
+                                hold_microdollars,
+                                default_topup_microdollars,
+                            )?;
+                            if !split.funded {
+                                return Ok(TransactionOutcome::InsufficientFunds {
+                                    topup_hint_microdollars: split.topup_hint_microdollars,
+                                });
+                            }
+                            Some(split)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let ledger_account = attribution.user_id.clone();
+
                 fail_sql(
                     transaction_injector.as_ref(),
                     PublicationStage::RequestInsert,
                 )?;
-                crate::db::hot_statements::execute(connection,
-                    "INSERT INTO requests\n\
-                     (account_id, model_id, status, protocol, streamed,\n\
-                      reserved_microdollars, proxy_request_id, provider_id, first_attempt_at,\n\
-                      user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id)\n\
-                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7,\n\
-                             CASE WHEN ?8 = 1 THEN CURRENT_TIMESTAMP ELSE NULL END,\n\
-                             ?9, ?10, ?11, ?12, ?13, ?14)",
+                crate::db::hot_statements::execute(
+                    connection,
+                    crate::db::hot_statements::BILLING_REQUEST_INSERT_SQL,
                     params![
-                        account_id,
-                        model_id,
-                        input.client_protocol,
-                        i64::from(input.streamed),
-                        projected_cost,
-                        input.proxy_request_id,
-                        provider_id,
-                        i64::from(input.attempt_number == 1),
-                        attribution.user_id,
-                        attribution.credential_id,
-                        attribution.auth_epoch,
-                        attribution.principal_kind.as_str(),
-                        attribution.request_kind.as_str(),
-                        attribution.parent_proxy_request_id,
+                        account_id, model_id, input.client_protocol, i64::from(input.streamed),
+                        projected_cost, input.proxy_request_id, provider_id,
+                        i64::from(input.attempt_number == 1), attribution.user_id,
+                        attribution.credential_id, attribution.auth_epoch,
+                        attribution.principal_kind.as_str(), attribution.request_kind.as_str(),
+                        attribution.parent_proxy_request_id, tariff_revision, plan_id,
+                        plan_assignment_version,
                     ],
                 )?;
                 let request_id = connection.last_insert_rowid();
+                if let (Some(user_id), Some(split)) =
+                    (ledger_account.as_deref(), ledger_split.as_ref())
+                {
+                    crate::billing::ledger::write_split(
+                        connection,
+                        request_id,
+                        user_id,
+                        split,
+                        input.reservation_ttl_seconds,
+                    )?;
+                }
                 if let (Some(user_id), Some((permit, hold))) =
                     (attribution.user_id.as_deref(), budget_hold.as_ref())
                 {

@@ -99,6 +99,9 @@ pub async fn run(cli: Cli) -> Result<(), BootstrapError> {
         Some(Command::Audit(crate::cli::AuditCommand::Export(args))) => {
             audit_export(&config_path, args).await?
         }
+        Some(Command::Settlements(crate::cli::SettlementsCommand::Export(args))) => {
+            settlements_export(&config_path, args).await?
+        }
         Some(Command::Deploy(args)) => deploy(&config_path, args).await?,
         Some(Command::Uninstall(args)) => uninstall(&config_path, args).await?,
         None => {
@@ -129,6 +132,30 @@ async fn audit_export(
     let _ = database.close().await;
     let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
     print!("{}", export.to_json_lines());
+    Ok(())
+}
+
+async fn settlements_export(
+    path: &Path,
+    args: crate::cli::SettlementsExportArgs,
+) -> Result<(), BootstrapError> {
+    let config = config::Config::from_toml(path)?;
+    let database = open_operational_database(&config, true).await?;
+    let export = crate::billing::delivery::export_jsonl_range(
+        &database,
+        args.limit.clamp(1, 2000),
+        args.since.as_deref(),
+        args.until.as_deref(),
+    )
+    .await;
+    let _ = database.close().await;
+    let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    if args.out == "-" {
+        print!("{export}");
+    } else {
+        fs::write(&args.out, export)
+            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -1088,6 +1115,113 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                 }
             }
         }
+        crate::cli::UsersCommand::Plan(command) => {
+            use crate::cli::UsersPlanCommand as Plan;
+            let service = crate::commercial_plan::CommercialPlanService::new(database.clone());
+            match command {
+                Plan::Create(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let definition = plan_definition(&args)?;
+                    service
+                        .create(&actor, &definition)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} created.", args.plan_id);
+                }
+                Plan::Update(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let definition = plan_definition(&args)?;
+                    service
+                        .update(&actor, &args.plan_id, &definition)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} updated.", args.plan_id);
+                }
+                Plan::List => {
+                    let plans = service
+                        .list()
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    if plans.is_empty() {
+                        println!("No plans are defined.");
+                    }
+                    for plan in plans {
+                        println!(
+                            "{}  {}  price={} microdollars  interval={}  profile={}",
+                            plan.id,
+                            plan.name,
+                            plan.price_microdollars,
+                            plan.interval,
+                            plan.policy_profile_id.as_deref().unwrap_or("-"),
+                        );
+                    }
+                }
+                Plan::Show(args) => {
+                    let detail = service
+                        .show(&args.plan_id)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {}", detail.plan.id);
+                    println!("  name: {}", detail.plan.name);
+                    println!("  description: {}", detail.plan.description);
+                    println!(
+                        "  price: {} microdollars (display metadata, not an invoice)",
+                        detail.plan.price_microdollars
+                    );
+                    println!("  interval: {}", detail.plan.interval);
+                    println!(
+                        "  profile: {}",
+                        detail.plan.policy_profile_id.as_deref().unwrap_or("-")
+                    );
+                    for limit in &detail.limits {
+                        println!(
+                            "  limit: model={} window={} requests={} tokens={} microdollars={} concurrent={} enforcement={}",
+                            limit.model_id.as_deref().unwrap_or("(all models)"),
+                            limit.window.as_str(),
+                            limit
+                                .max_requests
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_tokens
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_microdollars
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_concurrent
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit.enforcement.as_str(),
+                        );
+                    }
+                }
+                Plan::Assign(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let user = plan_user(&database, &args.username).await?;
+                    service
+                        .assign(&actor, &user, &args.plan_id, args.expected_version)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} assigned to {}.", args.plan_id, args.username);
+                }
+                Plan::Unassign(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let user = plan_user(&database, &args.username).await?;
+                    service
+                        .unassign(&actor, &user)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan cleared for {}.", args.username);
+                }
+                Plan::Remove(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    service
+                        .remove(&actor, &args.plan_id)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} removed.", args.plan_id);
+                }
+            }
+        }
         crate::cli::UsersCommand::Budget(command) => {
             use crate::cli::UsersBudgetCommand as Budget;
             match command {
@@ -1100,11 +1234,8 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                         .iter()
                         .find(|user| user.username.eq_ignore_ascii_case(&args.username))
                         .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))?;
-                    let window = match args.window.as_str() {
-                        "day" => crate::user_budget::BudgetWindow::Day,
-                        "month" => crate::user_budget::BudgetWindow::Month,
-                        _ => return Err(command_error(EXIT_VALIDATION, "invalid budget window")),
-                    };
+                    let window = crate::user_budget::BudgetWindow::parse(&args.window)
+                        .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))?;
                     let enforcement = match args.enforcement.as_str() {
                         "hard" => crate::user_budget::BudgetEnforcement::Hard,
                         "estimated" => crate::user_budget::BudgetEnforcement::Estimated,
@@ -1146,11 +1277,8 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                         .iter()
                         .find(|user| user.username.eq_ignore_ascii_case(&args.username))
                         .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))?;
-                    let window = match args.window.as_str() {
-                        "day" => crate::user_budget::BudgetWindow::Day,
-                        "month" => crate::user_budget::BudgetWindow::Month,
-                        _ => return Err(command_error(EXIT_VALIDATION, "invalid budget window")),
-                    };
+                    let window = crate::user_budget::BudgetWindow::parse(&args.window)
+                        .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))?;
                     let removed = crate::user_budget::UserBudgetService::new(database.clone())
                         .remove_rule(&actor, &user.id, args.model_id.as_deref(), window)
                         .await
@@ -1165,10 +1293,9 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
         }
         crate::cli::UsersCommand::GlobalBudget(command) => {
             use crate::cli::UsersGlobalBudgetCommand as GlobalBudget;
-            let window_of = |window: &str| match window {
-                "day" => Ok(crate::user_budget::BudgetWindow::Day),
-                "month" => Ok(crate::user_budget::BudgetWindow::Month),
-                _ => Err(command_error(EXIT_VALIDATION, "invalid budget window")),
+            let window_of = |window: &str| {
+                crate::user_budget::BudgetWindow::parse(window)
+                    .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))
             };
             let enforcement_of = |enforcement: &str| match enforcement {
                 "hard" => Ok(crate::user_budget::BudgetEnforcement::Hard),
@@ -2506,6 +2633,69 @@ fn lifecycle_error(error: lifecycle::LifecycleError) -> BootstrapError {
     command_error(EXIT_VALIDATION, error.to_string())
 }
 
+fn billing_config_line(config: &config::Config) -> String {
+    if !config.billing.is_deliverable() {
+        return "not configured".to_owned();
+    }
+    let Some((origin, _)) = config.billing.endpoint_parts() else {
+        return "not configured".to_owned();
+    };
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return "not configured".to_owned();
+    };
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or_default()
+    } else {
+        authority
+            .rsplit_once(':')
+            .filter(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or(authority, |(host, _)| host)
+    };
+    let transport = if scheme == "https" {
+        "TLS on"
+    } else {
+        "loopback http"
+    };
+    format!("configured (host={host}, {transport})")
+}
+
+/// Report the accounting switch.
+///
+/// It is a boolean with no derived state, so the line prints exactly which
+/// admission rule the published generation will use. Off is the default, and
+/// the wording says what off means rather than leaving it to the reader.
+fn accounting_config_line(config: &config::Config) -> &'static str {
+    if config.billing.allowance_accounting {
+        "enabled (plan allowance and prepaid balance fund admission)"
+    } else {
+        "disabled (no balance is read and no 402 is reachable)"
+    }
+}
+
+/// Report which payment-boundary interfaces resolve, and nothing else.
+///
+/// Presence only: no URL, no amount, and no credential is a diagnostic, which
+/// is the same rule the `[billing]` line follows. A section that is present but
+/// incomplete reports the surfaces that did resolve, so an operator can see
+/// which half of the contract is still missing.
+fn payments_config_line(config: &config::Config) -> String {
+    let payments = &config.payments;
+    if !payments.is_configured() {
+        return "not configured".to_owned();
+    }
+    let mut surfaces = Vec::new();
+    if payments.checkout_configured() {
+        surfaces.push("checkout");
+    }
+    if payments.grants_configured() {
+        surfaces.push("grants");
+    }
+    if payments.topup_configured() {
+        surfaces.push("auto top-up");
+    }
+    format!("configured ({})", surfaces.join(", "))
+}
+
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
@@ -2522,9 +2712,57 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         }
     }
     let digest = config::content_digest(path)?;
+    let enabled_accounts = config
+        .all_accounts()
+        .into_iter()
+        .filter(|account| account.enabled)
+        .count();
+    // The attestation count is printed unconditionally so a `local` operator
+    // can see what would qualify before switching profiles. It is a count:
+    // no account name, key, or environment value is echoed.
+    let attested_accounts = crate::deployment::attested_account_count(&config);
+    // The public-site line reports the resolved mode. The deployment profile
+    // is the switch, so a closed profile reports no public surface even when
+    // the section is fully configured.
+    let public_site_mode = if config.deployment_profile().is_operator_public() {
+        match crate::public_site::resolve(&config, config.deployment_profile()) {
+            Ok(branding) if branding.logo.is_some() || branding.favicon.is_some() => {
+                "enabled (operator assets applied)".to_owned()
+            }
+            Ok(branding) if !branding.diagnostics.is_empty() => {
+                "enabled (operator assets not applied)".to_owned()
+            }
+            Ok(_) => "enabled (embedded defaults)".to_owned(),
+            Err(_) => "enabled (asset directory unavailable)".to_owned(),
+        }
+    } else {
+        "disabled".to_owned()
+    };
+    // Both lines describe resolution, not intent: a declared section that the
+    // profile does not mount says so, so an operator is never told a surface
+    // exists that the running process will not serve.
+    let registration_mode = if !config.registration.enabled {
+        "disabled".to_owned()
+    } else if !config.deployment_profile().is_operator_public() {
+        "declared, not mounted (the deployment profile is not operator-public)".to_owned()
+    } else if config.registration.verification_required {
+        "enabled (verification required)".to_owned()
+    } else {
+        "enabled (no verification)".to_owned()
+    };
+    // Endpoint, transport, and sender only. No credential is read to print it.
+    let email_mode = match crate::email::EmailSettings::from_config(&config.email) {
+        Ok(Some(settings)) => format!("configured ({})", settings.describe()),
+        Ok(None) => "not configured".to_owned(),
+        Err(_) => "configured but unusable".to_owned(),
+    };
+    let billing_mode = billing_config_line(&config);
+    let accounting_mode = accounting_config_line(&config);
+    let payments_mode = payments_config_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
         path.display(),
+        config.deployment_profile().as_str(),
         config.server.host,
         config.server.port,
         config.all_accounts().len(),
@@ -2535,6 +2773,43 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         println!("Outbound metadata and update sources are off.");
     }
     Ok(())
+}
+
+/// The plan definition an operator wrote on the command line.
+fn plan_definition(
+    args: &crate::cli::UserPlanCreateArgs,
+) -> Result<crate::commercial_plan::PlanDefinition, BootstrapError> {
+    let mut limits = Vec::new();
+    for spec in &args.limits {
+        limits.push(
+            crate::commercial_plan::parse_limit_spec(spec)
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?,
+        );
+    }
+    Ok(crate::commercial_plan::PlanDefinition {
+        id: args.plan_id.clone(),
+        name: args.name.clone(),
+        description: args.description.clone(),
+        policy_profile_id: args.policy_profile_id.clone(),
+        price_microdollars: args.price_microdollars,
+        interval: args.interval.clone(),
+        limits,
+    })
+}
+
+/// The local user id behind a username.
+async fn plan_user(
+    database: &crate::db::Database,
+    username: &str,
+) -> Result<String, BootstrapError> {
+    let users = crate::identity::list_users(database)
+        .await
+        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    users
+        .iter()
+        .find(|user| user.username.eq_ignore_ascii_case(username))
+        .map(|user| user.id.clone())
+        .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))
 }
 
 fn mutation_error(error: config_mutation::MutationError, code: u8) -> BootstrapError {
@@ -3824,6 +4099,27 @@ fn print_status_human(snapshot: &Value, config: &config::Config) {
     println!(
         "EggPool {version}  {proxy_status}  {base_url}  uptime={uptime}  models={models}  accounts={routable}/{enabled}"
     );
+    let billing = snapshot.get("billing").unwrap_or(&Value::Null);
+    let configured = billing
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| config.billing.is_deliverable());
+    let count = |name| {
+        billing
+            .get(name)
+            .and_then(Value::as_i64)
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+    };
+    println!(
+        "Billing: {} pending={} failed={}",
+        if configured {
+            "configured"
+        } else {
+            "not configured"
+        },
+        count("pending"),
+        count("failed"),
+    );
     if let Some(providers) = snapshot.get("providers").and_then(Value::as_array) {
         for provider in providers {
             let id = provider
@@ -3902,6 +4198,14 @@ fn print_offline_status_human(snapshot: &Value, config: &config::Config) {
         config,
     );
     println!("EggPool {version}  unavailable  {base_url}");
+    println!(
+        "Billing: {} pending=unknown failed=unknown",
+        if config.billing.is_deliverable() {
+            "configured"
+        } else {
+            "not configured"
+        },
+    );
     if let Some(providers) = snapshot.get("providers").and_then(Value::as_array) {
         for provider in providers {
             let id = provider

@@ -75,10 +75,27 @@ pub(super) async fn integration_profile(
             );
         }
     };
+    // The effective exposure mode is the projection's id authority; an
+    // unreadable store fails the profile closed like `/v1/models`.
+    let exposure = match lease
+        .generation()
+        .inference()
+        .routing_policy_snapshot()
+        .await
+    {
+        Ok(policy) => policy.exposure_mode(),
+        Err(_) => {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail": "integration profile unavailable"}),
+            );
+        }
+    };
     let mut profile = match crate::operations::integrations::build_integration_profile(
         &config,
         &state.database,
         &base_url,
+        Some(exposure),
     )
     .await
     {
@@ -479,8 +496,28 @@ async fn readiness_snapshot(state: &AppState) -> status_service::ReadinessSnapsh
 
 pub(super) async fn status_api(State(state): State<AppState>) -> Response {
     let snapshot = build_status_snapshot(&state).await;
+    let configured = state
+        .runtime
+        .acquire()
+        .await
+        .is_ok_and(|lease| lease.generation().config().billing.is_deliverable());
+    let counts = crate::billing::delivery::delivery_counts(&state.database)
+        .await
+        .ok();
     match serde_json::to_value(&snapshot) {
-        Ok(value) => json_response(StatusCode::OK, value),
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "billing".to_owned(),
+                    json!({
+                        "configured": configured,
+                        "pending": counts.map(|counts| counts.0),
+                        "failed": counts.map(|counts| counts.2),
+                    }),
+                );
+            }
+            json_response(StatusCode::OK, value)
+        }
         Err(_) => degraded("status snapshot failed"),
     }
 }

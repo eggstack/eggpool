@@ -99,7 +99,7 @@ pub(crate) fn validate_qualification_checkpoint_interval() -> Result<(), crate::
 }
 
 /// The canonical task names frozen by R001.
-pub const RUNTIME_TASK_NAMES: [&str; 7] = [
+pub const RUNTIME_TASK_NAMES: [&str; 8] = [
     "catalog_refresh",
     "retention_cleanup",
     "checkpoint",
@@ -107,6 +107,7 @@ pub const RUNTIME_TASK_NAMES: [&str; 7] = [
     "security_events",
     "update_checker",
     "automatic_backup",
+    "billing_delivery",
 ];
 
 /// Whether a task is bound to process state or leases generation state per
@@ -311,6 +312,17 @@ pub fn runtime_task_inventory() -> Vec<RuntimeTaskSpec> {
             &[],
             &["db"],
         ),
+        spec(
+            "billing_delivery",
+            15.0,
+            None,
+            false,
+            TaskOwnership::ActiveGenerationLeased,
+            "Deliver due settlements, expire plan periods, and request top-ups",
+            &[],
+            &["billing", "payments"],
+            &["db"],
+        ),
     ]
 }
 
@@ -342,6 +354,16 @@ pub fn runtime_task_specs_for_config(
                 task.interval_s = config.backup.interval_s as f64;
                 task.initial_delay_s = Some(config.backup.startup_delay_s as f64);
                 task.enabled = config.backup.enabled && task.interval_s > 0.0;
+            }
+            "billing_delivery" => {
+                // The same leased loop expires plan periods and delivers
+                // top-up requests, so it is enabled by any of the three
+                // duties rather than by the paid profile alone.
+                let paid =
+                    config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
+                task.enabled = (paid && config.billing.is_deliverable())
+                    || config.billing.allowance_accounting
+                    || config.payments.topup_configured();
             }
             _ => {}
         }
@@ -515,6 +537,69 @@ impl TaskCallbackRegistry {
     pub fn with_generation_maintenance(database: Database) -> Self {
         let mut registry = Self::with_checkpoint(database.clone());
         registry.register(
+            "billing_delivery",
+            task_callback({
+                let database = database.clone();
+                move |context| {
+                    let database = database.clone();
+                    async move {
+                        let TaskTickContext::Generation(lease) = context else {
+                            return Err(TaskCallbackError::Failed);
+                        };
+                        // One leased loop, three duties. Settlement delivery is
+                        // still paid-profile-only; plan-period expiry follows
+                        // accounting; top-up requests follow the payment
+                        // boundary. No second scheduler exists for money.
+                        let paid = lease.generation().deployment_profile()
+                            == crate::deployment::DeploymentProfile::PublicPaid;
+                        let config = lease.generation().config();
+                        let accounting = config.billing.allowance_accounting;
+                        let payments = config.payments.clone();
+                        let deliver_settlements = paid && config.billing.is_deliverable();
+                        let mut failed = false;
+                        if accounting
+                            && crate::billing::ledger::expire_due_periods(&database, 256)
+                                .await
+                                .is_err()
+                        {
+                            failed = true;
+                        }
+                        if deliver_settlements {
+                            match lease.generation().billing_delivery_client() {
+                                Some(billing) => {
+                                    if crate::billing::delivery::run_pass(&database, billing)
+                                        .await
+                                        .is_err()
+                                    {
+                                        failed = true;
+                                    }
+                                }
+                                None => failed = true,
+                            }
+                        }
+                        if accounting && payments.topup_configured() {
+                            match crate::billing::payments::TopupDeliveryClient::new(&payments) {
+                                Ok(client) => {
+                                    if crate::billing::payments::run_topup_pass(&database, &client)
+                                        .await
+                                        .is_err()
+                                    {
+                                        failed = true;
+                                    }
+                                }
+                                Err(_) => failed = true,
+                            }
+                        }
+                        if failed {
+                            Err(TaskCallbackError::Failed)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }),
+        );
+        registry.register(
             "catalog_refresh",
             task_callback(|context| async move {
                 let TaskTickContext::Generation(lease) = context else {
@@ -686,6 +771,7 @@ impl TaskCallbackRegistry {
                         "security_events" => "M003 authentication event audit",
                         "update_checker" => "M9 operational update capability",
                         "automatic_backup" => "M9 backup/recovery capability",
+                        "billing_delivery" => "M007 billing settlement delivery, M009 ledger expiry, M010 top-up delivery",
                         _ => "future runtime maintenance plan",
                     };
                     (

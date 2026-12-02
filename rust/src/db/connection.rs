@@ -1464,6 +1464,32 @@ impl Database {
                         policy.model_info_observation_days,
                         row_limit,
                     )?;
+                    // Registration rows expire on their own schedule, which is
+                    // the whole policy: a token or pending registration past
+                    // `expires_at` can no longer be redeemed, so no operator
+                    // knob is invented for it. Tokens go first so the delete
+                    // never depends on the cascade alone.
+                    changed += delete_expired(
+                        connection,
+                        "email_tokens",
+                        "id",
+                        "expires_at",
+                        "",
+                        row_limit,
+                    )?;
+                    // A consumed pending row is no longer pending: it is the
+                    // only durable address-to-member link password recovery can
+                    // follow, so it outlives its own expiry. Deleting it would
+                    // silently end self-service recovery one day after signup
+                    // and would free the address for a second registration.
+                    changed += delete_expired(
+                        connection,
+                        "pending_registrations",
+                        "id",
+                        "expires_at",
+                        "AND consumed_at IS NULL",
+                        row_limit,
+                    )?;
                     Ok(changed)
                 })
                 .await?;
@@ -2012,6 +2038,29 @@ fn delete_old(
         "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {predicate} ORDER BY {id_column} LIMIT ?2)"
     );
     let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![modifier, limit])?;
+    Ok(changed as u64)
+}
+
+/// Delete rows that are already past the expiry they recorded themselves.
+///
+/// This is the retention rule for short-lived credential rows: the row's own
+/// `expires_at` is the policy, the timestamps are written with
+/// `datetime('now')` so the comparison is exact, and there is no retain-days
+/// knob to misconfigure. `extra_predicate` narrows the rule for a table whose
+/// expired rows are not all disposable — a consumed pending registration keeps
+/// the address-to-member link that recovery depends on.
+fn delete_expired(
+    connection: &mut SqliteConnection,
+    table: &str,
+    id_column: &str,
+    expiry_column: &str,
+    extra_predicate: &str,
+    limit: i64,
+) -> Result<u64, SqliteError> {
+    let sql = format!(
+        "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {expiry_column} < datetime('now') {extra_predicate} ORDER BY {expiry_column} LIMIT ?1)"
+    );
+    let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![limit])?;
     Ok(changed as u64)
 }
 

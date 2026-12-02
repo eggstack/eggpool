@@ -10,8 +10,30 @@ this document is normative.
 
 ## Identity and lifecycle terms
 
-- **Instance** — one on-prem EggPool process/database/control domain with one
-  operator-administered provider configuration, not a hosted SaaS tenant.
+- **Instance** — one EggPool process/database/control domain with one
+  operator-administered provider configuration and one deployment profile. One
+  instance is one administrative domain; it is never a multi-organization
+  tenant boundary.
+- **Deployment profile** — the operator-selected exposure and feature posture
+  of one instance. `local` is canonical and default: loopback-or-trusted-LAN,
+  operator self-use, unchanged. Operator-public profiles (invited users, paid
+  access) are opt-in, additive, and inert unless selected and fully configured.
+  See accepted
+  `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`.
+- **Upstream redistribution approval** — an operator attestation that one
+  provider account's upstream terms explicitly permit the intended
+  redistribution to downstream users. Required before a public deployment
+  profile may select that account; absent it, the account stays eligible for
+  `local` self-use only.
+- **Plan** — a commercial offer: price and billing interval plus the policy
+  profile and limit values a subscriber receives. Operators may call this a
+  "tier"; the domain term is plan. A plan carries no payment instrument and is
+  distinct from a policy profile, which stays purely authorization and budget
+  policy.
+- **Billable usage record** — an immutable settlement fact produced by the
+  billing boundary under a paid profile. It is the only basis for charging, and
+  it is distinct from advisory estimates, retained request telemetry, and
+  dashboard totals.
 - **User** — a downstream human identity using EggPool; never equivalent to an
   upstream provider account. The initial user is the local administrator.
 - **Provider account** — an upstream configured provider credential and its

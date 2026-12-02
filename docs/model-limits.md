@@ -122,7 +122,8 @@ request-cost labels used elsewhere in EggPool: `provider_reported`,
 Per-user request, token, microdollar, and concurrent request budgets are
 separate from these model context/output limits. Operators manage rules with
 `eggpool users budget set` (`--enforcement hard|estimated`, default
-`estimated`); daily and monthly periods use UTC calendar windows. A hold is
+`estimated`); a rule applies to one `day`, `five_hour`, `week`, or `month`
+period (see [Budget windows](#budget-windows)). A hold is
 reserved atomically before provider dispatch, and retries extend the same
 logical request hold. User usage distinguishes provider-reported cost, local
 estimates, and conservative reservation fallback.
@@ -207,6 +208,39 @@ the bound. EggPool does not inject or infer a cap for any client.
 See the [API reference](api-reference.md#authentication) for the
 authenticated `/api/user-budget` view.
 
+### Budget windows
+
+`--window` accepts four values. Two are calendar windows read from SQLite's UTC
+clock; two are anchored periods whose start is stored durably:
+
+| Window | Period | Start |
+|---|---|---|
+| `day` | UTC calendar day | `date('now')` |
+| `month` | UTC calendar month | `strftime('%Y-%m-01', 'now')` |
+| `five_hour` | Five hours | The admission that opens a new session |
+| `week` | Seven days | A stable per-user instant, advanced in whole weeks |
+
+A five-hour period begins at the first admitted request inside it. Requests
+continue in that period until it ends, and the next admission after the end
+opens a new one, so the window models a provider session rather than a rolling
+average. A weekly period keeps its phase: a reset lands on the first start plus
+whole multiples of seven days, so it never drifts with the clock and always
+falls at the same time of day. Both starts are stored durably, so editing a
+user row cannot move a period.
+
+Only an admitted request creates a period. A denied request leaves none behind,
+and a retry reuses the periods of the request it retries instead of claiming new
+ones. A request keeps counting against the period it was admitted in even after
+that period has ended. `/api/user-budget` and the admin views show the period
+start for an anchored rule, and a rule that never admitted a request reports
+`(not started)` rather than a fabricated date.
+
+Period rows are keyed per user and window, and per window at the instance
+scope, deliberately not per rule scope. Usage rows are keyed by `(user_id,
+model_id, window, window_start)` and a global rule aggregates across models by
+filtering on `window_start`, so a model-scoped and a global rule on the same
+window must share one period or the global cap would under-count.
+
 ## Instance Budget Ceilings
 
 One optional instance-wide ceiling is intersected with every per-user rule:
@@ -247,3 +281,43 @@ token budgets use UTF-8 input bytes as a conservative pre-dispatch upper bound;
 embeddings generate no completion tokens. Hard USD budgets still require an
 operator tariff, following the ordinary hard-budget rule. Missing provider
 usage remains unreported rather than being estimated from returned vectors.
+
+## Commercial Plans
+
+A plan is a named bundle of model authorization and per-window limits. It lets
+an operator describe "the starter plan" once and assign it to many users
+instead of writing the same rule per user and window.
+
+A plan is created with `eggpool users plan create` and carries:
+
+- an optional model-policy profile it grants,
+- one limit per model scope and window, drawn from the same four windows as
+  every other budget rule (`day`, `five_hour`, `week`, `month`),
+- display metadata: a price and a billing interval.
+
+Assigning a plan to a user materializes ordinary budget rules and a
+policy-profile assignment in one transaction. There is no second evaluator:
+admission keeps reading the same `user_budget_rules` table it always read,
+and a plan-sourced rule is simply a rule that carries a `source` of `plan`.
+
+**A plan can only tighten.** A plan-sourced cap and the operator's own
+ad-hoc cap for the same model and window both apply, and the tighter one
+decides, exactly as an instance ceiling intersects a user rule today. A plan
+therefore never loosens an operator's own rule. Clearing a plan removes only
+the rows the plan created and restores the profile assignment the plan
+overwrote.
+
+**The price is display metadata.** A plan's price and interval are what an
+operator would show a customer. Nothing in admission, settlement, or
+diagnostics treats them as money owed, and EggPool produces no invoice or
+charge from a plan.
+
+**Audit.** Creating, updating, assigning, and clearing a plan appends a row to
+the administrative audit trail. Re-assignment adds history and never edits it,
+and an assignment carries a version so a stale operator action fails closed
+instead of overwriting a newer assignment.
+
+**Operator surfaces.** `eggpool users plan create|update|list|show|assign|unassign`
+and the dashboard's Plans page (`/admin/plans`) both manage plans. The
+dashboard shows every plan with its windows and limits, the current
+assignments, and the assignment controls.

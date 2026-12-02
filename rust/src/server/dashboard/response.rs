@@ -36,7 +36,7 @@ pub(in crate::server) fn apply_html_security_headers(response: &mut Response) {
     );
 }
 
-pub(super) fn html_response(body: String) -> Response {
+pub(in crate::server) fn html_response(body: String) -> Response {
     let mut response = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],

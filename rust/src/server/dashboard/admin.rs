@@ -105,6 +105,21 @@ pub(in crate::server) struct UserOverrideRemoveForm {
 }
 
 #[derive(Deserialize)]
+pub(in crate::server) struct UserPlanForm {
+    user_id: String,
+    plan_id: String,
+    /// Optional so an operator can guard against a concurrent assignment.
+    expected_version: Option<String>,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct UserPlanUnassignForm {
+    user_id: String,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
 pub(in crate::server) struct UserBudgetForm {
     user_id: String,
     model_id: String,
@@ -231,7 +246,7 @@ pub(in crate::server) struct RoutingMetadataRemoveForm {
     csrf: String,
 }
 
-fn csrf_valid(
+pub(super) fn csrf_valid(
     state: &AppState,
     session: &crate::web_session::Principal,
     headers: &HeaderMap,
@@ -251,7 +266,7 @@ fn csrf_valid(
     valid
 }
 
-fn admin_only(session: &crate::web_session::Principal) -> bool {
+pub(super) fn admin_only(session: &crate::web_session::Principal) -> bool {
     session.role == "admin" && !session.must_change_password
 }
 
@@ -480,10 +495,10 @@ pub(in crate::server) async fn set_routing_mode(
     if !admin_only(&session) {
         return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
     }
-    let mode = match form.mode.as_str() {
-        "consolidated" => crate::db::routing_policy::ExposureMode::Consolidated,
-        "separate" => crate::db::routing_policy::ExposureMode::Separate,
-        _ => return bad_request("Invalid exposure mode."),
+    // One owner for the exposure vocabulary: the stored mode's own parser.
+    let mode = match crate::db::routing_policy::ExposureMode::parse(&form.mode) {
+        Some(mode) => mode,
+        None => return bad_request("Invalid exposure mode."),
     };
     match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
         .set_exposure_mode(mode, &session.user_id)
@@ -879,13 +894,21 @@ pub(in crate::server) async fn my_account_page(
         .map(|registry| registry.ids().map(str::to_owned).collect::<Vec<_>>())
         .unwrap_or_default();
     let upstream = render_member_upstream(allowed, &upstreams, &providers, &csrf);
+    // The balance section renders nothing when accounting is off, so an
+    // instance without a ledger shows no control it cannot honour. The
+    // section is scoped to the session's own account by construction.
+    let billing = match super::billing::member_billing_panel(&state, &session.user_id, &csrf).await
+    {
+        Ok(section) => section,
+        Err(reason) => return degraded(reason),
+    };
     html_response(account_page_for_role(
         &session.role,
         "My account",
         "my-account",
         theme,
         &format!(
-            "<section class=\"panel\"><h1>My account</h1><p>Signed in as {}</p><p><a href=\"/usage\">My usage</a> · <a href=\"/my-account/models\">My accessible models</a> · <a href=\"/account\">Change password</a></p><section><h2>Personal client credentials</h2>{token_flash}<form method=\"post\" action=\"/account/tokens\"><label>Credential label <input name=\"label\" minlength=\"1\" maxlength=\"80\" required></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create credential</button></form><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Personal client credentials\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Label</th><th>Created</th><th>Last used</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table></div></section>{upstream}<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Log out</button></form></section>",
+            "<section class=\"panel\"><h1>My account</h1><p>Signed in as {}</p><p><a href=\"/usage\">My usage</a> · <a href=\"/my-account/models\">My accessible models</a> · <a href=\"/account\">Change password</a></p><section><h2>Personal client credentials</h2>{token_flash}<form method=\"post\" action=\"/account/tokens\"><label>Credential label <input name=\"label\" minlength=\"1\" maxlength=\"80\" required></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create credential</button></form><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Personal client credentials\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Label</th><th>Created</th><th>Last used</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table></div></section>{upstream}{billing}<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Log out</button></form></section>",
             html_escape(&session.username),
             html_escape(&csrf),
             html_escape(&csrf)
@@ -1306,6 +1329,110 @@ fn parse_optional_limit(value: &str) -> Result<Option<i64>, ()> {
     }
 }
 
+pub(in crate::server) async fn plans_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let service = crate::commercial_plan::CommercialPlanService::new(state.database.clone());
+    let plans = match service.list().await {
+        Ok(plans) => plans,
+        Err(_) => return degraded("plan administration unavailable"),
+    };
+    let mut details = Vec::new();
+    for plan in plans {
+        match service.show(&plan.id).await {
+            Ok(detail) => details.push(detail),
+            Err(_) => return degraded("plan administration unavailable"),
+        }
+    }
+    let assignments = match service.assignments().await {
+        Ok(assignments) => assignments,
+        Err(_) => return degraded("plan administration unavailable"),
+    };
+    let users = match crate::identity::list_users(&state.database).await {
+        Ok(users) => users,
+        Err(_) => return degraded("plan administration unavailable"),
+    };
+    let names: BTreeMap<String, String> = users
+        .into_iter()
+        .map(|user| (user.id, user.username))
+        .collect();
+    let body = render_plans_admin(&details, &assignments, &names, &csrf);
+    dashboard_page_with_body(
+        &state.server.dashboard_theme,
+        "Plans",
+        "plans",
+        Some("24h".to_owned()),
+        None,
+        state.server.dashboard_refresh_interval_s,
+        body,
+        "",
+    )
+}
+
+pub(in crate::server) async fn assign_user_plan(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<UserPlanForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let expected_version = match form.expected_version.as_deref() {
+        Some(value) if !value.trim().is_empty() => match value.trim().parse::<i64>() {
+            Ok(version) => Some(version),
+            Err(_) => return bad_request("The expected version must be an integer."),
+        },
+        _ => None,
+    };
+    match crate::commercial_plan::CommercialPlanService::new(state.database.clone())
+        .with_browser_admin_session(&session)
+        .assign(
+            &session.user_id,
+            &form.user_id,
+            &form.plan_id,
+            expected_version,
+        )
+        .await
+    {
+        Ok(_) => mutation_redirect("/admin/plans"),
+        Err(error) => mutation_error(error, "Could not assign the plan."),
+    }
+}
+
+pub(in crate::server) async fn unassign_user_plan(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<UserPlanUnassignForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    match crate::commercial_plan::CommercialPlanService::new(state.database.clone())
+        .with_browser_admin_session(&session)
+        .unassign(&session.user_id, &form.user_id)
+        .await
+    {
+        Ok(_) => mutation_redirect("/admin/plans"),
+        Err(error) => mutation_error(error, "Could not clear the plan."),
+    }
+}
+
 pub(in crate::server) async fn set_user_budget(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
@@ -1344,10 +1471,8 @@ pub(in crate::server) async fn set_user_budget(
         enforcement,
         ..limits
     };
-    let window = match form.window.as_str() {
-        "day" => crate::user_budget::BudgetWindow::Day,
-        "month" => crate::user_budget::BudgetWindow::Month,
-        _ => return bad_request("Invalid budget window."),
+    let Some(window) = crate::user_budget::BudgetWindow::parse(&form.window) else {
+        return bad_request("Invalid budget window.");
     };
     let model_id = (!form.model_id.trim().is_empty()).then_some(form.model_id.as_str());
     match crate::user_budget::UserBudgetService::new(state.database.clone())
@@ -1392,11 +1517,7 @@ fn parse_instance_limits(
 }
 
 fn parse_instance_window(window: &str) -> Result<crate::user_budget::BudgetWindow, &'static str> {
-    match window {
-        "day" => Ok(crate::user_budget::BudgetWindow::Day),
-        "month" => Ok(crate::user_budget::BudgetWindow::Month),
-        _ => Err("Invalid budget window."),
-    }
+    crate::user_budget::BudgetWindow::parse(window).ok_or("Invalid budget window.")
 }
 
 pub(in crate::server) async fn set_instance_budget(
@@ -1772,4 +1893,141 @@ fn upstream_failure(error: crate::personal_upstream::PersonalUpstreamError) -> R
     };
     tracing::warn!(error = error.kind(), "personal upstream mutation failed");
     (status, message).into_response()
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RegistrationSettingsForm {
+    /// inherit, on, or off.
+    verification: String,
+    csrf: String,
+}
+
+/// GET /admin/registration
+///
+/// The page states the effective policy, what configuration decides it, and
+/// what the operator owns. It renders no secret: the email summary carries a
+/// host, a port, a TLS mode, and a sender, never the credential.
+pub(in crate::server) async fn registration_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let Some(service) = state.server.registration() else {
+        let body = "<h2>Self-service registration</h2>\
+                    <p>Registration is not mounted on this instance. It requires an \
+                    operator-public deployment profile and <code>[registration].enabled = true</code> \
+                    with a <code>registration.base_url</code>. Both are restart-required.</p>"
+            .to_owned();
+        return dashboard_page_with_body(
+            &state.server.dashboard_theme,
+            "Registration",
+            "registration",
+            Some("24h".to_owned()),
+            None,
+            state.server.dashboard_refresh_interval_s,
+            body,
+            "",
+        );
+    };
+    let effective = service.effective_verification().await;
+    let pending = service.pending_count().await.unwrap_or(0);
+    let mail = service
+        .email_summary()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "not configured".to_owned());
+    let body = format!(
+        "<h2>Self-service registration</h2>\
+         <p>Registration is mounted because the deployment profile is operator-public and \
+         <code>[registration].enabled</code> is true. Links are built from \
+         <code>{base}</code>, never from the request's Host header.</p>\
+         <table class=\"data\"><tbody>\
+         <tr><th>Effective verification</th><td>{effective}</td></tr>\
+         <tr><th>Configured baseline</th><td>{baseline}</td></tr>\
+         <tr><th>Email</th><td>{mail}</td></tr>\
+         <tr><th>Pending registrations</th><td>{pending}</td></tr>\
+         </tbody></table>\
+         <h3>Verification policy</h3>\
+         <p>The stored override wins. Inherit uses the configured baseline \
+         (<code>[registration].verification_required</code>). Turning verification on requires \
+         a configured email section, because a link that cannot be sent would leave every \
+         registration unfinished.</p>\
+         <p class=\"status\">The stored override applies to the next registration: it is \
+         read from the instance settings on every request. The configured baseline \
+         (<code>[registration].verification_required</code>) is restart-required.</p>\
+         <form method=\"post\" action=\"/admin/registration\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <p><label>Mode \
+         <select name=\"verification\">\
+         <option value=\"inherit\">Inherit the configured baseline</option>\
+         <option value=\"on\">Require verification</option>\
+         <option value=\"off\">Create accounts immediately</option>\
+         </select></label></p>\
+         <p><button type=\"submit\">Save</button></p></form>",
+        base = html_escape(service.base_url()),
+        effective = if effective {
+            "required"
+        } else {
+            "not required"
+        },
+        baseline = if service.configured_verification() {
+            "required"
+        } else {
+            "not required"
+        },
+        mail = html_escape(&mail),
+        pending = pending,
+        csrf = html_escape(&csrf),
+    );
+    dashboard_page_with_body(
+        &state.server.dashboard_theme,
+        "Registration",
+        "registration",
+        Some("24h".to_owned()),
+        None,
+        state.server.dashboard_refresh_interval_s,
+        body,
+        "",
+    )
+}
+
+/// POST /admin/registration
+pub(in crate::server) async fn set_registration_settings(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RegistrationSettingsForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Some(service) = state.server.registration() else {
+        return bad_request("Self-service registration is not mounted on this instance.");
+    };
+    let value = match form.verification.as_str() {
+        "inherit" => None,
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => return bad_request("Invalid verification mode."),
+    };
+    if value == Some(true) && !service.mail_configured() {
+        return bad_request(
+            "Verification cannot be required while email is not configured: no link could be sent.",
+        );
+    }
+    match service
+        .set_verification_override(value, &session.user_id)
+        .await
+    {
+        Ok(()) => mutation_redirect("/admin/registration"),
+        Err(error) => mutation_error(error, "Could not save the registration setting."),
+    }
 }

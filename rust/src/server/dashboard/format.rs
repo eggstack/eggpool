@@ -113,7 +113,7 @@ pub(super) fn query_component(value: &str) -> String {
     encoded
 }
 
-pub(super) fn html_escape(value: impl std::fmt::Display) -> String {
+pub(in crate::server) fn html_escape(value: impl std::fmt::Display) -> String {
     value
         .to_string()
         .replace('&', "&amp;")

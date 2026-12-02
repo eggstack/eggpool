@@ -11,6 +11,25 @@ pub(super) async fn authenticate(
     if is_unconditionally_public(&path) {
         return next.run(request).await;
     }
+    // The public site is unauthenticated under an operator-public profile.
+    // The check is state-aware and happens before the access-state read, so
+    // a public page never performs a SQLite lookup. The profile-blind
+    // unconditional-public list cannot express "this path exists only under
+    // a public profile", so the gate cannot live there.
+    if state.server.deployment_profile.is_operator_public() && is_public_site_path(&path) {
+        return next.run(request).await;
+    }
+    // The operator's billing service is a machine caller: not a browser
+    // session, not an agent credential, and not the shared inference key. The
+    // route compares the configured operator credential in constant time, and
+    // that comparison is the authorization, so the middleware steps aside. The
+    // exemption is state-aware for the same reason the public site is: the
+    // profile-blind unconditional-public list cannot express "this path exists
+    // only when a credential is configured", and listing it there would expose
+    // it on every instance.
+    if state.server.grants_mounted() && path == super::payments::GRANT_PATH {
+        return next.run(request).await;
+    }
     let supplied_key = provided_api_key(request.headers());
     let token_candidate = supplied_key
         .filter(|_| personal_credential_allowed(&path))
@@ -288,6 +307,10 @@ fn requires_browser_session(path: &str) -> bool {
             | "/profiles"
             | "/routing/policy"
     ) || path.starts_with("/account/tokens")
+        // Member money surfaces are session paths for the same reason the
+        // token controls are: the account they act on comes from the session,
+        // never from the form, so an agent credential must not stand in.
+        || path.starts_with("/account/billing/")
         || personal_upstream_member_path(path)
         || path.starts_with("/admin/")
         || path == "/api/admin/audit/export"
@@ -344,6 +367,24 @@ fn is_unconditionally_public(path: &str) -> bool {
         || path == "/login"
 }
 
+/// Whether a path belongs to the public site surface.
+///
+/// The public site is deliberately absent from `is_unconditionally_public`,
+/// which takes no state and therefore cannot express the profile gate.
+fn is_public_site_path(path: &str) -> bool {
+    path == "/site"
+        || path == "/site/pricing"
+        || path.starts_with("/site/static/logo/")
+        || path.starts_with("/site/static/favicon/")
+        // Self-service registration. The five paths are listed exactly: a
+        // prefix rule would make every future /site route public by accident.
+        || path == "/site/register"
+        || path == "/site/register/resend"
+        || path == "/site/verify"
+        || path == "/site/recover"
+        || path == "/site/reset"
+}
+
 fn is_unsafe_method(method: &http::Method) -> bool {
     matches!(
         *method,
@@ -371,6 +412,13 @@ pub(super) fn requires_auth(path: &str, method: &http::Method, server: &ServerSt
     if is_unconditionally_public(path) {
         return false;
     }
+    // A machine credential authenticates this path, not a session or a key, so
+    // no key is required when the route is mounted. An instance without a
+    // configured operator credential keeps demanding authentication here and
+    // answers 404 from the router, which fails closed in both directions.
+    if path == super::payments::GRANT_PATH {
+        return !server.grants_mounted();
+    }
     if matches!(
         path,
         "/account"
@@ -381,6 +429,7 @@ pub(super) fn requires_auth(path: &str, method: &http::Method, server: &ServerSt
             | "/my-account/models"
             | "/usage"
     ) || path.starts_with("/account/tokens")
+        || path.starts_with("/account/billing/")
         || personal_upstream_member_path(path)
         || path.starts_with("/admin/")
         || path == "/api/admin/audit/export"
@@ -767,7 +816,7 @@ pub(super) fn verify_api_key(headers: &HeaderMap, expected: &str) -> bool {
     (provided_ok & expected_ok & match_ok) == 1
 }
 
-fn provided_api_key(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn provided_api_key(headers: &HeaderMap) -> Option<&str> {
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -815,8 +864,8 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        fixed_key, legacy_server_key_allowed, personal_credential_allowed, provided_api_key,
-        requires_auth, sign_in_handoff_applies, verify_api_key,
+        DeploymentProfile, fixed_key, legacy_server_key_allowed, personal_credential_allowed,
+        provided_api_key, requires_auth, sign_in_handoff_applies, verify_api_key,
     };
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -937,6 +986,9 @@ mod tests {
     fn unknown_and_encoded_api_paths_never_inherit_public_dashboard_access() {
         let public = ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: true,
             dashboard_theme: "default".to_owned(),
@@ -946,6 +998,7 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         for path in [
             "/api/unknown",

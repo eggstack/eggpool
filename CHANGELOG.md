@@ -9,6 +9,158 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Prepaid balance and plan allowance as an append-only ledger.** Migration v75
+  adds `billing_ledger_postings`, `billing_balance_cache`,
+  `billing_account_settings`, `billing_plan_periods`,
+  `billing_reservation_splits`, and the absolute grant columns on
+  `commercial_plans`. A balance is the sum of immutable integer-microdollar
+  postings in a `plan_allowance` or `prepaid` bucket, idempotent on
+  `(source, bucket, kind)`; the cache is a read model maintained by a trigger in
+  the same transaction, carries a `>= 0` floor, and is checked rather than
+  repaired by reconciliation. With `[billing].allowance_accounting` on,
+  admission snapshots a split before the request row exists, spends the
+  allowance first and prepaid only with overflow enabled, and refuses an
+  unfunded request with `402 insufficient_balance` and a top-up hint without
+  consuming a provider attempt. Settlement debits exactly that snapshot and
+  records a cost above it as a durable shortfall instead of a negative bucket;
+  period expiry posts `-min(remaining, balance)` and never rolls over by
+  default. Accounting is profile-independent, so `local` posts ledger rows and
+  writes no settlement record.
+- **Operator payment boundary and automatic top-up.** Migration v76 adds
+  `billing_payment_consent`, `billing_topup_requests`, the auto-top-up columns,
+  and a unique rail reference on plan periods. EggPool still holds no payment
+  instrument, no cardholder datum, no processor credential, and no processor
+  SDK: `POST /payments/credit` is the only door money enters, it is mounted
+  only when `[payments]` carries a grant credential, it authorizes its own
+  constant-time comparison, it is capped at 4 KiB with unknown fields denied,
+  and it is idempotent on the operator's payment reference. A plan
+  confirmation credits the plan's frozen quota, a top-up credits prepaid, and a
+  signed 15-minute checkout link is a redirect that is never evidence of
+  payment. Automatic top-up needs recorded consent for the current terms
+  version, raises one request per threshold crossing keyed by the posting that
+  crossed it, delivers it over the existing leased settlement loop with the same
+  fixed retry ceiling, and disables itself on a terminal failure. Migration
+  surfaces are `/admin/billing/grant`, `/admin/billing/adjustment`, and
+  `/admin/billing/topup/reenable` for operators and a billing panel on
+  `/my-account` for members. `[payments]` is inert when absent and every leaf is
+  restart-required.
+- **Commercial plans as durable policy bundles.** Migration v71 adds
+  `commercial_plans`, `commercial_plan_limits`, and
+  `user_plan_assignments`, and gives `user_budget_rules` a `source` and a
+  `plan_id` so a plan-sourced rule and an ad-hoc rule may coexist for the
+  same model and window. Assigning a plan materializes ordinary budget rules
+  and a policy-profile assignment in one transaction, so admission keeps
+  exactly one evaluator: a plan can only tighten an existing rule, never
+  loosen it, and clearing a plan removes only the rows the plan created and
+  restores the profile the plan overwrote. Re-assignment is versioned and
+  audited, a stale operator action fails closed, and a plan that is still
+  assigned cannot be deleted. `eggpool users plan` and a dashboard Plans
+  page manage plans; the plan price and interval are display metadata and are
+  never an invoice.
+- **Public site surface and operator branding.** Under an operator-public deployment profile
+  EggPool serves a landing page, a pricing page, and a sign-in entry point under `/site`,
+  rendered from an immutable branding snapshot carried by the published runtime generation.
+  The new `[public_site]` section carries the brand name, tagline, intro, pricing copy, two
+  palette colors, two legal links, and an optional directory of operator images; it has no
+  on/off switch, because the deployment profile is the switch, so a closed profile mounts no
+  public route and reads no operator file. Operator assets are untrusted input: bare file names
+  only, an allowlisted media type, a 512 KiB cap, and an immutable `nosniff` response with a
+  `default-src 'none'` policy. A malformed optional asset falls back to the embedded default
+  with one diagnostic; an asset directory the instance cannot honour fails the generation build.
+  Every `public_site.*` key is restart-required.
+- **Self-service registration with optional verification.** Under an
+  operator-public deployment profile EggPool now serves five unauthenticated
+  routes - `/site/register`, `/site/register/resend`, `/site/verify`,
+  `/site/recover`, `/site/reset` - so a stranger can create an account without
+  an administrator. Migration v72 adds `pending_registrations` and
+  `email_tokens` with a stored verification override on `policy_state`, and v73
+  rebuilds `security_events` to add `registration_throttled`,
+  `verification_rejected`, and `recovery_throttled`. A verification link
+  creates one `member`/`active` user with the default profile; with
+  verification off the account is created immediately and no mail is attempted.
+  Only a token selector and a SHA-256 digest are stored, a token is single-use,
+  purpose-bound, and expiring, and recovery revokes sessions and personal
+  credentials and bumps `auth_epoch`. Every route carries a sessionless
+  double-submit CSRF cookie and a bounded per-address budget that answers
+  `429` with `Retry-After`, and registration, resend, and recovery answer
+  identically for known and unknown addresses. Mail goes out over plain SMTP
+  from a new `[email]` section whose password is a configuration secret held
+  only in memory; `[registration]` is inert under `local`, and
+  `public-invited` now starts when its declarations hold and otherwise refuses
+  with the named missing prerequisite. The admin page `/admin/registration`
+  toggles verification and refuses to enable it without a working mailer; the
+  stored choice applies to the next registration, while the configured baseline
+  stays restart-required. A consumed `pending_registrations` row survives
+  retention so recovery keeps resolving the member, an expired abandoned one is
+  reclaimed, and `/site/register/resend` serves the form the pending page links
+  to.
+- **Billing metering and the settlement boundary.** Under `public-paid` only,
+  every completed logical request with a tariff and reported usage now produces
+  exactly one immutable settlement record: the opaque user id, the plan and its
+  version when one applies, the tariff revision captured at admission, the five
+  token counts, the four applied prices, an integer USD microdollar amount, an
+  explicit free marker, and a UTC timestamp. Migration v74 adds
+  `billing_tariff_state`, `billing_tariff_revisions`, `billing_settlements`,
+  `billing_settlement_delivery`, and three nullable request columns. The insert
+  rides the existing finalization transaction, so a charge is durable before any
+  delivery is attempted, and `UNIQUE(request_id)` with
+  `ON CONFLICT DO NOTHING` makes a repeated finalization a no-op. A count that
+  is unknown for a component with a non-zero applied price makes the whole
+  request unbillable instead of undercharging, and no amount is ever derived
+  from `cost_microdollars`, a budget row, or a plan price. Delivery is an
+  asynchronous HTTPS POST with a bearer credential from a new `[billing]`
+  section, the settlement id as the idempotency key, capped exponential backoff
+  from 30 seconds to 24 hours for at most 10 attempts or 7 days, and terminal
+  failure on any other `4xx` or a `2xx` without a reference; a `409` is accepted
+  as a duplicate. A terminal record always keeps the numeric status
+  (`http_status_<status>`, `missing_reference_<status>`, or
+  `http_unexpected_<status>`), so a rejection is diagnosable from the row alone.
+  It runs as the eighth leased runtime task and never delays or fails a request.
+  `/admin/billing` shows the tariff, the bounded settlement list, and the
+  pending, delivered, failed, and unbillable counts; the unbillable count covers
+  only requests that captured a tariff revision, so it stays zero under `local`
+  and `public-invited`. The tariff page writes one revision with a
+  compare-and-swap and trims both path ids before storing them, a failed record
+  can be retried under its original id (`404` for an unknown id, `409` when the
+  record is not failed), and `eggpool settlements export` streams the records as
+  JSONL. `public-paid` now starts when its attestation and billing
+  declarations hold and otherwise refuses with the named prerequisite, which
+  retires `DeploymentProfileError::Unimplemented`; `local` and `public-invited`
+  write no row and add no query to their request path.
+- **Upstream redistribution attestation.** An operator-public deployment profile
+  now declares a prerequisite: at least one enabled upstream account the
+  operator has attested may be redistributed to people the operator did not
+  create offline. `redistribution_approved` is a per-account configuration fact
+  that is absent by default, so absence means not approved, and it is inert
+  under `local`. An unattested operator-public configuration is refused at
+  load and by `eggpool check-config` with a message that names the profile and
+  the exact configuration path but never an account, a key, or an environment
+  value. Under an operator-public policy an unattested account is never offered
+  as a routing candidate and is excluded with `redistribution_unattested`,
+  which is an authorization decision rather than a health signal. The
+  attestation is restart-required, `eggpool check-config` prints the attested
+  account count, and `/accounts` shows the per-account attestation state.
+- **Deployment profile selection.** An additive `[deployment]` section names
+  the deployment posture. `profile = "local"` is the default and the posture
+  every existing installation already runs; `public-invited` and `public-paid`
+  are recognised so a deployment can state its intent, and both are refused at
+  startup and by `eggpool check-config` as not implemented in this release
+  rather than silently running as `local`. An unrecognised value is rejected
+  with the accepted set. The profile is resolved at load and again when a
+  runtime generation is built, is restart-required, and is printed by
+  `eggpool check-config`.
+- **Anchored budget windows.** Migration v70 widens the window vocabulary to
+  `day`, `five_hour`, `week`, and `month` on the per-user and instance budget
+  rules, usage, and audit tables; adds `user_budget_periods` and
+  `instance_budget_periods`; and records nullable `five_hour_start` and
+  `week_start` on both reservation tables. A five-hour period starts at the
+  first admitted request and the next admission after it ends opens a new one,
+  while a weekly period keeps a stable phase advanced in whole weeks, so
+  neither window is a rolling average. `--window` and both admin forms accept
+  all four values, and `/api/user-budget` reports the period start, showing
+  `(not started)` until an anchored rule admits its first request. Periods are
+  keyed per user and window so a model-scoped and a global rule share one
+  period instead of splitting a window the global cap must sum across.
 - **Operator routing policy.** Migration v69 adds a durable policy overlay for
   the discovery exposure mode, per-provider-model enablement, and model
   metadata overrides, with a revision-triggered immutable request snapshot.
@@ -17,8 +169,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controls. Reverting an override deletes the row and restores the inherited
   value. An installation with no policy rows behaves exactly as before.
 
+### Changed
+
+- **Agent model IDs follow the routing-policy exposure mode.** Consolidated
+  mode gives Codex and OpenCode canonical model IDs; separate mode gives one
+  `model/provider` ID per enabled pair. Existing client files may converge to
+  the matching shape on the next `--sync`.
+- **CLI self-description is provider-neutral.** The command's `--about` line now
+  describes EggPool as a self-hosted router that combines authorized LLM
+  provider accounts instead of naming one subscription product. The bundled
+  `opencode-go` provider identity, its profile asset, and its reviewed
+  model-wire hints are unchanged.
+
 ### Fixed
 
+- **A weekly budget period could not advance.** The statement that computes the
+  next seven-day boundary built its SQLite modifier without parenthesizing the
+  offset, so the `||` concatenation bound tighter than the multiplication, the
+  `' seconds'` unit was folded into the product, and `datetime()` received a
+  bare number it rejects. It returned NULL, so the first admission after a
+  weekly period ended failed instead of starting the next period. The offset is
+  now parenthesized and the reset is covered by a boundary test.
 - **Routing policy now holds on every request path and in separate-mode
   discovery.** Separate mode advertised no real provider-model pairs because
   the discovery projection read the catalog's pair tuple in the wrong order;

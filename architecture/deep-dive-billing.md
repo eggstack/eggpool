@@ -1,0 +1,418 @@
+# Deep Dive: Billing Settlement
+
+Status: describes the `public-paid` settlement boundary accepted in
+[ADR-0014](../plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md),
+the prepaid ledger and plan allowance accepted in
+[ADR-0015](../plans/adrs/ADR-0015-prepaid-balance-plan-allowance-and-operator-payment-boundary.md),
+and the operator payment boundary that credits that ledger.
+
+## Ownership boundary
+
+`rust/src/billing/` owns six things and nothing else: the operator tariff and
+its revisions (`tariff.rs`), the settlement record and its amount arithmetic
+(`settlement.rs`), the delivery state machine and its scheduler
+(`delivery.rs`), the contract-1 wire body (`contract.rs`), the prepaid ledger
+of postings, plan periods, and admission splits (`ledger.rs`), and the operator
+payment boundary that credits it (`payments.rs`). SQL lives beside the other
+repository SQL in `rust/src/db/`, so the module's business logic carries no
+statement text.
+
+The module does not own an HTTP client. Delivery is built per generation on the
+same `providers::transport::ProviderHttpClient` every provider uses, so there is
+exactly one outbound transport owner and no second client crate. The module also
+does not own the request lifecycle: the settlement insert rides
+`coordinator/finalization.rs`'s existing `TransactionKind::Finalization`
+transaction, and it never opens a second connection, a second transaction, or a
+network call.
+
+The settlement half runs only under `public-paid`: on the other profiles no
+admission snapshot read, no settlement row, no delivery task, no admin page, and
+no CLI surface beyond a "not configured" line.
+
+The ledger half is profile-independent and has its own switch,
+`[billing].allowance_accounting`. Accounting is not a deployment profile because
+a private instance can owe a member a prepaid balance without ever producing a
+settlement record (ADR-0015 decision 5): with accounting on under `local`, the
+ledger posts and zero settlements are written. The tariff snapshot gate widens
+to `billing_enabled || accounting_enabled` so a debit is priced from a captured
+revision, while the settlement insert additionally requires
+`settlement_enabled`.
+
+## The settlement record
+
+One completed logical request produces at most one row in
+`billing_settlements`, and the row is immutable. It carries:
+
+| Column | Meaning |
+|---|---|
+| `settlement_id` | 16 CSPRNG bytes as 32 lowercase hex characters. Generated at write time, stable for the life of the record, and used as the idempotency key. |
+| `request_id` | The logical request's `proxy_request_id`. `UNIQUE`, which is the durable "at most one record per request" rule. |
+| `user_id` | The opaque user id. No username, address, prompt, or response content ever appears. |
+| `plan_id`, `plan_assignment_version` | The plan the request ran under, both `NULL` otherwise. |
+| `tariff_revision` | The revision captured when the request was **admitted**, not when it completed. |
+| five token columns | `input`, `output`, `cache_read`, `cache_write`, `reasoning`. |
+| four price columns | The microdollars-per-million components actually applied, so the amount stays auditable after a later tariff edit. |
+| `amount_microdollars` | Integer USD microdollars. |
+| `currency` | `'USD'`, the only value contract 1 accepts. |
+| `free` | `1` exactly when the applied tariff is an explicit free marker. |
+| `created_at` | UTC. |
+
+There is no foreign key to `users`, `commercial_plans`, or `requests`. A
+settlement outlives the rows it names, and a cascade would rewrite history. No
+production path issues `UPDATE` or `DELETE` against this table; a tooling guard
+asserts that absence rather than trusting review.
+
+**The amount** is the sum over the four priced components of
+`tokens * price / 1_000_000` with integer division *per component*, in `i128`
+intermediates. Rounding is per component, never across components, and no
+floating-point value participates anywhere. If the sum cannot be represented as
+a non-negative `i64`, the write is an invariant failure logged without any
+amount and no record is written.
+
+**Billable** requires all of: the profile is `public-paid`; the request is a
+completed logical request (not a selector's internal attempt, not a failed
+attempt); `requests.tariff_revision` is set; a tariff row still exists at that
+revision for the request's `(provider_id, model_id)`; and **every component with
+a non-zero applied price has a reported count**. That last rule is the one that
+matters: no priced component is ever priced from a defaulted zero, so a provider
+that reports input but not output produces no record at all rather than one that
+undercharges the output side. A component whose applied price is zero needs no
+report, and reasoning tokens have no price in contract 1.
+
+`free = 1` with amount 0 is a distinct outcome from no record: "explicitly free"
+is a fact, "unbillable" is a gap the operator sees reported.
+
+## The admission snapshot
+
+Inside the publication transaction, and only when the generation's profile is
+`public-paid`, two reads run before the request row is inserted: one join of
+`billing_tariff_state` with the current revision's row for the request's
+`(provider_id, model_id)`, and, when the request is attributed to a user, the
+user's `plan_id` and `version`. Their values become
+`requests.tariff_revision`, `requests.plan_id`, and
+`requests.plan_assignment_version` on the existing `INSERT INTO requests`.
+
+Two properties follow. A tariff edit during the request cannot change what it
+settles at, because the revision was captured at admission. And a tariff lookup
+failure fails the publication — it never degrades to a zero price, because a
+zero would be indistinguishable from a free path.
+
+Under the other profiles the flag is false, both reads are skipped, and the
+three columns stay `NULL`: the request path pays nothing for a feature it is
+not using, and no statement is added to its transaction.
+
+## The finalization insert and the outbox
+
+Inside the existing finalization closure, after the request row's terminal
+transition and only when *this* attempt performed it, and before the budget
+folds, the settlement is written conditionally. The insert is
+`INSERT ... ON CONFLICT(request_id) DO NOTHING`, so a repeated finalization is
+a no-op; the delivery row is inserted only when the insert reported a change.
+The settlement row is its own outbox: a crash after commit loses no charge, and
+a re-run cannot reset delivery state.
+
+Ordering matters. The terminal transition decides whether this attempt owns the
+outcome, so the settlement follows it; the budget folds consume the same usage
+facts, so the settlement precedes them and sees the values exactly as recorded.
+
+## Delivery
+
+`billing_settlement_delivery` holds one row per settlement with `state`
+(`pending`, `delivered`, `failed`), `attempts`, `cycle_started_at`,
+`next_attempt_at`, `last_outcome`, `reference`, `delivered_at`, and
+`manual_retries`, indexed on `(state, next_attempt_at, settlement_id)`.
+
+The request is a plain HTTPS POST with `Authorization: Bearer <secret>`,
+`Content-Type: application/json`, `Idempotency-Key: <settlement_id>`, and
+`EggPool-Contract: 1`. The body is serialized from the stored row, so a retry
+is byte-identical and an idempotent receiver cannot double-charge. Response
+bodies are read with a 16 KiB bound and never logged.
+
+Classification is a total function over status, outcome category, and the
+presence of a reference — never over a message string:
+
+| Outcome | State |
+|---|---|
+| `2xx` with a non-empty `reference` of at most 128 characters | `delivered`, reference stored |
+| `2xx` without a reference | `failed` with `last_outcome = missing_reference_<status>` (contract violation: without the reference the operator cannot reconcile) |
+| `409` | `delivered`, storing a reference when the body carries one |
+| `408`, `425`, `429`, any `5xx`, a timeout, a transport failure | stays `pending`, retried as `http_retryable` |
+| any other `4xx` | `failed` with `last_outcome = http_status_<status>` |
+| anything else (`1xx`, `3xx`) | `failed` with `last_outcome = http_unexpected_<status>` |
+
+The terminal outcome always carries the numeric status, so an operator can tell a
+rejected credential from a rejected payload by reading the row instead of a log
+line.
+
+Backoff is `min(30 s * 2^(attempts-1), 24 h)`, with a hard ceiling of 10
+attempts or 7 days in the cycle, whichever comes first, after which the record
+is `failed`. Those four numbers are constants, not configuration: an operator
+cannot widen them into an unbounded retry.
+
+`billing_delivery` is the eighth `RUNTIME_TASK_NAMES` entry and runs on a 15 s
+fixed delay as `ActiveGenerationLeased`, like every other leased task. A pass
+selects due rows from the index in `(next_attempt_at, settlement_id)` order up
+to `[billing].batch_size`, delivers them one at a time with the configured
+timeout, stops at a 60 s deadline, and leaves the remainder for the next tick. A
+pass runs outside every request, publication, and finalization transaction. With
+no `[billing]` section or no leased generation it does nothing and scans
+nothing.
+
+An unreachable endpoint therefore never delays or fails a request: the durable
+local row is the boundary of record, and the network is a courier.
+
+## The prepaid ledger
+
+A balance is never a mutable column. `billing_ledger_postings` is append-only
+and holds every fact: an account, a bucket (`plan_allowance` or `prepaid`), a
+kind (`grant`, `topup`, `usage`, `expiry`, `refund`, `chargeback`,
+`adjustment`), an integer microdollar amount that is never zero, a source
+(`source_kind`, `source_id`), and the plan and period it belongs to when it
+belongs to one. `UNIQUE(source_kind, source_id, bucket, kind)` is the
+idempotency rule: the same source posts at most once per bucket and kind, so a
+replayed settlement or a repeated credit confirmation writes nothing, while one
+request may still debit both buckets because the two rows differ in bucket.
+
+`billing_balance_cache` exists for admission, not for authority. It holds one
+row per `(account, bucket)` and is maintained from postings by an `AFTER INSERT`
+trigger inside the same transaction. The trigger is `UPDATE` then `INSERT`, not
+an upsert, and that is deliberate: SQLite evaluates a proposed row's `CHECK`
+before it takes an upsert's `DO UPDATE` branch, so a debit-valued upsert row
+would trip the non-negative floor on every debit. The two statements add to an
+existing bucket and create the row only for the credit that opens it, which
+keeps the floor exact in both directions - a negative balance aborts, and so
+does a debit against an absent bucket.
+
+The floor is structural. A `CHECK (balance_microdollars >= 0)` on the cache
+means no programming error can store a negative balance: a clawback larger than
+the balance is a receivable the operator records by hand (ADR-0015 decision 6).
+The reconciliation read recomputes every balance from the postings themselves
+and reports the difference; it never repairs one, because a silent repair would
+destroy the evidence of the error that produced it.
+
+Integer microdollars only. No floating-point value participates in a balance, a
+debit, a grant, or an amount comparison, and no amount is derived from a plan's
+display price.
+
+## The admission split and the refusal
+
+`admission_split` allocates one hold across the two buckets before anything is
+written: the plan allowance first, then prepaid only when the account left
+overflow enabled. `active_holds` subtracts the account's non-expired in-flight
+splits from both buckets, so two concurrent admissions cannot spend the same
+microdollar and a crashed request cannot hold funds past its TTL.
+
+Inside the publication transaction and before the request row is inserted, the
+split is fixed and written to `billing_reservation_splits`. That row is the
+snapshot: plan and prepaid portions, the period, the overflow decision, and the
+expiry. It is never recomputed, so a grant, a top-up, or a settings change
+during the request cannot change what the request was admitted against.
+
+An unfunded split returns `PublicationError::InsufficientFunds` and the write
+step commits no request row, which is the whole point of refusing before the
+insert: the caller gets `402` with the code `insufficient_balance` and a
+`topup_hint_microdollars` figure, no provider attempt is consumed, and no
+request exists to fail later. The refusal is answered at the endpoint and does
+not travel through the provider-failure classifier or the account backoff, so a
+member out of money cannot mark a provider unhealthy or push an account into
+cooldown.
+
+An admission hold moves no money. Only settlement does.
+
+## The settlement debit and the shortfall
+
+Inside the existing finalization closure, after the terminal transition that
+this attempt owns and before the budget folds, `settle_usage` reads the request's
+split and debits exactly its snapshot: the plan bucket first, then prepaid, and
+prepaid only when overflow was enabled at admission. Each bucket posts at most
+one `usage` row, sourced by the settlement id when a settlement exists and
+otherwise by the request id, and the split is released in the same transaction.
+
+A cost above the split does not become a negative bucket and does not move the
+debit to a later request. The excess is written to
+`billing_reservation_splits.shortfall_microdollars`, which is the only
+durable record of it; each bucket ends at zero, and the invariant failure is
+logged without an amount, an id, or any content. Settlement stays dereferenced
+from the split: the ledger does not rebuild `user_budget_reservations`, it
+consumes the split the admission wrote.
+
+## Plan periods, grants, and expiry
+
+`billing_plan_periods` carries the frozen grant, the plan and its price, the
+multiplier when an administrator expressed the grant that way, the period
+bounds, a state (`open`, `closed`, `expired`), a rollover cap, and the operator's
+payment reference when a rail opened it. A partial unique index allows at most
+one `open` period per account, because the spend order has exactly one allowance
+to draw from.
+
+`commercial_plans.grant_microdollars` is the absolute dollar quota and
+`grant_multiplier_bps` is only a way to express it, so opening a period resolves
+one integer grant and freezes it. A grant above the plan's stored value or a
+multiplier with no price is refused before any row is written, and one plan
+period grant is bounded to 100,000 dollars.
+
+`UNIQUE(rail_reference)` on the periods table and the posting's own source key
+make one operator confirmation unable to open two periods or credit twice: the
+same reference with the same amount is a replay, and the same reference with a
+different amount is a conflict that posts nothing.
+
+The leased `billing_delivery` loop also expires due periods: for each open
+period whose end has passed it posts `-min(remaining allowance, bucket balance)`
+as an `expiry` posting and marks the period `expired`. Expiry therefore cannot
+go negative and never touches prepaid, and rollover is zero by default - the cap
+column exists for a later milestone, not as a silent carry-over.
+
+## The operator payment boundary
+
+EggPool holds no payment instrument, no cardholder datum, and no processor
+credential, and no processor SDK is linked. Money becomes balance through
+exactly one inbound fact: an authenticated credit confirmation on
+`POST /payments/credit`. A browser redirect, a callback, or a client claim is
+never evidence of payment, so nothing credits from one.
+
+The route is the only one in the tree whose caller is an external service
+rather than a browser session, an agent credential, or the shared inference key.
+It is mounted only when `[payments]` carries a grant credential, the handler
+compares that credential in constant time itself, the body limit is 4 KiB, and
+the payload denies unknown fields. A refusal records one
+`payment_grant_rejected` security event with the `operator_service` principal,
+which gives the caller its own principal class instead of reusing a user or an
+agent. The authentication exemption that lets it through is state-aware: it is
+guarded by `grants_mounted()` inside `authenticate` and the path is never added
+to the profile-blind `is_unconditionally_public` list, so an instance without
+the credential answers `404` and never admits an anonymous write.
+
+The confirmation is idempotent on the operator's own payment reference. A
+`topup` credits the prepaid bucket with the confirmed amount; a `plan` opens a
+period and credits the plan's **frozen quota**, not the amount the rail charged,
+because the quota is what the plan promises. The period bounds come from the
+confirmation, never from a local calendar assumption.
+
+The signed checkout link is a redirect, not a payment record. The canonical form
+is `v1|account|purpose|plan|amount|issued|expires`, signed with HMAC-SHA256 and
+valid for at most 15 minutes, and `verify_checkout` is the reference rule the
+operator's service implements. A tampered amount, a foreign account, an expired
+link, or an unknown purpose fails verification and reaches no signature. Money
+still arrives only through the credit route.
+
+Automatic top-up is a member preference gated on recorded consent.
+`billing_payment_consent` stores one row per `(account, terms version)` naming
+the on-behalf-of charges, the unscheduled top-ups, and the cancellation route the
+member actually saw; raising a request, and re-enabling auto top-up after a
+failure, both require consent for the current version. One threshold crossing on
+a prepaid debit writes one `billing_topup_requests` row keyed by the posting that
+crossed it (`UNIQUE(account_id, posting_id)`), so a retry cannot enqueue a second
+ask. Delivery reuses the single leased `billing_delivery` loop, its one outbound
+transport owner, and its fixed retry policy with a 10 second timeout, 16 rows per
+pass, and a 60 second deadline; a terminal failure or an exhausted retry budget
+disables the preference rather than asking again. A delivery is not a credit.
+
+## Member surface
+
+The member money surface is the billing panel on `/my-account`, not `/account`
+(the password page): both balances and the period end, the overflow toggle, a
+plan purchase and a top-up link, the auto top-up setting, the consent state, and
+the last 20 postings. Its forms post to `/account/billing/*`, every one is
+session-authenticated with a CSRF token, and the account identity always comes
+from the session and never from a form field, so a member cannot address another
+account's ledger or raise a request against it. The panel renders nothing when
+accounting is off, so an instance that does not use the ledger carries no empty
+billing surface.
+
+## Secret and content rules
+
+The bearer credential is a configuration secret (`SecretString`) resolved from
+`[billing].token` or `[billing].token_env`, held only in memory, and exposed
+only where the header is built. It is never written to SQLite, never exported,
+never rendered by `Debug`, and never printed by `check-config` or `status`:
+those lines report host and scheme only, and the endpoint path is treated as
+sensitive too.
+
+A settlement row and its export carry opaque ids, token counts, prices, and an
+amount. They carry no prompt, no response, no provider credential, and no
+address, so an export can leave the instance without leaking content.
+
+## Operator surfaces
+
+`GET /admin/billing` shows the tariff with its revision, the recent settlements
+(bounded to 200) with state, attempts, and last outcome, and the pending,
+delivered, failed, and unbillable counts. The unbillable count is computed from
+the request rows' own snapshot columns over a fixed window - it needs no new
+table and no estimate. Only a completed logical request that captured a tariff
+revision can be unbillable, so under `local` or `public-invited` the count is
+zero instead of every request the instance ever served.
+
+`POST /admin/billing/tariff` prices one `(provider_id, model_id)` path: it
+writes one full revision at `revision + 1` with a compare-and-swap on the
+previous revision, so a concurrent edit loses cleanly instead of producing a
+partial set, and it writes one `billing_tariff_update` audit row naming the
+revision. Both ids are trimmed before validation: the admission snapshot looks a
+path up by exact id, so a stray space would price a row no request can match.
+
+`POST /admin/billing/settlements/{settlement_id}/retry` reopens a `failed` record as
+`pending` with a fresh cycle, keeps the original `settlement_id` and body, and
+writes one `billing_settlement_retry` audit row. Two retries produce two audit
+rows and still one record. The answer distinguishes the cases: a redirect for a
+reopened record, `404` when no settlement carries that id, and `409` when the
+record exists but is not `failed` - that click is still audited, because it is an
+operator action, but it never implies a redelivery.
+
+`eggpool settlements export --since --until --out <path|->` streams JSONL, one
+line per settlement with the contract body plus a `delivery` object, bounded by
+a clamped `--limit` (default 500, maximum 2000). Stdout is never mixed with
+diagnostics.
+
+`POST /admin/billing/grant` opens one plan period for an account, bounded to
+100,000 dollars of frozen quota and audited as `billing_plan_grant`; the same
+plan with an open period already in force is a `409`, not a second allowance.
+`POST /admin/billing/adjustment` posts one audited credit or debit against a
+named bucket, bounded to 10,000 dollars per posting, and answers `409` with the
+floor refusal instead of storing a negative balance. The page itself adds both
+balances per account, the reconciliation view with its drift report, a
+payment-boundary summary that names hosts and never a URL or a credential, and
+the pending and failed top-up rows with a re-enable action.
+
+## Durable tables
+
+| Migration | Tables |
+|---|---|
+| 74 `billing_settlement` | `billing_tariff_state`, `billing_tariff_revisions`, `billing_settlements`, `billing_settlement_delivery`, and `requests.tariff_revision`, `requests.plan_id`, `requests.plan_assignment_version` |
+| 75 `prepaid_ledger` | `billing_ledger_postings`, `billing_balance_cache`, `billing_account_settings`, `billing_plan_periods`, `billing_reservation_splits`, and `commercial_plans.grant_microdollars`, `commercial_plans.grant_multiplier_bps` |
+| 76 `payment_boundary` | `billing_payment_consent`, `billing_topup_requests`, auto-top-up columns on `billing_account_settings`, and `billing_plan_periods.rail_reference` |
+
+Immutability is structural rather than conventional: the billable facts and the
+delivery state live in different tables with different owners, the billable
+table has no `UPDATE` or `DELETE` path in production code, and
+`billing_tariff_revisions` only ever grows. A revision is a complete snapshot —
+an edit copies the current rows forward and appends at `revision + 1` — so
+pricing a request is one indexed lookup with no interval arithmetic.
+
+## Invariants
+
+- A charge always traces to one immutable settlement record carrying a tariff
+  revision, the applied prices, and an integer microdollar amount. Nothing bills
+  from `cost_microdollars`, a budget usage row, a dashboard total, or a plan
+  price.
+- No priced component is priced from a defaulted zero: a missing count for a
+  component whose applied price is non-zero makes the whole request unbillable.
+- A repeated finalization writes no second record; a retried delivery reuses the
+  id, the key, and a byte-identical body.
+- No request waits on the endpoint, and no request fails because of it.
+- The bearer credential appears in no row, export, log, diagnostic, or status
+  line.
+- `local` and `public-invited` write no settlement row, add no settlement query
+  to their request path, and build no delivery client.
+- A balance is the sum of immutable postings. The cache is a read model for
+  admission; drift is reported by reconciliation and never repaired in place.
+- An admission hold moves no money, and a refusal writes no request row, adds no
+  posting, and consumes no provider attempt.
+- A debit never takes a bucket below zero. A cost above the admission split is a
+  durable shortfall, never a negative balance and never a charge to the next
+  request.
+- Money enters a bucket only through a grant, a top-up, or an operator
+  adjustment, and a grant or top-up only after an authenticated operator
+  confirmation. A redirect is never evidence of payment.
+- A top-up request is an outbound ask, not a credit: one threshold crossing
+  enqueues one request, and a delivery writes no posting.
+- No payment instrument, cardholder datum, processor credential, or processor SDK
+  exists anywhere in the tree.

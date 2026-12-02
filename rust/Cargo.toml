@@ -97,6 +97,15 @@ hyper-util = { version = "0.1", default-features = false, features = [
     "http1",
     "tokio",
 ] }
+# Outbound SMTP for self-service registration. Exact-pinned like every other
+# third-party dependency here; rustls with the ring provider (no native TLS,
+# no OpenSSL) so the mail path shares the transport's TLS owner.
+lettre = { version = "=0.11.24", default-features = false, features = [
+    "smtp-transport",
+    "tokio1",
+    "tokio1-rustls-tls",
+    "builder",
+] }
 nix = { version = "0.31.3", default-features = false, features = ["signal", "term", "user"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 rpassword = "7"

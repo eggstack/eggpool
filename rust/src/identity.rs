@@ -23,6 +23,9 @@ const MAX_PASSWORD_BYTES: usize = 1024;
 const MIN_PASSWORD_BYTES: usize = 12;
 const HASH_CONCURRENCY: usize = 2;
 
+/// Longest a caller waits for a hashing permit before the refusal is typed.
+const HASH_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 static HASH_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static FAILED_TOKEN_DIGESTS: OnceLock<Mutex<VecDeque<(String, Instant)>>> = OnceLock::new();
 static DUMMY_PASSWORD_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
@@ -1139,13 +1142,13 @@ enum AdminMutation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ManagedTransition {
+pub(crate) enum ManagedTransition {
     Changed,
     AlreadyManaged,
     Invalid,
 }
 
-fn transition_to_managed(
+pub(crate) fn transition_to_managed(
     connection: &tokio_rusqlite::rusqlite::Connection,
 ) -> Result<ManagedTransition, tokio_rusqlite::rusqlite::Error> {
     let changed = connection.execute(
@@ -1815,7 +1818,7 @@ pub fn validate_username(username: &str) -> Result<String, IdentityError> {
     Ok(username.to_owned())
 }
 
-async fn hash_password(password: &str) -> Result<String, IdentityError> {
+pub(crate) async fn hash_password(password: &str) -> Result<String, IdentityError> {
     if !(MIN_PASSWORD_BYTES..=MAX_PASSWORD_BYTES).contains(&password.len()) {
         return Err(IdentityError::InvalidPassword);
     }
@@ -1844,9 +1847,11 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let permit = slots
-        .acquire_owned()
+    // A saturated pool must refuse within a bounded wait instead of parking an
+    // unauthenticated request indefinitely behind the two sign-in permits.
+    let permit = tokio::time::timeout(HASH_PERMIT_WAIT, slots.acquire_owned())
         .await
+        .map_err(|_| IdentityError::HashWorker)?
         .map_err(|_| IdentityError::HashWorker)?;
     tokio::task::spawn_blocking(move || {
         // The blocking worker can outlive its async caller. Keep its bounded

@@ -202,6 +202,12 @@ eggpool configsetup roo-code --write
 - `--write` writes to a sensible default location for the target (see the table above). `--output` always takes precedence.
 - Without `--write` or `--output`, the output is printed to stdout and copied to the clipboard (unless `--no-clipboard`).
 
+The effective exposure mode governs model IDs in both `/v1/models` and the
+agent projection: consolidated mode gives clients canonical model IDs, while
+separate mode gives one `model/provider` ID per enabled provider-model pair.
+`models.collapse_models` is a legacy fallback only when no policy snapshot
+is available.
+
 ## Codex Integration
 
 Codex uses EggPool through the HTTP/SSE Responses path. The standard `/v1/models` endpoint intentionally keeps its OpenAI-compatible schema and is not a Codex remote-catalog endpoint. Rich picker discovery is provided locally through a generated `model_catalog_json` file owned by EggPool.

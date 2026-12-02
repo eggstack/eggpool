@@ -2,6 +2,7 @@ use super::*;
 
 mod accounts;
 mod admin;
+mod billing;
 mod cache;
 mod diagnostics;
 mod layout;
@@ -13,6 +14,7 @@ mod telemetry;
 
 pub(super) use accounts::*;
 pub(super) use admin::*;
+pub(super) use billing::*;
 pub(super) use cache::*;
 pub(super) use diagnostics::*;
 pub(super) use layout::*;
@@ -37,6 +39,7 @@ pub(in crate::server::dashboard) fn render_dashboard_page_body(
     show_disabled: bool,
     model_filters: &ModelFilters,
     health_snapshots: &[crate::health::AccountHealthSnapshot],
+    attested_accounts: &std::collections::BTreeSet<String>,
     provider_priorities: &std::collections::BTreeMap<String, u32>,
     timeseries_projection: Option<&Value>,
     routing_trace: &RoutingTraceSnapshot,
@@ -67,6 +70,7 @@ pub(in crate::server::dashboard) fn render_dashboard_page_body(
             theme,
             show_disabled,
             health_snapshots,
+            attested_accounts,
         )),
         "models" => body.push_str(&render_models_page(
             data,

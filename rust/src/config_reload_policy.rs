@@ -570,6 +570,23 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("backup.interval_s", ReloadDisposition::Live),
     ("backup.retain_count", ReloadDisposition::Live),
     ("backup.startup_delay_s", ReloadDisposition::Live),
+    // The accounting switch widens the admission snapshot gate and decides
+    // whether the finalizer posts a debit, so it is captured by the published
+    // generation rather than read per request. Restart-required for the same
+    // reason as `deployment.profile`: an in-flight request must not observe a
+    // different admission rule than the one it was admitted under.
+    (
+        "billing.allowance_accounting",
+        ReloadDisposition::RestartRequired,
+    ),
+    // Settlement delivery is built with the generation: the client, its
+    // endpoint, and its credential are all process-fixed, so a change under a
+    // running instance is not available.
+    ("billing.batch_size", ReloadDisposition::RestartRequired),
+    ("billing.endpoint", ReloadDisposition::RestartRequired),
+    ("billing.timeout_s", ReloadDisposition::RestartRequired),
+    ("billing.token", ReloadDisposition::RestartRequired),
+    ("billing.token_env", ReloadDisposition::RestartRequired),
     ("dashboard.enabled", ReloadDisposition::RestartRequired),
     ("dashboard.public", ReloadDisposition::RestartRequired),
     (
@@ -604,6 +621,25 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
         "database.worker_threads",
         ReloadDisposition::RestartRequired,
     ),
+    // Exposure posture is a startup decision: the published generation
+    // carries the resolved profile and server adapters read it from there, so
+    // a change cannot be applied to a live instance. Do not "optimize" this
+    // to Live.
+    ("deployment.profile", ReloadDisposition::RestartRequired),
+    // Email delivery and registration are published-generation facts: the
+    // mailer and the route mount are built with the generation, so a change
+    // under a running instance is not available. Both sections are inert
+    // unless the deployment profile allows them.
+    ("email.enabled", ReloadDisposition::RestartRequired),
+    ("email.from_address", ReloadDisposition::RestartRequired),
+    ("email.from_name", ReloadDisposition::RestartRequired),
+    ("email.host", ReloadDisposition::RestartRequired),
+    ("email.password", ReloadDisposition::RestartRequired),
+    ("email.password_env", ReloadDisposition::RestartRequired),
+    ("email.port", ReloadDisposition::RestartRequired),
+    ("email.timeout_s", ReloadDisposition::RestartRequired),
+    ("email.tls", ReloadDisposition::RestartRequired),
+    ("email.username", ReloadDisposition::RestartRequired),
     ("integrations.advertise_base_url", ReloadDisposition::Live),
     (
         "limits.five_hour_microdollars",
@@ -755,6 +791,38 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ),
     ("network.max_keepalive", ReloadDisposition::RestartRequired),
     ("network.read_timeout_s", ReloadDisposition::RestartRequired),
+    // The payment boundary is a constructor fact, not a per-request read: the
+    // checkout signer, the inbound grant credential, and the top-up delivery
+    // client are all built with the generation, and the route group is mounted
+    // only when the section is configured. A change under a running instance
+    // is therefore not available, exactly like the `[billing]` credential.
+    (
+        "payments.auto_topup_threshold_microdollars",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "payments.checkout_base_url",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "payments.default_amount_microdollars",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("payments.grant_token", ReloadDisposition::RestartRequired),
+    (
+        "payments.grant_token_env",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "payments.max_amount_microdollars",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("payments.signing_key", ReloadDisposition::RestartRequired),
+    (
+        "payments.signing_key_env",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("payments.topup_url", ReloadDisposition::RestartRequired),
     (
         "pricing.catalogs.aliases",
         ReloadDisposition::RestartRequired,
@@ -818,6 +886,29 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("pricing.fallback", ReloadDisposition::RestartRequired),
     ("providers", ReloadDisposition::Live),
     ("proxies", ReloadDisposition::RestartRequired),
+    // The public-site branding snapshot is a published-generation fact, so
+    // every leaf is restart-required. Do not "optimize" these to Live.
+    (
+        "public_site.accent_color",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("public_site.assets_dir", ReloadDisposition::RestartRequired),
+    ("public_site.brand_name", ReloadDisposition::RestartRequired),
+    ("public_site.intro", ReloadDisposition::RestartRequired),
+    (
+        "public_site.primary_color",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "public_site.pricing_copy",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "public_site.privacy_url",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("public_site.tagline", ReloadDisposition::RestartRequired),
+    ("public_site.terms_url", ReloadDisposition::RestartRequired),
     (
         "readiness_probe.enabled",
         ReloadDisposition::RestartRequired,
@@ -836,6 +927,15 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ),
     (
         "readiness_probe.timeout_s",
+        ReloadDisposition::RestartRequired,
+    ),
+    // Registration is a route-mount and generation fact: the routes are
+    // mounted from the published generation's configuration, so a change
+    // under a running instance is not available.
+    ("registration.base_url", ReloadDisposition::RestartRequired),
+    ("registration.enabled", ReloadDisposition::RestartRequired),
+    (
+        "registration.verification_required",
         ReloadDisposition::RestartRequired,
     ),
     ("routing.fairness_epsilon", ReloadDisposition::Live),
@@ -985,6 +1085,16 @@ pub fn dynamic_rules() -> &'static [(&'static str, ReloadDisposition)] {
 pub fn disposition_for(path: &str) -> ReloadDisposition {
     if let Some((_, disposition)) = FIELD_DISPOSITIONS.iter().find(|(known, _)| *known == path) {
         return *disposition;
+    }
+    // An account leaf that carries an authorization fact cannot take effect
+    // under a running generation: the attestation is captured in the
+    // published generation, exactly like `deployment.profile`. The `accounts.`
+    // prefix arm below would otherwise classify it `Live`, because a path of
+    // the form `accounts.<provider>/<account>.<field>` carries an account id
+    // and can never match an exact row in the table above. Every other
+    // account leaf stays `Live`.
+    if path.starts_with("accounts.") && path.ends_with(".redistribution_approved") {
+        return ReloadDisposition::RestartRequired;
     }
     for (prefix, disposition) in [
         ("providers.", ReloadDisposition::Live),

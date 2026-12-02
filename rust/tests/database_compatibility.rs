@@ -7,6 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use eggpool::billing::{BillingError, ledger};
 use eggpool::db::{
     AccountConfig, AccountRepository, Database, DatabaseConfig, MigrationRunner, ModelRepository,
     RequestRepository,
@@ -74,7 +75,10 @@ async fn security_event_vocabulary_extension_preserves_existing_aggregates() {
         .run()
         .await
         .expect("version-68 event vocabulary migration applies");
-    assert_eq!(state.applied_this_run, vec![68, 69]);
+    assert_eq!(
+        state.applied_this_run,
+        vec![68, 69, 70, 71, 72, 73, 74, 75, 76]
+    );
 
     let event_counts = database
         .call(|connection| {
@@ -112,8 +116,8 @@ async fn fresh_database_migrates_idempotently_and_preserves_pragmas() {
         .run()
         .await
         .expect("migrations apply");
-    assert_eq!(first.applied_versions.len(), 69);
-    assert_eq!(first.applied_this_run.len(), 69);
+    assert_eq!(first.applied_versions.len(), 76);
+    assert_eq!(first.applied_this_run.len(), 76);
     let default_member_profile: Option<String> = database
         .call(|connection| {
             connection.query_row(
@@ -342,7 +346,7 @@ async fn python_historical_fixture_upgrades_and_repositories_round_trip() {
         .await
         .expect("current migrations apply");
     assert_eq!(state.applied_this_run.first(), Some(&12));
-    assert_eq!(state.applied_this_run.last(), Some(&69));
+    assert_eq!(state.applied_this_run.last(), Some(&76));
     let account = AccountRepository::new(&database)
         .get_by_name("historical-account")
         .await
@@ -710,14 +714,14 @@ async fn schema54_image_upgrades_with_legacy_state_preserved() {
         .archive;
     BackupService::validate_archive(&archive).expect("pre-upgrade archive validates");
 
-    // Forward-only production upgrade: migrations 55 through 68 inclusive.
+    // Forward-only production upgrade: migrations 55 through 76 inclusive.
     let state = MigrationRunner::new(&database)
         .run()
         .await
         .expect("production upgrade applies");
     assert_eq!(state.applied_this_run.first(), Some(&55));
-    assert_eq!(state.applied_this_run.last(), Some(&69));
-    assert_eq!(state.applied_this_run.len(), 15);
+    assert_eq!(state.applied_this_run.last(), Some(&76));
+    assert_eq!(state.applied_this_run.len(), 22);
     database
         .quick_check()
         .await
@@ -1153,8 +1157,8 @@ async fn the_v64_migration_removes_the_legacy_rows_and_constrains_the_null_scope
     );
     assert_eq!(
         state.applied_versions.last(),
-        Some(&69),
-        "the migration chain is contiguous and ends at v69"
+        Some(&76),
+        "the migration chain is contiguous and ends at v76"
     );
 
     database
@@ -1235,6 +1239,183 @@ async fn the_v64_migration_removes_the_legacy_rows_and_constrains_the_null_scope
         duplicate.is_err(),
         "the durable schema rejects a second account-scoped row for the same account and reason"
     );
+
+    database.close().await.expect("database closes");
+    fs::remove_file(&path).expect("temporary database removed");
+}
+/// A database that has already served traffic upgrades into the ledger without
+/// rewriting what it held.
+///
+/// Versions 75 and 76 are pure additions: they create the ledger, plan period,
+/// consent, and top-up tables and they widen `commercial_plans` and
+/// `billing_account_settings` in place. This proves the upgrade path on
+/// populated rows rather than on an empty database, and it then exercises the
+/// balance-cache trigger - the statement that has to add to an existing bucket
+/// instead of inserting a debit-shaped row.
+#[tokio::test(flavor = "current_thread")]
+async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
+    let path = temporary_database_path("ledger-upgrade");
+    let database = open_database(&path).await;
+    let through_74 = MigrationRunner::migrations()
+        .iter()
+        .take(74)
+        .map(|migration| (migration.version as i64, migration.name, migration.sql))
+        .collect::<Vec<_>>();
+    assert_eq!(through_74.len(), 74);
+
+    database
+        .with_transaction(move |connection| {
+            connection.execute_batch(
+                "CREATE TABLE _migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )",
+            )?;
+            for (version, name, sql) in through_74 {
+                connection.execute_batch(sql)?;
+                connection.execute(
+                    "INSERT INTO _migrations (version, name) VALUES (?1, ?2)",
+                    (version, name),
+                )?;
+            }
+            connection.execute(
+                "INSERT INTO users(id, username, normalized_username, role, password_hash) \
+                 VALUES ('user-74', 'Legacy Member', 'legacy member', 'member', 'hash')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO accounts(id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
+                [],
+            )?;
+            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
+            connection.execute(
+                "INSERT INTO requests(id, account_id, model_id, status) \
+                 VALUES (1, 1, 'model-a', 'completed')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO commercial_plans(id, name, price_microdollars) \
+                 VALUES ('plan-legacy', 'Legacy Team', 20000000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("a populated version-74 database is created");
+
+    let state = MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("the ledger and payment-boundary migrations apply");
+    assert_eq!(state.applied_this_run, vec![75, 76]);
+
+    let preserved = database
+        .call(|connection| {
+            let username: String = connection.query_row(
+                "SELECT username FROM users WHERE id = 'user-74'",
+                [],
+                |row| row.get(0),
+            )?;
+            let request: (String, String) = connection.query_row(
+                "SELECT status, model_id FROM requests WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let plan: (i64, bool) = connection.query_row(
+                "SELECT grant_microdollars, grant_multiplier_bps IS NULL \
+                 FROM commercial_plans WHERE id = 'plan-legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((username, request, plan))
+        })
+        .await
+        .expect("pre-existing rows read after the upgrade");
+    assert_eq!(preserved.0, "Legacy Member");
+    assert_eq!(preserved.1, ("completed".to_owned(), "model-a".to_owned()));
+    assert_eq!(
+        preserved.2,
+        (0, true),
+        "a legacy plan gains an unset grant rather than a guessed one"
+    );
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE commercial_plans SET grant_microdollars = 40000000 \
+                 WHERE id = 'plan-legacy'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the legacy plan takes an absolute grant");
+
+    let opened = ledger::open_plan_period(
+        &database,
+        ledger::PlanGrantRequest {
+            account_id: "user-74",
+            plan_id: "plan-legacy",
+            actor: "admin-1",
+            period_start: "2020-01-01 00:00:00",
+            period_end: "2999-01-01 00:00:00",
+            rail_reference: None,
+        },
+    )
+    .await
+    .expect("a period opens on the upgraded database");
+    assert_eq!(opened.grant_microdollars, 40_000_000);
+    let granted = ledger::member_balance(&database, "user-74")
+        .await
+        .expect("balance reads");
+    assert_eq!(granted.plan_microdollars, 40_000_000);
+
+    ledger::apply_adjustment(
+        &database,
+        "user-74",
+        ledger::Bucket::Prepaid,
+        5_000_000,
+        "admin-1",
+        "opening credit",
+    )
+    .await
+    .expect("a prepaid credit posts");
+    ledger::apply_adjustment(
+        &database,
+        "user-74",
+        ledger::Bucket::Prepaid,
+        -2_000_000,
+        "admin-1",
+        "correction",
+    )
+    .await
+    .expect("a prepaid debit posts against the existing bucket");
+    let debited = ledger::member_balance(&database, "user-74")
+        .await
+        .expect("balance reads");
+    assert_eq!(
+        debited.prepaid_microdollars, 3_000_000,
+        "the cache adds a debit to the bucket the credit opened"
+    );
+
+    let floor = ledger::apply_adjustment(
+        &database,
+        "user-74",
+        ledger::Bucket::Prepaid,
+        -100_000_000,
+        "admin-1",
+        "clawback",
+    )
+    .await;
+    assert!(
+        matches!(floor, Err(BillingError::BalanceFloor)),
+        "a debit below zero is refused, not clamped"
+    );
+    let floored = ledger::member_balance(&database, "user-74")
+        .await
+        .expect("balance reads");
+    assert_eq!(floored.prepaid_microdollars, 3_000_000);
 
     database.close().await.expect("database closes");
     fs::remove_file(&path).expect("temporary database removed");

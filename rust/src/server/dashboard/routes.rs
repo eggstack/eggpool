@@ -460,6 +460,29 @@ pub(super) async fn dashboard_data_page_with_options(
     } else {
         Vec::new()
     };
+    // The redistribution attestation is a configuration fact, not a durable
+    // one, so it is read from the published generation's own configuration
+    // snapshot rather than from the database.
+    let attested_accounts = if active_nav == "accounts" {
+        state
+            .runtime
+            .acquire()
+            .await
+            .ok()
+            .map(|lease| {
+                lease
+                    .generation()
+                    .config()
+                    .all_accounts()
+                    .into_iter()
+                    .filter(|account| account.redistribution_approved)
+                    .map(|account| account.name.clone())
+                    .collect::<std::collections::BTreeSet<String>>()
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let provider_priorities = if active_nav == "models" {
         state
             .runtime
@@ -578,6 +601,7 @@ pub(super) async fn dashboard_data_page_with_options(
         show_disabled,
         &model_filters,
         &health_snapshots,
+        &attested_accounts,
         &provider_priorities,
         timeseries_projection.as_ref(),
         &routing_trace,

@@ -296,20 +296,24 @@ async fn build_context(
     };
     let port = config.server.port;
     let host = detect_lan_ip();
-    let mut models = if load_catalog {
+    let (mut models, exposure) = if load_catalog {
         match load_catalog_models(&config).await {
-            Ok(models) => models,
+            Ok(found) => found,
             Err(error) => {
                 tracing::warn!(error = %error, "catalog unavailable while rendering integration config");
-                Vec::new()
+                (Vec::new(), None)
             }
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     // Static models are configuration facts and remain available when the
     // persisted catalog has not been created yet or cannot be read.
-    merge_static_models(&mut models, &config);
+    merge_static_models(
+        &mut models,
+        &config,
+        projection_is_separate(&config, exposure),
+    );
     apply_model_overrides(&mut models, &config);
     models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
     let should_enable_transcoder = enable_transcoder
@@ -338,7 +342,7 @@ async fn build_context(
         host,
         port,
         models,
-        collapse_models: config.models.collapse_models,
+        collapse_models: !projection_is_separate(&config, exposure),
         config_mutated,
         transcoder_mutated,
     })
@@ -491,18 +495,22 @@ async fn build_remote_context_from_config(
     // remain useful in managed mode without a shared server key; the receiving
     // operator supplies the member's personal token separately.
     let auth_configured = true;
-    let mut models = if read_catalog {
+    let (mut models, exposure) = if read_catalog {
         match load_remote_catalog_models(config).await {
-            Ok(models) => models,
+            Ok(found) => found,
             Err(error) => {
                 tracing::warn!(error = %error, "catalog unavailable while building remote profile");
-                Vec::new()
+                (Vec::new(), None)
             }
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
-    merge_static_models(&mut models, config);
+    merge_static_models(
+        &mut models,
+        config,
+        projection_is_separate(config, exposure),
+    );
     apply_model_overrides(&mut models, config);
     models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
     Ok(RemoteIntegrationContext {
@@ -511,7 +519,7 @@ async fn build_remote_context_from_config(
         base_url_root,
         port: config.server.port,
         models,
-        collapse_models: config.models.collapse_models,
+        collapse_models: !projection_is_separate(config, exposure),
         auth_env,
         auth_configured,
     })
@@ -519,12 +527,18 @@ async fn build_remote_context_from_config(
 
 async fn load_remote_catalog_models(
     config: &Config,
-) -> Result<Vec<IntegrationModel>, IntegrationError> {
+) -> Result<
+    (
+        Vec<IntegrationModel>,
+        Option<crate::db::routing_policy::ExposureMode>,
+    ),
+    IntegrationError,
+> {
     // Never create the database file for a read-only export.
     if config.database.path != ":memory:" {
         let path = Config::runtime_path(&config.database.path);
         if !path.is_file() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
     }
     load_catalog_models(config).await
@@ -560,14 +574,19 @@ pub async fn build_integration_profile(
     config: &Config,
     database: &Database,
     base_url: &str,
+    exposure: Option<crate::db::routing_policy::ExposureMode>,
 ) -> Result<client_config::AgentIntegrationProfileV1, IntegrationError> {
     let normalized = normalize_remote_override(base_url)?;
-    let mut models = read_catalog_models(database, config).await.map_err(|_| {
-        IntegrationError::ProfileUnavailable {
+    let mut models = read_catalog_models(database, config, exposure)
+        .await
+        .map_err(|_| IntegrationError::ProfileUnavailable {
             detail: "integration projection is unavailable".to_owned(),
-        }
-    })?;
-    merge_static_models(&mut models, config);
+        })?;
+    merge_static_models(
+        &mut models,
+        config,
+        projection_is_separate(config, exposure),
+    );
     apply_model_overrides(&mut models, config);
     models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
     let projections = client_config::project_models(&models);
@@ -2032,20 +2051,58 @@ pub fn opencode_lifecycle(
     }
 }
 
-async fn load_catalog_models(config: &Config) -> Result<Vec<IntegrationModel>, IntegrationError> {
+async fn load_catalog_models(
+    config: &Config,
+) -> Result<
+    (
+        Vec<IntegrationModel>,
+        Option<crate::db::routing_policy::ExposureMode>,
+    ),
+    IntegrationError,
+> {
     let database = Database::open(crate::db::DatabaseConfig::from(&config.database)).await?;
-    let result = read_catalog_models(&database, config).await;
+    // Best effort: a read-only export may run without a migrated database, in
+    // which case the legacy `collapse_models` fallback applies.
+    let exposure = crate::routing_policy::RoutingPolicyService::new(database.clone())
+        .snapshot()
+        .await
+        .ok()
+        .map(|snapshot| snapshot.exposure_mode());
+    let result = read_catalog_models(&database, config, exposure).await;
     let close = database.close().await;
     match (result, close) {
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error.into()),
-        (Ok(models), Ok(())) => Ok(models),
+        (Ok(models), Ok(())) => Ok((models, exposure)),
+    }
+}
+
+/// Project persisted catalog facts onto the portable client model shape.
+///
+/// The effective exposure mode is the single authority for the id shape:
+/// `Consolidated` emits canonical ids and `Separate` emits `model/provider`
+/// ids. `None` means no policy snapshot is available (for example a missing
+/// database in a read-only export), where the legacy `models.collapse_models`
+/// setting remains the fallback.
+/// Whether the projection emits `model/provider` ids.
+///
+/// The effective exposure mode decides; `models.collapse_models` is only the
+/// pre-policy fallback when no snapshot is available.
+fn projection_is_separate(
+    config: &Config,
+    exposure: Option<crate::db::routing_policy::ExposureMode>,
+) -> bool {
+    match exposure {
+        Some(crate::db::routing_policy::ExposureMode::Separate) => true,
+        Some(crate::db::routing_policy::ExposureMode::Consolidated) => false,
+        None => !config.models.collapse_models,
     }
 }
 
 async fn read_catalog_models(
     database: &Database,
     config: &Config,
+    exposure: Option<crate::db::routing_policy::ExposureMode>,
 ) -> Result<Vec<IntegrationModel>, IntegrationError> {
     let catalog = CatalogRepository::new(database);
     let globals = catalog.list_models().await?;
@@ -2066,13 +2123,8 @@ async fn read_catalog_models(
                 .map(|provider| (support.model_id, provider.clone()))
         })
         .collect();
-    let mut models = if config.models.collapse_models {
-        globals
-            .iter()
-            .filter(|row| row.model_id != DEPRECATED_MODEL_ID && supported_protocol(&row.protocol))
-            .map(|row| model_from_global(row, config))
-            .collect::<Vec<_>>()
-    } else {
+    let separate = projection_is_separate(config, exposure);
+    let mut models = if separate {
         let selected = providers
             .iter()
             .filter(|row| supported_protocol(row.protocol.as_deref().unwrap_or_default()))
@@ -2091,8 +2143,14 @@ async fn read_catalog_models(
         } else {
             selected
         }
+    } else {
+        globals
+            .iter()
+            .filter(|row| row.model_id != DEPRECATED_MODEL_ID && supported_protocol(&row.protocol))
+            .map(|row| model_from_global(row, config))
+            .collect::<Vec<_>>()
     };
-    merge_static_models(&mut models, config);
+    merge_static_models(&mut models, config, separate);
     apply_model_overrides(&mut models, config);
     models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
     Ok(models)
@@ -2133,7 +2191,7 @@ fn model_from_provider(row: &ProviderModelMetadata, config: &Config) -> Integrat
     }
 }
 
-fn merge_static_models(models: &mut Vec<IntegrationModel>, config: &Config) {
+fn merge_static_models(models: &mut Vec<IntegrationModel>, config: &Config, separate: bool) {
     let existing: BTreeSet<String> = models.iter().map(|model| model.model_id.clone()).collect();
     let mut seen = existing;
     for (provider_id, provider) in &config.providers {
@@ -2141,10 +2199,10 @@ fn merge_static_models(models: &mut Vec<IntegrationModel>, config: &Config) {
             continue;
         }
         for static_model in &provider.static_models {
-            let model_id = if config.models.collapse_models {
-                static_model.id.clone()
-            } else {
+            let model_id = if separate {
                 format!("{}/{}", static_model.id, provider_id)
+            } else {
+                static_model.id.clone()
             };
             if !seen.insert(model_id.clone()) {
                 continue;

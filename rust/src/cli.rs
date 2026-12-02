@@ -6,7 +6,7 @@ use crate::version::PACKAGE_VERSION;
 
 /// The complete EggPool command parser.
 #[derive(Debug, Parser)]
-#[command(name = "eggpool", version = PACKAGE_VERSION, about = "EggPool - aggregate OpenCode Go subscriptions.", disable_help_subcommand = true)]
+#[command(name = "eggpool", version = PACKAGE_VERSION, about = "EggPool - self-hosted router that combines authorized LLM provider accounts.", disable_help_subcommand = true)]
 pub struct Cli {
     /// Path to the TOML configuration file.
     #[arg(
@@ -54,6 +54,9 @@ pub enum Command {
     /// Export content-free gateway administration and inference facts.
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Export durable billing settlement facts as bounded JSON Lines.
+    #[command(subcommand)]
+    Settlements(SettlementsCommand),
     Onboard(OnboardArgs),
     Croncheck,
     EnsureRunning,
@@ -124,6 +127,27 @@ pub struct AuditExportArgs {
     /// Active administrator that authorizes the local export.
     #[arg(long, default_value = "admin")]
     pub actor: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SettlementsCommand {
+    Export(SettlementsExportArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SettlementsExportArgs {
+    /// Inclusive lower timestamp (ISO date or time).
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Inclusive upper timestamp (ISO date or time).
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Maximum rows to export (clamped to 1..=2000).
+    #[arg(long, default_value_t = 500)]
+    pub limit: u32,
+    /// Output path, or `-` for stdout.
+    #[arg(long, default_value = "-", value_name = "PATH|->")]
+    pub out: String,
 }
 
 #[derive(Debug, clap::Args)]
@@ -197,6 +221,9 @@ pub enum UsersCommand {
     /// Set or remove durable per-user budget rules.
     #[command(subcommand)]
     Budget(UsersBudgetCommand),
+    /// Manage durable commercial plans and assign them to users.
+    #[command(subcommand)]
+    Plan(UsersPlanCommand),
     /// Set or remove instance-wide budget ceilings intersected with every
     /// per-user rule. Requires an active administrator.
     #[command(subcommand)]
@@ -294,6 +321,85 @@ pub enum UsersBudgetCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum UsersPlanCommand {
+    /// Create a plan with its per-window limits.
+    Create(UserPlanCreateArgs),
+    /// Replace a plan's metadata and limits.
+    Update(UserPlanCreateArgs),
+    /// List every plan.
+    List,
+    /// Show one plan and its limits.
+    Show(UserPlanShowArgs),
+    /// Assign a plan to a user.
+    Assign(UserPlanAssignArgs),
+    /// Clear a user's plan.
+    Unassign(UserPlanUnassignArgs),
+    /// Delete a plan that is not assigned.
+    Remove(UserPlanRemoveArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UserPlanCreateArgs {
+    pub plan_id: String,
+    #[arg(long)]
+    pub name: String,
+    #[arg(long, default_value = "")]
+    pub description: String,
+    /// The model-policy profile the plan grants. Omit for a plan that grants
+    /// no profile change.
+    #[arg(long)]
+    pub policy_profile_id: Option<String>,
+    /// Display metadata only. Nothing charges anybody.
+    #[arg(long, default_value_t = 0)]
+    pub price_microdollars: i64,
+    /// Display metadata only.
+    #[arg(
+        long,
+        default_value = "none",
+        value_parser = crate::commercial_plan::parse_interval
+    )]
+    pub interval: String,
+    /// One limit, as comma-separated key=value pairs. Repeat the flag for
+    /// several limits, for example window=day,max_requests=100.
+    #[arg(long = "limit", value_name = "KEY=VALUE,...")]
+    pub limits: Vec<String>,
+    #[arg(long, default_value = "admin")]
+    pub actor: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UserPlanShowArgs {
+    pub plan_id: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UserPlanRemoveArgs {
+    pub plan_id: String,
+    #[arg(long, default_value = "admin")]
+    pub actor: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UserPlanAssignArgs {
+    pub username: String,
+    #[arg(long)]
+    pub plan_id: String,
+    /// The assignment version the operator last read. The assignment fails
+    /// closed when the stored version no longer matches.
+    #[arg(long)]
+    pub expected_version: Option<i64>,
+    #[arg(long, default_value = "admin")]
+    pub actor: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UserPlanUnassignArgs {
+    pub username: String,
+    #[arg(long, default_value = "admin")]
+    pub actor: String,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum UsersGlobalBudgetCommand {
     Set(UserGlobalBudgetSetArgs),
     Remove(UserGlobalBudgetRemoveArgs),
@@ -303,7 +409,7 @@ pub enum UsersGlobalBudgetCommand {
 pub struct UserGlobalBudgetSetArgs {
     #[arg(long)]
     pub model_id: Option<String>,
-    #[arg(long, value_parser = ["day", "month"])]
+    #[arg(long, value_parser = ["day", "five_hour", "week", "month"])]
     pub window: String,
     #[arg(long)]
     pub max_requests: Option<i64>,
@@ -326,7 +432,7 @@ pub struct UserGlobalBudgetSetArgs {
 pub struct UserGlobalBudgetRemoveArgs {
     #[arg(long)]
     pub model_id: Option<String>,
-    #[arg(long, value_parser = ["day", "month"])]
+    #[arg(long, value_parser = ["day", "five_hour", "week", "month"])]
     pub window: String,
     #[arg(long, default_value = "admin")]
     pub actor: String,
@@ -337,7 +443,7 @@ pub struct UserBudgetSetArgs {
     pub username: String,
     #[arg(long)]
     pub model_id: Option<String>,
-    #[arg(long, value_parser = ["day", "month"])]
+    #[arg(long, value_parser = ["day", "five_hour", "week", "month"])]
     pub window: String,
     #[arg(long)]
     pub max_requests: Option<i64>,
@@ -362,7 +468,7 @@ pub struct UserBudgetRemoveArgs {
     pub username: String,
     #[arg(long)]
     pub model_id: Option<String>,
-    #[arg(long, value_parser = ["day", "month"])]
+    #[arg(long, value_parser = ["day", "five_hour", "week", "month"])]
     pub window: String,
     #[arg(long, default_value = "admin")]
     pub actor: String,
@@ -791,6 +897,7 @@ impl Command {
             Self::Stats(_) => "stats",
             Self::Users(_) => "users",
             Self::Audit(_) => "audit",
+            Self::Settlements(_) => "settlements",
             Self::Onboard(_) => "onboard",
             Self::Croncheck => "croncheck",
             Self::EnsureRunning => "ensure-running",

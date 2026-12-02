@@ -1,3 +1,152 @@
+[deployment]
+# Deployment profile. `local` is canonical and the default: an
+# operator-hosted instance with no public surface, no self-registration, and
+# no billing. The operator-public values (`public-invited`, `public-paid`)
+# are opt-in, and each starts only when its own prerequisites hold:
+# `public-invited` needs registration (and `[email]` while verification is in
+# effect), and `public-paid` needs an attested account plus a usable `[billing]`
+# endpoint and secret. A missing item is refused at load time and by
+# `eggpool check-config` with the name of the missing key rather than starting
+# a half-configured instance. Changing this value requires a restart.
+profile = "local"
+
+# Public-site branding. There is no on/off switch here: the deployment profile
+# is the switch. Under the default profile this whole section is inert — no
+# public route is mounted and no file in assets_dir is read. Every key below
+# is restart-required, because the branding snapshot belongs to the published
+# runtime generation.
+[public_site]
+# Optional directory holding the operator's images. Only the bare names
+# "logo" and "favicon" are read, with an .svg, .png, .jpg, .jpeg, .webp, or
+# .ico extension, and a file larger than 512 KiB is refused.
+# assets_dir = "/var/lib/eggpool/site"
+# Displayed product name; empty uses the embedded name. At most 120 characters.
+# brand_name = "Acme Gateway"
+# One line under the name. At most 200 characters.
+# tagline = "One gateway, many upstreams."
+# Landing paragraph. At most 2000 characters.
+# intro = "A single endpoint in front of several upstream providers."
+# Body of the pricing page. At most 4000 characters.
+# pricing_copy = "Ask the operator for the plans and terms that apply to you."
+# Palette. Empty or exactly #rrggbb.
+# primary_color = "#16202c"
+# accent_color = "#2f7d5c"
+# Legal links. Empty or an absolute http(s) URL.
+# terms_url = "https://example.com/terms"
+# privacy_url = "https://example.com/privacy"
+
+[email]
+# Outbound SMTP submission for verification and recovery links. Inert unless
+# [registration].enabled and the deployment profile is operator-public, and
+# required only while verification is in effect. Uses plain SMTP; there is no
+# provider SDK anywhere in the tree.
+# enabled = true
+# Submission host. At most 255 characters.
+# host = "smtp.example.com"
+# port = 587
+# Transport: "starttls" (port 587), "implicit" (port 465), or "none".
+# "none" is refused for a non-loopback host, and refused for any host when
+# credentials are set.
+# tls = "starttls"
+# Optional submission credentials. Both or neither; the password may come
+# from password_env instead of this file, which keeps it out of the
+# repository. Whatever the source, it is held as a secret and never stored in
+# the database, logged, or rendered in a diagnostic.
+# username = "eggpool"
+# password = "…"
+# password_env = "EGGPOOL_SMTP_PASSWORD"
+# Envelope sender, required: an operator owns the domain that sends the mail.
+# from_address = "no-reply@example.com"
+# Display name; empty falls back to from_address. At most 120 characters.
+# from_name = "Acme Gateway"
+# Per-send ceiling in seconds; 1 through 60.
+# timeout_s = 15
+
+[registration]
+# Self-service registration. Off by default and inert unless the deployment
+# profile is operator-public, so a local instance serves no public routes.
+# enabled = false
+# Whether a new address must confirm control of it before the account
+# becomes usable. This is the configured baseline; the operator's stored
+# choice on the admin page wins. True is the fail-safe default: enabling
+# registration without a working [email] section then fails closed at
+# check-config and startup instead of admitting unverified accounts.
+# verification_required = true
+# Absolute http(s) base URL for links in those messages. Required when
+# enabled, because a link is never built from the request Host header. At
+# most 2048 characters.
+# base_url = "https://pool.example.com"
+
+[billing]
+# Settlement delivery for a public-paid instance. Inert under local and
+# public-invited: the section is never read, and no client is built.
+# The endpoint receives one JSON record per completed request. It must accept
+# an idempotent POST keyed by the Idempotency-Key header and answer with a
+# non-empty "reference"; a 2xx without one is treated as a contract violation.
+# https is required; plain http is accepted only for a loopback host, for local
+# qualification. No query, fragment, or userinfo is accepted. At most 2048
+# bytes.
+# endpoint = "https://billing.example.com/ingest"
+# Bearer credential sent on every delivery. Set exactly one of token and
+# token_env; the credential is held as a secret, never stored in the database,
+# never exported, and never logged.
+# token = "…"
+# token_env = "EGGPOOL_BILLING_TOKEN"
+# Per-attempt timeout in seconds; 1 through 60.
+# timeout_s = 10
+# Records attempted per delivery pass; 1 through 128. The retry schedule, the
+# attempt ceiling, and the backoff cap are fixed, not configurable.
+# batch_size = 32
+# Prepaid allowance accounting, switchable independently of the deployment
+# profile. When enabled, admission reads the account's plan allowance and its
+# prepaid balance, refuses a request neither bucket can fund with 402 and the
+# typed code "insufficient_balance", and the finalizer debits exactly the
+# settled amount against the split captured at admission. This switch moves no
+# money of its own: a balance rises only through an audited operator grant, or
+# through an authenticated credit confirmation when [payments] is configured.
+# Restart-required, because the published generation carries the admission rule
+# and an in-flight request must not observe a different one. Off by default, so
+# an instance that does not set it behaves exactly as before.
+# allowance_accounting = false
+
+[payments]
+# The operator payment boundary. EggPool stores no payment instrument, no
+# cardholder datum, and no processor credential, and it never serves a card
+# form or a hosted payment page: the browser leaves for the operator's service
+# and money returns only as an authenticated credit confirmation. The whole
+# section is inert when absent, and every leaf is restart-required because the
+# signer, the route mount, and the delivery client are built with the
+# generation. See docs/payment-boundary.md for the contract an operator
+# implements.
+# Absolute https URL the browser is redirected to for checkout. Plain http is
+# accepted only for a loopback host, for qualification. No query, fragment, or
+# userinfo. At most 2048 bytes. Requires a signing key.
+# checkout_base_url = "https://billing.example.com/checkout"
+# HMAC key for the signed checkout redirect and for the top-up request body.
+# Set exactly one of signing_key and signing_key_env; the value is held as a
+# secret, never stored in the database, never exported, and never logged. An
+# empty or unresolved value is refused rather than treated as a zero key.
+# signing_key = "..."
+# signing_key_env = "EGGPOOL_PAYMENTS_SIGNING_KEY"
+# Bearer credential the operator service presents to the inbound credit-grant
+# route. Set exactly one of grant_token and grant_token_env. The comparison is
+# constant time. Absent means the route is not mounted at all.
+# grant_token = "..."
+# grant_token_env = "EGGPOOL_PAYMENTS_GRANT_TOKEN"
+# Where an automatic top-up request is delivered. Same URL rules. Requires a
+# signing key, and delivers under the same fixed retry policy as settlement
+# delivery. A successful delivery is not a credit.
+# topup_url = "https://billing.example.com/topup"
+# Whole-dollar amounts as integer microdollars: 20_000_000 is $20. The default
+# is offered to the member; the ceiling bounds a typed amount and rejects an
+# inbound grant above it. The threshold is the prepaid level below which an
+# account with consent recorded may raise a top-up request. Amounts must be
+# whole dollars, the ceiling must be at least the default, and the threshold
+# must be between zero and the ceiling, or config load fails closed.
+# default_amount_microdollars = 20000000
+# max_amount_microdollars = 50000000
+# auto_topup_threshold_microdollars = 5000000
+
 [server]
 # Canonical LAN bind default. The server listens on all interfaces. A fresh
 # `eggpool onboard` creates the local administrator and one personal API
@@ -70,6 +219,8 @@ worker_threads = 1
 # Also serves as the provider ping interval — each GET /models call measures
 # latency and records health data.
 refresh_interval_s = 300
+# Accepted for compatibility; inert since migration v69. The live exposure
+# mode is set on the admin /routing/policy page.
 expose_mode = "union"
 startup_refresh = true
 stale_after_s = 7200
@@ -504,6 +655,8 @@ enabled = false
 # Authenticated providers need an `api_key` (inline) or `api_key_env` (env var
 # name). Providers with `auth.mode = "none"` need neither.
 
+# `providers.<id>.kind` remains accepted for compatibility but is reserved:
+# it has no behavioral effect.
 # [providers.opencode-go]
 # id = "opencode-go"
 # base_url = "https://opencode.ai/zen/go/v1"
@@ -523,6 +676,11 @@ enabled = false
 # name = "personal"
 # api_key = "sk-your-opencode-go-key"
 # weight = 1.0  # relative request/token capacity hint; 2.0 is ~double
+# Operator attestation that this upstream's terms permit redistributing the
+# account's traffic to people you did not create offline. Required only by an
+# operator-public deployment profile and inert under `local`. Absent means not
+# approved: the closed posture is the default.
+# redistribution_approved = true
 # # Optional per-key proxy. Omit this field for the default direct connection.
 # # proxy = "residential-us"
 # # proxy_url = "ss://chacha20:password@proxy.example.com:8388"

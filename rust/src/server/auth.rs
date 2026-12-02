@@ -684,6 +684,9 @@ mod tests {
     fn test_server() -> ServerState {
         ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -693,6 +696,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         }
     }
 
@@ -1077,6 +1081,9 @@ mod tests {
     fn forwarded_https_is_accepted_only_from_the_configured_proxy_socket() {
         let mut server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1086,6 +1093,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -1120,6 +1128,9 @@ mod tests {
     fn login_throttle_uses_forwarded_client_ip_only_from_a_trusted_proxy() {
         let server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1129,6 +1140,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         let connection = |remote_addr| {
             eggserve_primitives::connection_info::ConnectionInfo::new(
@@ -1158,6 +1170,9 @@ mod tests {
     fn login_throttle_rejects_ambiguous_forwarded_client_ip() {
         let server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1167,6 +1182,7 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
         };
         let trusted_peer = eggserve_primitives::connection_info::ConnectionInfo::new(
             None,
