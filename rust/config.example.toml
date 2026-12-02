@@ -2,9 +2,12 @@
 # Deployment profile. `local` is canonical and the default: an
 # operator-hosted instance with no public surface, no self-registration, and
 # no billing. The operator-public values (`public-invited`, `public-paid`)
-# are opt-in and inert; this release ships no public capability, so both are
-# rejected at load time and by `eggpool check-config` rather than starting a
-# half-configured instance. Changing this value requires a restart.
+# are opt-in, and each starts only when its own prerequisites hold:
+# `public-invited` needs registration (and `[email]` while verification is in
+# effect), and `public-paid` needs an attested account plus a usable `[billing]`
+# endpoint and secret. A missing item is refused at load time and by
+# `eggpool check-config` with the name of the missing key rather than starting
+# a half-configured instance. Changing this value requires a restart.
 profile = "local"
 
 # Public-site branding. There is no on/off switch here: the deployment profile
@@ -56,7 +59,7 @@ profile = "local"
 # from_address = "no-reply@example.com"
 # Display name; empty falls back to from_address. At most 120 characters.
 # from_name = "Acme Gateway"
-# Per-send ceiling in seconds; 1 through 120.
+# Per-send ceiling in seconds; 1 through 60.
 # timeout_s = 15
 
 [registration]

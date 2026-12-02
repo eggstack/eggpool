@@ -1,6 +1,6 @@
 # Public Deployment Milestone 006 — Self-service Registration with Optional Verification
 
-Status: ready
+Status: implemented
 
 Repository baseline: `97262c81` plus the uncommitted M006/M007 decision set
 in this worktree (schema head v71). The roadmap and registry already record the

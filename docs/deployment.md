@@ -23,15 +23,18 @@ profile = "local"
 | Profile | Serves | Availability |
 |---|---|---|
 | `local` | The operator, over loopback or a trusted LAN | Available |
-| `public-invited` | Invited users who sign in, behind the public prerequisites | Recognised, not implemented |
-| `public-paid` | Paying customers, behind the public prerequisites plus a settlement record | Recognised, not implemented |
+| `public-invited` | Invited users who sign in, behind the public prerequisites | Available with its prerequisites |
+| `public-paid` | Paying customers, behind the public prerequisites plus a settlement record | Available with its prerequisites |
 
 `local` stays the default and changes nothing: no public route is mounted and
 `/v1` keeps its existing authentication. The two operator-public values are
-recognised so an installation can state its intent, but both are refused with a
-'not implemented in this release' message instead of silently running as
-`local`. A public profile can never widen exposure by being mistyped: an
-unrecognised value is refused and lists the accepted ones.
+opt-in, and each starts only when its own prerequisites hold. `public-invited`
+requires at least one enabled attested account, `[registration].enabled`, and a
+configured `[email]` section while verification is in effect. `public-paid`
+requires an attested account and a usable `[billing]` endpoint with a resolved
+secret. A missing item is refused, naming the configuration key, instead of
+starting a half-configured instance. A public profile can never widen exposure
+by being mistyped: an unrecognised value is refused and lists the accepted ones.
 
 The profile is checked twice - by `Config::validate` at load and again when a
 runtime generation is built - so a caller that constructs a generation directly

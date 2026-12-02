@@ -421,7 +421,9 @@ records.
 
 Dependencies: M003 (hard). Billing boundary (interface): ADR-0014 is
 accepted and fixes the contract. The plan is
-`plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` and is `ready`.
+`plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md`, and it is
+`implemented`; its closure record is
+`plans/closure/public-deployment/007-status.md`.
 
 Deliverable boundary: a settlement ledger, an idempotent external client,
 reconciliation against stored provider references, and a fail-closed rule when
@@ -561,6 +563,6 @@ record and never to an estimate; and no invariant in §2 regressed.
 | 3 | closed | `plans/implementation/public-deployment/003-plans-as-durable-policy-bundles.md` | `plans/closure/public-deployment/003-status.md` | — |
 | 4 | closed | `plans/implementation/public-deployment/004-upstream-redistribution-attestation-and-profile-eligibility.md` | `plans/closure/public-deployment/004-status.md` | — |
 | 5 | closed | `plans/implementation/public-deployment/005-public-site-surface-and-operator-customization.md` | `plans/closure/public-deployment/005-status.md` | — |
-| 6 | ready | `plans/implementation/public-deployment/006-self-service-registration-with-verification.md` | — | — |
-| 7 | ready | `plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` | — | — |
-| 8 | not started | — | — | Needs an implementation plan and representative hardware (M001 closed) |
+| 6 | closed | `plans/implementation/public-deployment/006-self-service-registration-with-verification.md` | `plans/closure/public-deployment/006-status.md` | — |
+| 7 | closed | `plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` | `plans/closure/public-deployment/007-status.md` | — |
+| 8 | blocked | `plans/implementation/public-deployment/008-public-profile-scale-qualification.md` | — | Operational: representative hardware. The measured envelope covers at most 16 concurrent streams. |

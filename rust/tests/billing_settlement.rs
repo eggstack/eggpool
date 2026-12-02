@@ -2,13 +2,18 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use clap::Parser;
 use eggpool::{
-    Cli,
+    Cli, Config,
     billing::{
         delivery,
         tariff::{self, TariffPrice},
     },
-    config::BillingConfig,
-    db::{Database, DatabaseConfig, MigrationRunner},
+    config::{
+        AccountConfig, BillingConfig, ProviderAuthConfig, ProviderConfig, ProviderStaticModelConfig,
+    },
+    db::{
+        AccountConfig as DbAccountConfig, AccountRepository, Database, DatabaseConfig,
+        MigrationRunner,
+    },
     identity,
     runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
     server::{ServerRuntime, ServerRuntimeHandle, ShutdownReason},
@@ -931,6 +936,313 @@ async fn unbillable_request_count_ignores_unpriced_and_settled_requests() {
         1,
         "only a priced, completed, unsettled logical request is unbillable"
     );
+    let _ = database.close().await;
+    drop(directory);
+}
+// ---------------------------------------------------------------------------
+// Milestone 007 request-level evidence: a paid profile settles one completed
+// request, and an unreachable delivery endpoint changes nothing.
+// ---------------------------------------------------------------------------
+
+const PAID_PROVIDER: &str = "fixture";
+const PAID_MODEL: &str = "attribution-model";
+
+/// A loopback provider that answers one finite chat completion reporting a
+/// one-token usage, so the settled amount is predictable.
+async fn paid_provider_fixture(listener: TcpListener) {
+    let (mut stream, _) = listener.accept().await.expect("one provider connection");
+    let mut request = Vec::new();
+    let header_end = loop {
+        if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+        let mut buffer = [0_u8; 2048];
+        let read = stream
+            .read(&mut buffer)
+            .await
+            .expect("provider request reads");
+        assert_ne!(read, 0, "provider request closes before headers");
+        request.extend_from_slice(&buffer[..read]);
+    };
+    let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while request.len() < header_end + content_length {
+        let mut buffer = [0_u8; 2048];
+        let read = stream.read(&mut buffer).await.expect("provider body reads");
+        assert_ne!(read, 0, "provider request body ends early");
+        request.extend_from_slice(&buffer[..read]);
+    }
+    let body = br#"{"id":"chatcmpl-paid","object":"chat.completion","model":"attribution-model","choices":[{"index":0,"message":{"role":"assistant","content":"settled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("provider head writes");
+    stream.write_all(body).await.expect("provider body writes");
+}
+
+async fn paid_inference_request(address: std::net::SocketAddr, token: &str) -> String {
+    let body = serde_json::json!({
+        "model": PAID_MODEL,
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": false,
+    })
+    .to_string();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("downstream connects");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("downstream request writes");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut response))
+        .await
+        .expect("the downstream response completes")
+        .expect("the downstream response reads");
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test]
+async fn a_paid_profile_settles_one_completed_request_while_delivery_is_unreachable() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("paid.sqlite3");
+    let database = open_migrated_database(&path).await;
+    identity::mark_fresh_uninitialized(&database)
+        .await
+        .expect("fresh instance");
+    // The bootstrap agent token is used deliberately: the settlement guard is
+    // role-independent, and authorizing a member would additionally depend on
+    // a model-policy profile, which is a different milestone's subject.
+    let (admin, credential) = identity::bootstrap_admin(
+        &database,
+        "paid-admin",
+        "M007 paid settlement test password",
+    )
+    .await
+    .expect("admin bootstrap");
+    let revision = tariff::set_path(
+        &database,
+        TariffPrice {
+            provider_id: PAID_PROVIDER.to_owned(),
+            model_id: PAID_MODEL.to_owned(),
+            input_price: 3_000_000,
+            output_price: 12_000_000,
+            cache_read_price: 0,
+            cache_write_price: 0,
+            free: false,
+        },
+        &admin.id,
+    )
+    .await
+    .expect("the operator records one priced path");
+    assert!(revision >= 1, "the tariff carries a revision");
+
+    let provider_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("provider binds");
+    let provider_address = provider_listener.local_addr().expect("provider address");
+    let provider_task = tokio::spawn(paid_provider_fixture(provider_listener));
+
+    // A loopback port with nothing listening: delivery is refused, so the
+    // settlement has to survive as a local fact on its own.
+    let dead = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("reserve a dead port");
+    let dead_address = dead.local_addr().expect("dead address");
+    drop(dead);
+
+    let mut config = Config::default();
+    config.deployment.profile = "public-paid".to_owned();
+    config.server.host = "127.0.0.1".to_owned();
+    config.server.api_key = None;
+    config.dashboard.public = false;
+    config.models.startup_refresh = false;
+    config.billing.endpoint = format!("http://{dead_address}/settlements");
+    config.billing.token = Some("billing-test-token".into());
+    let provider = ProviderConfig {
+        id: PAID_PROVIDER.to_owned(),
+        base_url: format!("http://{provider_address}"),
+        protocols: vec!["openai".to_owned()],
+        auth: ProviderAuthConfig {
+            mode: "none".to_owned(),
+            ..ProviderAuthConfig::default()
+        },
+        accounts: vec![AccountConfig {
+            name: "fixture-account".to_owned(),
+            redistribution_approved: true,
+            ..AccountConfig::default()
+        }],
+        static_models: vec![ProviderStaticModelConfig {
+            id: PAID_MODEL.to_owned(),
+            protocol: Some("openai".to_owned()),
+            ..ProviderStaticModelConfig::default()
+        }],
+        ..ProviderConfig::default()
+    };
+    config.providers.insert(PAID_PROVIDER.to_owned(), provider);
+    AccountRepository::new(&database)
+        .sync_from_config(vec![DbAccountConfig {
+            name: "fixture-account".to_owned(),
+            api_key_env: String::new(),
+            enabled: true,
+            weight: 1.0,
+            provider_id: PAID_PROVIDER.to_owned(),
+        }])
+        .await
+        .expect("the account syncs");
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, protocol, provider_id, resolution_status)
+                 VALUES (?1, 'openai', ?2, 'resolved')",
+                (PAID_MODEL, PAID_PROVIDER),
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("model fixture");
+
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    let candidate = RuntimeGenerationFactory::prepare(
+        &process,
+        config.clone(),
+        "public-paid-settlement".to_owned(),
+        1,
+    )
+    .await
+    .expect("the paid generation builds");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("candidate ownership transfers"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("the initial tasks install");
+    let runtime = ServerRuntime::new(process, manager, config);
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("server binds");
+    let address = listener.local_addr().expect("server address");
+    let server_task = tokio::spawn(async move { runtime.serve_listener(listener).await });
+
+    let response = paid_inference_request(address, &credential.token).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let settled = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT amount_microdollars, input_tokens, output_tokens, cache_read_tokens,
+                        cache_write_tokens, free, tariff_revision, user_id, request_id,
+                        input_price, output_price
+                 FROM billing_settlements",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
+                    ))
+                },
+            )
+        })
+        .await
+        .expect("exactly one settlement is committed with the request");
+    assert_eq!(
+        settled.0, 15,
+        "three microdollars for the input token plus twelve for the output token"
+    );
+    assert_eq!((settled.1, settled.2), (1, 1));
+    assert_eq!(
+        (settled.3, settled.4),
+        (0, 0),
+        "no cached token is reported, and no cache price is applied"
+    );
+    assert_eq!(settled.5, 0, "a priced path is not free");
+    assert_eq!(
+        settled.6, revision,
+        "the amount is priced at the revision admission captured"
+    );
+    assert_eq!(
+        settled.7, admin.id,
+        "the record names the authenticated owner"
+    );
+    assert!(!settled.8.is_empty(), "the record names its request");
+    assert_eq!((settled.9, settled.10), (3_000_000, 12_000_000));
+
+    let settlement_revision = settled.6;
+    let counts = database
+        .call(move |connection| {
+            let settlements: i64 =
+                connection.query_row("SELECT COUNT(*) FROM billing_settlements", [], |row| {
+                    row.get(0)
+                })?;
+            let deliveries: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM billing_settlement_delivery",
+                [],
+                |row| row.get(0),
+            )?;
+            let delivered: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM billing_settlement_delivery WHERE state = 'delivered'",
+                [],
+                |row| row.get(0),
+            )?;
+            let logical: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM requests
+                 WHERE request_kind = 'logical' AND tariff_revision = ?1",
+                [settlement_revision],
+                |row| row.get(0),
+            )?;
+            Ok((settlements, deliveries, delivered, logical))
+        })
+        .await
+        .expect("settlement counts read");
+    assert_eq!(
+        counts.0, 1,
+        "one completed logical request settles exactly once"
+    );
+    assert_eq!(counts.1, 1, "one delivery row tracks that record");
+    assert_eq!(counts.2, 0, "an unreachable endpoint delivers nothing");
+    assert_eq!(counts.3, 1, "one priced logical request was admitted");
+    assert_eq!(
+        delivery::unbillable_request_count(&database)
+            .await
+            .expect("unbillable count reads"),
+        0,
+        "no priced completion is left without its record"
+    );
+
+    handle.request_shutdown(ShutdownReason::Requested);
+    server_task
+        .await
+        .expect("server joins")
+        .expect("server stops cleanly");
+    provider_task.await.expect("provider joins");
     let _ = database.close().await;
     drop(directory);
 }

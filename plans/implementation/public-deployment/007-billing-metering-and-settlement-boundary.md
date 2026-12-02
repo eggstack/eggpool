@@ -1,6 +1,6 @@
 # Public Deployment Milestone 007 — Billing Metering and Settlement Boundary
 
-Status: ready
+Status: implemented
 
 Repository baseline: `faf4f6d7` (the commit that recorded the M006 plan and
 ADR-0014), schema head v71, branch
