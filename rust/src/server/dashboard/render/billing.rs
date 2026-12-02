@@ -1,13 +1,66 @@
 use super::*;
 
-pub(in crate::server::dashboard) fn render_billing_admin(
-    revision: i64,
-    tariffs: &[crate::billing::tariff::TariffPrice],
-    settlements: &[crate::billing::delivery::SettlementAdminRow],
-    counts: (i64, i64, i64),
-    unbillable: i64,
-    csrf: &str,
-) -> String {
+/// Render one microdollar amount as dollars for a human.
+///
+/// Integer arithmetic only: a balance is never a float, on this path or any
+/// other. The sign is rendered as part of the currency so a negative
+/// adjustment cannot be misread as a positive amount.
+fn money(microdollars: i64) -> String {
+    let negative = microdollars < 0;
+    let magnitude = microdollars.unsigned_abs();
+    let dollars = magnitude / 1_000_000;
+    let cents = (magnitude % 1_000_000) / 10_000;
+    let unit = if negative { "-$" } else { "$" };
+    format!("{unit}{dollars}.{cents:02}")
+}
+
+/// The payment boundary as the operator sees it.
+///
+/// Presence, hosts, and bounds only. No credential is representable here, and
+/// a host carries neither a path, a query, nor a userinfo component, exactly
+/// as the settlement line in `check-config` reports.
+#[derive(Debug, Clone, Default)]
+pub(in crate::server::dashboard) struct PaymentsAdminFacts {
+    pub(in crate::server::dashboard) configured: bool,
+    pub(in crate::server::dashboard) checkout: bool,
+    pub(in crate::server::dashboard) grants: bool,
+    pub(in crate::server::dashboard) topup: bool,
+    pub(in crate::server::dashboard) default_amount_microdollars: i64,
+    pub(in crate::server::dashboard) max_amount_microdollars: i64,
+    pub(in crate::server::dashboard) checkout_host: String,
+    pub(in crate::server::dashboard) topup_host: String,
+}
+
+pub(in crate::server::dashboard) struct BillingAdminInputs<'a> {
+    pub(in crate::server::dashboard) revision: i64,
+    pub(in crate::server::dashboard) tariffs: &'a [crate::billing::tariff::TariffPrice],
+    pub(in crate::server::dashboard) settlements:
+        &'a [crate::billing::delivery::SettlementAdminRow],
+    pub(in crate::server::dashboard) counts: (i64, i64, i64),
+    pub(in crate::server::dashboard) unbillable: i64,
+    pub(in crate::server::dashboard) balances: &'a [crate::billing::ledger::AccountBalanceRow],
+    pub(in crate::server::dashboard) reconciliation:
+        &'a [crate::billing::ledger::ReconciliationRow],
+    pub(in crate::server::dashboard) topups: &'a [crate::billing::payments::TopupAdminRow],
+    pub(in crate::server::dashboard) accounting_enabled: bool,
+    pub(in crate::server::dashboard) payments: &'a PaymentsAdminFacts,
+    pub(in crate::server::dashboard) csrf: &'a str,
+}
+
+pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInputs<'_>) -> String {
+    let BillingAdminInputs {
+        revision,
+        tariffs,
+        settlements,
+        counts,
+        unbillable,
+        balances,
+        reconciliation,
+        topups,
+        accounting_enabled,
+        payments,
+        csrf,
+    } = inputs;
     let tariff_rows = tariffs
         .iter()
         .map(|price| {
@@ -39,9 +92,100 @@ pub(in crate::server::dashboard) fn render_billing_admin(
             )
         })
         .collect::<String>();
+    let balance_rows = balances
+        .iter()
+        .map(|row| {
+            format!(
+                r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+                html_escape(&row.username), html_escape(&row.account_id),
+                money(row.plan_microdollars), money(row.prepaid_microdollars),
+                row.period_end.as_deref().map(html_escape).unwrap_or_else(|| "no open period".to_owned()),
+                if row.overflow_enabled { "on" } else { "off" },
+                if row.cache_matches_postings { "matches postings" } else { "DRIFTED" },
+            )
+        })
+        .collect::<String>();
+    let drifted = reconciliation
+        .iter()
+        .filter(|row| row.delta_microdollars != 0)
+        .collect::<Vec<_>>();
+    let reconciliation_note = if drifted.is_empty() {
+        "<p>Every cached bucket equals the sum of its postings.</p>".to_owned()
+    } else {
+        let rows = drifted
+            .iter()
+            .map(|row| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    html_escape(&row.account_id),
+                    html_escape(&row.bucket),
+                    money(row.cached_microdollars),
+                    money(row.posted_microdollars),
+                    money(row.delta_microdollars),
+                )
+            })
+            .collect::<String>();
+        format!(
+            "<p role=\"alert\">{} bucket(s) diverged. This view reports the difference and repairs nothing; the cache is derived, so investigate the posting path rather than editing a balance.</p><div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Account</th><th>Bucket</th><th>Cached</th><th>Posted</th><th>Delta</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            drifted.len(),
+        )
+    };
+    let topup_rows = topups
+        .iter()
+        .map(|row| {
+            let action = format!(
+                r#"<form method="post" action="/admin/billing/topup/reenable"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="account_id" value="{}"><button type="submit">Re-enable</button></form>"#,
+                html_escape(csrf), html_escape(&row.account_id),
+            );
+            format!(
+                r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>"#,
+                html_escape(&row.topup_request_id), html_escape(&row.account_id),
+                money(row.amount_microdollars), html_escape(&row.state), row.attempts,
+                row.last_outcome.as_deref().map(html_escape).unwrap_or_else(|| "—".to_owned()),
+            )
+        })
+        .collect::<String>();
+    let payments_summary = if payments.configured {
+        format!(
+            "<ul><li>Checkout: {} (host {})</li><li>Credit confirmations: {}</li><li>Automatic top-up delivery: {} (host {})</li><li>Default amount: {}</li><li>Ceiling: {}</li></ul>",
+            if payments.checkout {
+                "mounted"
+            } else {
+                "not configured"
+            },
+            html_escape(&payments.checkout_host),
+            if payments.grants {
+                "route mounted"
+            } else {
+                "route not mounted"
+            },
+            if payments.topup {
+                "configured"
+            } else {
+                "not configured"
+            },
+            html_escape(&payments.topup_host),
+            money(payments.default_amount_microdollars),
+            money(payments.max_amount_microdollars),
+        )
+    } else {
+        "<p>No payment boundary is configured on this instance: membership of the member money surfaces is closed and no credit route is mounted.</p>".to_owned()
+    };
+    let accounting_note = if accounting_enabled {
+        "<p>Prepaid accounting is <strong>enabled</strong>: admission reads these buckets and a request neither bucket can fund is refused.</p>"
+    } else {
+        "<p>Prepaid accounting is <strong>disabled</strong>: the ledger records operator actions but no balance funds admission.</p>"
+    };
     format!(
         r#"<section class="panel"><h1>Billing</h1><p>Active tariff revision: <strong>{revision}</strong></p>
         <ul><li>Pending deliveries: {}</li><li>Delivered: {}</li><li>Failed: {}</li><li>Unbillable completed logical requests in the last seven days: {unbillable}</li></ul>
+        <h2>Prepaid accounting</h2>{accounting_note}
+        <h2>Balances</h2><div class="table-scroll"><table class="data"><thead><tr><th>Member</th><th>Account</th><th>Plan allowance</th><th>Prepaid</th><th>Period ends</th><th>Overflow</th><th>Cache</th></tr></thead><tbody>{balance_rows}</tbody></table></div>
+        <h2>Reconciliation</h2>{reconciliation_note}
+        <h2>Grant a plan allowance</h2><form method="post" action="/admin/billing/grant"><input type="hidden" name="csrf" value="{}"><p><label>Account ID <input name="account_id" required maxlength="128"></label> <label>Plan ID <input name="plan_id" required maxlength="128"></label></p><p><label>Period start (UTC) <input name="period_start" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label> <label>Period end (UTC) <input name="period_end" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label></p><button type="submit">Open the period and post the grant</button></form>
+        <h2>Adjust a bucket</h2><form method="post" action="/admin/billing/adjustment"><input type="hidden" name="csrf" value="{}"><p><label>Account ID <input name="account_id" required maxlength="128"></label> <label>Bucket <select name="bucket"><option value="prepaid">Prepaid</option><option value="plan_allowance">Plan allowance</option></select></label> <label>Amount (dollars, negative to debit) <input name="amount_dollars" type="number" step="1" required></label> <label>Reason <input name="reason" maxlength="128"></label></p><button type="submit">Post adjustment</button></form>
+        <h2>Payment boundary</h2>{payments_summary}
+        <h2>Pending and failed top-ups</h2><div class="table-scroll"><table class="data"><thead><tr><th>Request</th><th>Account</th><th>Amount</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{topup_rows}</tbody></table></div>
         <h2>Current tariff</h2><div class="table-scroll"><table class="data"><thead><tr><th>Provider</th><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Free</th></tr></thead><tbody>{tariff_rows}</tbody></table></div>
         <h2>Set tariff path</h2><form method="post" action="/admin/billing/tariff"><input type="hidden" name="csrf" value="{}">
         <p><label>Provider <input name="provider_id" required maxlength="2048"></label> <label>Model <input name="model_id" required maxlength="2048"></label></p>
@@ -51,5 +195,152 @@ pub(in crate::server::dashboard) fn render_billing_admin(
         counts.1,
         counts.2,
         html_escape(csrf),
+        html_escape(csrf),
+        html_escape(csrf),
+    )
+}
+/// One member's own money surface.
+pub(in crate::server::dashboard) struct MemberBillingInputs<'a> {
+    pub(in crate::server::dashboard) balance: &'a crate::billing::ledger::MemberBalance,
+    pub(in crate::server::dashboard) consent_current: bool,
+    pub(in crate::server::dashboard) history: &'a [crate::billing::ledger::PostingRow],
+    pub(in crate::server::dashboard) plans: &'a [crate::commercial_plan::CommercialPlan],
+    pub(in crate::server::dashboard) payments: &'a PaymentsAdminFacts,
+    pub(in crate::server::dashboard) csrf: &'a str,
+}
+
+/// Render the member balance, the overflow control, the purchase actions, the
+/// automatic top-up settings, the consent control, and the posting history.
+///
+/// Every action posts to a member path and carries the session CSRF token. The
+/// account is never a form field: the handler reads it from the session, so a
+/// crafted body cannot act on another member's ledger.
+pub(in crate::server::dashboard) fn render_member_billing(
+    inputs: MemberBillingInputs<'_>,
+) -> String {
+    let MemberBillingInputs {
+        balance,
+        consent_current,
+        history,
+        plans,
+        payments,
+        csrf,
+    } = inputs;
+    let history_rows = history
+        .iter()
+        .map(|row| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(match row.bucket.as_str() {
+                    "plan_allowance" => "Plan allowance",
+                    "prepaid" => "Prepaid",
+                    other => other,
+                }),
+                html_escape(&row.kind),
+                money(row.amount_microdollars),
+                html_escape(&row.created_at),
+            )
+        })
+        .collect::<String>();
+    let history_table = if history.is_empty() {
+        "<p role=\"status\">No postings yet.</p>".to_owned()
+    } else {
+        format!(
+            "<div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Bucket</th><th>Kind</th><th>Amount</th><th>UTC time</th></tr></thead><tbody>{history_rows}</tbody></table></div>",
+        )
+    };
+    let period_end = balance
+        .period_end
+        .as_deref()
+        .map(html_escape)
+        .unwrap_or_else(|| "no open period".to_owned());
+    let checkout_note = if payments.checkout {
+        String::new()
+    } else {
+        "<p role=\"status\">Top-ups are not available on this instance.</p>".to_owned()
+    };
+    let priced = plans
+        .iter()
+        .filter(|plan| plan.price_microdollars > 0)
+        .map(|plan| {
+            format!(
+                "<option value=\"{}\">{} — {}</option>",
+                html_escape(&plan.id),
+                html_escape(&plan.name),
+                money(plan.price_microdollars),
+            )
+        })
+        .collect::<String>();
+    let plan_form = if payments.checkout && !priced.is_empty() {
+        format!(
+            "<form method=\"post\" action=\"/account/billing/plan\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Plan <select name=\"plan_id\">{priced}</select></label> <button type=\"submit\">Continue to payment</button></form>",
+            html_escape(csrf),
+        )
+    } else {
+        String::new()
+    };
+    let topup_form = if payments.checkout {
+        format!(
+            "<form method=\"post\" action=\"/account/billing/topup\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Amount (whole dollars) <input name=\"amount_dollars\" type=\"number\" min=\"1\" max=\"{}\" step=\"1\" value=\"{}\" required></label> <button type=\"submit\">Continue to payment</button></form>",
+            html_escape(csrf),
+            payments.max_amount_microdollars / 1_000_000,
+            payments.default_amount_microdollars / 1_000_000,
+        )
+    } else {
+        String::new()
+    };
+    let auto_amount = balance
+        .auto_topup_amount_microdollars
+        .unwrap_or(payments.default_amount_microdollars)
+        / 1_000_000;
+    let auto_threshold = balance
+        .auto_topup_threshold_microdollars
+        .unwrap_or_default()
+        / 1_000_000;
+    let auto_checked = if balance.auto_topup_enabled {
+        " checked"
+    } else {
+        ""
+    };
+    let auto_disabled = if consent_current { "" } else { " disabled" };
+    let auto_form = if payments.configured {
+        format!(
+            "<form method=\"post\" action=\"/account/billing/auto-topup\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><p><label><input type=\"checkbox\" name=\"enabled\"{auto_checked}{auto_disabled}> Top up automatically when my prepaid balance falls below the threshold</label></p><p><label>Top-up amount (whole dollars) <input name=\"amount_dollars\" type=\"number\" min=\"1\" max=\"{max}\" step=\"1\" value=\"{auto_amount}\"></label> <label>Threshold (whole dollars) <input name=\"threshold_dollars\" type=\"number\" min=\"0\" max=\"{max}\" step=\"1\" value=\"{auto_threshold}\"></label></p><button type=\"submit\">Save automatic top-up</button></form>",
+            csrf = html_escape(csrf),
+            max = payments.max_amount_microdollars / 1_000_000,
+        )
+    } else {
+        String::new()
+    };
+    let consent_section = if consent_current {
+        format!(
+            "<p>You accepted terms version <strong>{}</strong>. A new version needs fresh acceptance before the next automatic top-up.</p>",
+            html_escape(crate::billing::payments::TERMS_VERSION),
+        )
+    } else {
+        format!(
+            "<p>Automatic top-up is a charge you authorize in advance: it runs without further action from you when your prepaid balance falls below your threshold, for the amount you set, through the operator's payment service. EggPool stores no card or payment instrument. Accept terms version <strong>{}</strong> to enable it, and clear the checkbox above at any time to stop it.</p><form method=\"post\" action=\"/account/billing/consent\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"accepted\" required> I accept these terms</label> <button type=\"submit\">Record acceptance</button></form>",
+            html_escape(crate::billing::payments::TERMS_VERSION),
+            html_escape(csrf),
+        )
+    };
+    let overflow_checked = if balance.overflow_enabled {
+        " checked"
+    } else {
+        ""
+    };
+    format!(
+        "<section><h2>Balance</h2><ul><li>Plan allowance: <strong>{plan}</strong></li><li>Prepaid balance: <strong>{prepaid}</strong></li><li>Current plan period ends: {period_end}</li></ul><p>Requests draw the plan allowance first. The prepaid balance funds them only while overflow is on.</p><form method=\"post\" action=\"/account/billing/overflow\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label><input type=\"checkbox\" name=\"enabled\"{overflow_checked}> Let the prepaid balance cover what the plan allowance does not</label> <button type=\"submit\">Save</button></form></section><section><h2>Add funds</h2>{checkout_note}{topup_form}{plan_form}<p>Your balance rises only after the operator's payment service confirms the payment. Returning to this page is not a confirmation.</p></section><section><h2>Automatic top-up</h2>{auto_form}{consent_section}</section><section><h2>Posting history</h2>{history_table}</section>",
+        plan = money(balance.plan_microdollars),
+        prepaid = money(balance.prepaid_microdollars),
+        period_end = period_end,
+        csrf = html_escape(csrf),
+        overflow_checked = overflow_checked,
+        checkout_note = checkout_note,
+        topup_form = topup_form,
+        plan_form = plan_form,
+        auto_form = auto_form,
+        consent_section = consent_section,
+        history_table = history_table,
     )
 }

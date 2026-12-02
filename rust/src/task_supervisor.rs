@@ -318,9 +318,9 @@ pub fn runtime_task_inventory() -> Vec<RuntimeTaskSpec> {
             None,
             false,
             TaskOwnership::ActiveGenerationLeased,
-            "Deliver due immutable billing settlements",
+            "Deliver due settlements, expire plan periods, and request top-ups",
             &[],
-            &["billing"],
+            &["billing", "payments"],
             &["db"],
         ),
     ]
@@ -356,9 +356,14 @@ pub fn runtime_task_specs_for_config(
                 task.enabled = config.backup.enabled && task.interval_s > 0.0;
             }
             "billing_delivery" => {
-                task.enabled = config.deployment_profile()
-                    == crate::deployment::DeploymentProfile::PublicPaid
-                    && config.billing.is_deliverable();
+                // The same leased loop expires plan periods and delivers
+                // top-up requests, so it is enabled by any of the three
+                // duties rather than by the paid profile alone.
+                let paid =
+                    config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
+                task.enabled = (paid && config.billing.is_deliverable())
+                    || config.billing.allowance_accounting
+                    || config.payments.topup_configured();
             }
             _ => {}
         }
@@ -541,17 +546,55 @@ impl TaskCallbackRegistry {
                         let TaskTickContext::Generation(lease) = context else {
                             return Err(TaskCallbackError::Failed);
                         };
-                        if lease.generation().deployment_profile()
-                            != crate::deployment::DeploymentProfile::PublicPaid
+                        // One leased loop, three duties. Settlement delivery is
+                        // still paid-profile-only; plan-period expiry follows
+                        // accounting; top-up requests follow the payment
+                        // boundary. No second scheduler exists for money.
+                        let paid = lease.generation().deployment_profile()
+                            == crate::deployment::DeploymentProfile::PublicPaid;
+                        let config = lease.generation().config();
+                        let accounting = config.billing.allowance_accounting;
+                        let payments = config.payments.clone();
+                        let deliver_settlements = paid && config.billing.is_deliverable();
+                        let mut failed = false;
+                        if accounting
+                            && crate::billing::ledger::expire_due_periods(&database, 256)
+                                .await
+                                .is_err()
                         {
-                            return Ok(());
+                            failed = true;
                         }
-                        let Some(billing) = lease.generation().billing_delivery_client() else {
-                            return Err(TaskCallbackError::Failed);
-                        };
-                        crate::billing::delivery::run_pass(&database, billing)
-                            .await
-                            .map_err(|_| TaskCallbackError::Failed)
+                        if deliver_settlements {
+                            match lease.generation().billing_delivery_client() {
+                                Some(billing) => {
+                                    if crate::billing::delivery::run_pass(&database, billing)
+                                        .await
+                                        .is_err()
+                                    {
+                                        failed = true;
+                                    }
+                                }
+                                None => failed = true,
+                            }
+                        }
+                        if accounting && payments.topup_configured() {
+                            match crate::billing::payments::TopupDeliveryClient::new(&payments) {
+                                Ok(client) => {
+                                    if crate::billing::payments::run_topup_pass(&database, &client)
+                                        .await
+                                        .is_err()
+                                    {
+                                        failed = true;
+                                    }
+                                }
+                                Err(_) => failed = true,
+                            }
+                        }
+                        if failed {
+                            Err(TaskCallbackError::Failed)
+                        } else {
+                            Ok(())
+                        }
                     }
                 }
             }),
@@ -728,7 +771,7 @@ impl TaskCallbackRegistry {
                         "security_events" => "M003 authentication event audit",
                         "update_checker" => "M9 operational update capability",
                         "automatic_backup" => "M9 backup/recovery capability",
-                        "billing_delivery" => "M007 billing settlement delivery",
+                        "billing_delivery" => "M007 billing settlement delivery, M009 ledger expiry, M010 top-up delivery",
                         _ => "future runtime maintenance plan",
                     };
                     (

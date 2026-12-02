@@ -134,9 +134,9 @@ pub(in crate::server) use format::html_escape;
 use render::{
     DASHBOARD_TABLE_OPEN, USAGE_ROW_CAP, UserAdminFacts, dashboard_page_with_body,
     dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
-    render_billing_admin, render_dashboard_page_body, render_member_upstream, render_model_detail,
-    render_my_usage, render_overview, render_plans_admin, render_profiles_admin,
-    render_routing_policy, render_usage_admin, render_users_admin, summary_json,
+    render_dashboard_page_body, render_member_upstream, render_model_detail, render_my_usage,
+    render_overview, render_plans_admin, render_profiles_admin, render_routing_policy,
+    render_usage_admin, render_users_admin, summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
@@ -167,7 +167,11 @@ pub(super) use api::{
     stats_request_segmentation, stats_request_shaping, stats_transcoding, summary, timeseries_api,
 };
 pub(super) use assets::{static_chart_js, static_css, static_favicon, static_js, theme_css};
-pub(super) use billing::{billing_page, retry_billing_settlement, set_billing_tariff};
+pub(super) use billing::{
+    adjust_account_balance, billing_page, grant_account_allowance, member_auto_topup,
+    member_consent_submit, member_plan_checkout, member_topup_checkout, reenable_account_topup,
+    retry_billing_settlement, set_billing_tariff, set_member_overflow,
+};
 pub(super) use response::{apply_html_security_headers, degraded, json_response};
 pub(super) use routes::{
     accounts_page, bandwidth_page, cache_page, events_page, latency_page, model_detail_page,

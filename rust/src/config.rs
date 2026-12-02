@@ -526,6 +526,11 @@ pub struct BillingConfig {
     pub timeout_s: u64,
     /// Settlement records attempted per delivery pass.
     pub batch_size: u32,
+    /// Whether the prepaid/allowance ledger is authoritative for admission.
+    ///
+    /// Restart-required, profile-independent, and off by default: with it off
+    /// no balance is read, no split row is written, and no `402` is reachable.
+    pub allowance_accounting: bool,
 }
 
 impl std::fmt::Debug for BillingConfig {
@@ -536,6 +541,7 @@ impl std::fmt::Debug for BillingConfig {
             .field("token_env", &self.token_env)
             .field("timeout_s", &self.timeout_s)
             .field("batch_size", &self.batch_size)
+            .field("allowance_accounting", &self.allowance_accounting)
             .finish()
     }
 }
@@ -548,6 +554,7 @@ impl Default for BillingConfig {
             token_env: String::new(),
             timeout_s: 10,
             batch_size: 32,
+            allowance_accounting: false,
         }
     }
 }
@@ -625,6 +632,262 @@ impl BillingConfig {
             None => false,
         }
     }
+}
+
+/// Longest accepted checkout or top-up URL.
+const PAYMENTS_URL_MAX: usize = 2_048;
+
+/// One dollar expressed in the ledger's unit.
+const PAYMENTS_DOLLAR_MICRODOLLARS: i64 = 1_000_000;
+
+/// The operator payment boundary.
+///
+/// EggPool holds no payment instrument, no cardholder datum, and no processor
+/// credential. This section names where a browser is sent for checkout, where
+/// an auto top-up request is delivered, and the two shared secrets: the
+/// redirect signing key and the credential the operator service presents when
+/// it confirms a payment (ADR-0015 decision 4).
+///
+/// The section is inert when absent. Both credentials are configuration
+/// secrets, held as [`SecretString`], never stored in SQLite, never exported,
+/// and never rendered by `Debug`.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PaymentsConfig {
+    /// Absolute URL the browser is redirected to for checkout.
+    pub checkout_base_url: String,
+    /// HMAC key for the signed checkout redirect, held as a secret.
+    pub signing_key: Option<SecretString>,
+    /// Environment variable naming the signing key.
+    pub signing_key_env: String,
+    /// Credential the operator service presents, held as a secret.
+    pub grant_token: Option<SecretString>,
+    /// Environment variable naming the grant credential.
+    pub grant_token_env: String,
+    /// Absolute URL an auto top-up request is delivered to.
+    pub topup_url: String,
+    /// Default top-up amount in microdollars; whole dollars only.
+    pub default_amount_microdollars: i64,
+    /// Admin ceiling for one top-up or one plan price; whole dollars only.
+    pub max_amount_microdollars: i64,
+    /// Balance below which auto top-up fires; whole dollars only.
+    pub auto_topup_threshold_microdollars: i64,
+}
+
+impl std::fmt::Debug for PaymentsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentsConfig")
+            .field("checkout_base_url", &self.checkout_base_url)
+            .field(
+                "signing_key",
+                &self.signing_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("signing_key_env", &self.signing_key_env)
+            .field(
+                "grant_token",
+                &self.grant_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("grant_token_env", &self.grant_token_env)
+            .field("topup_url", &self.topup_url)
+            .field(
+                "default_amount_microdollars",
+                &self.default_amount_microdollars,
+            )
+            .field("max_amount_microdollars", &self.max_amount_microdollars)
+            .field(
+                "auto_topup_threshold_microdollars",
+                &self.auto_topup_threshold_microdollars,
+            )
+            .finish()
+    }
+}
+
+impl Default for PaymentsConfig {
+    fn default() -> Self {
+        Self {
+            checkout_base_url: String::new(),
+            signing_key: None,
+            signing_key_env: String::new(),
+            grant_token: None,
+            grant_token_env: String::new(),
+            topup_url: String::new(),
+            default_amount_microdollars: 20_000_000,
+            max_amount_microdollars: 50_000_000,
+            auto_topup_threshold_microdollars: 5_000_000,
+        }
+    }
+}
+
+impl PaymentsConfig {
+    /// Resolve the redirect signing key, inline value first, then the
+    /// environment.
+    ///
+    /// The value is returned only to the code that must sign or verify a
+    /// redirect. An empty or unset variable yields `None` rather than a zero
+    /// key, so an unresolved secret can never silently sign anything.
+    #[must_use]
+    pub fn resolved_signing_key(&self) -> Option<String> {
+        self.signing_key
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.signing_key_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.signing_key_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Resolve the credential the operator service presents, inline value
+    /// first, then the environment.
+    #[must_use]
+    pub fn resolved_grant_token(&self) -> Option<String> {
+        self.grant_token
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.grant_token_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.grant_token_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn has_signing_key_leaf(&self) -> bool {
+        self.signing_key
+            .as_ref()
+            .is_some_and(|secret| !secret.expose_secret().trim().is_empty())
+            || !self.signing_key_env.trim().is_empty()
+    }
+
+    /// Whether a member can start a checkout redirect.
+    #[must_use]
+    pub fn checkout_configured(&self) -> bool {
+        !self.checkout_base_url.trim().is_empty() && self.has_signing_key_leaf()
+    }
+
+    /// Whether the operator service may present a credit grant.
+    #[must_use]
+    pub fn grants_configured(&self) -> bool {
+        self.grant_token
+            .as_ref()
+            .is_some_and(|secret| !secret.expose_secret().trim().is_empty())
+            || !self.grant_token_env.trim().is_empty()
+    }
+
+    /// Whether an auto top-up request has a destination.
+    #[must_use]
+    pub fn topup_configured(&self) -> bool {
+        !self.topup_url.trim().is_empty() && self.has_signing_key_leaf()
+    }
+
+    /// Whether any part of the boundary is configured.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.checkout_configured() || self.grants_configured() || self.topup_configured()
+    }
+}
+
+/// Validate the payment boundary.
+///
+/// Pure: it reads no file, resolves no name, and opens no socket. A missing
+/// signing key, a cleartext non-loopback URL, a ceiling below the default, or
+/// a threshold above the ceiling is a configuration defect rather than a
+/// choice, because the first charge would otherwise be the discovery.
+fn validate_payments(payments: &PaymentsConfig) -> Result<(), ConfigError> {
+    let amounts = [
+        payments.default_amount_microdollars,
+        payments.max_amount_microdollars,
+        payments.auto_topup_threshold_microdollars,
+    ];
+    if amounts
+        .iter()
+        .any(|value| value % PAYMENTS_DOLLAR_MICRODOLLARS != 0)
+    {
+        return Err(ConfigError::validation(
+            "payments amounts must be whole dollars expressed as integer microdollars",
+        ));
+    }
+    if payments.default_amount_microdollars <= 0
+        || payments.max_amount_microdollars < payments.default_amount_microdollars
+        || payments.auto_topup_threshold_microdollars < 0
+        || payments.auto_topup_threshold_microdollars > payments.max_amount_microdollars
+    {
+        return Err(ConfigError::validation(
+            "payments.max_amount_microdollars must be at least the default, and the threshold must be between zero and the ceiling",
+        ));
+    }
+    let inline_signing = payments
+        .signing_key
+        .as_ref()
+        .map(|secret| secret.expose_secret().trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if payments.signing_key.is_some() && inline_signing.is_none() {
+        return Err(ConfigError::validation(
+            "payments.signing_key must not be empty",
+        ));
+    }
+    if inline_signing.is_some() && !payments.signing_key_env.trim().is_empty() {
+        return Err(ConfigError::validation(
+            "payments.signing_key and payments.signing_key_env are mutually exclusive",
+        ));
+    }
+    let inline_grant = payments
+        .grant_token
+        .as_ref()
+        .map(|secret| secret.expose_secret().trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if payments.grant_token.is_some() && inline_grant.is_none() {
+        return Err(ConfigError::validation(
+            "payments.grant_token must not be empty",
+        ));
+    }
+    if inline_grant.is_some() && !payments.grant_token_env.trim().is_empty() {
+        return Err(ConfigError::validation(
+            "payments.grant_token and payments.grant_token_env are mutually exclusive",
+        ));
+    }
+    for (leaf, value) in [
+        (
+            "payments.checkout_base_url",
+            payments.checkout_base_url.as_str(),
+        ),
+        ("payments.topup_url", payments.topup_url.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            continue;
+        }
+        if value.len() > PAYMENTS_URL_MAX {
+            return Err(ConfigError::validation(format!(
+                "{leaf} must be at most {PAYMENTS_URL_MAX} bytes"
+            )));
+        }
+        let Some((scheme, authority, _path)) = split_endpoint(value) else {
+            return Err(ConfigError::validation(format!(
+                "{leaf} must be an absolute http(s) URL with a host and no query or fragment"
+            )));
+        };
+        if scheme == "http" && !is_loopback_host(authority_host(authority)) {
+            return Err(ConfigError::validation(format!(
+                "{leaf} must use https unless the host is loopback"
+            )));
+        }
+    }
+    let has_signing = inline_signing.is_some() || !payments.signing_key_env.trim().is_empty();
+    if (!payments.checkout_base_url.trim().is_empty() || !payments.topup_url.trim().is_empty())
+        && !has_signing
+    {
+        return Err(ConfigError::validation(
+            "payments.checkout_base_url and payments.topup_url require payments.signing_key or payments.signing_key_env",
+        ));
+    }
+    Ok(())
 }
 
 /// Split an absolute endpoint into scheme, authority, and path.
@@ -2174,6 +2437,7 @@ pub struct Config {
     pub email: EmailConfig,
     pub registration: RegistrationConfig,
     pub billing: BillingConfig,
+    pub payments: PaymentsConfig,
     pub server: ServerConfig,
     pub upstream: UpstreamConfig,
     pub database: DatabaseConfig,
@@ -2348,6 +2612,7 @@ impl Config {
         validate_email(&self.email)?;
         validate_registration(&self.registration)?;
         validate_billing(&self.billing)?;
+        validate_payments(&self.payments)?;
         for (name, rate) in [
             (
                 "admission_fairness.requests_per_minute_per_principal",

@@ -2,9 +2,13 @@
 
 Status: blocked
 
-Blocker: hard dependency on milestone 9. The boundary credits a ledger that
-does not exist yet, and a grant endpoint with no ledger to post against has no
-verifiable outcome.
+Blocker: the operator's billing service (interface). Milestone 9 is closed, so
+the ledger this boundary credits exists and the implementation of these three
+interfaces is in place. What remains is external: no closure can be claimed
+until a real operator-side service verifies that a signed checkout is accepted
+and expires, that one authenticated credit confirmation posts once and replays
+once, and that a top-up delivery is an ask rather than a credit. The plan stays
+blocked on that run, not on any repository work.
 
 Repository baseline: `bd84aec1` on `feat/routing-exposure-provider-family-correction`
 

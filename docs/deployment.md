@@ -330,6 +330,88 @@ database has a field for one.
 **Reverting.** Select a different profile and restart. Records already written
 stay; nothing is deleted, no migration is reversed, and no request path changes.
 
+## Allowance Accounting and the Payment Boundary
+
+Ledger accounting is a different switch from settlement recording. Set
+`[billing].allowance_accounting = true` and admission debits a plan allowance
+and a prepaid balance instead of running free: a funded request proceeds, and a
+request the two buckets cannot fund is refused with `402` and the code
+`insufficient_balance` before any request row exists or any provider attempt is
+consumed. Accounting is profile-independent - it is not tied to `public-paid` -
+while the settlement record above stays `public-paid` only. Under a different
+profile with accounting on, the ledger posts and no settlement row is written.
+
+```toml
+[billing]
+allowance_accounting = true
+
+[payments]
+checkout_base_url = "https://billing.example.com/checkout"
+signing_key_env = "EGGPOOL_PAYMENTS_SIGNING_KEY"
+grant_token_env = "EGGPOOL_PAYMENTS_GRANT_TOKEN"
+topup_url = "https://billing.example.com/topup"
+default_amount_microdollars = 20000000
+max_amount_microdollars = 50000000
+auto_topup_threshold_microdollars = 5000000
+```
+
+`[payments]` is the operator payment boundary, and it is inert when absent.
+EggPool stores no payment instrument, no cardholder datum, and no processor
+credential, runs no processor SDK, and serves no card form: the browser leaves
+for your checkout URL, and money becomes balance only when your service
+confirms the credit on `POST /payments/credit`. A redirect is never evidence of
+payment. [The payment boundary](payment-boundary.md) is the contract your
+service implements; the summary is here.
+
+| Key | Bound |
+|---|---|
+| `checkout_base_url` | Absolute URL. `https`, or `http` only for a loopback host. No query, no fragment, no userinfo. At most 2048 bytes. Requires a signing key. |
+| `signing_key`, `signing_key_env` | Exactly one. The HMAC key for the signed checkout link and the top-up body, held as a configuration secret. |
+| `grant_token`, `grant_token_env` | Exactly one. The bearer credential your service presents on the credit route, compared in constant time. Absent means the route is not mounted at all. |
+| `topup_url` | Where an automatic top-up request is delivered. Same URL rules. Requires a signing key. |
+| `default_amount_microdollars` | Integer microdollars, whole dollars only. The default a member is offered. |
+| `max_amount_microdollars` | At least the default. Bounds a typed amount and rejects an inbound credit confirmation above it. |
+| `auto_topup_threshold_microdollars` | Between zero and the ceiling. The prepaid level at or below which an account with consent on file raises one top-up request. |
+
+Every leaf is restart-required, and a malformed value fails the configuration
+rather than being clamped: a non-whole-dollar amount, a ceiling below the
+default, a threshold above the ceiling, two secrets in one pair, or an `http`
+URL to a non-loopback host is refused with a diagnostic naming the leaf and
+never the value. `eggpool check-config` adds one `Accounting:` line and one
+`Payments:` line that report which interfaces resolved - checkout, grants,
+top-ups - and nothing else: no URL, no amount, no credential.
+
+**Member surface.** The billing panel on `/my-account` shows both balances and
+the period end, the overflow toggle, a plan purchase, a top-up, the auto top-up
+setting, the consent state for on-behalf-of charges, and the last 20 postings.
+The account is always the session's, never a form field, so a member cannot
+address another account's ledger. The forms post to `/account/billing/*` and
+are unmounted when accounting is off.
+
+**Operator surface.** `/admin/billing` adds both balances per account, a
+reconciliation view that reports drift and repairs nothing, the grant form, the
+adjustment form, the payment-boundary summary, and the pending and failed
+top-up rows. `POST /admin/billing/grant` opens a plan period, bounded to
+100,000 dollars of frozen quota; `POST /admin/billing/adjustment` posts one
+audited credit or debit bounded to 10,000 dollars and refuses a debit that
+would take a bucket below zero; `POST /admin/billing/topup/reenable` clears a
+top-up failure and requires current consent.
+
+**Automatic top-up.** A member with consent may ask for a top-up when the
+prepaid bucket falls to the threshold. One threshold crossing raises one
+request, delivered to `topup_url` under the same fixed retry policy as
+settlement delivery: capped backoff from 30 seconds to 24 hours, at most 10
+attempts, then failed. A terminal failure or an exhausted retry budget disables
+auto top-up for that account instead of asking again. Delivery is not a credit:
+the credit arrives only when your service confirms the payment.
+
+**Reverting.** Set `allowance_accounting = false`, remove `[payments]`, and
+restart. No balance is consulted, no `402` is reachable, the credit route
+unmounts, and the billing panels render nothing new. Postings, plan periods,
+consent rows, and top-up requests stay readable and are never deleted or
+rewritten.
+
+
 ## Personal Use (Recommended for LAN/Raspberry Pi)
 
 Runs under your current user with your existing config. Not intended

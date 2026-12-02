@@ -73,6 +73,8 @@
     "0071_commercial_plans.sql": "6b9bdbd06bbc35b2ee06b34a41929306c435689e83459b20438860eb81bb3fe7",
     "0072_registration.sql": "b6a2604165a4999a5beb6190e2073bcbd643ce1ef749384d94dbec135841b7d5",
     "0073_security_event_registration_codes.sql": "9daa1695d6971a89b24e9004280594a460d05b24300aa037e8d73726f4c54c8b",
-    "0074_billing_settlement.sql": "84aadc143845a12dafc5dac6ee61cb0c7b05447d716e3a914f881608a1880cab"
+    "0074_billing_settlement.sql": "84aadc143845a12dafc5dac6ee61cb0c7b05447d716e3a914f881608a1880cab",
+    "0075_prepaid_ledger.sql": "715a335c422fbbbe2b6440638637b80f3785faec3120cc40f6a455bd0398a47d",
+    "0076_payment_boundary.sql": "f6c1580ab7abb884c34dee7d7002958f5dbf542cf15cb9d5ffed417fd1cc6a1e"
   }
 }

@@ -685,6 +685,8 @@ mod tests {
         ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1080,6 +1082,8 @@ mod tests {
         let mut server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1125,6 +1129,8 @@ mod tests {
         let server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1165,6 +1171,8 @@ mod tests {
         let server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),

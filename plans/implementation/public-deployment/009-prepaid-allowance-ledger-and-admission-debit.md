@@ -1,6 +1,6 @@
 # Public Deployment Milestone 009 — Prepaid Allowance Ledger and Admission Debit
 
-Status: ready
+Status: implemented
 
 Repository baseline: `bd84aec1` on `feat/routing-exposure-provider-family-correction`
 

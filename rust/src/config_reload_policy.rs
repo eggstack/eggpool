@@ -570,6 +570,15 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("backup.interval_s", ReloadDisposition::Live),
     ("backup.retain_count", ReloadDisposition::Live),
     ("backup.startup_delay_s", ReloadDisposition::Live),
+    // The accounting switch widens the admission snapshot gate and decides
+    // whether the finalizer posts a debit, so it is captured by the published
+    // generation rather than read per request. Restart-required for the same
+    // reason as `deployment.profile`: an in-flight request must not observe a
+    // different admission rule than the one it was admitted under.
+    (
+        "billing.allowance_accounting",
+        ReloadDisposition::RestartRequired,
+    ),
     // Settlement delivery is built with the generation: the client, its
     // endpoint, and its credential are all process-fixed, so a change under a
     // running instance is not available.
@@ -782,6 +791,38 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ),
     ("network.max_keepalive", ReloadDisposition::RestartRequired),
     ("network.read_timeout_s", ReloadDisposition::RestartRequired),
+    // The payment boundary is a constructor fact, not a per-request read: the
+    // checkout signer, the inbound grant credential, and the top-up delivery
+    // client are all built with the generation, and the route group is mounted
+    // only when the section is configured. A change under a running instance
+    // is therefore not available, exactly like the `[billing]` credential.
+    (
+        "payments.auto_topup_threshold_microdollars",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "payments.checkout_base_url",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "payments.default_amount_microdollars",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("payments.grant_token", ReloadDisposition::RestartRequired),
+    (
+        "payments.grant_token_env",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
+        "payments.max_amount_microdollars",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("payments.signing_key", ReloadDisposition::RestartRequired),
+    (
+        "payments.signing_key_env",
+        ReloadDisposition::RestartRequired,
+    ),
+    ("payments.topup_url", ReloadDisposition::RestartRequired),
     (
         "pricing.catalogs.aliases",
         ReloadDisposition::RestartRequired,

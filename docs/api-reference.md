@@ -243,6 +243,30 @@ fresh delivery cycle, keeps the original settlement id and body, and writes one
 `billing_settlement_retry` audit row. `eggpool settlements export` projects the
 records themselves. Neither the endpoint URL path nor the bearer secret appears
 in any page, export, log, or diagnostic.
+
+With `[billing].allowance_accounting = true` the same page also shows both
+ledger balances per account, a reconciliation view that reports drift and
+repairs nothing, a payment-boundary summary, and the pending and failed top-up
+rows. `POST /admin/billing/grant` opens one plan period and writes one
+`billing_plan_grant` audit row; `POST /admin/billing/adjustment` posts one
+bounded audited credit or debit and answers `409` instead of taking a bucket
+below zero; `POST /admin/billing/topup/reenable` clears one top-up failure and
+requires current consent. The member billing panel on `/my-account` posts to
+`/account/billing/overflow`, `/account/billing/topup`, `/account/billing/plan`,
+`/account/billing/consent`, and `/account/billing/auto-topup`; every one takes
+the account from the session and never from a form field.
+
+`POST /payments/credit` is the operator's machine route and is not part of the
+browser surface: it is mounted only when `[payments]` carries a grant
+credential, authenticates that credential itself in constant time, accepts at
+most 4 KiB with unknown fields denied, and answers `200` with
+`{"status":"applied"}` or `{"status":"replayed"}`, `400` for a malformed or
+out-of-bounds confirmation, `401` for a missing or wrong credential (recorded
+as one `payment_grant_rejected` security event), and `409` when a reference was
+already credited for a different amount. A refusal body names a category and
+never echoes a field. The signed checkout redirect that leads to it is
+documented in [the payment boundary](payment-boundary.md).
+
 Administrator pages and writes require an active admin browser session;
 members can read only their own usage, model access, and credentials. Agent
 tokens never authenticate these pages. A newly issued token is returned once

@@ -6,6 +6,8 @@
 
 pub mod contract;
 pub mod delivery;
+pub mod ledger;
+pub mod payments;
 pub mod settlement;
 pub mod tariff;
 
@@ -29,6 +31,26 @@ pub enum BillingError {
     ExportSerialization,
     #[error("billing settlement export time range is invalid")]
     InvalidExportRange,
+    #[error("billing ledger amount is invalid")]
+    InvalidAmount,
+    #[error("billing ledger posting would take a balance below zero")]
+    BalanceFloor,
+    #[error("billing plan period is invalid")]
+    InvalidPeriod,
+    #[error("billing plan period is already open for this account")]
+    PeriodAlreadyOpen,
+    #[error("billing account or plan is unknown")]
+    UnknownAccountOrPlan,
+    #[error("billing plan grant conflicts with an existing period")]
+    GrantConflict,
+    #[error("billing payment consent is missing or stale")]
+    ConsentRequired,
+    #[error("billing payment request is invalid")]
+    InvalidPayment,
+    #[error("billing payment signature is invalid")]
+    InvalidSignature,
+    #[error("billing payment boundary is not configured")]
+    PaymentsUnavailable,
 }
 
 /// Statement-level coverage for the billing write path.
@@ -44,6 +66,7 @@ mod write_path_tests {
     use crate::db::{Database, DatabaseConfig, MigrationRunner, hot_statements};
 
     use super::tariff::{self, TariffPrice};
+    use super::{ledger, payments as payment_writes};
 
     async fn migrated_database() -> (tempfile::TempDir, Database) {
         let directory = tempfile::tempdir().expect("temporary billing directory");
@@ -418,6 +441,592 @@ mod write_path_tests {
         assert!(
             repeated.is_err(),
             "the settlement primary key refuses a second delivery row",
+        );
+        let _ = database.close().await;
+    }
+    /// A cost above the split lands on the shortfall, not on a negative
+    /// bucket and not on the next request.
+    ///
+    /// The split snapshot is fixed at admission; settlement spends the plan
+    /// portion first, then the prepaid portion only because overflow was
+    /// enabled at admission, and records the remainder durably.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_shortfall_debits_both_buckets_to_zero_and_records_the_rest() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES ('user-2', 'Member Two', 'member two', 'member', 'hash')",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars) VALUES ('plan-2', 'Solo', 1000000, 1000000)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("second member fixture inserts");
+        ledger::open_plan_period(
+            &database,
+            ledger::PlanGrantRequest {
+                account_id: "user-2",
+                plan_id: "plan-2",
+                actor: "admin-1",
+                period_start: "2020-01-01 00:00:00",
+                period_end: "2999-01-01 00:00:00",
+                rail_reference: None,
+            },
+        )
+        .await
+        .expect("second plan period opens");
+        ledger::apply_adjustment(
+            &database,
+            "user-2",
+            ledger::Bucket::Prepaid,
+            2_000_000,
+            "admin-1",
+            "opening credit",
+        )
+        .await
+        .expect("second account prepaid credit posts");
+
+        let split = database
+            .with_transaction(|connection| {
+                let split = ledger::admission_split(connection, "user-2", 5_000_000, None)?;
+                ledger::write_split(connection, 2, "user-2", &split, 900)?;
+                Ok(split)
+            })
+            .await
+            .expect("the second split writes");
+        assert_eq!(
+            (
+                split.plan_microdollars,
+                split.prepaid_microdollars,
+                split.funded
+            ),
+            (1_000_000, 2_000_000, false),
+            "the hold draws the plan first, then prepaid because overflow is on"
+        );
+
+        let settled = database
+            .with_transaction(|connection| {
+                ledger::settle_usage(connection, 2, "user-2", 5_000_000, "request", "2")
+            })
+            .await
+            .expect("the split settles")
+            .expect("the split exists");
+        assert_eq!(
+            (
+                settled.plan_microdollars,
+                settled.prepaid_microdollars,
+                settled.shortfall_microdollars,
+                settled.posted
+            ),
+            (1_000_000, 2_000_000, 2_000_000, true),
+            "the debit realizes the split, and the remainder is a durable shortfall"
+        );
+        let balance = ledger::member_balance(&database, "user-2")
+            .await
+            .expect("balance reads");
+        assert_eq!(
+            (balance.plan_microdollars, balance.prepaid_microdollars),
+            (0, 0),
+            "a shortfall floors at zero instead of going negative"
+        );
+        let rows = ledger::reconciliation(&database)
+            .await
+            .expect("reconciliation reads");
+        assert!(
+            rows.iter().all(|row| row.delta_microdollars == 0),
+            "every cache value equals its posting sum: {rows:?}"
+        );
+        let _ = database.close().await;
+    }
+
+    /// A loopback conforming receiver for one top-up delivery.
+    ///
+    /// Returns the URL to configure and answers exactly one connection with the
+    /// status under test, so the delivery path runs through the real transport
+    /// and the real signing code rather than a stubbed call.
+    fn topup_double(status: u16) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("double binds");
+        let address = listener.local_addr().expect("double address");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 8192];
+                let _ = stream.read(&mut buffer);
+                let response = format!(
+                    "HTTP/1.1 {status} Top-Up\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{}/topup", address.port())
+    }
+
+    /// Credit one opening balance and then debit it past the threshold, which
+    /// is the only thing that raises a top-up request.
+    async fn cross_the_threshold(database: &Database, account_id: &str, source_id: &str) {
+        let account_id = account_id.to_owned();
+        let source_id = source_id.to_owned();
+        ledger::apply_adjustment(
+            database,
+            &account_id,
+            ledger::Bucket::Prepaid,
+            10_000_000,
+            "admin-1",
+            "opening credit",
+        )
+        .await
+        .expect("opening credit posts");
+        let enqueued = database
+            .with_transaction(move |connection| {
+                let posting = ledger::insert_posting(
+                    connection,
+                    &account_id,
+                    ledger::Bucket::Prepaid,
+                    ledger::PostingKind::Usage,
+                    -8_000_000,
+                    "request",
+                    &source_id,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok(payment_writes::maybe_enqueue_topup(
+                    connection,
+                    &account_id,
+                    posting,
+                    20_000_000,
+                    5_000_000,
+                )?)
+            })
+            .await
+            .expect("the crossing reads")
+            ;
+        assert!(enqueued, "one crossing raises one request");
+    }
+
+    fn topup_config(url: String) -> crate::config::PaymentsConfig {
+        crate::config::PaymentsConfig {
+            topup_url: url,
+            signing_key: Some("test-signing-key".into()),
+            ..crate::config::PaymentsConfig::default()
+        }
+    }
+
+    /// A delivery is an ask: the receiver's 2xx marks the request delivered and
+    /// writes no posting.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delivered_top_up_marks_the_ask_and_moves_no_money() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        payment_writes::record_consent(&database, "user-1", "user-1", "on-behalf-of")
+            .await
+            .expect("consent records");
+        payment_writes::set_auto_topup(
+            &database,
+            "user-1",
+            true,
+            Some(20_000_000),
+            Some(5_000_000),
+            50_000_000,
+            "user-1",
+        )
+        .await
+        .expect("the preference stores");
+        cross_the_threshold(&database, "user-1", "2").await;
+
+        let client = payment_writes::TopupDeliveryClient::new(&topup_config(topup_double(200)))
+            .expect("the delivery client builds");
+        payment_writes::run_topup_pass(&database, &client)
+            .await
+            .expect("the pass runs");
+
+        assert!(
+            payment_writes::topup_admin_rows(&database, 10)
+                .await
+                .expect("admin rows read")
+                .is_empty(),
+            "a delivered request leaves the pending and failed list"
+        );
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(
+            balance.prepaid_microdollars, 2_000_000,
+            "a delivery writes no posting: the balance is exactly the debit"
+        );
+        assert!(
+            balance.auto_topup_enabled,
+            "a delivered ask leaves the preference enabled"
+        );
+        let _ = database.close().await;
+    }
+
+    /// A terminal refusal fails the request, disables the preference, and still
+    /// credits nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_top_up_disables_the_preference_and_credits_nothing() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        payment_writes::record_consent(&database, "user-1", "user-1", "on-behalf-of")
+            .await
+            .expect("consent records");
+        payment_writes::set_auto_topup(
+            &database,
+            "user-1",
+            true,
+            Some(20_000_000),
+            Some(5_000_000),
+            50_000_000,
+            "user-1",
+        )
+        .await
+        .expect("the preference stores");
+        cross_the_threshold(&database, "user-1", "2").await;
+
+        let client = payment_writes::TopupDeliveryClient::new(&topup_config(topup_double(400)))
+            .expect("the delivery client builds");
+        payment_writes::run_topup_pass(&database, &client)
+            .await
+            .expect("the pass runs");
+
+        let rows = payment_writes::topup_admin_rows(&database, 10)
+            .await
+            .expect("admin rows read");
+        assert_eq!(rows.len(), 1, "the refused ask stays visible: {rows:?}");
+        assert_eq!(rows[0].state, "failed");
+        assert_eq!(rows[0].last_outcome.as_deref(), Some("http_status_400"));
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(
+            balance.prepaid_microdollars, 2_000_000,
+            "a refusal writes no posting either"
+        );
+        assert!(
+            !balance.auto_topup_enabled,
+            "a terminal failure disables the preference instead of asking again"
+        );
+        let _ = database.close().await;
+    }
+
+    /// With overflow disabled, prepaid funds are invisible to admission.
+    #[tokio::test(flavor = "current_thread")]
+    async fn overflow_disabled_refuses_even_when_prepaid_could_pay() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES ('user-2', 'Member Two', 'member two', 'member', 'hash')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("second member inserts");
+        ledger::apply_adjustment(
+            &database,
+            "user-2",
+            ledger::Bucket::Prepaid,
+            5_000_000,
+            "admin-1",
+            "opening credit",
+        )
+        .await
+        .expect("the prepaid credit posts");
+
+        ledger::set_overflow(&database, "user-2", false, "user-2")
+            .await
+            .expect("the preference stores");
+        let refused = database
+            .with_transaction(|connection| {
+                Ok(ledger::admission_split(connection, "user-2", 5_000_000, None)?)
+            })
+            .await
+            .expect("the split reads");
+        assert_eq!(
+            (
+                refused.plan_microdollars,
+                refused.prepaid_microdollars,
+                refused.funded
+            ),
+            (0, 0, false),
+            "overflow off keeps prepaid out of the hold even when it holds the money"
+        );
+
+        ledger::set_overflow(&database, "user-2", true, "user-2")
+            .await
+            .expect("the preference stores");
+        let funded = database
+            .with_transaction(|connection| {
+                Ok(ledger::admission_split(connection, "user-2", 5_000_000, None)?)
+            })
+            .await
+            .expect("the split reads");
+        assert_eq!(
+            (
+                funded.plan_microdollars,
+                funded.prepaid_microdollars,
+                funded.funded
+            ),
+            (0, 5_000_000, true),
+            "the same money funds the hold once overflow is enabled"
+        );
+        let _ = database.close().await;
+    }
+
+    async fn seed_member_and_plan(database: &Database) {
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES ('user-1', 'Member One', 'member one', 'member', 'hash')",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars) VALUES ('plan-1', 'Team', 20000000, 40000000)",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO accounts(id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
+                    [],
+                )?;
+                connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
+                for request_id in [1_i64, 2] {
+                    connection.execute(
+                        "INSERT INTO requests(id, account_id, model_id, status) VALUES (?1, 1, 'model-a', 'pending')",
+                        [request_id],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("member fixture inserts");
+    }
+
+    /// The ledger write path, end to end, at the statement level.
+    ///
+    /// This is the census for the M009 and M010 statements: every posting
+    /// helper, the split lifecycle, the expiry pass, the adjustment floor, and
+    /// the threshold crossing run against a migrated database and assert the
+    /// rows the request path later depends on. The public-surface behaviour
+    /// lives in tests/billing_ledger.rs and tests/billing_payments.rs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_ledger_write_paths_are_idempotent_and_debit_the_snapshot_split() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+
+        let opened = ledger::open_plan_period(
+            &database,
+            ledger::PlanGrantRequest {
+                account_id: "user-1",
+                plan_id: "plan-1",
+                actor: "admin-1",
+                period_start: "2020-01-01 00:00:00",
+                period_end: "2999-01-01 00:00:00",
+                rail_reference: None,
+            },
+        )
+        .await
+        .expect("plan period opens");
+        assert_eq!(opened.grant_microdollars, 40_000_000);
+        assert!(!opened.replayed);
+
+        // Admission allocates the hold and writes the split without moving a
+        // microdollar.
+        let first = database
+            .with_transaction(|connection| {
+                let split = ledger::admission_split(connection, "user-1", 5_000_000, None)?;
+                let funded = split.funded;
+                let plan = split.plan_microdollars;
+                ledger::write_split(connection, 1, "user-1", &split, 900)?;
+                Ok((funded, plan))
+            })
+            .await
+            .expect("first admission writes its split");
+        assert_eq!(
+            first,
+            (true, 5_000_000),
+            "the hold draws the plan bucket first",
+        );
+        let unchanged = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(
+            unchanged.plan_microdollars, 40_000_000,
+            "an admission hold never moves money",
+        );
+
+        // Two admissions cannot spend the same microdollar: the second hold
+        // sees the first one's active split.
+        let contention = database
+            .with_transaction(|connection| {
+                Ok(ledger::admission_split(connection, "user-1", 40_000_000, None)?.funded)
+            })
+            .await
+            .expect("contended admission reads");
+        assert!(
+            !contention,
+            "an in-flight hold must not fund a second full hold",
+        );
+
+        // Settlement debits exactly the hold across the snapshot split.
+        let settled = database
+            .with_transaction(|connection| {
+                ledger::settle_usage(connection, 1, "user-1", 5_000_000, "request", "1")
+            })
+            .await
+            .expect("split settles")
+            .expect("the split exists");
+        assert_eq!(
+            (
+                settled.plan_microdollars,
+                settled.prepaid_microdollars,
+                settled.shortfall_microdollars,
+                settled.posted
+            ),
+            (5_000_000, 0, 0, true),
+        );
+        let replayed = database
+            .with_transaction(|connection| {
+                ledger::insert_posting(
+                    connection,
+                    "user-1",
+                    ledger::Bucket::PlanAllowance,
+                    ledger::PostingKind::Usage,
+                    -5_000_000,
+                    "request",
+                    "1",
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .await
+            .expect("replay answers");
+        assert_eq!(replayed, None, "the same source posts once");
+        let debited = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(
+            (debited.plan_microdollars, debited.prepaid_microdollars),
+            (35_000_000, 0),
+            "the cache equals the posting sum after the debit",
+        );
+
+        // Releasing a split returns the funds without posting anything.
+        database
+            .with_transaction(|connection| ledger::release_split(connection, 1))
+            .await
+            .expect("release writes");
+        let after_release = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(after_release.plan_microdollars, 35_000_000);
+
+        // A negative adjustment may not take the bucket below zero.
+        let floor = ledger::apply_adjustment(
+            &database,
+            "user-1",
+            ledger::Bucket::PlanAllowance,
+            -100_000_000,
+            "admin-1",
+            "census floor",
+        )
+        .await;
+        assert!(
+            matches!(floor, Err(crate::billing::BillingError::BalanceFloor)),
+            "a debit below zero is refused",
+        );
+
+        // Automatic top-up needs current consent, and one crossing enqueues
+        // exactly one request.
+        payment_writes::record_consent(&database, "user-1", "user-1", "census consent")
+            .await
+            .expect("consent records");
+        payment_writes::set_auto_topup(
+            &database,
+            "user-1",
+            true,
+            Some(20_000_000),
+            Some(5_000_000),
+            50_000_000,
+            "user-1",
+        )
+        .await
+        .expect("consent is current, so enabling is allowed");
+        let crossing = database
+            .with_transaction(|connection| {
+                Ok((
+                    payment_writes::maybe_enqueue_topup(
+                        connection,
+                        "user-1",
+                        Some(1),
+                        20_000_000,
+                        5_000_000,
+                    )?,
+                    payment_writes::maybe_enqueue_topup(
+                        connection,
+                        "user-1",
+                        Some(1),
+                        20_000_000,
+                        5_000_000,
+                    )?,
+                ))
+            })
+            .await
+            .expect("crossing writes");
+        assert_eq!(crossing, (true, false), "one crossing enqueues one request");
+        let pending = payment_writes::topup_admin_rows(&database, 10)
+            .await
+            .expect("top-up rows read");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, "pending");
+        assert_eq!(pending[0].amount_microdollars, 20_000_000);
+
+        // The expiry pass forfeits the remaining grant once and marks the
+        // period, so admission stops funding it.
+        database
+            .call(|connection| {
+                connection.execute(
+                    "UPDATE billing_plan_periods SET period_end = datetime('now', '-1 minute')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("period is made due");
+        assert_eq!(
+            ledger::expire_due_periods(&database, 10)
+                .await
+                .expect("expiry runs"),
+            1,
+        );
+        assert_eq!(
+            ledger::expire_due_periods(&database, 10)
+                .await
+                .expect("expiry re-runs"),
+            0,
+            "a repeated pass expires nothing",
+        );
+        let expired = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(expired.plan_microdollars, 0);
+        assert_eq!(expired.period_end, None, "no open period funds admission");
+
+        let rows = ledger::reconciliation(&database)
+            .await
+            .expect("reconciliation reads");
+        assert!(
+            rows.iter().all(|row| row.delta_microdollars == 0),
+            "every cached bucket equals its postings",
         );
         let _ = database.close().await;
     }

@@ -11,6 +11,7 @@ mod dashboard;
 mod health;
 mod inference;
 mod middleware;
+mod payments;
 mod public_site;
 mod registration;
 
@@ -23,22 +24,26 @@ use auth::{
     account_page, login_page, login_submit, logout_submit, member_landing_page, password_change,
 };
 use dashboard::{
-    accounts_page, add_member_upstream, assign_user_plan, assign_user_profile, audit_export,
-    audit_page, bandwidth_page, billing_page, cache_page, create_personal_token, create_profile,
-    create_user, delete_profile, events_page, grouped_timeseries_api, issue_admin_token,
-    latency_page, model_detail_page, models_page, my_account_page, my_models_page, overview,
-    pings_page, plans_page, profiles_page, registration_page, reliability_page,
-    remove_instance_budget, remove_member_upstream, remove_profile_rule, remove_routing_metadata,
-    remove_routing_model_policy, remove_upstream_account, remove_user_override,
-    reset_user_password, retry_billing_settlement, revoke_personal_token, revoke_user_tokens,
-    routing_page, routing_policy_page, runtime_page, set_billing_tariff,
-    set_default_member_profile, set_instance_budget, set_profile_preference, set_profile_rule,
-    set_registration_settings, set_routing_metadata, set_routing_mode, set_routing_model_policy,
-    set_upstream_default, set_upstream_grant, set_user_budget, set_user_override, set_user_state,
-    static_chart_js, static_css, static_favicon, static_js, stats_cache_observability,
-    stats_cache_stability, stats_request_segmentation, stats_request_shaping, stats_transcoding,
-    summary, sync_accounts, theme_css, timeseries_api, timeseries_page, traces_page,
-    unassign_user_plan, update_profile, usage_page, users_page,
+    accounts_page, add_member_upstream, adjust_account_balance, assign_user_plan,
+    assign_user_profile, audit_export, audit_page, bandwidth_page, billing_page, cache_page,
+    create_personal_token, create_profile, create_user, delete_profile, events_page,
+    grouped_timeseries_api, issue_admin_token, latency_page, model_detail_page, models_page,
+    my_account_page, my_models_page, overview, pings_page, plans_page, profiles_page,
+    registration_page, reliability_page, remove_instance_budget, remove_member_upstream,
+    remove_profile_rule, remove_routing_metadata, remove_routing_model_policy,
+    remove_upstream_account, remove_user_override, reset_user_password, retry_billing_settlement,
+    revoke_personal_token, revoke_user_tokens, routing_page, routing_policy_page, runtime_page,
+    set_billing_tariff, set_default_member_profile, set_instance_budget, set_profile_preference,
+    set_profile_rule, set_registration_settings, set_routing_metadata, set_routing_mode,
+    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
+    set_user_override, set_user_state, static_chart_js, static_css, static_favicon, static_js,
+    stats_cache_observability, stats_cache_stability, stats_request_segmentation,
+    stats_request_shaping, stats_transcoding, summary, sync_accounts, theme_css, timeseries_api,
+    timeseries_page, traces_page, unassign_user_plan, update_profile, usage_page, users_page,
+};
+use dashboard::{
+    grant_account_allowance, member_auto_topup, member_consent_submit, member_plan_checkout,
+    member_topup_checkout, reenable_account_topup, set_member_overflow,
 };
 use health::{
     healthz, integration_profile, models_api, readyz, runtime_status, status_api, update_status,
@@ -49,6 +54,7 @@ use middleware::{
     admit_inference_body, authenticate, is_loopback_host, map_generation_error,
     validate_server_access, validate_server_key,
 };
+use payments::credit_grant;
 
 /// Loud startup warning while a legacy loopback instance remains keyless.
 fn warn_if_unauthenticated_loopback(config: &Config, access_state: &str) {
@@ -815,6 +821,20 @@ pub struct ServerState {
     /// verification baseline are published-generation facts, so a request can
     /// never observe a different set than the one the router was built from.
     self_service: Option<std::sync::Arc<crate::registration::RegistrationService>>,
+    /// Whether admission is funded by a plan allowance and a prepaid balance.
+    ///
+    /// Restart-required, so the router mount, the published generation, and
+    /// this projection cannot disagree under one process. The field is a
+    /// projection, not a second authority: the coordinator reads the same leaf
+    /// from the generation it was built with.
+    accounting_enabled: bool,
+    /// The payment boundary as validated at load.
+    ///
+    /// Held whole rather than projected because its resolvers are the only
+    /// readers of its secrets, and every leaf is restart-required. The type's
+    /// Debug implementation is redacted; no leaf is rendered, exported, or
+    /// logged, exactly as for the settlement section.
+    payments: crate::config::PaymentsConfig,
 }
 
 impl ServerState {
@@ -823,6 +843,25 @@ impl ServerState {
         &self,
     ) -> Option<&std::sync::Arc<crate::registration::RegistrationService>> {
         self.self_service.as_ref()
+    }
+
+    /// Whether the prepaid ledger funds admission on this instance.
+    pub(crate) fn accounting_enabled(&self) -> bool {
+        self.accounting_enabled
+    }
+
+    /// The validated payment boundary.
+    pub(crate) fn payments(&self) -> &crate::config::PaymentsConfig {
+        &self.payments
+    }
+
+    /// Whether the operator's credit-grant route is mounted.
+    ///
+    /// The mount, the middleware exemption, and the handler's credential check
+    /// all read this one answer, so an instance without a configured operator
+    /// credential never exposes the path at all.
+    pub(crate) fn grants_mounted(&self) -> bool {
+        self.payments.grants_configured()
     }
 }
 
@@ -874,6 +913,8 @@ impl ServerState {
             allow_insecure_web_auth: config.security.allow_insecure_web_auth,
             started_at: Instant::now(),
             self_service,
+            accounting_enabled: config.billing.allowance_accounting,
+            payments: config.payments.clone(),
         }
     }
 }
@@ -1425,6 +1466,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/static/favicon.svg", get(static_favicon))
         .route("/static/theme.css", get(theme_css));
 
+    // The operator's billing service is a machine caller, mounted only when a
+    // credential for it is configured and bounded before the handler sees a
+    // byte. It is deliberately outside every profile-conditional block: an
+    // instance that pays for requests needs it whether or not it serves a
+    // dashboard. An unconfigured instance never mounts the path.
+    if state.server.grants_mounted() {
+        // Registered as a literal because the route topology census reads this
+        // call site; `payments::GRANT_PATH` is the same string and the guard in
+        // `middleware.rs` uses it. The unit test beside that constant asserts the
+        // two cannot drift.
+        router = router.route(
+            "/payments/credit",
+            post(credit_grant).layer(axum::extract::DefaultBodyLimit::max(
+                crate::billing::payments::GRANT_PAYLOAD_MAX,
+            )),
+        );
+    }
+
     router = router
         .route("/login", get(login_page).post(login_submit))
         .route("/account", get(account_page))
@@ -1436,6 +1495,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/account/tokens/revoke", post(revoke_personal_token))
         .route("/usage", get(usage_page))
         .route("/logout", post(logout_submit));
+
+    // The member money surfaces exist only where a ledger funds admission.
+    // Mounting them otherwise would advertise a control that cannot do
+    // anything, so an instance with accounting off answers 404 exactly as it
+    // does for any path it does not serve.
+    if state.server.accounting_enabled() {
+        router = router
+            .route("/account/billing/overflow", post(set_member_overflow))
+            .route("/account/billing/topup", post(member_topup_checkout))
+            .route("/account/billing/plan", post(member_plan_checkout))
+            .route("/account/billing/consent", post(member_consent_submit))
+            .route("/account/billing/auto-topup", post(member_auto_topup));
+    }
 
     if public_site {
         router = router
@@ -1488,6 +1560,12 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/admin/billing/settlements/{settlement_id}/retry",
                 post(retry_billing_settlement),
+            )
+            .route("/admin/billing/grant", post(grant_account_allowance))
+            .route("/admin/billing/adjustment", post(adjust_account_balance))
+            .route(
+                "/admin/billing/topup/reenable",
+                post(reenable_account_topup),
             )
             .route(
                 "/admin/registration",
@@ -1616,6 +1694,8 @@ mod tests {
         ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
             deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: public,
             dashboard_theme: "default".to_owned(),

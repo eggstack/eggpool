@@ -2659,6 +2659,43 @@ fn billing_config_line(config: &config::Config) -> String {
     format!("configured (host={host}, {transport})")
 }
 
+/// Report the accounting switch.
+///
+/// It is a boolean with no derived state, so the line prints exactly which
+/// admission rule the published generation will use. Off is the default, and
+/// the wording says what off means rather than leaving it to the reader.
+fn accounting_config_line(config: &config::Config) -> &'static str {
+    if config.billing.allowance_accounting {
+        "enabled (plan allowance and prepaid balance fund admission)"
+    } else {
+        "disabled (no balance is read and no 402 is reachable)"
+    }
+}
+
+/// Report which payment-boundary interfaces resolve, and nothing else.
+///
+/// Presence only: no URL, no amount, and no credential is a diagnostic, which
+/// is the same rule the `[billing]` line follows. A section that is present but
+/// incomplete reports the surfaces that did resolve, so an operator can see
+/// which half of the contract is still missing.
+fn payments_config_line(config: &config::Config) -> String {
+    let payments = &config.payments;
+    if !payments.is_configured() {
+        return "not configured".to_owned();
+    }
+    let mut surfaces = Vec::new();
+    if payments.checkout_configured() {
+        surfaces.push("checkout");
+    }
+    if payments.grants_configured() {
+        surfaces.push("grants");
+    }
+    if payments.topup_configured() {
+        surfaces.push("auto top-up");
+    }
+    format!("configured ({})", surfaces.join(", "))
+}
+
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
@@ -2720,8 +2757,10 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         Err(_) => "configured but unusable".to_owned(),
     };
     let billing_mode = billing_config_line(&config);
+    let accounting_mode = accounting_config_line(&config);
+    let payments_mode = payments_config_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
         config.server.host,

@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Prepaid balance and plan allowance as an append-only ledger.** Migration v75
+  adds `billing_ledger_postings`, `billing_balance_cache`,
+  `billing_account_settings`, `billing_plan_periods`,
+  `billing_reservation_splits`, and the absolute grant columns on
+  `commercial_plans`. A balance is the sum of immutable integer-microdollar
+  postings in a `plan_allowance` or `prepaid` bucket, idempotent on
+  `(source, bucket, kind)`; the cache is a read model maintained by a trigger in
+  the same transaction, carries a `>= 0` floor, and is checked rather than
+  repaired by reconciliation. With `[billing].allowance_accounting` on,
+  admission snapshots a split before the request row exists, spends the
+  allowance first and prepaid only with overflow enabled, and refuses an
+  unfunded request with `402 insufficient_balance` and a top-up hint without
+  consuming a provider attempt. Settlement debits exactly that snapshot and
+  records a cost above it as a durable shortfall instead of a negative bucket;
+  period expiry posts `-min(remaining, balance)` and never rolls over by
+  default. Accounting is profile-independent, so `local` posts ledger rows and
+  writes no settlement record.
+- **Operator payment boundary and automatic top-up.** Migration v76 adds
+  `billing_payment_consent`, `billing_topup_requests`, the auto-top-up columns,
+  and a unique rail reference on plan periods. EggPool still holds no payment
+  instrument, no cardholder datum, no processor credential, and no processor
+  SDK: `POST /payments/credit` is the only door money enters, it is mounted
+  only when `[payments]` carries a grant credential, it authorizes its own
+  constant-time comparison, it is capped at 4 KiB with unknown fields denied,
+  and it is idempotent on the operator's payment reference. A plan
+  confirmation credits the plan's frozen quota, a top-up credits prepaid, and a
+  signed 15-minute checkout link is a redirect that is never evidence of
+  payment. Automatic top-up needs recorded consent for the current terms
+  version, raises one request per threshold crossing keyed by the posting that
+  crossed it, delivers it over the existing leased settlement loop with the same
+  fixed retry ceiling, and disables itself on a terminal failure. Migration
+  surfaces are `/admin/billing/grant`, `/admin/billing/adjustment`, and
+  `/admin/billing/topup/reenable` for operators and a billing panel on
+  `/my-account` for members. `[payments]` is inert when absent and every leaf is
+  restart-required.
 - **Commercial plans as durable policy bundles.** Migration v71 adds
   `commercial_plans`, `commercial_plan_limits`, and
   `user_plan_assignments`, and gives `user_budget_rules` a `source` and a

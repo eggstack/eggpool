@@ -484,7 +484,7 @@ fn every_public_site_leaf_is_restart_required() {
             "{leaf}"
         );
     }
-    assert_eq!(field_dispositions().len(), 187);
+    assert_eq!(field_dispositions().len(), 197);
     assert_eq!(
         disposition_for("dashboard.themes_dir"),
         ReloadDisposition::Live

@@ -97,6 +97,55 @@ profile = "local"
 # Records attempted per delivery pass; 1 through 128. The retry schedule, the
 # attempt ceiling, and the backoff cap are fixed, not configurable.
 # batch_size = 32
+# Prepaid allowance accounting, switchable independently of the deployment
+# profile. When enabled, admission reads the account's plan allowance and its
+# prepaid balance, refuses a request neither bucket can fund with 402 and the
+# typed code "insufficient_balance", and the finalizer debits exactly the
+# settled amount against the split captured at admission. This switch moves no
+# money of its own: a balance rises only through an audited operator grant, or
+# through an authenticated credit confirmation when [payments] is configured.
+# Restart-required, because the published generation carries the admission rule
+# and an in-flight request must not observe a different one. Off by default, so
+# an instance that does not set it behaves exactly as before.
+# allowance_accounting = false
+
+[payments]
+# The operator payment boundary. EggPool stores no payment instrument, no
+# cardholder datum, and no processor credential, and it never serves a card
+# form or a hosted payment page: the browser leaves for the operator's service
+# and money returns only as an authenticated credit confirmation. The whole
+# section is inert when absent, and every leaf is restart-required because the
+# signer, the route mount, and the delivery client are built with the
+# generation. See docs/payment-boundary.md for the contract an operator
+# implements.
+# Absolute https URL the browser is redirected to for checkout. Plain http is
+# accepted only for a loopback host, for qualification. No query, fragment, or
+# userinfo. At most 2048 bytes. Requires a signing key.
+# checkout_base_url = "https://billing.example.com/checkout"
+# HMAC key for the signed checkout redirect and for the top-up request body.
+# Set exactly one of signing_key and signing_key_env; the value is held as a
+# secret, never stored in the database, never exported, and never logged. An
+# empty or unresolved value is refused rather than treated as a zero key.
+# signing_key = "..."
+# signing_key_env = "EGGPOOL_PAYMENTS_SIGNING_KEY"
+# Bearer credential the operator service presents to the inbound credit-grant
+# route. Set exactly one of grant_token and grant_token_env. The comparison is
+# constant time. Absent means the route is not mounted at all.
+# grant_token = "..."
+# grant_token_env = "EGGPOOL_PAYMENTS_GRANT_TOKEN"
+# Where an automatic top-up request is delivered. Same URL rules. Requires a
+# signing key, and delivers under the same fixed retry policy as settlement
+# delivery. A successful delivery is not a credit.
+# topup_url = "https://billing.example.com/topup"
+# Whole-dollar amounts as integer microdollars: 20_000_000 is $20. The default
+# is offered to the member; the ceiling bounds a typed amount and rejects an
+# inbound grant above it. The threshold is the prepaid level below which an
+# account with consent recorded may raise a top-up request. Amounts must be
+# whole dollars, the ceiling must be at least the default, and the threshold
+# must be between zero and the ceiling, or config load fails closed.
+# default_amount_microdollars = 20000000
+# max_amount_microdollars = 50000000
+# auto_topup_threshold_microdollars = 5000000
 
 [server]
 # Canonical LAN bind default. The server listens on all interfaces. A fresh

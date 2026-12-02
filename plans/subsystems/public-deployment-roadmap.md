@@ -635,8 +635,11 @@ focused-target index in the development skill). Scale claims cite
 - **Resolved: the ledger and the payment boundary.** ADR-0015 (accepted) fixes
   the buckets, the spend order, the grant, the three payment interfaces, and
   the rule that the processor's credential stays with the operator's billing
-  service. M009 and M010 are planned against it; neither is implemented, so no
-  balance exists yet.
+  service. M009 is implemented and closed through
+  `plans/closure/public-deployment/009-status.md`, so the ledger exists, and
+  M010's three interfaces are implemented against that record. They are
+  unqualified, so a balance is credited only by an authenticated operator
+  confirmation and no operator has confirmed one yet.
 
 ## 11. Completion definition
 
@@ -660,5 +663,5 @@ invariant in §2 regressed.
 | 6 | closed | `plans/implementation/public-deployment/006-self-service-registration-with-verification.md` | `plans/closure/public-deployment/006-status.md` | — |
 | 7 | closed | `plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` | `plans/closure/public-deployment/007-status.md` | — |
 | 8 | blocked | `plans/implementation/public-deployment/008-public-profile-scale-qualification.md` | — | Operational: representative hardware. The measured envelope covers at most 16 concurrent streams. |
-| 9 | ready | `plans/implementation/public-deployment/009-prepaid-allowance-ledger-and-admission-debit.md` | — | — |
-| 10 | blocked | `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md` | — | Hard: M009. |
+| 9 | closed | `plans/implementation/public-deployment/009-prepaid-allowance-ledger-and-admission-debit.md` | `plans/closure/public-deployment/009-status.md` | — |
+| 10 | blocked | `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md` | — | Interface: the operator's billing service. M009 is closed; the implementation is in place and no closure can be claimed until a real operator-side run verifies checkout, the credit confirmation, and a top-up delivery. |

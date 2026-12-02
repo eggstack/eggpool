@@ -188,6 +188,64 @@ async fn publication_commits_all_rows_and_converts_the_claim_once() {
     fixture.database.close().await.expect("database closes");
 }
 
+/// An unfunded admission is refused before the request row exists.
+///
+/// The refusal is decided inside the publication transaction against the
+/// account's own ledger position, so the rollback leaves no request row, no
+/// attempt row, and no reservation, and the router's claim is released rather
+/// than left holding quota for a request that was never admitted.
+#[tokio::test]
+async fn an_unfunded_admission_writes_no_request_and_consumes_no_attempt() {
+    let fixture = fixture().await;
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO users(id, username, normalized_username, role, password_hash) \
+                 VALUES ('user-1', 'Member One', 'member one', 'member', 'hash')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("member row inserts");
+    let service =
+        PublicationService::new(fixture.database.clone()).with_accounting(true, Some(20_000_000));
+    let attribution = AuthenticatedPrincipal {
+        user_id: Some("user-1".into()),
+        credential_id: None,
+        role: Some("member".into()),
+        scopes: vec!["inference".into()],
+        auth_epoch: Some(1),
+        kind: PrincipalKind::BrowserSession,
+    }
+    .request_attribution();
+    let error = service
+        .publish_attributed(claim(&fixture).await, input(1), Some(attribution))
+        .await
+        .expect_err("an account with no balance cannot be admitted");
+    assert!(
+        matches!(
+            error,
+            PublicationError::InsufficientFunds {
+                topup_hint_microdollars: Some(20_000_000)
+            }
+        ),
+        "expected the funding refusal, got {error:?}"
+    );
+    assert_eq!(
+        row_counts(&fixture.database).await,
+        (0, 0, 0, 0),
+        "the refusal rolls back every publication row, including the routing decision"
+    );
+    assert_eq!(
+        fixture.router.active_request_count("account-a"),
+        0,
+        "the refused request releases its claim"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
 #[tokio::test]
 async fn publication_persists_owner_and_rejects_cross_user_request_id_replay() {
     let fixture = fixture().await;
