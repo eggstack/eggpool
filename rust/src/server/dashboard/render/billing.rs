@@ -202,6 +202,7 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
 /// One member's own money surface.
 pub(in crate::server::dashboard) struct MemberBillingInputs<'a> {
     pub(in crate::server::dashboard) balance: &'a crate::billing::ledger::MemberBalance,
+    pub(in crate::server::dashboard) preference: &'a crate::billing::ledger::SpendPreferenceState,
     pub(in crate::server::dashboard) consent_current: bool,
     pub(in crate::server::dashboard) history: &'a [crate::billing::ledger::PostingRow],
     pub(in crate::server::dashboard) plans: &'a [crate::commercial_plan::CommercialPlan],
@@ -220,6 +221,7 @@ pub(in crate::server::dashboard) fn render_member_billing(
 ) -> String {
     let MemberBillingInputs {
         balance,
+        preference,
         consent_current,
         history,
         plans,
@@ -324,18 +326,66 @@ pub(in crate::server::dashboard) fn render_member_billing(
             html_escape(csrf),
         )
     };
-    let overflow_checked = if balance.overflow_enabled {
-        " checked"
+    let selected_auto = if preference.preference == crate::billing::ledger::SpendPreference::Auto {
+        " selected"
     } else {
         ""
     };
+    let selected_plan_only =
+        if preference.preference == crate::billing::ledger::SpendPreference::PlanOnly {
+            " selected"
+        } else {
+            ""
+        };
+    let selected_prepaid_first =
+        if preference.preference == crate::billing::ledger::SpendPreference::PrepaidFirst {
+            " selected"
+        } else {
+            ""
+        };
+    let effective_order_label = match (preference.preference, preference.effective_order) {
+        (crate::billing::ledger::SpendPreference::PlanOnly, _) => "Plan allowance only",
+        (_, crate::billing::ledger::SpendOrder::PrepaidFirst) => "Prepaid first",
+        (crate::billing::ledger::SpendPreference::PrepaidFirst, _) => {
+            "Plan allowance first (burst ended)"
+        }
+        _ => "Plan allowance first",
+    };
+    let expiry_note = match (preference.preference, preference.until.as_deref()) {
+        (crate::billing::ledger::SpendPreference::PrepaidFirst, Some(until))
+            if preference.effective_order == crate::billing::ledger::SpendOrder::PrepaidFirst =>
+        {
+            format!(
+                "<p>Prepaid-first is active until {}.</p>",
+                html_escape(until)
+            )
+        }
+        (crate::billing::ledger::SpendPreference::PrepaidFirst, Some(until)) => {
+            format!(
+                "<p>The prepaid-first burst ended at {}; the default order is active again.</p>",
+                html_escape(until)
+            )
+        }
+        (crate::billing::ledger::SpendPreference::PrepaidFirst, None) => {
+            "<p>Prepaid-first remains active until you change this preference.</p>".to_owned()
+        }
+        _ => String::new(),
+    };
+    let spend_form = format!(
+        r#"<p>Effective spending order: <strong>{effective_order_label}</strong></p>{expiry_note}<form method="post" action="/account/billing/spend-order"><input type="hidden" name="csrf" value="{csrf}"><label>Spending preference <select name="preference"><option value="auto"{selected_auto}>Automatic (plan first)</option><option value="plan_only"{selected_plan_only}>Plan only (never spend prepaid on a plan)</option><option value="prepaid_first"{selected_prepaid_first}>Prepaid first</option></select></label> <label>Prepaid-first duration <select name="minutes"><option value="">No expiry (until I change it)</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option><option value="custom">Custom</option></select></label> <label>Custom duration in minutes <input name="custom_minutes" type="number" min="1" max="1440" step="1"></label><p><strong>Price warning:</strong> Prepaid is charged at the API price, while plan allowance is a discounted grant. The same work may therefore cost more. Prepaid-first leaves unused plan allowance untouched; a free model consumes neither source.</p><label><input type="checkbox" name="acknowledged"> I understand and acknowledge the prepaid price difference.</label> <button type="submit">Save spending preference</button></form>"#,
+        effective_order_label = effective_order_label,
+        expiry_note = expiry_note,
+        csrf = html_escape(csrf),
+        selected_auto = selected_auto,
+        selected_plan_only = selected_plan_only,
+        selected_prepaid_first = selected_prepaid_first,
+    );
     format!(
-        "<section><h2>Balance</h2><ul><li>Plan allowance: <strong>{plan}</strong></li><li>Prepaid balance: <strong>{prepaid}</strong></li><li>Current plan period ends: {period_end}</li></ul><p>Requests draw the plan allowance first. The prepaid balance funds them only while overflow is on.</p><form method=\"post\" action=\"/account/billing/overflow\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label><input type=\"checkbox\" name=\"enabled\"{overflow_checked}> Let the prepaid balance cover what the plan allowance does not</label> <button type=\"submit\">Save</button></form></section><section><h2>Add funds</h2>{checkout_note}{topup_form}{plan_form}<p>Your balance rises only after the operator's payment service confirms the payment. Returning to this page is not a confirmation.</p></section><section><h2>Automatic top-up</h2>{auto_form}{consent_section}</section><section><h2>Posting history</h2>{history_table}</section>",
+        "<section><h2>Balance</h2><ul><li>Plan allowance: <strong>{plan}</strong></li><li>Prepaid balance: <strong>{prepaid}</strong></li><li>Current plan period ends: {period_end}</li></ul>{spend_form}</section><section><h2>Add funds</h2>{checkout_note}{topup_form}{plan_form}<p>Your balance rises only after the operator's payment service confirms the payment. Returning to this page is not a confirmation.</p></section><section><h2>Automatic top-up</h2>{auto_form}{consent_section}</section><section><h2>Posting history</h2>{history_table}</section>",
         plan = money(balance.plan_microdollars),
         prepaid = money(balance.prepaid_microdollars),
         period_end = period_end,
-        csrf = html_escape(csrf),
-        overflow_checked = overflow_checked,
+        spend_form = spend_form,
         checkout_note = checkout_note,
         topup_form = topup_form,
         plan_form = plan_form,
@@ -343,4 +393,66 @@ pub(in crate::server::dashboard) fn render_member_billing(
         consent_section = consent_section,
         history_table = history_table,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::billing::ledger::{SpendOrder, SpendPreference, SpendPreferenceState};
+
+    fn render(preference: SpendPreferenceState) -> String {
+        let balance = crate::billing::ledger::MemberBalance {
+            account_id: "member-1".to_owned(),
+            plan_microdollars: 10_000_000,
+            prepaid_microdollars: 5_000_000,
+            period_end: None,
+            overflow_enabled: true,
+            auto_topup_enabled: false,
+            auto_topup_amount_microdollars: None,
+            auto_topup_threshold_microdollars: None,
+        };
+        let payments = PaymentsAdminFacts::default();
+        render_member_billing(MemberBillingInputs {
+            balance: &balance,
+            preference: &preference,
+            consent_current: false,
+            history: &[],
+            plans: &[],
+            payments: &payments,
+            csrf: "csrf<&",
+        })
+    }
+
+    #[test]
+    fn member_billing_renders_the_spend_preference_form_and_price_warning() {
+        let html = render(SpendPreferenceState {
+            preference: SpendPreference::Auto,
+            until: None,
+            acknowledged_at: None,
+            effective_order: SpendOrder::PlanFirst,
+        });
+        assert!(html.contains(r#"action="/account/billing/spend-order""#));
+        assert!(html.contains(r#"value="auto" selected"#));
+        assert!(html.contains(r#"value="plan_only""#));
+        assert!(html.contains(r#"value="prepaid_first""#));
+        assert!(html.contains("csrf&lt;&amp;"));
+        assert!(html.contains("Prepaid is charged at the API price"));
+        assert!(html.contains("same work may therefore cost more"));
+        assert!(html.contains("unused plan allowance untouched"));
+        assert!(html.contains("free model consumes neither source"));
+        assert!(!html.contains("/account/billing/overflow"));
+    }
+
+    #[test]
+    fn an_expired_prepaid_first_burst_is_rendered_as_ended() {
+        let html = render(SpendPreferenceState {
+            preference: SpendPreference::PrepaidFirst,
+            until: Some("2025-12-31 23:59:59".to_owned()),
+            acknowledged_at: Some("2025-12-31 23:44:59".to_owned()),
+            effective_order: SpendOrder::PlanFirst,
+        });
+        assert!(html.contains("Plan allowance first (burst ended)"));
+        assert!(html.contains("The prepaid-first burst ended at 2025-12-31 23:59:59"));
+        assert!(!html.contains("Prepaid-first is active until"));
+    }
 }

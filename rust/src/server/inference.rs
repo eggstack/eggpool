@@ -7,6 +7,7 @@ pub(super) async fn chat_completions(
         Arc<crate::request::resource_budget::RawBodyReservation>,
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
+    Extension(admission): Extension<crate::coordinator::AdmissionContext>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -17,6 +18,7 @@ pub(super) async fn chat_completions(
         body,
         lease,
         principal,
+        admission,
     )
     .await
 }
@@ -28,6 +30,7 @@ pub(super) async fn messages(
         Arc<crate::request::resource_budget::RawBodyReservation>,
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
+    Extension(admission): Extension<crate::coordinator::AdmissionContext>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -38,6 +41,7 @@ pub(super) async fn messages(
         body,
         lease,
         principal,
+        admission,
     )
     .await
 }
@@ -49,6 +53,7 @@ pub(super) async fn responses(
         Arc<crate::request::resource_budget::RawBodyReservation>,
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
+    Extension(admission): Extension<crate::coordinator::AdmissionContext>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -59,6 +64,7 @@ pub(super) async fn responses(
         body,
         lease,
         principal,
+        admission,
     )
     .await
 }
@@ -70,16 +76,18 @@ pub(super) async fn embeddings(
         Arc<crate::request::resource_budget::RawBodyReservation>,
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
+    Extension(admission): Extension<crate::coordinator::AdmissionContext>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
-    match crate::coordinator::execute_embeddings_attributed(
+    match crate::coordinator::execute_embeddings_attributed_with_context(
         lease.generation().inference(),
         body,
         filtered_incoming_headers(&headers),
         proxy_request_id,
         Some(principal.request_attribution()),
+        admission,
     )
     .await
     {
@@ -109,44 +117,36 @@ pub(super) async fn responses_compact(
         Arc<crate::request::resource_budget::RawBodyReservation>,
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
+    Extension(admission): Extension<crate::coordinator::AdmissionContext>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let session = headers
-        .get("x-eggpool-route-session")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let proxy_request_id = crate::coordinator::new_proxy_request_id();
-    handle_finite_compact(
-        state,
-        headers,
-        body,
-        session,
-        proxy_request_id,
-        lease,
-        principal,
-    )
-    .await
+    handle_finite_compact(state, headers, body, lease, principal, admission).await
 }
 
 pub(super) async fn handle_finite_compact(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
-    session: Option<String>,
-    proxy_request_id: String,
     lease: Arc<GenerationLease>,
     principal: crate::identity::AuthenticatedPrincipal,
+    admission: crate::coordinator::AdmissionContext,
 ) -> Response {
     let surface = ClientSurface::Responses;
+    let session = headers
+        .get("x-eggpool-route-session")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let proxy_request_id = crate::coordinator::new_proxy_request_id();
     let incoming = filtered_incoming_headers(&headers);
-    match crate::coordinator::execute_compact_finite_attributed(
+    match crate::coordinator::execute_compact_finite_attributed_with_context(
         lease.generation().inference(),
         body,
         incoming,
         session,
         proxy_request_id.clone(),
         Some(principal.request_attribution()),
+        admission,
     )
     .await
     {
@@ -197,6 +197,7 @@ pub(super) async fn handle_inference(
     body: Bytes,
     lease: Arc<GenerationLease>,
     principal: crate::identity::AuthenticatedPrincipal,
+    admission: crate::coordinator::AdmissionContext,
 ) -> Response {
     let session = headers
         .get("x-eggpool-route-session")
@@ -204,7 +205,7 @@ pub(super) async fn handle_inference(
         .map(str::to_owned);
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
     let incoming = filtered_incoming_headers(&headers);
-    match crate::coordinator::execute_endpoint_attributed(
+    match crate::coordinator::execute_endpoint_attributed_with_context(
         lease.generation().inference(),
         surface,
         body,
@@ -212,6 +213,7 @@ pub(super) async fn handle_inference(
         session,
         proxy_request_id,
         Some(principal.request_attribution()),
+        admission,
     )
     .await
     {

@@ -36,13 +36,16 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   `identity.rs` + `web_session.rs` + `user_budget.rs` + `instance_budget.rs` +
   `model_policy.rs` + `routing_policy.rs` + `personal_upstream.rs` on-prem user access, `providers/` transport,
   `commercial_plan.rs` durable commercial plan bundles,
-  `public_site.rs` public-site branding snapshot,
+  `public_site.rs` public-site branding snapshot, `public_site_content.rs`
+  stored public-site content and the plan listing flag, `public_site_docs.rs`
+  code-owned public documentation topics, `public_stats.rs`
+  disclosure-safe public statistics projection, cache, and read budget,
   `email.rs` outbound SMTP + `registration.rs` pending registrations,
   tokens, and throttles (the non-admin authority path), `billing/` tariff,
   settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v76 immutable.
+  `rust/assets/db/migrations/` v1–v79 immutable.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
 - Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
@@ -120,6 +123,23 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   `/site` to `is_unconditionally_public`, which is profile-blind. Operator
   assets are untrusted input: bare file names, an allowlisted media type, a
   512 KiB cap, and `nosniff` plus `default-src 'none'` on the response.
+- The public documentation section is code-owned, not stored:
+  `rust/src/public_site_docs.rs` holds the fixed six-topic vocabulary, and the
+  seven `/site/docs` paths are exact literals in
+  `server/middleware.rs::is_public_site_path`. Extend the vocabulary in the
+  module, never in the database, and never as a stored page; the stored page
+  vocabulary stays at eight slugs.
+- Public HTML carries its own stricter content security policy
+  (`default-src 'none'`, `style-src 'unsafe-inline'`, `img-src 'self'`), and
+  the console keeps its own. A public page is server-rendered: it runs no
+  script and loads no third-party asset, so the statistics chart is inline
+  SVG.
+- The front door is a third, separate gate. Under an operator-public profile
+  the apex answers with the public site for a visitor who is not a signed-in
+  operator and with the console for one who is, so `build_router` mounts `/`
+  on exactly one branch and `server/middleware.rs::is_public_front_door` never
+  enters `is_unconditionally_public`. A closed instance keeps the console at
+  the apex.
 - Self-service registration is the only unauthenticated write surface, and it
   is fenced four ways: the router mounts the five `/site/*` routes only when
   the profile is operator-public *and* `[registration].enabled`; each handler

@@ -205,13 +205,13 @@ impl DeploymentConfig {
 }
 
 /// Longest operator-supplied brand name.
-const PUBLIC_SITE_BRAND_NAME_MAX: usize = 120;
+pub(crate) const PUBLIC_SITE_BRAND_NAME_MAX: usize = 120;
 /// Longest operator-supplied tagline.
-const PUBLIC_SITE_TAGLINE_MAX: usize = 200;
+pub(crate) const PUBLIC_SITE_TAGLINE_MAX: usize = 200;
 /// Longest operator-supplied landing paragraph.
-const PUBLIC_SITE_INTRO_MAX: usize = 2_000;
+pub(crate) const PUBLIC_SITE_INTRO_MAX: usize = 2_000;
 /// Longest operator-supplied pricing body.
-const PUBLIC_SITE_PRICING_COPY_MAX: usize = 4_000;
+pub(crate) const PUBLIC_SITE_PRICING_COPY_MAX: usize = 4_000;
 
 /// Public-site branding.
 ///
@@ -245,7 +245,7 @@ pub struct PublicSiteConfig {
 }
 
 /// Whether a value is exactly a hash followed by six hexadecimal digits.
-fn is_hex_color(value: &str) -> bool {
+pub(crate) fn is_hex_color(value: &str) -> bool {
     value.len() == 7
         && value.starts_with('#')
         && value[1..]
@@ -257,7 +257,7 @@ fn is_hex_color(value: &str) -> bool {
 ///
 /// A relative path and a non-HTTP scheme such as a script URL are both
 /// refused: the value is rendered into a link the public page emits.
-fn is_absolute_http_url(value: &str) -> bool {
+pub(crate) fn is_absolute_http_url(value: &str) -> bool {
     let Some(rest) = value
         .strip_prefix("https://")
         .or_else(|| value.strip_prefix("http://"))

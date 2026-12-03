@@ -10,6 +10,7 @@ mod models;
 mod overview;
 mod routing_policy;
 mod runtime;
+mod site;
 mod telemetry;
 
 pub(super) use accounts::*;
@@ -22,6 +23,7 @@ pub(super) use models::*;
 pub(super) use overview::*;
 pub(super) use routing_policy::*;
 pub(super) use runtime::*;
+pub(super) use site::*;
 pub(super) use telemetry::*;
 
 #[allow(clippy::too_many_arguments)]

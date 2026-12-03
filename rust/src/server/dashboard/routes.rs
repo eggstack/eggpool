@@ -4,6 +4,15 @@ pub(in crate::server) async fn overview(
     State(state): State<AppState>,
     Query(query): Query<PeriodQuery>,
 ) -> Response {
+    overview_page(state, query).await
+}
+
+/// The overview page without the query extractor.
+///
+/// The front door renders the console for a signed-in operator, so the page
+/// body must be reachable from a handler that has already decided which
+/// surface answers.
+pub(in crate::server) async fn overview_page(state: AppState, query: PeriodQuery) -> Response {
     let period = match normalize_period(query.period.as_deref()) {
         Ok(period) => period,
         Err(response) => return *response,

@@ -304,6 +304,7 @@ struct FiniteExecutionInput {
     routing_facts: RoutingRequestFacts,
     operation: super::endpoints::InferenceOperation,
     admission: FiniteAdmission,
+    admission_budget: super::endpoints::AdmissionBudget,
     attribution: Option<crate::identity::RequestAttribution>,
 }
 
@@ -338,6 +339,7 @@ impl FiniteExecutionInput {
             routing_facts,
             operation,
             admission,
+            admission_budget: Default::default(),
             attribution: None,
         }
     }
@@ -359,6 +361,7 @@ impl FiniteExecutionInput {
             routing_facts,
             operation: super::endpoints::InferenceOperation::Compact,
             admission: FiniteAdmission::Compact(Some(compact)),
+            admission_budget: Default::default(),
             attribution: None,
         }
     }
@@ -380,6 +383,7 @@ impl FiniteExecutionInput {
             routing_facts,
             operation: super::endpoints::InferenceOperation::Embedding,
             admission: FiniteAdmission::Embedding(Some(embedding)),
+            admission_budget: Default::default(),
             attribution: None,
         }
     }
@@ -650,6 +654,29 @@ impl FiniteCoordinator {
         .await
     }
 
+    /// Execute with the rate ceilings resolved at admission. The budget is
+    /// immutable for the request and rides publication into the hold.
+    pub(crate) async fn execute_with_budget(
+        &self,
+        request: FiniteRequest,
+        budget: super::endpoints::AdmissionBudget,
+    ) -> Result<FiniteExecution, FiniteCoordinatorError> {
+        let mut input = FiniteExecutionInput::from_public(request);
+        input.admission_budget = budget;
+        self.execute_input(input, None).await
+    }
+
+    pub(crate) async fn execute_attributed_with_budget(
+        &self,
+        request: FiniteRequest,
+        attribution: crate::identity::RequestAttribution,
+        budget: super::endpoints::AdmissionBudget,
+    ) -> Result<FiniteExecution, FiniteCoordinatorError> {
+        let mut input = FiniteExecutionInput::from_public(request);
+        input.admission_budget = budget;
+        self.execute_input(input, Some(attribution)).await
+    }
+
     /// Execute a production compact request without constructing the public
     /// compatibility `FiniteRequest` view. The compact admission remains the
     /// sole owner of the preserved source-native JSON tree for this path.
@@ -661,6 +688,7 @@ impl FiniteCoordinator {
         compact: CompactAdmittedRequest,
         routing_facts: RoutingRequestFacts,
         attribution: Option<crate::identity::RequestAttribution>,
+        budget: super::endpoints::AdmissionBudget,
     ) -> Result<FiniteExecution, FiniteCoordinatorError> {
         let mut input = FiniteExecutionInput::compact(
             proxy_request_id,
@@ -670,6 +698,7 @@ impl FiniteCoordinator {
             routing_facts,
         );
         input.attribution = attribution;
+        input.admission_budget = budget;
         let attribution = input.attribution.clone();
         self.execute_input(input, attribution).await
     }
@@ -685,6 +714,7 @@ impl FiniteCoordinator {
         embedding: crate::request::embeddings::EmbeddingRequest,
         routing_facts: RoutingRequestFacts,
         attribution: Option<crate::identity::RequestAttribution>,
+        budget: super::endpoints::AdmissionBudget,
     ) -> Result<FiniteExecution, FiniteCoordinatorError> {
         let mut input = FiniteExecutionInput::embedding(
             proxy_request_id,
@@ -694,6 +724,7 @@ impl FiniteCoordinator {
             routing_facts,
         );
         input.attribution = attribution;
+        input.admission_budget = budget;
         let attribution = input.attribution.clone();
         self.execute_input(input, attribution).await
     }
@@ -995,6 +1026,10 @@ impl FiniteCoordinator {
                     .max_microdollars_per_million_tokens
                     .and_then(|tariff| i64::try_from(tariff).ok()),
             ));
+            publication_input.plan_rate_tier = request.admission_budget.plan_rate_tier;
+            publication_input.prepaid_rate_tier = request.admission_budget.prepaid_rate_tier;
+            publication_input.predicted_source = request.admission_budget.predicted_source;
+            publication_input.token_rate = request.admission_budget.token_rate.clone();
             let published = match self
                 .publication
                 .publish_attributed(claim, publication_input, request.attribution.clone())

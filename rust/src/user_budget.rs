@@ -1576,6 +1576,58 @@ fn rules_exceeded(
     Ok(false)
 }
 
+/// The member's profile concurrency ceiling over one pool: every active
+/// reservation counts, whatever window or model produced it. Admitted after
+/// the funding split so a prepaid-first request runs at its own ceiling, and
+/// still inside the admission transaction, so a refusal leaves no row.
+pub(crate) fn profile_concurrency_exceeded(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+    user_id: &str,
+    limit: Option<i64>,
+) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+    let Some(limit) = limit else {
+        return Ok(false);
+    };
+    let active_count: i64 = crate::db::hot_statements::query_row(
+        connection,
+        "SELECT COUNT(*) FROM user_budget_reservations \
+         WHERE user_id = ?1 AND status = 'active'",
+        [user_id],
+        |row| row.get(0),
+    )?;
+    Ok(exceeds(limit, active_count, 1, 0))
+}
+
+/// The requested-tokens-per-second admission result for one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenRateOutcome {
+    Disabled,
+    Allowed,
+    Exceeded,
+    NotEnforceable,
+}
+
+/// Charge one request's conservative worst-case token proof against the
+/// member's process-local second bucket. A declared ceiling with no proof is
+/// not enforceable and is refused, never admitted unpriced.
+pub(crate) fn admit_token_rate(
+    limit: Option<u32>,
+    limiter: Option<&crate::request::TokenRateLimiter>,
+    user_id: Option<&str>,
+    proof: Option<&BudgetProof>,
+) -> TokenRateOutcome {
+    let (Some(limit), Some(limiter), Some(user_id)) = (limit, limiter, user_id) else {
+        return TokenRateOutcome::Disabled;
+    };
+    let Some(tokens) = proof.and_then(single_attempt_worst_tokens) else {
+        return TokenRateOutcome::NotEnforceable;
+    };
+    match limiter.admit_at(limit, user_id, tokens, std::time::Instant::now()) {
+        crate::request::TokenRateDecision::Allowed { .. } => TokenRateOutcome::Allowed,
+        crate::request::TokenRateDecision::Limited { .. } => TokenRateOutcome::Exceeded,
+    }
+}
+
 /// Record one transitioned attempt's usage facts idempotently. The attempt
 /// table is keyed by attempt/request only, so both user and instance-global
 /// settlement fold the same rows.
@@ -1876,5 +1928,92 @@ mod hard_cost_tests {
         };
         assert!(hold_for_admission(1, 0, Some(&unbounded), false, true).is_none());
         assert!(hold_for_retry(1, 0, Some(&unbounded), false, true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod token_rate_tests {
+    use super::*;
+    use crate::request::TokenRateLimiter;
+
+    fn proof(tokens: i64) -> BudgetProof {
+        BudgetProof {
+            input_worst_case_tokens: 0,
+            requested_output_tokens: Some(tokens),
+            tariff_microdollars_per_million_tokens: None,
+        }
+    }
+
+    #[test]
+    fn a_profile_ceiling_charges_the_worst_case_proof_once_per_request() {
+        let limiter = TokenRateLimiter::default();
+        assert_eq!(
+            admit_token_rate(
+                Some(600),
+                Some(&limiter),
+                Some("member-a"),
+                Some(&proof(600))
+            ),
+            TokenRateOutcome::Allowed
+        );
+        assert_eq!(
+            admit_token_rate(
+                Some(600),
+                Some(&limiter),
+                Some("member-a"),
+                Some(&proof(600))
+            ),
+            TokenRateOutcome::Exceeded
+        );
+        assert_eq!(
+            admit_token_rate(
+                Some(600),
+                Some(&limiter),
+                Some("member-b"),
+                Some(&proof(600))
+            ),
+            TokenRateOutcome::Allowed,
+            "each member owns a separate bucket"
+        );
+    }
+
+    #[test]
+    fn a_declared_ceiling_without_a_proof_fails_closed() {
+        let limiter = TokenRateLimiter::default();
+        assert_eq!(
+            admit_token_rate(Some(1000), Some(&limiter), Some("member-a"), None),
+            TokenRateOutcome::NotEnforceable
+        );
+        let unbounded_output = BudgetProof {
+            input_worst_case_tokens: 10,
+            requested_output_tokens: None,
+            tariff_microdollars_per_million_tokens: None,
+        };
+        assert_eq!(
+            admit_token_rate(
+                Some(1000),
+                Some(&limiter),
+                Some("member-a"),
+                Some(&unbounded_output)
+            ),
+            TokenRateOutcome::NotEnforceable
+        );
+    }
+
+    #[test]
+    fn an_absent_ceiling_limiter_or_principal_admits_nothing_to_charge() {
+        let limiter = TokenRateLimiter::default();
+        assert_eq!(
+            admit_token_rate(None, Some(&limiter), Some("member-a"), Some(&proof(10))),
+            TokenRateOutcome::Disabled
+        );
+        assert_eq!(
+            admit_token_rate(Some(1000), None, Some("member-a"), Some(&proof(10))),
+            TokenRateOutcome::Disabled
+        );
+        assert_eq!(
+            admit_token_rate(Some(1000), Some(&limiter), None, Some(&proof(10))),
+            TokenRateOutcome::Disabled
+        );
     }
 }

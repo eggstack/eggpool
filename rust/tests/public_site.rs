@@ -28,6 +28,8 @@ use eggpool::{
     identity,
     providers::ProviderClientPool,
     public_site::{self, AssetRefusal},
+    public_site_content::{PageUpdate, StateUpdate, set_plan_listed, write_page, write_state},
+    public_stats::PUBLIC_STATS_READ_LIMIT,
     quota::QuotaEstimator,
     routing::{EligibilityPolicy, RoutingRouter},
     runtime_lifecycle::{RuntimeGeneration, RuntimeManager},
@@ -35,7 +37,27 @@ use eggpool::{
     wire::WireRuntime,
 };
 use tempfile::tempdir;
+use tokio_rusqlite::rusqlite::params;
 use tower::ServiceExt;
+
+/// The public content security policy.
+///
+/// The public surface is server-rendered, so its policy refuses every source
+/// by default and names only the inline stylesheet and the instance's own
+/// images. A browser therefore refuses to run a script on this surface even
+/// if one were introduced by mistake.
+const PUBLIC_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// The documentation paths, each of which must render unauthenticated.
+const DOC_PATHS: [&str; 7] = [
+    "/site/docs",
+    "/site/docs/quickstart",
+    "/site/docs/api",
+    "/site/docs/clients",
+    "/site/docs/models",
+    "/site/docs/limits",
+    "/site/docs/troubleshooting",
+];
 
 const SENTINEL_SECRET: &str = "sentinel-operator-secret-value";
 
@@ -149,16 +171,51 @@ async fn app_state(config: Config, database: Database) -> AppState {
 }
 
 async fn get(app: &axum::Router, path: &str) -> (u16, Vec<(String, String)>, String) {
-    let response = app
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .uri(path)
-                .body(Body::empty())
-                .expect("request builds"),
-        )
-        .await
-        .expect("router responds");
+    send(app, path, None, None).await
+}
+
+/// The same request with a session cookie and a loopback peer, so a signed-in
+/// operator or member can be observed at the front door. The peer is a
+/// loopback address because a browser session over a plaintext transport from
+/// anywhere else is refused.
+async fn get_as_session(
+    app: &axum::Router,
+    path: &str,
+    cookie: &str,
+) -> (u16, Vec<(String, String)>, String) {
+    send(
+        app,
+        path,
+        Some(cookie),
+        Some("127.0.0.1:40000".parse().expect("loopback peer")),
+    )
+    .await
+}
+
+async fn send(
+    app: &axum::Router,
+    path: &str,
+    cookie: Option<&str>,
+    peer: Option<std::net::SocketAddr>,
+) -> (u16, Vec<(String, String)>, String) {
+    let mut builder = axum::http::Request::builder().uri(path);
+    if let Some(cookie) = cookie {
+        builder = builder.header("cookie", cookie);
+    }
+    let mut request = builder.body(Body::empty()).expect("request builds");
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(eggserve_server::interop::ConnectionInfoExt(
+                eggserve_primitives::connection_info::ConnectionInfo::new(
+                    None,
+                    Some(peer),
+                    eggserve_primitives::connection_info::Scheme::Http,
+                    None,
+                ),
+            ));
+    }
+    let response = app.clone().oneshot(request).await.expect("router responds");
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -214,7 +271,7 @@ async fn an_operator_public_profile_serves_the_landing_and_pricing_pages() {
         );
         assert_eq!(
             header(&headers, "content-security-policy"),
-            Some("frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+            Some(PUBLIC_CSP),
             "{path}"
         );
         assert!(header(&headers, "set-cookie").is_none(), "{path}");
@@ -256,9 +313,113 @@ async fn the_public_page_is_unauthenticated_but_the_early_return_is_path_scoped(
     // which proves the early return happens before the access-state read.
     let (status, _headers, _body) = get(&app, "/site").await;
     assert_eq!(status, 200);
-    // The early return is path-scoped: the admin surface is still refused.
-    let (status, _headers, _body) = get(&app, "/").await;
+    // The early return is path-scoped: the console surface is still refused.
+    let (status, _headers, _body) = get(&app, "/accounts").await;
     assert_ne!(status, 200);
+}
+
+#[tokio::test]
+async fn the_front_door_serves_the_console_to_an_operator_and_the_site_to_a_visitor() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M016 strong admin password")
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    let app = build_router(app_state(public_config(), database.clone()).await);
+
+    // A visitor with no session is served the public site at the front door:
+    // no sign-in handoff, no refusal, the same page the site serves.
+    let (status, headers, body) = get(&app, "/").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        header(&headers, "content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(body.contains("Acme Gateway"), "{body}");
+    assert!(body.contains(r#"class="site-nav""#), "{body}");
+    assert!(!body.contains(r#"id="dashboard-content""#), "{body}");
+
+    // A signed-in operator keeps the console at the same path.
+    let session = eggpool::web_session::issue(&database, &admin.id)
+        .await
+        .unwrap();
+    let cookie = format!("eggpool_session={}", session.session_token);
+    let (status, _headers, body) = get_as_session(&app, "/", &cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#"id="dashboard-content""#), "{body}");
+    assert!(!body.contains("Acme Gateway"), "{body}");
+}
+
+#[tokio::test]
+async fn a_member_session_reaches_the_public_front_door() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M016 strong admin password")
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    let member = identity::create_member_without_profile(
+        &database,
+        &admin.id,
+        "member",
+        "M016 strong member temporary password",
+    )
+    .await
+    .unwrap();
+    // The temporary password is replaced so the member session is not held
+    // at the password-change fence.
+    identity::reset_password(&database, "member", "M016 strong member password")
+        .await
+        .unwrap();
+    let app = build_router(app_state(public_config(), database.clone()).await);
+
+    let session = eggpool::web_session::issue(&database, &member.id)
+        .await
+        .unwrap();
+    let cookie = format!("eggpool_session={}", session.session_token);
+    let (status, _headers, body) = get_as_session(&app, "/", &cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Acme Gateway"), "{body}");
+    assert!(!body.contains(r#"id="dashboard-content""#), "{body}");
+
+    // The member is still refused the console the front door also serves.
+    let (status, _headers, _body) = get_as_session(&app, "/accounts", &cookie).await;
+    assert_ne!(status, 200);
+}
+
+#[tokio::test]
+async fn a_closed_profile_keeps_the_console_at_the_front_door() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M016 strong admin password")
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    let mut config = public_config();
+    config.deployment.profile = "local".to_owned();
+    let app = build_router(app_state(config, database.clone()).await);
+
+    // A closed profile has no public front door: the console keeps the apex
+    // and an anonymous browser is handed to the sign-in page.
+    let (status, headers, _body) = get(&app, "/").await;
+    assert_eq!(status, 303, "{headers:?}");
+    assert_eq!(header(&headers, "location"), Some("/login"));
+
+    // The console is still there for a signed-in operator.
+    let session = eggpool::web_session::issue(&database, &admin.id)
+        .await
+        .unwrap();
+    let cookie = format!("eggpool_session={}", session.session_token);
+    let (status, _headers, body) = get_as_session(&app, "/", &cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#"id="dashboard-content""#), "{body}");
 }
 
 #[tokio::test]
@@ -529,4 +690,673 @@ fn the_public_site_snapshot_is_deterministic_and_digest_bound() {
     let mut other = public_config();
     other.public_site.brand_name = "Another Gateway".to_owned();
     assert_ne!(public_site::default_for(&other).digest, first.digest);
+}
+
+// ---------------------------------------------------------------------------
+// M015: console-editable public site content, the public stats disclosure, and
+// the plan listing flag.
+//
+// These assertions are deliberately about DATA rather than about wording. A
+// public page may phrase itself however the renderer likes; what must not
+// change is which facts reach an anonymous reader. Each probe row therefore
+// carries a distinctive sentinel for every fact, and each assertion says
+// which side of the disclosure line that fact sits on: the model id and the
+// aggregate token totals are published, while the provider id, the account
+// name, the cost, the error text, and both request identities are not.
+// ---------------------------------------------------------------------------
+
+const PUBLIC_PAGE_PATHS: [&str; 8] = [
+    "/site",
+    "/site/stats",
+    "/site/pricing",
+    "/site/about",
+    "/site/faq",
+    "/site/terms",
+    "/site/privacy",
+    "/site/quickstart",
+];
+
+/// A sentinelled request row, with the parent rows its foreign keys require.
+async fn insert_probe_request(database: &Database) {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts(name, api_key_env, provider_id)
+                 VALUES ('m015-account-name', 'M015_PROBE_KEY', 'm015-secret-provider')",
+                [],
+            )?;
+            let account_id = connection.query_row(
+                "SELECT id FROM accounts WHERE name = 'm015-account-name'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            connection.execute(
+                "INSERT INTO models(model_id, display_name, provider_id)
+                 VALUES ('m015-probe-model', 'M015 probe model', 'm015-secret-provider')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO requests(
+                    account_id, model_id, status, input_tokens, output_tokens,
+                    cost_microdollars, upstream_latency_ms, provider_id, started_at,
+                    streamed, first_byte_ms, error_message, upstream_request_id,
+                    proxy_request_id)
+                 VALUES (?1, 'm015-probe-model', 'error', 13571113, 24680246, 987654321,
+                    42.5, 'm015-secret-provider', datetime('now', '-1 hour'), 1, 17,
+                    'm015-secret-error-text', 'm015-secret-upstream-request',
+                    'm015-secret-proxy-request')",
+                params![account_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the probe request is inserted");
+}
+
+async fn insert_probe_plan(database: &Database, id: &str, name: &str) {
+    let id = id.to_owned();
+    let name = name.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(
+                    id, name, description, price_microdollars, interval, version)
+                 VALUES (?1, ?2, 'A plan the operator published', 1500000, 'month', 1)",
+                params![id.as_str(), name.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the probe plan is inserted");
+}
+
+/// A state write that changes nothing, so a test can set exactly one field.
+fn empty_state() -> StateUpdate {
+    StateUpdate {
+        stats_enabled: false,
+        currency_label: None,
+        brand_name: None,
+        tagline: None,
+        intro: None,
+        pricing_copy: None,
+        primary_color: None,
+        accent_color: None,
+        terms_url: None,
+        privacy_url: None,
+    }
+}
+
+#[tokio::test]
+async fn a_closed_profile_serves_no_public_page() {
+    let (_directory, database) = database().await;
+    let mut config = public_config();
+    config.deployment.profile = "local".to_owned();
+    let app = build_router(app_state(config, database).await);
+    for path in PUBLIC_PAGE_PATHS {
+        let (status, _headers, _body) = get(&app, path).await;
+        assert_eq!(status, 404, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_operator_public_profile_serves_every_public_page() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    for path in PUBLIC_PAGE_PATHS {
+        let (status, headers, body) = get(&app, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            header(&headers, "content-type"),
+            Some("text/html; charset=utf-8"),
+            "{path}"
+        );
+        assert_eq!(
+            header(&headers, "content-security-policy"),
+            Some(PUBLIC_CSP),
+            "{path}"
+        );
+        assert!(header(&headers, "set-cookie").is_none(), "{path}");
+        for forbidden in ["/admin/", "/api/stats", "/api/user-budget", SENTINEL_SECRET] {
+            assert!(!body.contains(forbidden), "{path} carries {forbidden}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stored_page_edit_is_visible_on_the_next_public_request() {
+    let (_directory, database) = database().await;
+    write_page(
+        &database,
+        "m015-admin",
+        &PageUpdate {
+            slug: "about".to_owned(),
+            title: "About this service".to_owned(),
+            subtitle: "A stored subtitle".to_owned(),
+            body: "A stored body the operator wrote.".to_owned(),
+            enabled: true,
+        },
+    )
+    .await
+    .expect("the page writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/about").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("A stored subtitle"), "{body}");
+    assert!(body.contains("A stored body the operator wrote."), "{body}");
+}
+
+#[tokio::test]
+async fn a_stored_brand_override_is_visible_on_the_next_public_request() {
+    let (_directory, database) = database().await;
+    let mut update = empty_state();
+    update.brand_name = Some("The Stored Brand".to_owned());
+    write_state(&database, "m015-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("The Stored Brand"), "{body}");
+    assert!(
+        !body.contains("Acme Gateway"),
+        "the stored override wins over the configured baseline: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_page_is_not_served() {
+    let (_directory, database) = database().await;
+    write_page(
+        &database,
+        "m015-admin",
+        &PageUpdate {
+            slug: "faq".to_owned(),
+            title: "A stored question".to_owned(),
+            subtitle: String::new(),
+            body: String::new(),
+            enabled: false,
+        },
+    )
+    .await
+    .expect("the page writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/faq").await;
+    assert_eq!(status, 404, "{body}");
+}
+
+#[tokio::test]
+async fn a_stored_body_is_escaped_in_the_rendered_page() {
+    let (_directory, database) = database().await;
+    write_page(
+        &database,
+        "m015-admin",
+        &PageUpdate {
+            slug: "about".to_owned(),
+            title: "<script>alert(1)</script>".to_owned(),
+            subtitle: "quote \" and <b>bold</b>".to_owned(),
+            body: "<img src=x onerror=alert(2)>".to_owned(),
+            enabled: true,
+        },
+    )
+    .await
+    .expect("the page writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/about").await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("<script>alert(1)</script>"), "{body}");
+    assert!(!body.contains("<img src=x onerror=alert(2)>"), "{body}");
+    assert!(body.contains("&lt;script&gt;"), "{body}");
+    assert!(
+        body.contains("&lt;img src=x onerror=alert(2)&gt;"),
+        "{body}"
+    );
+    assert!(body.contains("&quot;"), "{body}");
+}
+
+#[tokio::test]
+async fn the_stats_page_publishes_nothing_while_the_switch_is_off() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("m015-probe-model"),
+        "the switch is off, so no model reaches the page: {body}"
+    );
+    assert!(
+        !body.contains("13571113") && !body.contains("24680246"),
+        "the switch is off, so no token figure reaches the page: {body}"
+    );
+}
+
+#[tokio::test]
+async fn the_stats_page_publishes_the_model_and_no_operator_identifying_fact() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m015-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    // The approved disclosure is aggregate totals plus per-model names and
+    // latency, so the probe's token totals and its model id are public
+    // information and must appear.
+    assert!(
+        body.contains("m015-probe-model"),
+        "the model is public information: {body}"
+    );
+    assert!(
+        body.contains("13571113") && body.contains("24680246"),
+        "the aggregate token totals are published: {body}"
+    );
+    // Everything else the probe row carries is operator-identifying or
+    // private, and none of it may reach an anonymous reader.
+    for forbidden in [
+        "m015-secret-provider",
+        "m015-account-name",
+        "m015-secret-error-text",
+        "m015-secret-upstream-request",
+        "m015-secret-proxy-request",
+        "987654321",
+        "M015_PROBE_KEY",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "the public page discloses {forbidden}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_listed_plan_appears_publicly_and_an_unlisted_one_does_not() {
+    let (_directory, database) = database().await;
+    insert_probe_plan(&database, "m015-listed", "M015 Listed Plan").await;
+    insert_probe_plan(&database, "m015-unlisted", "M015 Unlisted Plan").await;
+    set_plan_listed(&database, "m015-admin", "m015-listed", true)
+        .await
+        .expect("the plan is listed");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("M015 Listed Plan"), "{body}");
+    assert!(
+        !body.contains("M015 Unlisted Plan"),
+        "an unlisted plan is not published: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The public stats cache and the public read budget are both process-wide, so
+// every test in this binary that reads the public statistics uses the same
+// probe fixture. Whichever test populates the cache first, the cached
+// snapshot carries the same model, and no test can observe another test's
+// request rows.
+// ---------------------------------------------------------------------------
+
+/// A second model and request, written after the first public read.
+///
+/// The cached snapshot cannot contain it, so a later read that still omits it
+/// proves the page was served from the cache rather than from a fresh
+/// aggregate over the request table.
+async fn insert_late_probe_request(database: &Database) {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models(model_id, display_name, provider_id)
+                 VALUES ('m015-late-probe-model', 'M015 late probe model', 'm015-secret-provider')",
+                [],
+            )?;
+            let account_id = connection.query_row(
+                "SELECT id FROM accounts WHERE name = 'm015-account-name'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            connection.execute(
+                "INSERT INTO requests(
+                    account_id, model_id, status, input_tokens, output_tokens,
+                    cost_microdollars, upstream_latency_ms, provider_id, started_at,
+                    streamed, first_byte_ms, error_message, upstream_request_id,
+                    proxy_request_id)
+                 VALUES (?1, 'm015-late-probe-model', 'error', 13571113, 24680246, 987654321,
+                    42.5, 'm015-secret-provider', datetime('now', '-1 hour'), 1, 17,
+                    'm015-secret-error-text', 'm015-secret-upstream-request',
+                    'm015-late-secret-proxy-request')",
+                params![account_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the late probe request is inserted");
+}
+
+/// A request that carries a peer address, so the public read budget has a
+/// bucket to count.
+async fn get_from_peer(
+    app: &axum::Router,
+    path: &str,
+    peer: std::net::SocketAddr,
+) -> (u16, Vec<(String, String)>, String) {
+    let mut request = axum::http::Request::builder()
+        .uri(path)
+        .body(Body::empty())
+        .expect("request builds");
+    request
+        .extensions_mut()
+        .insert(eggserve_server::interop::ConnectionInfoExt(
+            eggserve_primitives::connection_info::ConnectionInfo::new(
+                None,
+                Some(peer),
+                eggserve_primitives::connection_info::Scheme::Http,
+                None,
+            ),
+        ));
+    let response = app.clone().oneshot(request).await.expect("router responds");
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body reads");
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn the_public_stats_read_is_served_from_the_cached_snapshot() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m015-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, _headers, first) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{first}");
+    assert!(
+        first.contains("m015-probe-model"),
+        "the first read publishes the probe model: {first}"
+    );
+
+    // A row written after the first read is invisible while the cached
+    // snapshot is live: the page is served from the cache, not from a fresh
+    // aggregate over the request table. The two renders are byte-identical,
+    // which is true only when the same cached snapshot answered both reads.
+    insert_late_probe_request(&database).await;
+    let (status, _headers, second) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{second}");
+    assert!(
+        !second.contains("m015-late-probe-model"),
+        "the cached snapshot is served: {second}"
+    );
+    assert_eq!(
+        first, second,
+        "a live cache answers both reads with the same snapshot"
+    );
+}
+
+#[tokio::test]
+async fn the_public_stats_read_budget_refuses_a_peer_that_exhausts_its_window() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m015-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let peer: std::net::SocketAddr = "203.0.113.7:40000".parse().expect("a peer address");
+    for index in 0..PUBLIC_STATS_READ_LIMIT {
+        let (status, _headers, body) = get_from_peer(&app, "/site/stats", peer).await;
+        assert_eq!(status, 200, "read {index} is admitted: {body}");
+    }
+    let (status, _headers, body) = get_from_peer(&app, "/site/stats", peer).await;
+    assert_eq!(status, 429, "the exhausted peer is refused: {body}");
+    assert!(
+        !body.contains("m015-probe-model"),
+        "a refused read publishes nothing: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The code-owned documentation section, the statistics chart, and the public
+// content security policy.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_documentation_index_and_every_topic_render_unauthenticated() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, headers, index) = get(&app, "/site/docs").await;
+    assert_eq!(status, 200, "{index}");
+    assert_eq!(
+        header(&headers, "content-security-policy"),
+        Some(PUBLIC_CSP),
+        "/site/docs"
+    );
+    // The index lists exactly the fixed topic vocabulary.
+    for title in [
+        "Endpoint quickstart",
+        "API reference",
+        "Client setup",
+        "Models and routing",
+        "Plans and limits",
+        "Troubleshooting",
+    ] {
+        assert!(index.contains(title), "the index lists {title}: {index}");
+    }
+    for path in DOC_PATHS.iter().skip(1) {
+        assert!(index.contains(path), "the index links {path}: {index}");
+    }
+
+    for path in DOC_PATHS.iter().skip(1) {
+        let (status, headers, body) = get(&app, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            header(&headers, "content-security-policy"),
+            Some(PUBLIC_CSP),
+            "{path}"
+        );
+        assert!(body.contains("site-docs-body"), "{path}: {body}");
+        assert!(body.contains("site-doc-section"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn the_documentation_topics_describe_the_public_contract() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (_status, _headers, quickstart) = get(&app, "/site/docs/quickstart").await;
+    assert!(
+        quickstart.contains("/v1/chat/completions"),
+        "the quickstart names the endpoint: {quickstart}"
+    );
+    assert!(
+        quickstart.contains("x-api-key"),
+        "the quickstart names the credential form: {quickstart}"
+    );
+    assert!(
+        quickstart.contains("site-code"),
+        "the quickstart renders its command verbatim: {quickstart}"
+    );
+
+    let (_status, _headers, api) = get(&app, "/site/docs/api").await;
+    assert!(
+        api.contains("/v1/responses"),
+        "the api reference names the responses endpoint: {api}"
+    );
+    assert!(
+        api.contains("429"),
+        "the api reference explains a status code: {api}"
+    );
+}
+
+#[tokio::test]
+async fn a_closed_profile_serves_no_documentation_path() {
+    let (_directory, database) = database().await;
+    let mut config = public_config();
+    config.deployment.profile = "local".to_owned();
+    let app = build_router(app_state(config, database).await);
+    for path in DOC_PATHS {
+        let (status, _headers, _body) = get(&app, path).await;
+        assert_eq!(status, 404, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_documentation_topic_is_not_a_public_path() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    // The vocabulary is fixed, so an unknown slug is not a public path. The
+    // normal gate refuses it, and the refusal is indistinguishable from the
+    // answer for any other path that does not exist: no public shell, no
+    // branding, no documentation, and no public policy.
+    let (status, headers, body) = get(&app, "/site/docs/unknown").await;
+    assert_ne!(status, 200, "an unknown topic is never served");
+    assert!(!body.contains("site-shell"), "no public shell: {body}");
+    assert!(!body.contains("site-docs"), "no documentation: {body}");
+    assert!(
+        !headers
+            .iter()
+            .any(|(name, _)| name == "content-security-policy"),
+        "an unmounted path carries no policy: {headers:?}"
+    );
+    // It answers exactly like another path that does not exist, so the
+    // refusal reveals nothing about the instance or the vocabulary.
+    let (other_status, _other_headers, other_body) = get(&app, "/site/unknown").await;
+    assert_eq!(status, other_status, "the same answer as an unmounted path");
+    assert_eq!(body, other_body, "the same body as an unmounted path");
+}
+
+#[tokio::test]
+async fn an_unknown_documentation_topic_is_refused_at_the_gate_on_a_managed_instance() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database)
+        .await
+        .expect("the fresh state is marked");
+    let (admin, _) =
+        identity::bootstrap_admin(&database, "admin", "M017 strong admin password passphrase")
+            .await
+            .expect("the administrator bootstraps");
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .expect("the instance reaches managed access");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/docs/unknown").await;
+
+    // The vocabulary is fixed, so an unknown slug is not a public path. On a
+    // managed instance the gate refuses it before the router is reached, so
+    // the visitor is never served a page.
+    assert_ne!(status, 200, "an unknown topic is never served");
+    assert!(!body.contains("site-shell"), "no public shell: {body}");
+    assert!(!body.contains("site-docs"), "no documentation: {body}");
+    assert_eq!(status, 401, "the managed gate refuses it: {body}");
+    // It is the same refusal any other path that does not exist receives.
+    let (other_status, _other_headers, other_body) = get(&app, "/site/unknown").await;
+    assert_eq!(status, other_status, "the same answer as an unmounted path");
+    assert_eq!(body, other_body, "the same body as an unmounted path");
+}
+
+#[tokio::test]
+async fn the_stats_page_publishes_the_summary_the_freshness_line_and_the_chart() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m017-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("site-summary"),
+        "the summary is published: {body}"
+    );
+    assert!(
+        body.contains("site-freshness"),
+        "the freshness line is published: {body}"
+    );
+    assert!(
+        body.contains("24 hours"),
+        "the page states the window length: {body}"
+    );
+    // The chart is server-rendered markup, not a script and not an asset.
+    assert!(
+        body.contains("<svg class=\"site-chart\""),
+        "the chart is inline markup: {body}"
+    );
+    assert!(
+        body.contains("site-chart-axis"),
+        "the chart carries an hour axis: {body}"
+    );
+    assert!(
+        body.contains("site-legend"),
+        "the chart carries a legend: {body}"
+    );
+    assert!(
+        body.contains("site-chart-seg-"),
+        "the chart stacks the busiest models: {body}"
+    );
+}
+
+#[tokio::test]
+async fn no_public_page_carries_a_script_or_an_external_resource() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    for path in [
+        "/site",
+        "/site/stats",
+        "/site/pricing",
+        "/site/about",
+        "/site/docs",
+        "/site/docs/quickstart",
+        "/site/docs/api",
+        "/site/docs/clients",
+        "/site/docs/models",
+        "/site/docs/limits",
+        "/site/docs/troubleshooting",
+    ] {
+        let (status, headers, body) = get(&app, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            header(&headers, "content-security-policy"),
+            Some(PUBLIC_CSP),
+            "{path}"
+        );
+        assert!(!body.contains("<script"), "{path} carries a script: {body}");
+        assert!(
+            !body.contains(" src=\"http"),
+            "{path} loads an external resource: {body}"
+        );
+        assert!(
+            !body.contains("rel=\"stylesheet\""),
+            "{path} links an external stylesheet: {body}"
+        );
+        assert!(!body.contains("<iframe"), "{path} frames: {body}");
+    }
 }

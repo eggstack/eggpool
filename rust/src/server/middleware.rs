@@ -161,6 +161,12 @@ pub(super) async fn authenticate(
     }
 
     let Some(session_token) = crate::web_session::session_cookie_value(request.headers()) else {
+        // The front door of a public instance needs no credential: it
+        // answers with the public site. The console it also serves is
+        // reached through a session, so an operator still signs in.
+        if is_public_front_door(&path, request.method(), &state.server) {
+            return next.run(request).await;
+        }
         // A presented credential is a machine client. Keep the JSON refusal
         // so a personal token cannot be turned into a browser sign-in.
         if supplied_key.is_none() && sign_in_handoff_applies(&path, request.method(), &access_state)
@@ -186,6 +192,12 @@ pub(super) async fn authenticate(
                 crate::security_events::SecurityPrincipalKind::BrowserSession,
                 None,
             );
+            // The credential was rejected, but the front door is a public
+            // surface: the visitor still gets the public site instead of a
+            // refusal.
+            if is_public_front_door(&path, request.method(), &state.server) {
+                return next.run(request).await;
+            }
             return unauthorized("Sign in required");
         }
         Err(_) => return auth_unavailable(),
@@ -203,8 +215,19 @@ pub(super) async fn authenticate(
     );
     let account_surface = account_surface
         || path.starts_with("/account/tokens")
+        // The member money surfaces are member self-service writes: every one
+        // takes the account from the session and none is administrative, so a
+        // member must reach them. Without this arm the mounted member billing
+        // routes answer 403 before their handler runs.
+        || path.starts_with("/account/billing/")
         || personal_upstream_member_path(&path);
-    if principal.role != "admin" && !account_surface {
+    // The front door is a public surface, so a member who is not an
+    // operator is a visitor there rather than an intruder: the front door
+    // answers with the public site instead of refusing the session.
+    if principal.role != "admin"
+        && !account_surface
+        && !is_public_front_door(&path, request.method(), &state.server)
+    {
         // A member is refused an administrative path with a page that names
         // the refusal and points at the member surface the member does have,
         // rather than a bare text body.
@@ -372,8 +395,26 @@ fn is_unconditionally_public(path: &str) -> bool {
 /// The public site is deliberately absent from `is_unconditionally_public`,
 /// which takes no state and therefore cannot express the profile gate.
 fn is_public_site_path(path: &str) -> bool {
+    // The public pages are listed exactly. The vocabulary is fixed, so a
+    // prefix rule would make every future /site route public by accident.
     path == "/site"
+        || path == "/site/stats"
         || path == "/site/pricing"
+        || path == "/site/about"
+        || path == "/site/faq"
+        || path == "/site/terms"
+        || path == "/site/privacy"
+        || path == "/site/quickstart"
+        // The code-owned documentation section. The seven paths are
+        // listed exactly, so an unknown topic slug is not a public path
+        // and is refused by the normal gate instead of being answered.
+        || path == "/site/docs"
+        || path == "/site/docs/quickstart"
+        || path == "/site/docs/api"
+        || path == "/site/docs/clients"
+        || path == "/site/docs/models"
+        || path == "/site/docs/limits"
+        || path == "/site/docs/troubleshooting"
         || path.starts_with("/site/static/logo/")
         || path.starts_with("/site/static/favicon/")
         // Self-service registration. The five paths are listed exactly: a
@@ -383,6 +424,20 @@ fn is_public_site_path(path: &str) -> bool {
         || path == "/site/verify"
         || path == "/site/recover"
         || path == "/site/reset"
+}
+
+/// Whether a request addresses the front door of an operator-public instance.
+///
+/// The front door is a public surface: it answers with the public site for a
+/// visitor who is not a signed-in operator, and the console stays at the
+/// same path for one who is. The gate is state-aware for the same reason the
+/// public site is: the profile-blind unconditional-public list cannot express
+/// "this path is public only under a public profile", and a closed profile
+/// keeps the console at the apex.
+fn is_public_front_door(path: &str, method: &http::Method, server: &ServerState) -> bool {
+    server.deployment_profile.is_operator_public()
+        && path == "/"
+        && matches!(*method, http::Method::GET | http::Method::HEAD)
 }
 
 fn is_unsafe_method(method: &http::Method) -> bool {
@@ -410,6 +465,12 @@ fn auth_unavailable() -> Response {
 
 pub(super) fn requires_auth(path: &str, method: &http::Method, server: &ServerState) -> bool {
     if is_unconditionally_public(path) {
+        return false;
+    }
+    // The front door of an operator-public instance answers with the public
+    // site, so it needs no credential. The console it also serves is reached
+    // through a session, which this predicate does not model.
+    if server.deployment_profile.is_operator_public() && path == "/" {
         return false;
     }
     // A machine credential authenticates this path, not a session or a key, so
@@ -565,31 +626,79 @@ pub(super) async fn admit_inference_body(
         );
     };
     let active_fairness = &lease.generation().config().admission_fairness;
-    let fairness_policy = crate::request::AdmissionFairnessPolicy {
-        requests_per_minute_per_principal: active_fairness.requests_per_minute_per_principal,
-        global_requests_per_minute: active_fairness.global_requests_per_minute,
-        max_tracked_principals: active_fairness.max_tracked_principals,
-    };
     let principal_id = request
         .extensions()
         .get::<crate::identity::AuthenticatedPrincipal>()
-        .and_then(|principal| principal.user_id.as_deref());
-    let fairness_headers =
-        match state
-            .admission_fairness
-            .admit_at(fairness_policy, principal_id, Instant::now())
-        {
-            crate::request::AdmissionFairnessDecision::Disabled => None,
-            crate::request::AdmissionFairnessDecision::Allowed { remaining, scope } => {
-                Some((remaining, scope))
-            }
-            crate::request::AdmissionFairnessDecision::Limited {
-                retry_after_seconds,
-                scope,
-            } => {
-                return fairness_limited_response(surface, retry_after_seconds, scope);
-            }
-        };
+        .and_then(|principal| principal.user_id.clone());
+    // Resolve the member policy once, before the body is read, so the minute
+    // bucket applies the profile ceiling and the coordinator reuses the same
+    // snapshot for the publication facts.
+    let admission = match principal_id.as_deref() {
+        Some(user_id) => match lease.generation().inference().model_policy_service() {
+            Some(service) => match service.snapshot(user_id).await {
+                Ok(policy) => crate::coordinator::AdmissionContext {
+                    policy: Some(policy),
+                    token_rate: Some(state.token_rate.clone()),
+                    ..Default::default()
+                },
+                // The endpoint owns the typed refusal; an unavailable policy
+                // here must never widen the rate ceiling.
+                Err(_) => crate::coordinator::AdmissionContext::default(),
+            },
+            None => crate::coordinator::AdmissionContext::default(),
+        },
+        None => crate::coordinator::AdmissionContext::default(),
+    };
+    // The rate buckets follow the source that will most likely fund the
+    // request. It is a prediction only: money and concurrency are decided by
+    // the split inside the admission transaction. With accounting disabled, or
+    // for an unattributable caller, the member's own assignment set applies and
+    // no extra read is issued.
+    let mut admission = admission;
+    if state.server.accounting_enabled()
+        && admission.policy.is_some()
+        && let Some(user_id) = principal_id.as_deref()
+    {
+        admission.predicted_source = predicted_funding_source(&state, user_id).await;
+    }
+    let profile_minute_rate = match admission.policy.as_ref() {
+        Some(policy) => {
+            crate::model_policy::resolve_rate_tier(
+                policy.rate_tier(),
+                policy.prepaid_rate_tier(),
+                admission
+                    .predicted_source
+                    .unwrap_or(crate::model_policy::RateFundingSource::Plan),
+            )
+            .max_requests_per_minute
+        }
+        None => None,
+    };
+    let per_principal_rate = effective_principal_rate(
+        active_fairness.requests_per_minute_per_principal,
+        profile_minute_rate,
+    );
+    let fairness_policy = crate::request::AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: per_principal_rate,
+        global_requests_per_minute: active_fairness.global_requests_per_minute,
+        max_tracked_principals: active_fairness.max_tracked_principals,
+    };
+    let fairness_headers = match state.admission_fairness.admit_at(
+        fairness_policy,
+        principal_id.as_deref(),
+        Instant::now(),
+    ) {
+        crate::request::AdmissionFairnessDecision::Disabled => None,
+        crate::request::AdmissionFairnessDecision::Allowed { remaining, scope } => {
+            Some((remaining, scope))
+        }
+        crate::request::AdmissionFairnessDecision::Limited {
+            retry_after_seconds,
+            scope,
+        } => {
+            return fairness_limited_response(surface, retry_after_seconds, scope);
+        }
+    };
     let ceiling = crate::request::resource_budget::effective_ceiling(limit);
     // Malformed Content-Length is a client error, not an absent value: fail
     // closed with 400 instead of granting the cheap 32 KiB reservation path.
@@ -675,6 +784,7 @@ pub(super) async fn admit_inference_body(
     let collected = Bytes::from(collected);
     request.extensions_mut().insert(Arc::new(lease));
     request.extensions_mut().insert(Arc::new(reservation));
+    request.extensions_mut().insert(admission);
     *request.body_mut() = Body::from(collected);
     let mut response = next.run(request).await;
     if let Some((remaining, scope)) = fairness_headers {
@@ -713,6 +823,62 @@ fn backpressure_response(surface: crate::wire::ir::ClientSurface, detail: Vec<u8
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
+}
+
+/// A profile ceiling narrows the configured instance baseline for one
+/// principal and never widens it. `None` on both sides leaves the bucket off.
+fn effective_principal_rate(configured: Option<u32>, profile: Option<u32>) -> Option<u32> {
+    match (configured, profile) {
+        (Some(configured), Some(profile)) => Some(configured.min(profile)),
+        (configured, None) => configured,
+        (None, Some(profile)) => Some(profile),
+    }
+}
+
+/// The funding source a request will most likely draw on: one indexed read of
+/// the stored preference, its lazy expiry, and the two cached balances. It
+/// chooses a rate ceiling only; the split decides money and concurrency.
+async fn predicted_funding_source(
+    state: &AppState,
+    user_id: &str,
+) -> Option<crate::model_policy::RateFundingSource> {
+    let user_id = user_id.to_owned();
+    let (preference, until, prepaid, plan_allowance, now) = state
+        .database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT coalesce(s.spend_preference, 'auto'), s.spend_preference_until,
+                        coalesce(p.balance_microdollars, 0),
+                        coalesce(a.balance_microdollars, 0), datetime('now')
+                 FROM (SELECT 1) AS one
+                 LEFT JOIN billing_account_settings AS s ON s.account_id = ?1
+                 LEFT JOIN billing_balance_cache AS p
+                     ON p.account_id = ?1 AND p.bucket = 'prepaid'
+                 LEFT JOIN billing_balance_cache AS a
+                     ON a.account_id = ?1 AND a.bucket = 'plan_allowance'",
+                [&user_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+        })
+        .await
+        .ok()?;
+    let order =
+        crate::billing::ledger::effective_spend_order(Some(&preference), until.as_deref(), &now);
+    if order == crate::billing::ledger::SpendOrder::PrepaidFirst && prepaid > 0 {
+        Some(crate::model_policy::RateFundingSource::Prepaid)
+    } else if plan_allowance > 0 {
+        Some(crate::model_policy::RateFundingSource::Plan)
+    } else {
+        Some(crate::model_policy::RateFundingSource::Prepaid)
+    }
 }
 
 fn fairness_limited_response(
@@ -864,7 +1030,8 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeploymentProfile, fixed_key, legacy_server_key_allowed, personal_credential_allowed,
+        DeploymentProfile, effective_principal_rate, fixed_key, is_public_site_path,
+        is_unconditionally_public, legacy_server_key_allowed, personal_credential_allowed,
         provided_api_key, requires_auth, sign_in_handoff_applies, verify_api_key,
     };
     use crate::server::ServerState;
@@ -878,6 +1045,19 @@ mod tests {
         assert!(!legacy_server_key_allowed(Some("admin_initialized")));
         assert!(!legacy_server_key_allowed(Some("managed")));
         assert!(!legacy_server_key_allowed(None));
+    }
+
+    #[test]
+    fn a_profile_minute_ceiling_intersects_the_configured_baseline() {
+        assert_eq!(effective_principal_rate(Some(60), Some(10)), Some(10));
+        assert_eq!(effective_principal_rate(Some(10), Some(60)), Some(10));
+        assert_eq!(effective_principal_rate(Some(60), None), Some(60));
+        assert_eq!(
+            effective_principal_rate(None, Some(10)),
+            Some(10),
+            "a profile ceiling enables the bucket when the baseline is unset"
+        );
+        assert_eq!(effective_principal_rate(None, None), None);
     }
 
     #[test]
@@ -1101,5 +1281,37 @@ mod tests {
         );
         assert_eq!(provided_api_key(&basic), None);
         assert!(!verify_api_key(&basic, expected));
+    }
+
+    #[test]
+    fn the_public_site_predicate_names_the_documentation_vocabulary_exactly() {
+        // The code-owned documentation section is a fixed vocabulary, so the
+        // predicate names each path exactly. A prefix rule would make every
+        // future /site route public by accident, and the profile-blind
+        // unconditional list cannot express the profile gate at all.
+        for path in [
+            "/site/docs",
+            "/site/docs/quickstart",
+            "/site/docs/api",
+            "/site/docs/clients",
+            "/site/docs/models",
+            "/site/docs/limits",
+            "/site/docs/troubleshooting",
+        ] {
+            assert!(is_public_site_path(path), "{path} is a public path");
+            assert!(
+                !is_unconditionally_public(path),
+                "{path} is not unconditionally public"
+            );
+        }
+        for path in [
+            "/site/docs/unknown",
+            "/site/docs/",
+            "/site/docs/quickstart/extra",
+            "/site/docsindex",
+            "/site/docs-api",
+        ] {
+            assert!(!is_public_site_path(path), "{path} is not a public path");
+        }
     }
 }

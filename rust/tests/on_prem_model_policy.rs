@@ -1,7 +1,9 @@
 use eggpool::{
     db::{Database, DatabaseConfig, MigrationRunner},
     identity,
-    model_policy::{ModelPolicyError, ModelPolicyService},
+    model_policy::{
+        ModelPolicyError, ModelPolicyService, ProfileRateTier, RateFundingSource, resolve_rate_tier,
+    },
     web_session,
 };
 
@@ -43,7 +45,13 @@ async fn profiles_are_default_deny_and_precedence_is_hard_deny_user_profile_defa
     assert!(!unassigned_member.allows("unlisted-model", None));
 
     policy
-        .create_profile("restricted", "Restricted", "deny", "admin-a")
+        .create_profile(
+            "restricted",
+            "Restricted",
+            "deny",
+            ProfileRateTier::default(),
+            "admin-a",
+        )
         .await
         .unwrap();
     policy
@@ -124,7 +132,13 @@ async fn wildcard_and_noncanonical_policy_keys_are_rejected() {
     let policy = ModelPolicyService::new(database.clone());
     assert!(
         policy
-            .create_profile("restricted", &"x".repeat(65), "deny", "admin-a")
+            .create_profile(
+                "restricted",
+                &"x".repeat(65),
+                "deny",
+                ProfileRateTier::default(),
+                "admin-a"
+            )
             .await
             .is_err()
     );
@@ -186,7 +200,13 @@ async fn default_profile_provisions_future_members_only_and_is_audited() {
         .unwrap();
     let policy = ModelPolicyService::new(database.clone());
     policy
-        .create_profile("team", "Team", "allow", &admin.id)
+        .create_profile(
+            "team",
+            "Team",
+            "allow",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .unwrap();
     policy
@@ -194,7 +214,13 @@ async fn default_profile_provisions_future_members_only_and_is_audited() {
         .await
         .unwrap();
     policy
-        .create_profile("unused", "Unused", "deny", &admin.id)
+        .create_profile(
+            "unused",
+            "Unused",
+            "deny",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .unwrap();
 
@@ -318,11 +344,23 @@ async fn member_creation_racing_default_change_observes_one_complete_policy() {
         .unwrap();
     let policy = ModelPolicyService::new(database.clone());
     policy
-        .create_profile("before", "Before", "deny", &admin.id)
+        .create_profile(
+            "before",
+            "Before",
+            "deny",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .unwrap();
     policy
-        .create_profile("after", "After", "allow", &admin.id)
+        .create_profile(
+            "after",
+            "After",
+            "allow",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .unwrap();
     policy
@@ -398,6 +436,7 @@ async fn revoked_admin_session_cannot_commit_a_policy_mutation() {
             "stale-session-profile",
             "Stale session profile",
             "deny",
+            ProfileRateTier::default(),
             &admin.id,
         )
         .await;
@@ -452,7 +491,13 @@ async fn policy_snapshot_matches_a_fresh_load_after_every_revision_class() {
     assert_policy_matches_fresh_load(&database, &policy, "member-a").await;
 
     policy
-        .create_profile("restricted", "Restricted", "deny", "admin-a")
+        .create_profile(
+            "restricted",
+            "Restricted",
+            "deny",
+            ProfileRateTier::default(),
+            "admin-a",
+        )
         .await
         .unwrap();
     policy
@@ -553,5 +598,353 @@ async fn policy_snapshot_matches_a_fresh_load_after_every_revision_class() {
     assert_policy_matches_fresh_load(&database, &policy, "member-a").await;
     let denied_user = policy.snapshot("member-a").await.unwrap_err();
     assert!(matches!(denied_user, ModelPolicyError::UserUnavailable));
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn profile_rate_tiers_resolve_through_assignment_and_the_default_profile() {
+    let database = database().await;
+    add_user(&database, "admin-a", "admin").await;
+    add_user(&database, "member-a", "member").await;
+    add_user(&database, "member-b", "member").await;
+    let policy = ModelPolicyService::new(database.clone());
+
+    let tier = ProfileRateTier {
+        max_concurrent: Some(4),
+        max_requests_per_minute: Some(120),
+        max_tokens_per_second: Some(50_000),
+    };
+    policy
+        .create_profile("metered", "Metered", "allow", tier, "admin-a")
+        .await
+        .unwrap();
+    policy
+        .assign_profile("member-a", "metered", "admin-a")
+        .await
+        .unwrap();
+    let assigned = policy.snapshot("member-a").await.unwrap();
+    assert_eq!(
+        assigned.rate_tier(),
+        tier,
+        "an assigned profile supplies the member ceilings"
+    );
+    assert_eq!(assigned.prepaid_rate_tier(), tier);
+    let unassigned = policy.snapshot("member-b").await.unwrap();
+    assert!(
+        unassigned.rate_tier().is_empty(),
+        "an unassigned member without a default profile keeps no ceiling"
+    );
+    assert!(unassigned.prepaid_rate_tier().is_empty());
+
+    policy
+        .set_default_member_profile(Some("metered"), "admin-a")
+        .await
+        .unwrap();
+    let defaulted = policy.snapshot("member-b").await.unwrap();
+    assert_eq!(
+        defaulted.rate_tier(),
+        tier,
+        "the default member profile supplies a ceiling for future members"
+    );
+    assert_eq!(defaulted.prepaid_rate_tier(), tier);
+
+    policy
+        .create_profile(
+            "plain",
+            "Plain",
+            "allow",
+            ProfileRateTier::default(),
+            "admin-a",
+        )
+        .await
+        .unwrap();
+    policy
+        .assign_profile("member-b", "plain", "admin-a")
+        .await
+        .unwrap();
+    let explicitly_assigned = policy.snapshot("member-b").await.unwrap();
+    assert!(
+        explicitly_assigned.rate_tier().is_empty(),
+        "an assigned profile without ceilings is never widened by the default"
+    );
+    assert!(explicitly_assigned.prepaid_rate_tier().is_empty());
+
+    let narrowed = ProfileRateTier {
+        max_concurrent: Some(2),
+        ..ProfileRateTier::default()
+    };
+    let version = policy
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "metered")
+        .expect("metered profile is listed")
+        .version;
+    assert!(
+        policy
+            .update_profile("metered", "Metered", "allow", narrowed, version, "admin-a")
+            .await
+            .unwrap()
+    );
+    let metered = policy
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "metered")
+        .expect("metered profile is listed");
+    assert_eq!(metered.rate_tier, narrowed);
+    assert_eq!(
+        policy.snapshot("member-a").await.unwrap().rate_tier(),
+        narrowed
+    );
+    assert!(
+        policy
+            .snapshot("member-b")
+            .await
+            .unwrap()
+            .rate_tier()
+            .is_empty(),
+        "the assigned profile, not the default, owns member-b's ceiling"
+    );
+    database.close().await.unwrap();
+}
+
+#[test]
+fn funding_source_resolver_selects_one_complete_rate_tier() {
+    let plan = ProfileRateTier {
+        max_concurrent: Some(2),
+        ..ProfileRateTier::default()
+    };
+    let prepaid = ProfileRateTier {
+        max_requests_per_minute: Some(120),
+        max_tokens_per_second: Some(50_000),
+        ..ProfileRateTier::default()
+    };
+    let cases = [
+        ("plan-only", RateFundingSource::Plan, plan),
+        ("prepaid-only", RateFundingSource::Prepaid, prepaid),
+        ("both sources", RateFundingSource::Plan, plan),
+        ("neither source", RateFundingSource::Prepaid, prepaid),
+    ];
+    for (case, source, expected) in cases {
+        assert_eq!(resolve_rate_tier(plan, prepaid, source), expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn designated_prepaid_tier_overrides_displaced_member_profile_and_clears_back() {
+    let database = database().await;
+    add_user(&database, "admin-a", "admin").await;
+    add_user(&database, "member-a", "member").await;
+    let policy = ModelPolicyService::new(database.clone());
+
+    let plan_tier = ProfileRateTier {
+        max_concurrent: Some(2),
+        max_requests_per_minute: Some(30),
+        max_tokens_per_second: Some(5_000),
+    };
+    let member_tier = ProfileRateTier {
+        max_concurrent: Some(4),
+        max_requests_per_minute: Some(60),
+        max_tokens_per_second: Some(10_000),
+    };
+    let prepaid_tier = ProfileRateTier {
+        max_concurrent: Some(8),
+        max_requests_per_minute: Some(120),
+        max_tokens_per_second: Some(50_000),
+    };
+    policy
+        .create_profile("plan-profile", "Plan profile", "deny", plan_tier, "admin-a")
+        .await
+        .unwrap();
+    policy
+        .set_profile_rule("plan-profile", "entitled-model", "allow", "admin-a")
+        .await
+        .unwrap();
+    policy
+        .create_profile("member-own", "Member own", "allow", member_tier, "admin-a")
+        .await
+        .unwrap();
+    policy
+        .create_profile(
+            "prepaid-tier",
+            "Prepaid tier",
+            "allow",
+            prepaid_tier,
+            "admin-a",
+        )
+        .await
+        .unwrap();
+    policy
+        .assign_profile("member-a", "plan-profile", "admin-a")
+        .await
+        .unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(id, name, policy_profile_id) \
+                 VALUES ('assigned-plan', 'Assigned plan', 'plan-profile')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO user_plan_assignments( \
+                    user_id, plan_id, assigned_by, displaced_profile_id) \
+                 VALUES ('member-a', 'assigned-plan', 'admin-a', 'member-own')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let fallback = policy.snapshot("member-a").await.unwrap();
+    assert_eq!(fallback.rate_tier(), plan_tier);
+    assert_eq!(fallback.prepaid_rate_tier(), member_tier);
+    assert_eq!(fallback.rate_tier_for(RateFundingSource::Plan), plan_tier);
+    assert_eq!(
+        fallback.rate_tier_for(RateFundingSource::Prepaid),
+        member_tier
+    );
+    assert!(fallback.allows("entitled-model", None));
+    assert!(!fallback.allows("prepaid-only-model", None));
+    assert!(matches!(
+        policy.set_prepaid_profile(Some(""), "admin-a").await,
+        Err(ModelPolicyError::InvalidPolicyInput)
+    ));
+    assert!(matches!(
+        policy
+            .set_prepaid_profile(Some("missing-profile"), "admin-a")
+            .await,
+        Err(ModelPolicyError::DefaultProfileNotFound)
+    ));
+    assert_eq!(policy.prepaid_profile().await.unwrap(), None);
+
+    assert!(
+        policy
+            .set_prepaid_profile(Some("prepaid-tier"), "admin-a")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        policy.prepaid_profile().await.unwrap().as_deref(),
+        Some("prepaid-tier")
+    );
+    assert!(
+        !policy
+            .set_prepaid_profile(Some("prepaid-tier"), "admin-a")
+            .await
+            .unwrap()
+    );
+    let designated = policy.snapshot("member-a").await.unwrap();
+    assert!(designated.revision() > fallback.revision());
+    assert_eq!(designated.rate_tier(), plan_tier);
+    assert_eq!(designated.prepaid_rate_tier(), prepaid_tier);
+    assert_eq!(designated.rate_tier_for(RateFundingSource::Plan), plan_tier);
+    assert_eq!(
+        designated.rate_tier_for(RateFundingSource::Prepaid),
+        prepaid_tier
+    );
+    assert!(designated.allows("entitled-model", None));
+    assert!(!designated.allows("prepaid-only-model", None));
+
+    let prepaid_profile_version = policy
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "prepaid-tier")
+        .expect("prepaid profile remains listed with its own tier")
+        .version;
+    assert!(matches!(
+        policy
+            .delete_profile("prepaid-tier", prepaid_profile_version, "admin-a")
+            .await,
+        Err(ModelPolicyError::Database(_))
+    ));
+
+    assert!(policy.set_prepaid_profile(None, "admin-a").await.unwrap());
+    assert_eq!(policy.prepaid_profile().await.unwrap(), None);
+    assert!(!policy.set_prepaid_profile(None, "admin-a").await.unwrap());
+    let cleared = policy.snapshot("member-a").await.unwrap();
+    assert!(cleared.revision() > designated.revision());
+    assert_eq!(cleared.rate_tier(), plan_tier);
+    assert_eq!(cleared.prepaid_rate_tier(), member_tier);
+    assert!(cleared.allows("entitled-model", None));
+    assert!(!cleared.allows("prepaid-only-model", None));
+
+    let listed_prepaid = policy
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "prepaid-tier")
+        .expect("profile remains listed after rejected deletion");
+    assert_eq!(listed_prepaid.rate_tier, prepaid_tier);
+    let audit = identity::admin_audit(&database, 100).await.unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|entry| entry.action == "set_prepaid_profile")
+            .count(),
+        1
+    );
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|entry| entry.action == "clear_prepaid_profile")
+            .count(),
+        1
+    );
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn profile_rate_tiers_reject_zero_and_out_of_range_ceilings() {
+    let database = database().await;
+    add_user(&database, "admin-a", "admin").await;
+    let policy = ModelPolicyService::new(database.clone());
+    let invalid = [
+        ProfileRateTier {
+            max_concurrent: Some(0),
+            ..ProfileRateTier::default()
+        },
+        ProfileRateTier {
+            max_concurrent: Some(eggpool::model_policy::MAX_PROFILE_CONCURRENT + 1),
+            ..ProfileRateTier::default()
+        },
+        ProfileRateTier {
+            max_requests_per_minute: Some(0),
+            ..ProfileRateTier::default()
+        },
+        ProfileRateTier {
+            max_requests_per_minute: Some(
+                eggpool::model_policy::MAX_PROFILE_REQUESTS_PER_MINUTE + 1,
+            ),
+            ..ProfileRateTier::default()
+        },
+        ProfileRateTier {
+            max_tokens_per_second: Some(0),
+            ..ProfileRateTier::default()
+        },
+        ProfileRateTier {
+            max_tokens_per_second: Some(eggpool::model_policy::MAX_PROFILE_TOKENS_PER_SECOND + 1),
+            ..ProfileRateTier::default()
+        },
+    ];
+    for (index, tier) in invalid.into_iter().enumerate() {
+        let id = format!("too-fast-{index}");
+        assert!(
+            matches!(
+                policy
+                    .create_profile(&id, "Too fast", "allow", tier, "admin-a")
+                    .await,
+                Err(ModelPolicyError::InvalidPolicyInput)
+            ),
+            "invalid ceiling was accepted: {tier:?}"
+        );
+    }
+    assert!(policy.list_profiles().await.unwrap().is_empty());
     database.close().await.unwrap();
 }

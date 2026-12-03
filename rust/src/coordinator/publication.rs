@@ -78,6 +78,17 @@ pub struct PublicationInput {
     /// facts and the operator tariff snapshot. `None` preserves the
     /// estimated-mode path; hard rules fail closed on `None`.
     pub budget_proof: Option<crate::user_budget::BudgetProof>,
+    /// The member's plan-funded ceiling set, resolved once at admission.
+    pub plan_rate_tier: crate::model_policy::ProfileRateTier,
+    /// The prepaid-funded ceiling set, resolved from the same snapshot.
+    pub prepaid_rate_tier: crate::model_policy::ProfileRateTier,
+    /// The source the process-local rate buckets predicted before the body was
+    /// read. It enables the secret-free disagreement diagnostic and never
+    /// decides money or concurrency.
+    pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
+    /// Process-local requested-tokens-per-second bucket. Absent in tests and
+    /// unattributed paths, where no profile ceiling applies.
+    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
 }
 
 impl PublicationInput {
@@ -96,6 +107,10 @@ impl PublicationInput {
             attempt_number,
             reservation_ttl_seconds: DEFAULT_RESERVATION_TTL_SECONDS,
             budget_proof: None,
+            plan_rate_tier: crate::model_policy::ProfileRateTier::default(),
+            prepaid_rate_tier: crate::model_policy::ProfileRateTier::default(),
+            predicted_source: None,
+            token_rate: None,
         }
     }
 }
@@ -269,6 +284,43 @@ enum TransactionOutcome {
         topup_hint_microdollars: Option<i64>,
     },
     PriorAttemptNotFinalized,
+}
+
+/// Secret-free, process-local count of admissions where the rate buckets'
+/// predicted funding source disagreed with the split's recorded order. It
+/// carries no amount, identity, model, or provider.
+static SPEND_SOURCE_DISAGREEMENTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn spend_source_disagreements() -> u64 {
+    SPEND_SOURCE_DISAGREEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_spend_source_disagreement() {
+    SPEND_SOURCE_DISAGREEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the pre-body prediction disagrees with the source the split
+/// actually funded. Only the rate buckets follow the prediction, so a
+/// disagreement is bounded to one request's rate budget and never moves the
+/// money, the authorization decision, or the concurrency ceiling.
+fn spend_source_disagrees(
+    predicted: Option<crate::model_policy::RateFundingSource>,
+    actual: crate::model_policy::RateFundingSource,
+) -> bool {
+    predicted.is_some_and(|predicted| predicted != actual)
+}
+
+/// Count one disagreement when a prediction exists and differs from the source
+/// the split recorded. This is the whole admission-side consequence of a
+/// prediction, so a test of it covers the call site rather than the two halves.
+fn note_spend_source_disagreement_if(
+    predicted: Option<crate::model_policy::RateFundingSource>,
+    actual: crate::model_policy::RateFundingSource,
+) {
+    if spend_source_disagrees(predicted, actual) {
+        note_spend_source_disagreement();
+    }
 }
 
 /// C002 durable publication service.
@@ -923,7 +975,69 @@ impl PublicationService {
                     None
                 };
                 let ledger_account = attribution.user_id.clone();
+                // The ceiling follows the source that funded the request. A
+                // zero hold draws on neither bucket, so it runs at the prepaid
+                // set; with accounting disabled the assignment set applies and
+                // no prediction exists.
+                let hold_microdollars = budget_hold
+                    .as_ref()
+                    .map_or(projected_cost, |(_, hold)| hold.microdollars);
+                // The source follows the money the split actually moved: any
+                // plan allowance in the hold selects the plan set, a wholly
+                // prepaid hold or a zero hold selects the prepaid set, and an
+                // unpriced or accounting-disabled admission keeps the
+                // assignment set.
+                let rate_source = match ledger_split.as_ref() {
+                    Some(split) if hold_microdollars > 0 => {
+                        if split.plan_microdollars > 0 {
+                            crate::model_policy::RateFundingSource::Plan
+                        } else {
+                            crate::model_policy::RateFundingSource::Prepaid
+                        }
+                    }
+                    Some(_) => crate::model_policy::RateFundingSource::Prepaid,
+                    None => crate::model_policy::RateFundingSource::Plan,
+                };
+                note_spend_source_disagreement_if(input.predicted_source, rate_source);
+                let resolved_rate_tier = crate::model_policy::resolve_rate_tier(
+                    input.plan_rate_tier,
+                    input.prepaid_rate_tier,
+                    rate_source,
+                );
+                // One pool per member: the ceiling counts every active
+                // reservation, whatever source funded it, and still inside the
+                // admission transaction, so a refusal leaves no row.
+                if let Some(user_id) = attribution.user_id.as_deref()
+                    && crate::user_budget::profile_concurrency_exceeded(
+                        connection,
+                        user_id,
+                        resolved_rate_tier.max_concurrent.map(i64::from),
+                    )?
+                {
+                    return Ok(TransactionOutcome::BudgetExceeded);
+                }
 
+                // The second bucket is charged once per logical request,
+                // after every deterministic admission check and before any
+                // row is written. It is process-local and has no
+                // transactional rollback; a later insert failure therefore
+                // consumes this request's quantum, which only narrows the
+                // member's burst by one request.
+                match crate::user_budget::admit_token_rate(
+                    resolved_rate_tier.max_tokens_per_second,
+                    input.token_rate.as_ref(),
+                    attribution.user_id.as_deref(),
+                    input.budget_proof.as_ref(),
+                ) {
+                    crate::user_budget::TokenRateOutcome::Allowed
+                    | crate::user_budget::TokenRateOutcome::Disabled => {}
+                    crate::user_budget::TokenRateOutcome::Exceeded => {
+                        return Ok(TransactionOutcome::BudgetExceeded);
+                    }
+                    crate::user_budget::TokenRateOutcome::NotEnforceable => {
+                        return Ok(TransactionOutcome::BudgetNotEnforceable);
+                    }
+                }
                 fail_sql(
                     transaction_injector.as_ref(),
                     PublicationStage::RequestInsert,
@@ -1391,4 +1505,49 @@ fn insert_attempt_rows(
         reservation_id,
         routing_decision_id,
     })
+}
+
+#[cfg(test)]
+mod spend_source_tests {
+    use super::{
+        note_spend_source_disagreement_if, spend_source_disagreements, spend_source_disagrees,
+    };
+    use crate::model_policy::RateFundingSource;
+
+    #[test]
+    fn only_a_present_and_different_prediction_counts_as_a_disagreement() {
+        // No prediction exists when accounting is disabled or the request is
+        // unpriced, so there is nothing that could disagree.
+        assert!(!spend_source_disagrees(None, RateFundingSource::Plan));
+        assert!(!spend_source_disagrees(None, RateFundingSource::Prepaid));
+        for source in [RateFundingSource::Plan, RateFundingSource::Prepaid] {
+            let other = match source {
+                RateFundingSource::Plan => RateFundingSource::Prepaid,
+                RateFundingSource::Prepaid => RateFundingSource::Plan,
+            };
+            assert!(!spend_source_disagrees(Some(source), source));
+            assert!(spend_source_disagrees(Some(source), other));
+        }
+    }
+
+    #[test]
+    fn the_admission_side_counting_step_moves_only_on_a_disagreement() {
+        let before = spend_source_disagreements();
+        note_spend_source_disagreement_if(
+            Some(RateFundingSource::Prepaid),
+            RateFundingSource::Plan,
+        );
+        assert_eq!(
+            spend_source_disagreements(),
+            before + 1,
+            "a disagreement increments the process-local counter"
+        );
+        note_spend_source_disagreement_if(Some(RateFundingSource::Plan), RateFundingSource::Plan);
+        note_spend_source_disagreement_if(None, RateFundingSource::Prepaid);
+        assert_eq!(
+            spend_source_disagreements(),
+            before + 1,
+            "an agreeing or absent prediction leaves the counter untouched"
+        );
+    }
 }

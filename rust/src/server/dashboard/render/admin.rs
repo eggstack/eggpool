@@ -321,6 +321,7 @@ pub(in crate::server::dashboard) fn render_plans_admin(
     assignments: &[crate::commercial_plan::PlanAssignment],
     users: &BTreeMap<String, String>,
     csrf: &str,
+    listing_flags: Option<&BTreeMap<String, bool>>,
 ) -> String {
     let plan_options = plans
         .iter()
@@ -361,8 +362,31 @@ pub(in crate::server::dashboard) fn render_plans_admin(
                     )
                 })
                 .collect::<String>();
+            let listing_status = listing_flags
+                .map(|flags| flags.get(&detail.plan.id).copied().unwrap_or(false));
+            let status_label = match listing_status {
+                Some(true) => "Publicly listed",
+                Some(false) => "Not listed",
+                None => "Public listing status unknown",
+            };
+            let listing_buttons = match listing_status {
+                Some(true) => {
+                    "<button type=\"submit\" name=\"listed\" value=\"0\">Remove from public list</button>"
+                }
+                Some(false) => {
+                    "<button type=\"submit\" name=\"listed\" value=\"1\">List publicly</button>"
+                }
+                None => {
+                    "<button type=\"submit\" name=\"listed\" value=\"1\">List publicly</button><button type=\"submit\" name=\"listed\" value=\"0\">Remove from public list</button>"
+                }
+            };
+            let listing_controls = format!(
+                "<form method=\"post\" action=\"/admin/plans/listing\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"plan_id\" value=\"{}\">{listing_buttons}</form>",
+                html_escape(csrf),
+                html_escape(&detail.plan.id),
+            );
             format!(
-                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · interval: {} · profile: {}</p><p>{}</p><ul>{limits}</ul></section>",
+                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · interval: {} · profile: {}</p><p>{}</p><p>{status_label}</p>{listing_controls}<ul>{limits}</ul></section>",
                 html_escape(&detail.plan.name),
                 html_escape(&detail.plan.id),
                 detail.plan.price_microdollars,
@@ -405,7 +429,60 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
     profiles: &[crate::model_policy::PolicyProfileSummary],
     rules: &[crate::model_policy::PolicyProfileRuleSummary],
     csrf: &str,
+    prepaid_profile_id: Option<&str>,
 ) -> String {
+    let default_profile_id = profiles
+        .iter()
+        .find(|profile| profile.is_default_member_profile)
+        .map(|profile| profile.id.as_str());
+    let default_options = profiles
+        .iter()
+        .map(|profile| {
+            format!(
+                "<option value=\"{}\"{}>{}</option>",
+                html_escape(&profile.id),
+                if default_profile_id == Some(profile.id.as_str()) {
+                    " selected"
+                } else {
+                    ""
+                },
+                html_escape(&profile.name)
+            )
+        })
+        .collect::<String>();
+    let prepaid_options = profiles
+        .iter()
+        .map(|profile| {
+            format!(
+                "<option value=\"{}\"{}>{}</option>",
+                html_escape(&profile.id),
+                if prepaid_profile_id == Some(profile.id.as_str()) {
+                    " selected"
+                } else {
+                    ""
+                },
+                html_escape(&profile.name)
+            )
+        })
+        .collect::<String>();
+    let default_control = format!(
+        "<form method=\"post\" action=\"/admin/profiles/default\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Default member profile <select name=\"profile_id\"><option value=\"\"{}>No default profile</option>{default_options}</select></label><button type=\"submit\">Save default</button></form>",
+        html_escape(csrf),
+        if default_profile_id.is_none() {
+            " selected"
+        } else {
+            ""
+        },
+    );
+    let prepaid_control = format!(
+        "<form method=\"post\" action=\"/admin/profiles/prepaid\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Prepaid rate tier <select name=\"profile_id\"><option value=\"\"{}>Member's own profile fallback</option>{prepaid_options}</select></label><button type=\"submit\">Save prepaid tier</button></form>",
+        html_escape(csrf),
+        if prepaid_profile_id.is_none() {
+            " selected"
+        } else {
+            ""
+        },
+    );
     let rows = profiles
         .iter()
         .map(|profile| {
@@ -420,13 +497,26 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
                     )
                 })
                 .collect::<String>();
-            let default_control = if profile.is_default_member_profile {
-                format!("<p>Default for newly created members</p><form method=\"post\" action=\"/admin/profiles/default\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"\"><button type=\"submit\">Clear default for future members</button></form>", html_escape(csrf))
-            } else {
-                format!("<form method=\"post\" action=\"/admin/profiles/default\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><button type=\"submit\">Set as default for new members</button></form>", html_escape(csrf), html_escape(&profile.id))
-            };
+            let rate_concurrent = profile
+                .rate_tier
+                .max_concurrent
+                .map_or_else(String::new, |value| value.to_string());
+            let rate_minute = profile
+                .rate_tier
+                .max_requests_per_minute
+                .map_or_else(String::new, |value| value.to_string());
+            let rate_tokens = profile
+                .rate_tier
+                .max_tokens_per_second
+                .map_or_else(String::new, |value| value.to_string());
+            let tier_facts = format!(
+                "concurrency {}, minute rate {}, token rate {}",
+                if rate_concurrent.is_empty() { "inherit" } else { &rate_concurrent },
+                if rate_minute.is_empty() { "inherit" } else { &rate_minute },
+                if rate_tokens.is_empty() { "inherit" } else { &rate_tokens },
+            );
             format!(
-                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · default: {} · version: {} · assigned users: {} · exact model rules: {}</p>{default_control}<form method=\"post\" action=\"/admin/profiles/update\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><label>Name <input name=\"name\" value=\"{}\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"allow\"{}>Allow</option><option value=\"deny\"{}>Deny</option></select></label><button type=\"submit\">Save profile</button></form><form method=\"post\" action=\"/admin/profiles/rule\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Exact model ID <input name=\"model_id\" maxlength=\"512\" required></label><label>Effect <select name=\"effect\"><option>allow</option><option>deny</option></select></label><button type=\"submit\">Add or update rule</button></form><ul>{profile_rules}</ul><form method=\"post\" action=\"/admin/profiles/prefer\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Preferred model ID <input name=\"model_id\" maxlength=\"512\" value=\"{}\"></label><button type=\"submit\">Save recommendation</button></form><form method=\"post\" action=\"/admin/profiles/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\">Delete unassigned profile</button></form></section>",
+                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · default: {} · version: {} · assigned users: {} · exact model rules: {} · rate ceilings: {tier_facts}</p><form method=\"post\" action=\"/admin/profiles/update\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><label>Name <input name=\"name\" value=\"{}\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"allow\"{}>Allow</option><option value=\"deny\"{}>Deny</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' value='{rate_concurrent}' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' value='{rate_minute}' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' value='{rate_tokens}' placeholder='inherit'></label><button type=\"submit\">Save profile</button></form><form method=\"post\" action=\"/admin/profiles/rule\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Exact model ID <input name=\"model_id\" maxlength=\"512\" required></label><label>Effect <select name=\"effect\"><option>allow</option><option>deny</option></select></label><button type=\"submit\">Add or update rule</button></form><ul>{profile_rules}</ul><form method=\"post\" action=\"/admin/profiles/prefer\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Preferred model ID <input name=\"model_id\" maxlength=\"512\" value=\"{}\"></label><button type=\"submit\">Save recommendation</button></form><form method=\"post\" action=\"/admin/profiles/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\">Delete unassigned profile</button></form></section>",
                 html_escape(&profile.name), html_escape(&profile.id), html_escape(&profile.default_effect),
                 profile.version, profile.assigned_users, profile.model_rules,
                 html_escape(csrf), html_escape(&profile.id), profile.version, html_escape(&profile.name),
@@ -439,7 +529,7 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
         })
         .collect::<String>();
     format!(
-        "<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
+        "<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. The prepaid tier applies to prepaid-funded and free requests; clearing it uses each member's own profile, then the default member profile. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><div class=\"profile-designations\">{default_control}{prepaid_control}</div></section><section class=\"panel\"><h2>Create profile</h2><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' placeholder='inherit'></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
         html_escape(csrf)
     )
 }

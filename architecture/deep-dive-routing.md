@@ -253,6 +253,20 @@ load-based selection order. Token holds use a bounded request-size estimate;
 microdollar holds use the existing estimated cost projection, including its
 fallback. They are not exact output-token or invoice caps.
 
+Member profile rate ceilings are admission gates, not routing inputs. The
+profile concurrency ceiling is checked with matching user and instance
+concurrency ceilings in the existing `coordinator/publication.rs` transaction;
+a refusal rolls back before a request row or provider attempt is written and
+does not affect account health or backoff. The requests-per-minute ceiling
+narrows the existing process-local `admission_fairness` bucket before body
+collection, while requested tokens per second uses an additional process-local
+per-member bucket at publication, charged against the conservative token proof
+used by the budget hold. Both rate buckets reset on process restart. None of
+these member-level gates enters candidate scoring or changes account health or
+backoff. They provide no per-model downstream tier; upstream provider capacity
+is separate and remains an unimplemented milestone (`routing-policy-capacity
+M003`).
+
 ## Invariants
 
 - Selection is deterministic and load-based; pricing/accounting never influences ranking.

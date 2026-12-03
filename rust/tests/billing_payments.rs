@@ -5,14 +5,22 @@
 //! enqueue and the delivery failure rule are internal to the crate and are
 //! covered by `billing::write_path_tests`.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use eggpool::{
+    Config,
     billing::{BillingError, ledger, payments},
     config::PaymentsConfig,
     db::{Database, DatabaseConfig, MigrationRunner},
+    identity,
+    runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
+    server::{ServerRuntime, ServerRuntimeHandle, ShutdownReason},
 };
 use tempfile::tempdir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 
 async fn open_migrated_database(path: &Path) -> Database {
     let database = Database::open(DatabaseConfig {
@@ -260,6 +268,85 @@ async fn a_plan_grant_opens_the_rail_period_and_posts_the_frozen_quota() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn prepaid_first_preference_requires_acknowledgement_and_a_bounded_duration() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let service = ledger::BillingService::new(database.clone());
+
+    for minutes in [Some(0), Some(1441)] {
+        let invalid = service
+            .set_spend_preference(
+                "user-1",
+                "user-1",
+                ledger::SpendPreference::PrepaidFirst,
+                minutes,
+                true,
+            )
+            .await;
+        assert!(matches!(invalid, Err(BillingError::InvalidAmount)));
+    }
+    let unacknowledged = service
+        .set_spend_preference(
+            "user-1",
+            "user-1",
+            ledger::SpendPreference::PrepaidFirst,
+            Some(15),
+            false,
+        )
+        .await;
+    assert!(matches!(unacknowledged, Err(BillingError::ConsentRequired)));
+    let impersonated = service
+        .set_spend_preference(
+            "admin-1",
+            "user-1",
+            ledger::SpendPreference::PrepaidFirst,
+            Some(15),
+            true,
+        )
+        .await;
+    assert!(matches!(impersonated, Err(BillingError::InvalidAmount)));
+
+    let state = service
+        .set_spend_preference(
+            "user-1",
+            "user-1",
+            ledger::SpendPreference::PrepaidFirst,
+            Some(1440),
+            true,
+        )
+        .await
+        .expect("acknowledged maximum burst writes");
+    assert_eq!(state.preference, ledger::SpendPreference::PrepaidFirst);
+    assert_eq!(state.effective_order, ledger::SpendOrder::PrepaidFirst);
+    assert!(state.until.is_some());
+    assert!(state.acknowledged_at.is_some());
+
+    let (stored_until, stored_ack, audit_count): (Option<String>, Option<String>, i64) = database
+        .call(|connection| {
+            let (until, acknowledged) = connection.query_row(
+                "SELECT spend_preference_until, spend_preference_acknowledged_at
+                 FROM billing_account_settings WHERE account_id = 'user-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let audit_count = connection.query_row(
+                "SELECT COUNT(*) FROM user_admin_audit
+                 WHERE action = 'billing_spend_preference_update' AND target_id = 'user-1'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((until, acknowledged, audit_count))
+        })
+        .await
+        .expect("preference storage and audit read");
+    assert_eq!(stored_until, state.until);
+    assert_eq!(stored_ack, state.acknowledged_at);
+    assert_eq!(audit_count, 1, "refused writes leave no audit rows");
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn automatic_top_up_needs_current_consent_and_a_reenable_cannot_bypass_it() {
     let directory = tempdir().expect("temporary directory");
     let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
@@ -348,4 +435,550 @@ async fn automatic_top_up_needs_current_consent_and_a_reenable_cannot_bypass_it(
         .expect("balance reads");
     assert!(reenabled.auto_topup_enabled);
     let _ = database.close().await;
+}
+
+const MEMBER_PASSWORD: &str = "M014 member password for tests";
+
+struct MemberHttpFixture {
+    _directory: tempfile::TempDir,
+    database: Database,
+    first_member_id: String,
+    second_member_id: String,
+    address: std::net::SocketAddr,
+    handle: ServerRuntimeHandle,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn member_http_fixture() -> MemberHttpFixture {
+    let directory = tempdir().expect("member HTTP directory");
+    let database = open_migrated_database(&directory.path().join("member-http.sqlite3")).await;
+    identity::mark_fresh_uninitialized(&database)
+        .await
+        .expect("identity is uninitialized");
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M014 admin password for tests")
+        .await
+        .expect("bootstrap administrator");
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .expect("managed identity enables");
+    for username in ["member-one", "member-two"] {
+        identity::create_member_without_profile(
+            &database,
+            &admin.id,
+            username,
+            "M014 temporary member password",
+        )
+        .await
+        .expect("member fixture creates");
+        identity::reset_password(&database, username, MEMBER_PASSWORD)
+            .await
+            .expect("member fixture password is ready");
+    }
+    let users = identity::list_users(&database)
+        .await
+        .expect("member fixture users list");
+    let first_member_id = users
+        .iter()
+        .find(|user| user.username == "member-one")
+        .expect("first member exists")
+        .id
+        .clone();
+    let second_member_id = users
+        .iter()
+        .find(|user| user.username == "member-two")
+        .expect("second member exists")
+        .id
+        .clone();
+    ledger::BillingService::new(database.clone())
+        .set_spend_preference(
+            &second_member_id,
+            &second_member_id,
+            ledger::SpendPreference::PrepaidFirst,
+            None,
+            true,
+        )
+        .await
+        .expect("second member preference is isolated fixture state");
+
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    let mut config = Config::default();
+    config.server.host = "127.0.0.1".to_owned();
+    config.server.api_key = None;
+    config.dashboard.enabled = true;
+    config.dashboard.public = true;
+    config.billing.allowance_accounting = true;
+    config.models.startup_refresh = false;
+    let candidate =
+        RuntimeGenerationFactory::prepare(&process, config.clone(), "billing-member-ui".into(), 1)
+            .await
+            .expect("member runtime generation");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("generation transfer"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("runtime tasks install");
+    let runtime = ServerRuntime::new(process, manager, config);
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback listener binds");
+    let address = listener.local_addr().expect("listener address reads");
+    let task = tokio::spawn(async move {
+        let _ = runtime.serve_listener(listener).await;
+    });
+    MemberHttpFixture {
+        _directory: directory,
+        database,
+        first_member_id,
+        second_member_id,
+        address,
+        handle,
+        task,
+    }
+}
+
+async fn http_request(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    cookies: Option<&str>,
+) -> String {
+    request_with_provenance(address, method, path, body, cookies, None, None).await
+}
+
+async fn browser_form_post(
+    address: std::net::SocketAddr,
+    path: &str,
+    body: &str,
+    cookies: Option<&str>,
+    origin: &str,
+    referer: &str,
+) -> String {
+    request_with_provenance(
+        address,
+        "POST",
+        path,
+        body,
+        cookies,
+        Some(origin),
+        Some(referer),
+    )
+    .await
+}
+
+async fn request_with_provenance(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    cookies: Option<&str>,
+    origin: Option<&str>,
+    referer: Option<&str>,
+) -> String {
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("connect to member HTTP fixture");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
+    if !body.is_empty() {
+        request.push_str(&format!(
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    if let Some(cookies) = cookies {
+        request.push_str(&format!("Cookie: {cookies}\r\n"));
+    }
+    if let Some(origin) = origin {
+        request.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    if let Some(referer) = referer {
+        request.push_str(&format!("Referer: {referer}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write member HTTP request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .expect("read member HTTP response");
+    response
+}
+
+fn response_status(response: &str) -> u16 {
+    response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse().ok())
+        .expect("HTTP status is present")
+}
+
+fn response_body(response: &str) -> &str {
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .expect("HTTP response has a body boundary")
+}
+
+fn cookie(response: &str, name: &str) -> String {
+    response
+        .lines()
+        .find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            if !header.eq_ignore_ascii_case("set-cookie") {
+                return None;
+            }
+            value
+                .trim()
+                .split(';')
+                .next()?
+                .strip_prefix(&format!("{name}="))
+                .map(str::to_owned)
+        })
+        .expect("session cookie is set")
+}
+
+fn session_pair(response: &str) -> (String, String, String) {
+    let session = cookie(response, "eggpool_session");
+    let csrf = cookie(response, "eggpool_csrf");
+    let cookies = format!("eggpool_session={session}; eggpool_csrf={csrf}");
+    (session, csrf, cookies)
+}
+
+async fn member_login(fixture: &MemberHttpFixture, username: &str) -> (String, String, String) {
+    let origin = format!("http://{}", fixture.address);
+    let response = browser_form_post(
+        fixture.address,
+        "/login",
+        &format!("username={username}&password=M014+member+password+for+tests"),
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert_eq!(response_status(&response), 303);
+    session_pair(&response)
+}
+
+async fn stop_member_server(fixture: MemberHttpFixture) {
+    fixture.handle.request_shutdown(ShutdownReason::Requested);
+    tokio::time::timeout(Duration::from_secs(10), fixture.task)
+        .await
+        .expect("member server shuts down")
+        .expect("member server task joins");
+    fixture
+        .database
+        .close()
+        .await
+        .expect("member database closes");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn member_spend_order_posts_each_state_refuses_missing_ack_and_keeps_legacy_equivalence() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (session, csrf, cookies) = member_login(&fixture, "member-one").await;
+    let session_only = format!("eggpool_session={session}");
+
+    let plan_only = browser_form_post(
+        fixture.address,
+        "/account/billing/spend-order",
+        &format!("preference=plan_only&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&plan_only), 303);
+    let state = ledger::BillingService::new(fixture.database.clone())
+        .spend_preference(&fixture.first_member_id)
+        .await
+        .expect("plan-only state reads");
+    assert_eq!(state.preference, ledger::SpendPreference::PlanOnly);
+    assert_eq!(state.effective_order, ledger::SpendOrder::PlanFirst);
+    assert!(
+        !ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("plan-only overflow fact reads")
+            .overflow_enabled
+    );
+
+    let unacknowledged = browser_form_post(
+        fixture.address,
+        "/account/billing/spend-order",
+        &format!("preference=prepaid_first&minutes=15&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&unacknowledged), 400);
+    assert_eq!(
+        ledger::BillingService::new(fixture.database.clone())
+            .spend_preference(&fixture.first_member_id)
+            .await
+            .expect("refused preference leaves state readable")
+            .preference,
+        ledger::SpendPreference::PlanOnly,
+    );
+
+    let missing_csrf_cookie = browser_form_post(
+        fixture.address,
+        "/account/billing/spend-order",
+        &format!("preference=auto&csrf={csrf}"),
+        Some(&session_only),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&missing_csrf_cookie), 403);
+
+    let prepaid_first = browser_form_post(
+        fixture.address,
+        "/account/billing/spend-order",
+        &format!("preference=prepaid_first&minutes=15&acknowledged=on&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&prepaid_first), 303);
+    let state = ledger::BillingService::new(fixture.database.clone())
+        .spend_preference(&fixture.first_member_id)
+        .await
+        .expect("prepaid-first state reads");
+    assert_eq!(state.preference, ledger::SpendPreference::PrepaidFirst);
+    assert_eq!(state.effective_order, ledger::SpendOrder::PrepaidFirst);
+    assert!(state.until.is_some());
+    assert!(state.acknowledged_at.is_some());
+
+    let automatic = browser_form_post(
+        fixture.address,
+        "/account/billing/spend-order",
+        &format!("preference=auto&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&automatic), 303);
+    assert_eq!(
+        ledger::BillingService::new(fixture.database.clone())
+            .spend_preference(&fixture.first_member_id)
+            .await
+            .expect("automatic state reads")
+            .preference,
+        ledger::SpendPreference::Auto,
+    );
+
+    let legacy_enabled = browser_form_post(
+        fixture.address,
+        "/account/billing/overflow",
+        &format!("enabled=on&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&legacy_enabled), 303);
+    let enabled_state = ledger::BillingService::new(fixture.database.clone())
+        .spend_preference(&fixture.first_member_id)
+        .await
+        .expect("legacy-enabled state reads");
+    assert_eq!(enabled_state.preference, ledger::SpendPreference::Auto);
+    assert_eq!(enabled_state.effective_order, ledger::SpendOrder::PlanFirst);
+
+    let legacy_disabled = browser_form_post(
+        fixture.address,
+        "/account/billing/overflow",
+        &format!("csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&legacy_disabled), 303);
+    let disabled_state = ledger::BillingService::new(fixture.database.clone())
+        .spend_preference(&fixture.first_member_id)
+        .await
+        .expect("legacy-disabled state reads");
+    assert_eq!(disabled_state.preference, ledger::SpendPreference::PlanOnly);
+    assert_eq!(
+        disabled_state.effective_order,
+        ledger::SpendOrder::PlanFirst
+    );
+    assert!(
+        !ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("legacy overflow fact reads")
+            .overflow_enabled
+    );
+
+    let audit_counts: (i64, i64) = fixture
+        .database
+        .call({
+            let member_id = fixture.first_member_id.clone();
+            move |connection| {
+                Ok((
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM user_admin_audit
+                         WHERE action = 'billing_spend_preference_update' AND target_id = ?1",
+                        [&member_id],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM user_admin_audit
+                         WHERE action = 'billing_overflow_update' AND target_id = ?1",
+                        [&member_id],
+                        |row| row.get(0),
+                    )?,
+                ))
+            }
+        })
+        .await
+        .expect("member preference audit counts read");
+    assert_eq!(audit_counts, (3, 2), "refused writes add no audit row");
+    stop_member_server(fixture).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn member_billing_page_shows_warning_and_expiry_without_leaking_another_members_state() {
+    let fixture = member_http_fixture().await;
+    let (_, _, first_cookies) = member_login(&fixture, "member-one").await;
+    let first_page = http_request(
+        fixture.address,
+        "GET",
+        "/my-account",
+        "",
+        Some(&first_cookies),
+    )
+    .await;
+    assert_eq!(response_status(&first_page), 200);
+    let first_body = response_body(&first_page);
+    assert!(first_body.contains("/account/billing/spend-order"));
+    assert!(first_body.contains("Prepaid is charged at the API price"));
+    assert!(first_body.contains("same work may therefore cost more"));
+    assert!(first_body.contains("unused plan allowance untouched"));
+    assert!(first_body.contains("free model consumes neither source"));
+    assert!(first_body.contains("value=\"auto\" selected"));
+    assert!(!first_body.contains("value=\"prepaid_first\" selected"));
+
+    fixture
+        .database
+        .call({
+            let member_id = fixture.first_member_id.clone();
+            let other_id = fixture.second_member_id.clone();
+            move |connection| {
+                connection.execute(
+                    "UPDATE billing_account_settings
+                     SET spend_preference = 'plan_only', spend_preference_until = NULL,
+                         spend_preference_acknowledged_at = NULL, overflow_enabled = 0
+                     WHERE account_id = ?1",
+                    [&member_id],
+                )?;
+                connection.execute(
+                    "UPDATE billing_account_settings
+                     SET spend_preference_until = datetime('now', '-1 second')
+                     WHERE account_id = ?1",
+                    [&other_id],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .expect("member display-isolation states prepare");
+
+    let (_, _, second_cookies) = member_login(&fixture, "member-two").await;
+    let second_page = http_request(
+        fixture.address,
+        "GET",
+        "/my-account",
+        "",
+        Some(&second_cookies),
+    )
+    .await;
+    assert_eq!(response_status(&second_page), 200);
+    let second_body = response_body(&second_page);
+    assert!(second_body.contains("Plan allowance first (burst ended)"));
+    assert!(second_body.contains("The prepaid-first burst ended at "));
+    assert!(second_body.contains("Prepaid is charged at the API price"));
+    assert!(second_body.contains("value=\"prepaid_first\" selected"));
+    assert!(!second_body.contains("value=\"plan_only\" selected"));
+    stop_member_server(fixture).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn member_money_surfaces_stay_reachable_without_widening_administration() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = member_login(&fixture, "member-one").await;
+
+    // The legacy overflow write is the pre-existing member money surface the
+    // member authorization allowlist must keep reachable. A 403 here means the
+    // middleware refuses a member before the handler, not that the write is
+    // administrative.
+    let disables_overflow = browser_form_post(
+        fixture.address,
+        "/account/billing/overflow",
+        &format!("csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(
+        response_status(&disables_overflow),
+        303,
+        "a member must reach the member overflow write"
+    );
+    assert!(
+        !ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads after the overflow write")
+            .overflow_enabled,
+        "the member write must land, not merely redirect"
+    );
+
+    let enables_overflow = browser_form_post(
+        fixture.address,
+        "/account/billing/overflow",
+        &format!("enabled=on&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&enables_overflow), 303);
+    assert!(
+        ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads after the restored overflow write")
+            .overflow_enabled
+    );
+
+    // The same arm must not hand a member an administrative billing write.
+    let admin_write = browser_form_post(
+        fixture.address,
+        "/admin/billing/grant",
+        &format!("csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(
+        response_status(&admin_write),
+        403,
+        "the member allowlist arm must not widen administrative billing"
+    );
+
+    stop_member_server(fixture).await;
 }

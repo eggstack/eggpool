@@ -25,7 +25,23 @@ REGISTRATION_PATHS = (
     "/site/recover",
     "/site/reset",
 )
-NON_REGISTRATION_SITE_PATHS = {"/site", "/site/pricing"}
+NON_REGISTRATION_SITE_PATHS = {
+    "/site",
+    "/site/pricing",
+    "/site/stats",
+    "/site/about",
+    "/site/faq",
+    "/site/terms",
+    "/site/privacy",
+    "/site/quickstart",
+    "/site/docs",
+    "/site/docs/quickstart",
+    "/site/docs/api",
+    "/site/docs/clients",
+    "/site/docs/models",
+    "/site/docs/limits",
+    "/site/docs/troubleshooting",
+}
 
 
 def _read(path: Path) -> str:

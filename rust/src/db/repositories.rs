@@ -2231,11 +2231,234 @@ fn clamp_sqlite_aggregate(value: f64) -> i64 {
     }
 }
 
+/// The public 24-hour totals query. Keep its selected columns disclosure-safe.
+pub(crate) const PUBLIC_STATS_TOTALS_SQL: &str = r#"
+WITH ttft_ranked AS (
+  SELECT first_byte_ms,
+    ROW_NUMBER() OVER (ORDER BY first_byte_ms) AS rn,
+    COUNT(*) OVER () AS n
+  FROM requests
+  WHERE streamed = 1 AND first_byte_ms IS NOT NULL
+    AND started_at >= datetime('now', '-24 hours')
+    AND started_at < datetime('now')
+), ttft_summary AS (
+  SELECT
+    COALESCE(AVG(CASE WHEN rn IN ((n + 1) / 2, (n + 2) / 2) THEN first_byte_ms END), 0.0) AS p50_ttft_ms,
+    COALESCE(MAX(CASE WHEN rn = (99 * n + 99) / 100 THEN first_byte_ms END), 0.0) AS p99_ttft_ms
+  FROM ttft_ranked
+)
+SELECT datetime('now'),
+  COUNT(*),
+  COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(input_tokens), 0),
+  COALESCE(SUM(output_tokens), 0),
+  COALESCE(AVG(upstream_latency_ms), 0.0),
+  ttft_summary.p50_ttft_ms,
+  ttft_summary.p99_ttft_ms,
+  CASE
+    WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0
+    THEN CAST(SUM(CASE WHEN status != 'pending' THEN COALESCE(output_tokens, 0) ELSE 0 END) AS REAL) * 1000.0
+      / SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END)
+    ELSE 0.0
+  END,
+  COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
+FROM requests CROSS JOIN ttft_summary
+WHERE started_at >= datetime('now', '-24 hours')
+  AND started_at < datetime('now')
+"#;
+
+/// The public per-model query groups and partitions by model ID alone.
+pub(crate) const PUBLIC_STATS_MODELS_SQL: &str = r#"
+WITH model_ttft_ranked AS (
+  SELECT model_id, first_byte_ms,
+    ROW_NUMBER() OVER (PARTITION BY model_id ORDER BY first_byte_ms) AS rn,
+    COUNT(*) OVER (PARTITION BY model_id) AS n
+  FROM requests
+  WHERE streamed = 1 AND first_byte_ms IS NOT NULL
+    AND started_at >= datetime('now', '-24 hours')
+    AND started_at < datetime('now')
+), model_ttft AS (
+  SELECT model_id,
+    COALESCE(AVG(CASE WHEN rn IN ((n + 1) / 2, (n + 2) / 2) THEN first_byte_ms END), 0.0) AS p50_ttft_ms,
+    COALESCE(MAX(CASE WHEN rn = (99 * n + 99) / 100 THEN first_byte_ms END), 0.0) AS p99_ttft_ms
+  FROM model_ttft_ranked
+  GROUP BY model_id
+)
+SELECT r.model_id, COUNT(*),
+  COALESCE(SUM(CASE WHEN r.status = 'error' THEN 1 ELSE 0 END), 0),
+  COALESCE(AVG(r.upstream_latency_ms), 0.0),
+  COALESCE(model_ttft.p50_ttft_ms, 0.0),
+  COALESCE(model_ttft.p99_ttft_ms, 0.0)
+FROM requests AS r
+LEFT JOIN model_ttft ON model_ttft.model_id = r.model_id
+WHERE r.started_at >= datetime('now', '-24 hours')
+  AND r.started_at < datetime('now')
+  AND r.model_id != '__deprecated__'
+GROUP BY r.model_id
+ORDER BY COUNT(*) DESC
+LIMIT 25
+"#;
+
+/// The public hourly series query.
+///
+/// It aggregates the same fixed 24-hour window as the totals and the
+/// per-model projection, so no request can widen the scan. The series is
+/// bounded by the same busiest-model set the per-model projection publishes,
+/// so the page cannot turn into a per-model row dump: at most 25 models over
+/// 24 hours.
+pub(crate) const PUBLIC_STATS_SERIES_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id
+  FROM requests
+  WHERE started_at >= datetime('now', '-24 hours')
+    AND started_at < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id
+  ORDER BY COUNT(*) DESC
+  LIMIT 25
+)
+SELECT strftime('%Y-%m-%d %H:00:00', r.started_at),
+  r.model_id,
+  COUNT(*),
+  COALESCE(SUM(CASE WHEN r.status = 'error' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(r.input_tokens), 0),
+  COALESCE(SUM(r.output_tokens), 0)
+FROM requests AS r
+JOIN top_models ON top_models.model_id = r.model_id
+WHERE r.started_at >= datetime('now', '-24 hours')
+  AND r.started_at < datetime('now')
+GROUP BY strftime('%Y-%m-%d %H:00:00', r.started_at), r.model_id
+ORDER BY strftime('%Y-%m-%d %H:00:00', r.started_at), COUNT(*) DESC
+"#;
+
+#[derive(Debug)]
+struct PublicStatsTotalsRow {
+    generated_at: String,
+    requests: i64,
+    successes: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    avg_latency_ms: f64,
+    p50_ttft_ms: f64,
+    p99_ttft_ms: f64,
+    tokens_per_second: f64,
+    distinct_models: i64,
+}
+
+#[derive(Debug)]
+struct PublicStatsSeriesRow {
+    hour: String,
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+}
+
+#[derive(Debug)]
+struct PublicStatsModelRow {
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    avg_latency_ms: f64,
+    p50_ttft_ms: f64,
+    p99_ttft_ms: f64,
+}
+
 impl UsageRollupRepository {
     pub fn new(database: &Database) -> Self {
         Self {
             database: database.clone(),
         }
+    }
+
+    /// Read the disclosure-safe aggregate for the fixed trailing 24 hours.
+    pub async fn public_stats(&self) -> Result<crate::public_stats::PublicStats, DatabaseError> {
+        self.database
+            .call(move |connection| {
+                let totals = connection.query_row(PUBLIC_STATS_TOTALS_SQL, [], |row| {
+                    Ok(PublicStatsTotalsRow {
+                        generated_at: row.get(0)?,
+                        requests: row.get(1)?,
+                        successes: row.get(2)?,
+                        errors: row.get(3)?,
+                        input_tokens: row.get(4)?,
+                        output_tokens: row.get(5)?,
+                        avg_latency_ms: row.get(6)?,
+                        p50_ttft_ms: row.get(7)?,
+                        p99_ttft_ms: row.get(8)?,
+                        tokens_per_second: row.get(9)?,
+                        distinct_models: row.get(10)?,
+                    })
+                })?;
+                let mut statement = connection.prepare(PUBLIC_STATS_MODELS_SQL)?;
+                let model_rows = statement
+                    .query_map([], |row| {
+                        Ok(PublicStatsModelRow {
+                            model_id: row.get(0)?,
+                            requests: row.get(1)?,
+                            errors: row.get(2)?,
+                            avg_latency_ms: row.get(3)?,
+                            p50_ttft_ms: row.get(4)?,
+                            p99_ttft_ms: row.get(5)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut series_statement = connection.prepare(PUBLIC_STATS_SERIES_SQL)?;
+                let series = series_statement
+                    .query_map([], |row| {
+                        Ok(PublicStatsSeriesRow {
+                            hour: row.get(0)?,
+                            model_id: row.get(1)?,
+                            requests: row.get(2)?,
+                            errors: row.get(3)?,
+                            input_tokens: row.get(4)?,
+                            output_tokens: row.get(5)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(crate::public_stats::PublicStats {
+                    window_seconds: crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS,
+                    generated_at: totals.generated_at,
+                    totals: crate::public_stats::PublicStatsTotals {
+                        requests: totals.requests,
+                        successes: totals.successes,
+                        errors: totals.errors,
+                        input_tokens: totals.input_tokens,
+                        output_tokens: totals.output_tokens,
+                        avg_latency_ms: totals.avg_latency_ms,
+                        p50_ttft_ms: totals.p50_ttft_ms,
+                        p99_ttft_ms: totals.p99_ttft_ms,
+                        tokens_per_second: totals.tokens_per_second,
+                        distinct_models: totals.distinct_models,
+                    },
+                    models: model_rows
+                        .into_iter()
+                        .map(|model| crate::public_stats::PublicModelStat {
+                            model_id: model.model_id,
+                            requests: model.requests,
+                            errors: model.errors,
+                            avg_latency_ms: model.avg_latency_ms,
+                            p50_ttft_ms: model.p50_ttft_ms,
+                            p99_ttft_ms: model.p99_ttft_ms,
+                        })
+                        .collect(),
+                    series: series
+                        .into_iter()
+                        .map(|point| crate::public_stats::PublicSeriesPoint {
+                            hour: point.hour,
+                            model_id: point.model_id,
+                            requests: point.requests,
+                            errors: point.errors,
+                            input_tokens: point.input_tokens,
+                            output_tokens: point.output_tokens,
+                        })
+                        .collect(),
+                })
+            })
+            .await
     }
 
     pub async fn summary(&self, start: &str, end: &str) -> Result<UsageSummary, DatabaseError> {

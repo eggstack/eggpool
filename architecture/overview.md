@@ -161,30 +161,39 @@ managed-user at `/login`, `/logout`, `/account`, `/account/landing`,
 `/account/password`, `/my-account`, `/my-account/models`,
 `/my-account/upstreams`, `/my-account/upstreams/remove`, `/account/tokens`,
 `/account/tokens/revoke`, `/usage`, `/api/user-budget`, and the member
-accounting actions `/account/billing/overflow`, `/account/billing/topup`,
+accounting actions `/account/billing/overflow`, `/account/billing/spend-order`,
+`/account/billing/topup`,
 `/account/billing/plan`, `/account/billing/consent`,
 `/account/billing/auto-topup` (mounted only when ledger accounting is enabled);
 the operator payment boundary at `/payments/credit` (a machine route mounted
 only when `[payments]` carries a grant credential); operator-public surface at
-`/site`, `/site/pricing`, `/site/static/logo/{digest}`,
+`/site`, `/site/stats`, `/site/pricing`, `/site/about`, `/site/faq`,
+`/site/terms`, `/site/privacy`, `/site/quickstart`, the code-owned
+documentation section at `/site/docs`, `/site/docs/quickstart`, `/site/docs/api`,
+`/site/docs/clients`, `/site/docs/models`, `/site/docs/limits`,
+`/site/docs/troubleshooting`, `/site/static/logo/{digest}`,
 `/site/static/favicon/{digest}`, and the self-service registration routes
 `/site/register`, `/site/register/resend`, `/site/verify`, `/site/recover`,
 `/site/reset` (mounted only under an operator-public deployment profile with
 `[registration].enabled`); dashboard pages at
-`/`, `/accounts`, `/models`, `/models/{*model_id}`, `/latency`, `/events`,
+`/` (the front door: under an operator-public profile it answers with the public
+site for a visitor who is not a signed-in operator and with the console for one
+who is; a closed profile keeps the console there), `/accounts`,
+`/models`, `/models/{*model_id}`, `/latency`, `/events`,
 `/timeseries`, `/bandwidth`, `/pings`, `/reliability`, `/routing`,
 `/routing/policy`, `/traces`, `/runtime`, `/cache`, `/users`, `/profiles`,
 `/admin/plans`, `/admin/audit`, `/admin/registration`, `/admin/billing`,
-`/api/admin/audit/export`;
+`/admin/site`, `/api/admin/audit/export`;
 admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/users/password`, `/admin/users/token`, `/admin/users/revoke-tokens`,
 `/admin/users/profile`, `/admin/users/override`, `/admin/users/plan`,
 `/admin/users/plan/remove`,
 `/admin/users/override/remove`, `/admin/users/budget`,
+`/admin/site/state`, `/admin/site/page`, `/admin/plans/listing`,
 `/admin/users/upstream/default`, `/admin/users/upstream/grant`,
 `/admin/users/upstream/remove`,
 `/admin/budget/instance`, `/admin/budget/instance/remove`,
-`/admin/profiles/create`, `/admin/profiles/default`,
+`/admin/profiles/create`, `/admin/profiles/default`, `/admin/profiles/prepaid`,
 `/admin/profiles/update`, `/admin/profiles/delete`, `/admin/profiles/rule`,
 `/admin/profiles/rule/remove`, `/admin/profiles/prefer`,
 `/admin/billing/tariff`, `/admin/billing/settlements/{settlement_id}/retry`,
@@ -377,7 +386,7 @@ is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
 Migrations (`rust/assets/db/migrations/`,
-currently v1–v76 with `checksums.json`) are embedded and immutable; commit or
+currently v1–v79 with `checksums.json`) are embedded and immutable; commit or
 ownership ambiguity fails closed; startup reconciliation repairs only covered
 states. Repositories accept no unbounded diagnostic content and never store
 credentials, prompts, raw bodies, or cache keys.
@@ -506,8 +515,12 @@ forwarded-HTTPS validation that refuses a password prompt over an unsafe
 transport. `rust/src/model_policy.rs` owns versioned per-user model
 authorization: profile rules, exact per-user overrides, and instance denials
 resolved in that order over a role-safe default, with a revision-guarded
-bounded cache and an immutable snapshot per admitted request. `rust/src/user_budget.rs`
-and `rust/src/instance_budget.rs` own the per-user and instance-global budget
+bounded cache and an immutable snapshot per admitted request. Profiles also
+carry optional member ceilings for concurrency, requests per minute, and
+requested tokens per second; plan assignments inherit the referenced profile's
+tier. See [Routing and quota](deep-dive-routing.md) for enforcement.
+`rust/src/user_budget.rs` and `rust/src/instance_budget.rs` own the per-user
+and instance-global budget
 scopes: daily and monthly rules with explicit `estimated`/`hard` enforcement,
 worst-case holds for `hard`, checks and holds in the same publication
 transaction as the request reservation, and settlement of one daily and one

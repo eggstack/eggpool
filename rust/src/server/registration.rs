@@ -9,8 +9,8 @@
 
 use super::{
     AppState, StatusCode,
-    auth::{session_document, throttle_peer_ip},
-    dashboard::{html_escape, html_response},
+    auth::throttle_peer_ip,
+    dashboard::{html_escape, public_html_response},
 };
 use axum::{
     Extension, Form,
@@ -132,21 +132,40 @@ fn hidden_csrf(token: &str) -> String {
 }
 
 /// The one document shell every public form uses.
-fn public_document(title: &str, body: &str) -> String {
-    session_document(title, body)
+async fn public_document(state: &AppState, title: &str, body: &str) -> String {
+    match super::public_site::registration_document(state, title, body).await {
+        Some(document) => document,
+        None => {
+            tracing::warn!(
+                "public site branding unavailable for registration page; using the public fallback shell"
+            );
+            format!(
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}</style></head><body><div class=\"site-shell\"><header class=\"site-header\"><a class=\"site-brand\" href=\"/site\">EggPool</a></header><nav class=\"site-nav site-back\" aria-label=\"Site navigation\"><a href=\"/site\">Back to site</a></nav><main class=\"site-main\">{}</main><footer class=\"site-footer\">EggPool</footer></div></body></html>",
+                html_escape(title),
+                crate::public_site::SITE_CSS,
+                body
+            )
+        }
+    }
 }
 
-fn page(status: StatusCode, title: &str, body: &str) -> Response {
-    (status, html_response(public_document(title, body))).into_response()
+async fn page(state: &AppState, status: StatusCode, title: &str, body: &str) -> Response {
+    (
+        status,
+        public_html_response(public_document(state, title, body).await),
+    )
+        .into_response()
 }
 
-fn too_many_requests() -> Response {
+async fn too_many_requests(state: &AppState) -> Response {
     let mut response = page(
+        state,
         StatusCode::TOO_MANY_REQUESTS,
         "Too many requests",
         "<p class=\"status\" role=\"alert\">Too many attempts from this address. Try again later.</p>\
          <p><a href=\"/site\">Return to the site</a></p>",
-    );
+    )
+    .await;
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("900"));
@@ -158,14 +177,14 @@ fn field_too_long(value: &str, max: usize) -> bool {
 }
 
 /// Refuse and record before any expensive work.
-fn refuse_throttled(state: &AppState, code: SecurityEventCode) -> Response {
+async fn refuse_throttled(state: &AppState, code: SecurityEventCode) -> Response {
     state.record_security_event(
         code,
         SecurityEventOutcome::Throttled,
         SecurityPrincipalKind::Anonymous,
         None,
     );
-    too_many_requests()
+    too_many_requests(state).await
 }
 
 /// GET /site/register
@@ -198,7 +217,7 @@ pub(in crate::server) async fn site_register_page(
         hidden_csrf(&token)
     );
     with_csrf_cookie(
-        page(StatusCode::OK, "Create an account", &body),
+        page(&state, StatusCode::OK, "Create an account", &body).await,
         &token,
         secure,
     )
@@ -221,17 +240,17 @@ pub(in crate::server) async fn site_register_submit(
             SecurityPrincipalKind::Anonymous,
             None,
         );
-        return page(
+        return page(&state,
             StatusCode::FORBIDDEN,
             "Request refused",
             "<p class=\"status\" role=\"alert\">The form token did not match. Reload the page and try again.</p>",
-        );
+        ).await;
     }
     if field_too_long(&form.username, MAX_FIELD_BYTES)
         || field_too_long(&form.email, MAX_FIELD_BYTES)
         || field_too_long(&form.password, MAX_PASSWORD_BYTES)
     {
-        return register_failure("One of the values is too long.");
+        return register_failure(&state, "One of the values is too long.").await;
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
@@ -241,32 +260,33 @@ pub(in crate::server) async fn site_register_submit(
     {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
-            return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled);
+            return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled).await;
         }
     }
     match registration
         .register(&form.username, &form.email, &form.password)
         .await
     {
-        Ok(RegisterOutcome::Pending) => page(
+        Ok(RegisterOutcome::Pending) => page(&state,
             StatusCode::OK,
             "Check your email",
             "<p>If that address can be registered, a confirmation link is on its way. The link expires in 24 hours.</p>\
              <p>Nothing arrived? <a href=\"/site/register/resend\">Send the confirmation link again</a>.</p>",
-        ),
+        ).await,
         Ok(RegisterOutcome::Created(_)) => Redirect::to("/login").into_response(),
-        Err(RegistrationError::VerificationUnavailable) => page(
+        Err(RegistrationError::VerificationUnavailable) => page(&state,
             StatusCode::SERVICE_UNAVAILABLE,
             "Registration is unavailable",
             "<p class=\"status\" role=\"alert\">Registration is temporarily unavailable. Try again later.</p>\
              <p><a href=\"/site\">Return to the site</a></p>",
-        ),
-        Err(error) => register_failure(&describe(&error)),
+        ).await,
+        Err(error) => register_failure(&state, &describe(&error)).await,
     }
 }
 
-fn register_failure(message: &str) -> Response {
+async fn register_failure(state: &AppState, message: &str) -> Response {
     page(
+        state,
         StatusCode::BAD_REQUEST,
         "Registration not accepted",
         &format!(
@@ -274,6 +294,7 @@ fn register_failure(message: &str) -> Response {
             html_escape(message)
         ),
     )
+    .await
 }
 
 /// GET /site/verify
@@ -285,25 +306,25 @@ pub(in crate::server) async fn site_verify(
         return not_found();
     };
     let Some(token) = query.token.as_deref() else {
-        return verification_failure(&state);
+        return verification_failure(&state).await;
     };
     match registration.verify(token).await {
-        Ok(_user) => page(
+        Ok(_user) => page(&state,
             StatusCode::OK,
             "Account confirmed",
             "<p>Your account is ready.</p><p><a href=\"/login\">Sign in</a></p>",
-        ),
-        Err(RegistrationError::UsernameTaken) => page(
+        ).await,
+        Err(RegistrationError::UsernameTaken) => page(&state,
             StatusCode::CONFLICT,
             "That username is taken",
             "<p class=\"status\" role=\"alert\">Someone else claimed that username before this link was used.</p>\
              <p>Ask the operator for help, or start again with a different username.</p>",
-        ),
-        Err(_) => verification_failure(&state),
+        ).await,
+        Err(_) => verification_failure(&state).await,
     }
 }
 
-fn verification_failure(state: &AppState) -> Response {
+async fn verification_failure(state: &AppState) -> Response {
     state.record_security_event(
         SecurityEventCode::VerificationRejected,
         SecurityEventOutcome::Refused,
@@ -311,11 +332,13 @@ fn verification_failure(state: &AppState) -> Response {
         None,
     );
     page(
+        state,
         StatusCode::BAD_REQUEST,
         "Link not valid",
         "<p class=\"status\" role=\"alert\">That link is not valid, has already been used, or has expired.</p>\
          <p><a href=\"/site/recover\">Request a new link</a></p>",
     )
+    .await
 }
 
 /// GET /site/register/resend
@@ -342,7 +365,13 @@ pub(in crate::server) async fn site_resend_page(
         hidden_csrf(&token)
     );
     with_csrf_cookie(
-        page(StatusCode::OK, "Send the confirmation link again", &body),
+        page(
+            &state,
+            StatusCode::OK,
+            "Send the confirmation link again",
+            &body,
+        )
+        .await,
         &token,
         secure,
     )
@@ -365,11 +394,11 @@ pub(in crate::server) async fn site_resend_submit(
             SecurityPrincipalKind::Anonymous,
             None,
         );
-        return page(
+        return page(&state,
             StatusCode::FORBIDDEN,
             "Request refused",
             "<p class=\"status\" role=\"alert\">The form token did not match. Reload the page and try again.</p>",
-        );
+        ).await;
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
@@ -379,7 +408,7 @@ pub(in crate::server) async fn site_resend_submit(
     {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
-            return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled);
+            return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled).await;
         }
     }
     // The answer is identical for a known and an unknown address, and a
@@ -387,26 +416,30 @@ pub(in crate::server) async fn site_resend_submit(
     if !field_too_long(&form.email, MAX_FIELD_BYTES) {
         let _ = registration.resend(&form.email).await;
     }
-    same_answer_page()
+    same_answer_page(&state).await
 }
 
-fn recovery_unavailable() -> Response {
+async fn recovery_unavailable(state: &AppState) -> Response {
     page(
+        state,
         StatusCode::SERVICE_UNAVAILABLE,
         "Password recovery is unavailable",
         "<p class=\"status\" role=\"alert\">Password recovery is unavailable on this instance. \
          Ask the operator to reset your password.</p>\
          <p><a href=\"/site\">Return to the site</a></p>",
     )
+    .await
 }
 
-fn same_answer_page() -> Response {
+async fn same_answer_page(state: &AppState) -> Response {
     page(
+        state,
         StatusCode::OK,
         "Check your email",
         "<p>If that address has a registration waiting, a new confirmation link has been sent. The link expires in 24 hours.</p>\
          <p><a href=\"/site\">Return to the site</a></p>",
     )
+    .await
 }
 
 /// GET /site/recover
@@ -419,7 +452,7 @@ pub(in crate::server) async fn site_recover_page(
         return not_found();
     };
     if !registration.mail_configured() {
-        return recovery_unavailable();
+        return recovery_unavailable(&state).await;
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let secure = super::auth::request_is_secure(connection, &headers, &state.server);
@@ -435,7 +468,7 @@ pub(in crate::server) async fn site_recover_page(
         hidden_csrf(&token)
     );
     with_csrf_cookie(
-        page(StatusCode::OK, "Password recovery", &body),
+        page(&state, StatusCode::OK, "Password recovery", &body).await,
         &token,
         secure,
     )
@@ -454,7 +487,7 @@ pub(in crate::server) async fn site_recover_submit(
     if !registration.mail_configured() {
         // Without a mailer a reset link can never arrive, so the honest answer
         // is that recovery is unavailable rather than "a link has been sent".
-        return recovery_unavailable();
+        return recovery_unavailable(&state).await;
     }
     if !public_csrf_valid(&headers, &form.csrf) {
         state.record_security_event(
@@ -463,11 +496,11 @@ pub(in crate::server) async fn site_recover_submit(
             SecurityPrincipalKind::Anonymous,
             None,
         );
-        return page(
+        return page(&state,
             StatusCode::FORBIDDEN,
             "Request refused",
             "<p class=\"status\" role=\"alert\">The form token did not match. Reload the page and try again.</p>",
-        );
+        ).await;
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
@@ -477,18 +510,18 @@ pub(in crate::server) async fn site_recover_submit(
     {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
-            return refuse_throttled(&state, SecurityEventCode::RecoveryThrottled);
+            return refuse_throttled(&state, SecurityEventCode::RecoveryThrottled).await;
         }
     }
     if !field_too_long(&form.email, MAX_FIELD_BYTES) {
         let _ = registration.recover(&form.email).await;
     }
-    page(
+    page(&state,
         StatusCode::OK,
         "Check your email",
         "<p>If that address belongs to an active account, a password reset link has been sent. It expires in 60 minutes.</p>\
          <p><a href=\"/site\">Return to the site</a></p>",
-    )
+    ).await
 }
 
 /// GET /site/reset
@@ -503,11 +536,13 @@ pub(in crate::server) async fn site_reset_page(
     }
     let Some(token) = query.token.as_deref().filter(|token| !token.is_empty()) else {
         return page(
+            &state,
             StatusCode::BAD_REQUEST,
             "Link not valid",
             "<p class=\"status\" role=\"alert\">This page needs a reset link.</p>\
              <p><a href=\"/site/recover\">Request a new link</a></p>",
-        );
+        )
+        .await;
     };
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let secure = super::auth::request_is_secure(connection, &headers, &state.server);
@@ -523,7 +558,7 @@ pub(in crate::server) async fn site_reset_page(
         hidden_csrf(&csrf)
     );
     with_csrf_cookie(
-        page(StatusCode::OK, "Choose a new password", &body),
+        page(&state, StatusCode::OK, "Choose a new password", &body).await,
         &csrf,
         secure,
     )
@@ -546,18 +581,20 @@ pub(in crate::server) async fn site_reset_submit(
             SecurityPrincipalKind::Anonymous,
             None,
         );
-        return page(
+        return page(&state,
             StatusCode::FORBIDDEN,
             "Request refused",
             "<p class=\"status\" role=\"alert\">The form token did not match. Reload the page and try again.</p>",
-        );
+        ).await;
     }
     if field_too_long(&form.password, MAX_PASSWORD_BYTES) || field_too_long(&form.token, 128) {
         return page(
+            &state,
             StatusCode::BAD_REQUEST,
             "Password not accepted",
             "<p class=\"status\" role=\"alert\">One of the values is not acceptable.</p>",
-        );
+        )
+        .await;
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
@@ -567,25 +604,25 @@ pub(in crate::server) async fn site_reset_submit(
     {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
-            return refuse_throttled(&state, SecurityEventCode::RecoveryThrottled);
+            return refuse_throttled(&state, SecurityEventCode::RecoveryThrottled).await;
         }
     }
     match registration
         .complete_recovery(&form.token, &form.password)
         .await
     {
-        Ok(()) => page(
+        Ok(()) => page(&state,
             StatusCode::OK,
             "Password updated",
             "<p>Your password has been changed and every existing session was signed out.</p>\
              <p><a href=\"/login\">Sign in</a></p>",
-        ),
-        Err(_) => page(
+        ).await,
+        Err(_) => page(&state,
             StatusCode::BAD_REQUEST,
             "Link not valid",
             "<p class=\"status\" role=\"alert\">That link is not valid, has already been used, or has expired.</p>\
              <p><a href=\"/site/recover\">Request a new link</a></p>",
-        ),
+        ).await,
     }
 }
 

@@ -210,6 +210,21 @@ Denial precedes upstream dispatch. The policy also filters the model catalog
 and the authorized virtual-model ids a member can see, so a denied model is
 not discoverable either.
 
+### Funding-source rate ceilings
+
+`model_policy.rs` owns the plan and prepaid rate-tier candidates and the
+`resolve_rate_tier` boundary. For allowance-accounted admission, publication
+chooses the actual funding source from the split and resolves the corresponding
+ceiling set: plan-funded requests use the plan tier, while prepaid-funded and
+zero-hold/free requests use the prepaid tier. With accounting disabled there is
+no funding-source split or prediction, so the existing assignment-based tier
+continues to apply.
+
+Rate-tier selection changes ceilings, not the authorization decision above.
+The resulting limits remain additional to per-member rules and instance
+ceilings; they cannot widen either, and the shared concurrency pool remains per
+member rather than per funding source.
+
 ## Budget intersection
 
 `user_budget.rs` and `instance_budget.rs` share one contract. A rule names a
@@ -329,6 +344,77 @@ The local CLI surface is `eggpool users`, whose subcommands are `bootstrap`,
 `revoke`, `enable-managed`, `policy`, `budget`, `global-budget`,
 `defaults`, and `upstream`. `upstream add` reads the key from a TTY or
 `--secret-stdin` and writes it only to the config-adjacent `.env`.
+
+## Public site content and stats
+
+The console-owned public site store lives in `rust/src/public_site_content.rs` and migration
+v79. `public_site_state` is the instance singleton for the stats switch, currency label, and
+nullable branding overrides; `public_site_pages` holds the fixed page slugs and their bounded
+plain-text fields. A stored value wins over its configured `[public_site]` leaf. If there is no
+stored override, the configured baseline is used, then the embedded default.
+
+The editor is `/admin/site`. `write_state`, `write_page`, and `set_plan_listed` each write
+the corresponding `user_admin_audit` row in the same transaction as the change. The plan's
+`commercial_plans.listed_publicly` flag defaults to hidden.
+
+The code-owned documentation lives in `rust/src/public_site_docs.rs`. `DOC_TOPICS` defines the
+fixed six-topic vocabulary in navigation order: `quickstart`, `api`, `clients`, `models`, `limits`,
+and `troubleshooting`; `DOC_TOPIC_STORAGE` is its compiled static lookup copy. The documentation
+is not stored in the database or operator-editable. `public_site_content.rs::PAGE_SLUGS` remains
+the separate eight-slug stored-page vocabulary. The router mounts seven exact `GET` paths:
+`/site/docs`, `/site/docs/quickstart`, `/site/docs/api`, `/site/docs/clients`,
+`/site/docs/models`, `/site/docs/limits`, and `/site/docs/troubleshooting`.
+
+A code-owned topic title never repeats a stored page title. The two vocabularies are visible on
+one screen — the navigation lists the stored pages and the card grid lists the topics — so the
+stored `quickstart` page (*Quickstart*) and the code-owned quickstart topic (*Endpoint
+quickstart*) carry different names. A unit test in `public_site_docs.rs` holds the rule, and an
+operator who renames a stored page into a topic title is overriding the operator's own copy.
+
+Visitors find the section through the two landing-page hero links, the always-present Documentation
+card and one code-owned card per topic, and the Documentation and Troubleshooting links in the
+footer on non-registration pages. The documentation index lists the same topics; each topic page
+has a sidebar that marks the current topic. The top-level site navigation remains limited to enabled
+stored pages; this milestone adds no Documentation entry there.
+
+`rust/src/server/middleware.rs::is_public_site_path` names the seven documentation paths as exact
+literals. A `/site/docs/` prefix rule would admit arbitrary future `/site` routes to the public
+bypass. The router mounts the routes only under an operator-public profile, and these paths remain
+absent from `is_unconditionally_public`, which cannot express that profile condition. An unknown
+topic slug is not a public path and falls through the normal refusal for a nonexistent route; it
+does not render a public shell or styled documentation error page.
+
+Public statistics use separate cached repository projections rather than the dashboard rows. The
+totals, per-model, and hourly-series projections share a fixed trailing 24-hour window; the series
+query accepts no caller-supplied period, buckets requests by hour, uses the same busiest-25-model
+set as the per-model projection, and excludes `__deprecated__`. The switch defaults off, so an
+upgrade publishes no statistics until an administrator enables it. The page now includes a
+one-sentence summary, a freshness line naming when figures were generated and stating that the
+window cannot be changed by a visitor, and an inline SVG “Traffic by hour” chart stacked by model
+across hours that carry traffic. It uses no script, chart library, or third-party asset.
+
+`rust/src/server/dashboard/response.rs::PUBLIC_CSP` gives public HTML a separate policy:
+`default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action
+'self'; frame-ancestors 'none'`. The console retains its own policy.
+
+## Public front door
+
+Under an operator-public deployment profile the instance root is a public surface.
+`rust/src/server/public_site.rs::site_front_door` is mounted at `/` by `build_router` on
+the operator-public branch, and the apex is mounted exactly once: a closed profile keeps
+`overview` there. The handler serves the console overview to a signed-in operator session and
+the public landing page to everyone else.
+
+`rust/src/server/middleware.rs::is_public_front_door` is the profile-aware gate. It lets an
+anonymous `GET /` reach the handler instead of the sign-in handoff, and it lets a rejected
+session reach it too, because a public surface does not depend on session state. The gate is
+separate from `is_public_site_path`, which owns the `/site` subtree, and from
+`is_unconditionally_public`, which is profile-blind, so neither a `/site` path nor the apex
+can leak into a closed instance.
+
+A member session is a visitor at the front door rather than an intruder: the member is served
+the public page there and is still refused every console page. The session's own fences still
+apply, so a session that must change its password is redirected before the front door answers.
 
 ## Self-service registration and recovery
 

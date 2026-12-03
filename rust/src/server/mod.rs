@@ -15,7 +15,12 @@ mod payments;
 mod public_site;
 mod registration;
 
-use crate::server::public_site::{site_favicon, site_landing, site_logo, site_pricing};
+use crate::server::public_site::{
+    site_about, site_docs_api, site_docs_clients, site_docs_index, site_docs_limits,
+    site_docs_models, site_docs_quickstart, site_docs_troubleshooting, site_faq, site_favicon,
+    site_front_door, site_landing, site_logo, site_pricing, site_privacy, site_quickstart,
+    site_stats, site_terms,
+};
 use crate::server::registration::{
     site_recover_page, site_recover_submit, site_register_page, site_register_submit,
     site_resend_page, site_resend_submit, site_reset_page, site_reset_submit, site_verify,
@@ -33,17 +38,22 @@ use dashboard::{
     remove_profile_rule, remove_routing_metadata, remove_routing_model_policy,
     remove_upstream_account, remove_user_override, reset_user_password, retry_billing_settlement,
     revoke_personal_token, revoke_user_tokens, routing_page, routing_policy_page, runtime_page,
-    set_billing_tariff, set_default_member_profile, set_instance_budget, set_profile_preference,
-    set_profile_rule, set_registration_settings, set_routing_metadata, set_routing_mode,
-    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
-    set_user_override, set_user_state, static_chart_js, static_css, static_favicon, static_js,
-    stats_cache_observability, stats_cache_stability, stats_request_segmentation,
-    stats_request_shaping, stats_transcoding, summary, sync_accounts, theme_css, timeseries_api,
-    timeseries_page, traces_page, unassign_user_plan, update_profile, usage_page, users_page,
+    set_billing_tariff, set_default_member_profile, set_instance_budget, set_prepaid_profile,
+    set_profile_preference, set_profile_rule, set_registration_settings, set_routing_metadata,
+    set_routing_mode, set_routing_model_policy, set_upstream_default, set_upstream_grant,
+    set_user_budget, set_user_override, set_user_state, static_chart_js, static_css,
+    static_favicon, static_js, stats_cache_observability, stats_cache_stability,
+    stats_request_segmentation, stats_request_shaping, stats_transcoding, summary, sync_accounts,
+    theme_css, timeseries_api, timeseries_page, traces_page, unassign_user_plan, update_profile,
+    usage_page, users_page,
 };
 use dashboard::{
     grant_account_allowance, member_auto_topup, member_consent_submit, member_plan_checkout,
     member_topup_checkout, reenable_account_topup, set_member_overflow,
+    set_member_spend_preference,
+};
+use dashboard::{
+    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
 };
 use health::{
     healthz, integration_profile, models_api, readyz, runtime_status, status_api, update_status,
@@ -507,6 +517,7 @@ impl ServerRuntime {
             process: Some(self.inner.process.clone()),
             body_tasks: self.inner.body_tasks.clone(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+            token_rate: crate::request::TokenRateLimiter::default(),
         });
         let runtime_config =
             eggserve_runtime_config().map_err(|error| ServerError::EggServe(Box::new(error)))?;
@@ -927,6 +938,7 @@ pub struct AppState {
     process: Option<ProcessRuntime>,
     body_tasks: BodyTaskTracker,
     admission_fairness: crate::request::AdmissionFairnessLimiter,
+    token_rate: crate::request::TokenRateLimiter,
 }
 
 impl AppState {
@@ -965,6 +977,7 @@ impl AppState {
             process: None,
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+            token_rate: crate::request::TokenRateLimiter::default(),
         }
     }
 
@@ -994,6 +1007,7 @@ impl AppState {
             process: None,
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+            token_rate: crate::request::TokenRateLimiter::default(),
         }
     }
 }
@@ -1154,6 +1168,7 @@ pub async fn run_with_digest(
         process: Some(process.clone()),
         body_tasks: BodyTaskTracker::new(),
         admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+        token_rate: crate::request::TokenRateLimiter::default(),
     };
     let control_server = match crate::operations::control::start(control_path, move |request| {
         let reload_service = reload_service.clone();
@@ -1503,6 +1518,10 @@ pub fn build_router(state: AppState) -> Router {
     if state.server.accounting_enabled() {
         router = router
             .route("/account/billing/overflow", post(set_member_overflow))
+            .route(
+                "/account/billing/spend-order",
+                post(set_member_spend_preference),
+            )
             .route("/account/billing/topup", post(member_topup_checkout))
             .route("/account/billing/plan", post(member_plan_checkout))
             .route("/account/billing/consent", post(member_consent_submit))
@@ -1512,7 +1531,20 @@ pub fn build_router(state: AppState) -> Router {
     if public_site {
         router = router
             .route("/site", get(site_landing))
+            .route("/site/stats", get(site_stats))
             .route("/site/pricing", get(site_pricing))
+            .route("/site/about", get(site_about))
+            .route("/site/faq", get(site_faq))
+            .route("/site/terms", get(site_terms))
+            .route("/site/privacy", get(site_privacy))
+            .route("/site/quickstart", get(site_quickstart))
+            .route("/site/docs", get(site_docs_index))
+            .route("/site/docs/quickstart", get(site_docs_quickstart))
+            .route("/site/docs/api", get(site_docs_api))
+            .route("/site/docs/clients", get(site_docs_clients))
+            .route("/site/docs/models", get(site_docs_models))
+            .route("/site/docs/limits", get(site_docs_limits))
+            .route("/site/docs/troubleshooting", get(site_docs_troubleshooting))
             .route("/site/static/logo/{digest}", get(site_logo))
             .route("/site/static/favicon/{digest}", get(site_favicon));
     }
@@ -1537,7 +1569,6 @@ pub fn build_router(state: AppState) -> Router {
 
     if dashboard {
         router = router
-            .route("/", get(overview))
             .route("/accounts", get(accounts_page))
             .route("/models", get(models_page))
             .route("/models/{*model_id}", get(model_detail_page))
@@ -1571,6 +1602,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/admin/registration",
                 get(registration_page).post(set_registration_settings),
             )
+            .route("/admin/site", get(site_editor_page))
+            .route("/admin/site/state", post(set_public_site_state))
+            .route("/admin/site/page", post(set_public_site_page))
+            .route("/admin/plans/listing", post(set_plan_public_listing))
             .route("/admin/routing/mode", post(set_routing_mode))
             .route(
                 "/admin/routing/model-policy",
@@ -1612,6 +1647,7 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/admin/profiles/create", post(create_profile))
             .route("/admin/profiles/default", post(set_default_member_profile))
+            .route("/admin/profiles/prepaid", post(set_prepaid_profile))
             .route("/admin/profiles/update", post(update_profile))
             .route("/admin/profiles/delete", post(delete_profile))
             .route("/admin/profiles/rule", post(set_profile_rule))
@@ -1631,6 +1667,17 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/stats/request-shaping", get(stats_request_shaping))
             .route("/api/timeseries", get(timeseries_api))
             .route("/api/timeseries/grouped", get(grouped_timeseries_api));
+    }
+
+    // The front door. Under an operator-public profile the apex answers with
+    // the public site for a visitor who is not a signed-in operator, and with
+    // the console for one who is. A closed profile keeps the console at the
+    // apex and mounts no public front door, so the two branches stay
+    // mutually exclusive and the apex is mounted exactly once.
+    if public_site {
+        router = router.route("/", get(site_front_door));
+    } else if dashboard {
+        router = router.route("/", get(overview));
     }
 
     router

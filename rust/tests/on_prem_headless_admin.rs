@@ -4,7 +4,7 @@ use eggpool::{
     Config,
     db::{Database, DatabaseConfig, MigrationRunner},
     identity::{self, access_state},
-    model_policy::ModelPolicyService,
+    model_policy::{ModelPolicyService, ProfileRateTier},
 };
 use tempfile::tempdir;
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -76,7 +76,13 @@ async fn headless_member_lifecycle_is_atomic_audited_and_works_with_stale_config
             .await
             .expect("first administrator bootstraps");
     ModelPolicyService::new(database.clone())
-        .create_profile("restricted", "Restricted", "deny", &admin.id)
+        .create_profile(
+            "restricted",
+            "Restricted",
+            "deny",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .expect("profile is created");
     database.close().await.expect("database closes before CLI");

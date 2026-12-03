@@ -77,7 +77,7 @@ async fn security_event_vocabulary_extension_preserves_existing_aggregates() {
         .expect("version-68 event vocabulary migration applies");
     assert_eq!(
         state.applied_this_run,
-        vec![68, 69, 70, 71, 72, 73, 74, 75, 76]
+        vec![68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
     );
 
     let event_counts = database
@@ -116,8 +116,8 @@ async fn fresh_database_migrates_idempotently_and_preserves_pragmas() {
         .run()
         .await
         .expect("migrations apply");
-    assert_eq!(first.applied_versions.len(), 76);
-    assert_eq!(first.applied_this_run.len(), 76);
+    assert_eq!(first.applied_versions.len(), 79);
+    assert_eq!(first.applied_this_run.len(), 79);
     let default_member_profile: Option<String> = database
         .call(|connection| {
             connection.query_row(
@@ -346,7 +346,7 @@ async fn python_historical_fixture_upgrades_and_repositories_round_trip() {
         .await
         .expect("current migrations apply");
     assert_eq!(state.applied_this_run.first(), Some(&12));
-    assert_eq!(state.applied_this_run.last(), Some(&76));
+    assert_eq!(state.applied_this_run.last(), Some(&79));
     let account = AccountRepository::new(&database)
         .get_by_name("historical-account")
         .await
@@ -615,7 +615,7 @@ use eggpool::{
         verify_password,
     },
     instance_budget::InstanceBudgetService,
-    model_policy::ModelPolicyService,
+    model_policy::{ModelPolicyService, ProfileRateTier},
     operations::backup::BackupService,
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
@@ -714,14 +714,14 @@ async fn schema54_image_upgrades_with_legacy_state_preserved() {
         .archive;
     BackupService::validate_archive(&archive).expect("pre-upgrade archive validates");
 
-    // Forward-only production upgrade: migrations 55 through 76 inclusive.
+    // Forward-only production upgrade: migrations 55 through 79 inclusive.
     let state = MigrationRunner::new(&database)
         .run()
         .await
         .expect("production upgrade applies");
     assert_eq!(state.applied_this_run.first(), Some(&55));
-    assert_eq!(state.applied_this_run.last(), Some(&76));
-    assert_eq!(state.applied_this_run.len(), 22);
+    assert_eq!(state.applied_this_run.last(), Some(&79));
+    assert_eq!(state.applied_this_run.len(), 25);
     database
         .quick_check()
         .await
@@ -877,7 +877,13 @@ async fn upgraded_schema54_database_recovers_identity_policy_and_budgets() {
     // Profile editing: create, rule, assign, edit, enforce.
     let policies = ModelPolicyService::new(database.clone());
     policies
-        .create_profile("legacy-profile", "Legacy Profile", "allow", &admin.id)
+        .create_profile(
+            "legacy-profile",
+            "Legacy Profile",
+            "allow",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .expect("profile is created");
     policies
@@ -891,7 +897,14 @@ async fn upgraded_schema54_database_recovers_identity_policy_and_budgets() {
     // create (v1) plus the rule write (v2): the edit must target v2.
     assert!(
         policies
-            .update_profile("legacy-profile", "Legacy Profile v2", "deny", 2, &admin.id)
+            .update_profile(
+                "legacy-profile",
+                "Legacy Profile v2",
+                "deny",
+                ProfileRateTier::default(),
+                2,
+                &admin.id,
+            )
             .await
             .expect("profile is edited")
     );
@@ -1157,8 +1170,8 @@ async fn the_v64_migration_removes_the_legacy_rows_and_constrains_the_null_scope
     );
     assert_eq!(
         state.applied_versions.last(),
-        Some(&76),
-        "the migration chain is contiguous and ends at v76"
+        Some(&79),
+        "the migration chain is contiguous and ends at v79"
     );
 
     database
@@ -1308,7 +1321,7 @@ async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
         .run()
         .await
         .expect("the ledger and payment-boundary migrations apply");
-    assert_eq!(state.applied_this_run, vec![75, 76]);
+    assert_eq!(state.applied_this_run, vec![75, 76, 77, 78, 79]);
 
     let preserved = database
         .call(|connection| {
@@ -1417,6 +1430,142 @@ async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
         .expect("balance reads");
     assert_eq!(floored.prepaid_microdollars, 3_000_000);
 
+    database.close().await.expect("database closes");
+    fs::remove_file(&path).expect("temporary database removed");
+}
+
+#[tokio::test]
+async fn spend_preference_columns_enforce_their_documented_states() {
+    let path = temporary_database_path("spend-preference");
+    let database = open_database(&path).await;
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations apply");
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                 VALUES ('spend-member', 'spend-member', 'spend-member', 'member', 'test-hash')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO billing_account_settings(account_id) VALUES ('spend-member')",
+                [],
+            )?;
+            // An expiry or an acknowledgement belongs only to a burst.
+            assert!(
+                connection
+                    .execute(
+                        "UPDATE billing_account_settings
+                         SET spend_preference = 'auto',
+                             spend_preference_until = datetime('now', '+5 minutes')
+                         WHERE account_id = 'spend-member'",
+                        [],
+                    )
+                    .is_err(),
+                "auto may not carry an expiry"
+            );
+            assert!(
+                connection
+                    .execute(
+                        "UPDATE billing_account_settings
+                         SET spend_preference = 'plan_only',
+                             spend_preference_acknowledged_at = datetime('now')
+                         WHERE account_id = 'spend-member'",
+                        [],
+                    )
+                    .is_err(),
+                "plan_only may not carry an acknowledgement"
+            );
+            // A burst requires the acknowledgement and may outlive any expiry.
+            assert!(
+                connection
+                    .execute(
+                        "UPDATE billing_account_settings
+                         SET spend_preference = 'prepaid_first'
+                         WHERE account_id = 'spend-member'",
+                        [],
+                    )
+                    .is_err(),
+                "prepaid_first without the acknowledgement is refused"
+            );
+            connection.execute(
+                "UPDATE billing_account_settings
+                 SET spend_preference = 'prepaid_first',
+                     spend_preference_acknowledged_at = datetime('now')
+                 WHERE account_id = 'spend-member'",
+                [],
+            )?;
+            connection.execute(
+                "UPDATE billing_account_settings
+                 SET spend_preference = 'prepaid_first',
+                     spend_preference_until = datetime('now', '+30 minutes'),
+                     spend_preference_acknowledged_at = datetime('now')
+                 WHERE account_id = 'spend-member'",
+                [],
+            )?;
+            connection.execute(
+                "UPDATE billing_account_settings
+                 SET spend_preference = NULL,
+                     spend_preference_until = NULL,
+                     spend_preference_acknowledged_at = NULL
+                 WHERE account_id = 'spend-member'",
+                [],
+            )?;
+            // Every pre-existing split keeps today's order and meaning.
+            let default_order: Option<String> = connection.query_row(
+                "SELECT dflt_value FROM pragma_table_info('billing_reservation_splits')
+                 WHERE name = 'spend_order'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(default_order.as_deref(), Some("'plan_first'"));
+            // A designated prepaid tier cannot be deleted while in use, and a
+            // designation change bumps the revision the snapshot cache reads.
+            connection.execute(
+                "INSERT INTO policy_profiles(id, name, default_effect)
+                 VALUES ('prepaid-tier', 'Prepaid tier', 'allow')",
+                [],
+            )?;
+            connection.execute(
+                "UPDATE policy_state SET prepaid_profile_id = 'prepaid-tier' WHERE singleton = 1",
+                [],
+            )?;
+            let revision: i64 = connection.query_row(
+                "SELECT revision FROM policy_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            connection.execute(
+                "UPDATE policy_state SET prepaid_profile_id = NULL WHERE singleton = 1",
+                [],
+            )?;
+            let after: i64 = connection.query_row(
+                "SELECT revision FROM policy_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(after > revision, "a designation change bumps the revision");
+            connection.execute(
+                "UPDATE policy_state SET prepaid_profile_id = 'prepaid-tier' WHERE singleton = 1",
+                [],
+            )?;
+            assert!(
+                connection
+                    .execute("DELETE FROM policy_profiles WHERE id = 'prepaid-tier'", [])
+                    .is_err(),
+                "a designated prepaid tier cannot be deleted while in use"
+            );
+            connection.execute(
+                "UPDATE policy_state SET prepaid_profile_id = NULL WHERE singleton = 1",
+                [],
+            )?;
+            connection.execute("DELETE FROM policy_profiles WHERE id = 'prepaid-tier'", [])?;
+            Ok(())
+        })
+        .await
+        .expect("the spend preference constraints hold");
     database.close().await.expect("database closes");
     fs::remove_file(&path).expect("temporary database removed");
 }

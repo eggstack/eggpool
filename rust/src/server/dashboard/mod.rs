@@ -119,6 +119,7 @@ mod format;
 mod render;
 mod response;
 mod routes;
+mod site;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -136,7 +137,7 @@ use render::{
     dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
     render_dashboard_page_body, render_member_upstream, render_model_detail, render_my_usage,
     render_overview, render_plans_admin, render_profiles_admin, render_routing_policy,
-    render_usage_admin, render_users_admin, summary_json,
+    render_site_admin, render_usage_admin, render_users_admin, summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
@@ -147,6 +148,7 @@ use render::{
     render_traces_page,
 };
 pub(in crate::server) use response::html_response;
+pub(in crate::server) use response::public_html_response;
 use response::static_response;
 use theme::*;
 
@@ -157,10 +159,10 @@ pub(super) use admin::{
     remove_instance_budget, remove_member_upstream, remove_profile_rule, remove_routing_metadata,
     remove_routing_model_policy, remove_upstream_account, remove_user_override,
     reset_user_password, revoke_personal_token, revoke_user_tokens, routing_policy_page,
-    set_default_member_profile, set_instance_budget, set_profile_preference, set_profile_rule,
-    set_registration_settings, set_routing_metadata, set_routing_mode, set_routing_model_policy,
-    set_upstream_default, set_upstream_grant, set_user_budget, set_user_override, set_user_state,
-    unassign_user_plan, update_profile, usage_page, users_page,
+    set_default_member_profile, set_instance_budget, set_prepaid_profile, set_profile_preference,
+    set_profile_rule, set_registration_settings, set_routing_metadata, set_routing_mode,
+    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
+    set_user_override, set_user_state, unassign_user_plan, update_profile, usage_page, users_page,
 };
 pub(super) use api::{
     grouped_timeseries_api, stats_cache_observability, stats_cache_stability,
@@ -170,11 +172,14 @@ pub(super) use assets::{static_chart_js, static_css, static_favicon, static_js, 
 pub(super) use billing::{
     adjust_account_balance, billing_page, grant_account_allowance, member_auto_topup,
     member_consent_submit, member_plan_checkout, member_topup_checkout, reenable_account_topup,
-    retry_billing_settlement, set_billing_tariff, set_member_overflow,
+    retry_billing_settlement, set_billing_tariff, set_member_overflow, set_member_spend_preference,
 };
 pub(super) use response::{apply_html_security_headers, degraded, json_response};
 pub(super) use routes::{
     accounts_page, bandwidth_page, cache_page, events_page, latency_page, model_detail_page,
-    models_page, overview, pings_page, reliability_page, routing_page, runtime_page, sync_accounts,
-    timeseries_page, traces_page,
+    models_page, overview, overview_page, pings_page, reliability_page, routing_page, runtime_page,
+    sync_accounts, timeseries_page, traces_page,
+};
+pub(super) use site::{
+    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
 };

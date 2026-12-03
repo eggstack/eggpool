@@ -16,7 +16,7 @@ use eggpool::{
     deployment::{self, DeploymentProfile},
     email::{EmailError, MailFuture, Mailer, OutboundMessage},
     identity,
-    model_policy::ModelPolicyService,
+    model_policy::{ModelPolicyService, ProfileRateTier},
     registration::{
         REGISTRATION_BUCKET_LIMIT, RegisterOutcome, RegistrationError, RegistrationService,
         RegistrationThrottle, ThrottleAction, ThrottleVerdict,
@@ -400,7 +400,13 @@ async fn verification_registration_is_pending_until_the_link_creates_a_default_p
     let admin = bootstrap_admin(&database).await;
     let policy = ModelPolicyService::new(database.clone());
     policy
-        .create_profile("default-members", "Default members", "deny", &admin.id)
+        .create_profile(
+            "default-members",
+            "Default members",
+            "deny",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .expect("default profile is created");
     policy

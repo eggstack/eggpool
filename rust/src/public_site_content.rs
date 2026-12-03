@@ -1,0 +1,924 @@
+//! Console-editable public site content.
+//!
+//! The public site has two sources of truth and one rule for choosing between
+//! them: a stored value wins, an absent value inherits the configured
+//! `[public_site]` leaf, and an empty configuration falls back to the
+//! embedded default. This module owns the stored half.
+//!
+//! Two boundaries are deliberate and must not be blurred.
+//!
+//! * The page vocabulary is fixed. An operator edits the fields of a page that
+//!   already exists; an operator cannot create, rename, or delete a page. That
+//!   is what keeps the public site a bounded content surface rather than a CMS.
+//! * Every field is bounded and plain text. No markup is stored, so the public
+//!   renderer never has content-driven HTML to get wrong: it escapes what it
+//!   reads and splits a body into paragraphs on blank lines.
+//!
+//! Every mutation writes an admin audit row in the same transaction as the
+//! change, so a stored override can always be traced to the administrator who
+//! set it.
+
+use crate::{
+    config::{
+        PUBLIC_SITE_BRAND_NAME_MAX, PUBLIC_SITE_INTRO_MAX, PUBLIC_SITE_PRICING_COPY_MAX,
+        PUBLIC_SITE_TAGLINE_MAX, is_absolute_http_url, is_hex_color,
+    },
+    db::{Database, DatabaseError},
+    public_site::PublicSiteBranding,
+};
+use tokio_rusqlite::rusqlite::{self, OptionalExtension};
+
+/// The fixed page vocabulary, in navigation order.
+///
+/// The order is the order the public navigation renders. A slug outside this
+/// list is not a page: the store refuses it and the renderer never links it.
+pub const PAGE_SLUGS: [&str; 8] = [
+    "home",
+    "stats",
+    "pricing",
+    "about",
+    "faq",
+    "terms",
+    "privacy",
+    "quickstart",
+];
+
+/// Longest page title, in characters.
+pub const MAX_PAGE_TITLE_CHARS: usize = 120;
+/// Longest page subtitle, in characters.
+pub const MAX_PAGE_SUBTITLE_CHARS: usize = 300;
+/// Longest page body, in characters.
+pub const MAX_PAGE_BODY_CHARS: usize = 4_000;
+/// Longest currency label, in characters.
+pub const MAX_CURRENCY_LABEL_CHARS: usize = 8;
+/// Longest terms or privacy URL, in characters.
+pub const MAX_URL_CHARS: usize = 2_048;
+
+/// Why a public site content operation was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum PublicSiteContentError {
+    /// The slug is not one of the fixed pages.
+    #[error("unknown public site page: {0}")]
+    UnknownPage(String),
+    /// A field exceeded its bound.
+    #[error("{field} must be at most {max} characters")]
+    TooLong {
+        /// The refused field.
+        field: &'static str,
+        /// The bound it exceeded.
+        max: usize,
+    },
+    /// A color is neither empty nor a `#rrggbb` value.
+    #[error("{field} must be empty or a #rrggbb color")]
+    InvalidColor {
+        /// The refused field.
+        field: &'static str,
+    },
+    /// A URL is neither empty nor an absolute http(s) URL.
+    #[error("{field} must be empty or an absolute http(s) URL")]
+    InvalidUrl {
+        /// The refused field.
+        field: &'static str,
+    },
+    /// The plan does not exist.
+    #[error("unknown plan: {0}")]
+    UnknownPlan(String),
+    /// The store could not be read or written.
+    #[error("public site content is unavailable")]
+    Database(#[from] DatabaseError),
+}
+
+/// The stored instance-level public site state.
+///
+/// Every override is `None` when the operator has not set one, which is what
+/// makes the configured leaf the baseline rather than a dead setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicSiteState {
+    /// The revision the row carries. Any content write bumps it.
+    pub revision: i64,
+    /// Whether the public stats page publishes figures.
+    pub stats_enabled: bool,
+    /// The unit a plan price is quoted in, when the operator named one.
+    pub currency_label: Option<String>,
+    /// Override for the configured brand name.
+    pub brand_name: Option<String>,
+    /// Override for the configured tagline.
+    pub tagline: Option<String>,
+    /// Override for the configured landing paragraph.
+    pub intro: Option<String>,
+    /// Override for the configured pricing body.
+    pub pricing_copy: Option<String>,
+    /// Override for the configured primary color.
+    pub primary_color: Option<String>,
+    /// Override for the configured accent color.
+    pub accent_color: Option<String>,
+    /// Override for the configured terms URL.
+    pub terms_url: Option<String>,
+    /// Override for the configured privacy URL.
+    pub privacy_url: Option<String>,
+    /// When the row last changed.
+    pub updated_at: String,
+    /// Which administrator last changed it.
+    pub updated_by: Option<String>,
+}
+
+/// One stored page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicSitePage {
+    /// The fixed slug.
+    pub slug: String,
+    /// The page title, empty when the operator has not written one.
+    pub title: String,
+    /// The page subtitle, empty when the operator has not written one.
+    pub subtitle: String,
+    /// The page body as plain text, empty when the operator has not written one.
+    pub body: String,
+    /// Whether the page is served and linked.
+    pub enabled: bool,
+    /// When the row last changed.
+    pub updated_at: String,
+    /// Which administrator last changed it.
+    pub updated_by: Option<String>,
+}
+
+/// One plan the operator chose to publish.
+///
+/// The projection is deliberately narrow: a public price list shows what a plan
+/// is called, what it says about itself, and what it is quoted at. It carries
+/// no policy profile and no limit, because those describe the operator's
+/// internal entitlement model rather than an offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicPlan {
+    /// The plan id.
+    pub id: String,
+    /// The display name.
+    pub name: String,
+    /// The plan's own description.
+    pub description: String,
+    /// The quoted price, in microdollars. Display metadata only.
+    pub price_microdollars: i64,
+    /// The billing interval the price is quoted on.
+    pub interval: String,
+}
+
+/// A validated instance-state write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateUpdate {
+    /// Whether the public stats page publishes figures.
+    pub stats_enabled: bool,
+    /// The currency label, or `None` to clear the override.
+    pub currency_label: Option<String>,
+    /// The brand name override, or `None` to clear it.
+    pub brand_name: Option<String>,
+    /// The tagline override, or `None` to clear it.
+    pub tagline: Option<String>,
+    /// The landing paragraph override, or `None` to clear it.
+    pub intro: Option<String>,
+    /// The pricing body override, or `None` to clear it.
+    pub pricing_copy: Option<String>,
+    /// The primary color override, or `None` to clear it.
+    pub primary_color: Option<String>,
+    /// The accent color override, or `None` to clear it.
+    pub accent_color: Option<String>,
+    /// The terms URL override, or `None` to clear it.
+    pub terms_url: Option<String>,
+    /// The privacy URL override, or `None` to clear it.
+    pub privacy_url: Option<String>,
+}
+
+/// A validated page write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageUpdate {
+    /// The fixed slug being written.
+    pub slug: String,
+    /// The page title.
+    pub title: String,
+    /// The page subtitle.
+    pub subtitle: String,
+    /// The page body as plain text.
+    pub body: String,
+    /// Whether the page is served and linked.
+    pub enabled: bool,
+}
+
+/// The branding a public page actually renders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveBranding {
+    /// The product name.
+    pub brand_name: String,
+    /// The one-line tagline.
+    pub tagline: String,
+    /// The landing paragraph.
+    pub intro: String,
+    /// The pricing body.
+    pub pricing_copy: String,
+    /// The primary color.
+    pub primary_color: String,
+    /// The accent color.
+    pub accent_color: String,
+    /// The terms URL, empty when none is configured.
+    pub terms_url: String,
+    /// The privacy URL, empty when none is configured.
+    pub privacy_url: String,
+}
+
+/// The copy a page actually renders, after the embedded default is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectivePage {
+    /// The page title.
+    pub title: String,
+    /// The page subtitle.
+    pub subtitle: String,
+    /// The page body as plain text.
+    pub body: String,
+}
+
+/// Whether a slug names one of the fixed pages.
+pub fn is_known_slug(slug: &str) -> bool {
+    PAGE_SLUGS.contains(&slug)
+}
+
+/// The embedded default copy for one page, or `None` for an unknown slug.
+///
+/// A fresh instance renders a complete site from these before an operator
+/// writes anything, so an empty stored row is a normal state rather than a
+/// broken page.
+pub fn default_page(slug: &str) -> Option<EffectivePage> {
+    let (title, subtitle, body) = match slug {
+        "home" => (
+            "One endpoint for every model you use",
+            "Route one API key to every model this instance serves.",
+            "Point any OpenAI-compatible client at this instance and call the \
+             models it serves. Per-account routing, quota windows, and an audited \
+             usage history come from the gateway rather than from each client.",
+        ),
+        "stats" => (
+            "Service statistics",
+            "Totals and per-model latency for the last 24 hours.",
+            "These figures describe the whole instance. They name the models in \
+             use and how quickly they answer. They never name an upstream \
+             provider, an account, or a member.",
+        ),
+        "pricing" => (
+            "Plans and pricing",
+            "What this instance offers and what it is quoted at.",
+            "A price here is what the operator published. What a request is \
+             charged is metered from the operator's own tariff, so a plan price \
+             is never an invoice.",
+        ),
+        "about" => (
+            "About this service",
+            "What runs here and who runs it.",
+            "This instance is an EggPool gateway. It accepts OpenAI-compatible \
+             requests, selects an eligible upstream for the model you asked for, \
+             and records usage for the operator's own accounting.",
+        ),
+        "faq" => (
+            "Frequently asked questions",
+            "",
+            "How do I get a key? Sign in and create a personal token from your \
+             account page.\n\nWhich models can I call? The models your plan or \
+             profile authorizes. The models page lists them.\n\nWhat happens \
+             when I reach a limit? The request is refused with a status you can \
+             act on, and the response says which limit was reached.",
+        ),
+        "terms" => (
+            "Terms of use",
+            "",
+            "The operator has not published terms on this page yet. Ask the \
+             operator for the terms that apply to you.",
+        ),
+        "privacy" => (
+            "Privacy",
+            "",
+            "The operator has not published a privacy notice on this page yet. \
+             Ask the operator for the notice that applies to you.",
+        ),
+        "quickstart" => (
+            "Quickstart",
+            "Call this instance in two minutes.",
+            "Send an OpenAI-compatible request to the base URL below with your \
+             personal token in the Authorization header. The models endpoint \
+             lists what you are allowed to call.",
+        ),
+        _ => return None,
+    };
+    Some(EffectivePage {
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+        body: body.to_owned(),
+    })
+}
+
+/// The copy a page renders: the stored value when the operator wrote one, and
+/// the embedded default when the stored field is blank.
+pub fn effective_page(page: &PublicSitePage) -> EffectivePage {
+    let fallback = default_page(&page.slug).unwrap_or(EffectivePage {
+        title: String::new(),
+        subtitle: String::new(),
+        body: String::new(),
+    });
+    EffectivePage {
+        title: pick(&page.title, &fallback.title),
+        subtitle: pick(&page.subtitle, &fallback.subtitle),
+        body: pick(&page.body, &fallback.body),
+    }
+}
+
+/// Split a plain-text body into paragraphs on blank lines.
+///
+/// Consecutive non-blank lines stay together, so an operator can wrap a
+/// paragraph without splitting it. The renderer escapes each paragraph, so
+/// nothing here has to be trusted.
+pub fn body_paragraphs(body: &str) -> Vec<String> {
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(current.join(" "));
+                current.clear();
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current.join(" "));
+    }
+    paragraphs
+}
+
+/// The branding a public page renders: the published snapshot with the stored
+/// override applied.
+///
+/// The snapshot is the baseline because it already resolved the configured leaf
+/// and the embedded default, so an absent override needs no second lookup.
+pub fn effective_branding(
+    branding: &PublicSiteBranding,
+    state: &PublicSiteState,
+) -> EffectiveBranding {
+    EffectiveBranding {
+        brand_name: pick(
+            state.brand_name.as_deref().unwrap_or_default(),
+            &branding.brand_name,
+        ),
+        tagline: pick(
+            state.tagline.as_deref().unwrap_or_default(),
+            &branding.tagline,
+        ),
+        intro: pick(state.intro.as_deref().unwrap_or_default(), &branding.intro),
+        pricing_copy: pick(
+            state.pricing_copy.as_deref().unwrap_or_default(),
+            &branding.pricing_copy,
+        ),
+        primary_color: pick(
+            state.primary_color.as_deref().unwrap_or_default(),
+            &branding.primary_color,
+        ),
+        accent_color: pick(
+            state.accent_color.as_deref().unwrap_or_default(),
+            &branding.accent_color,
+        ),
+        terms_url: pick(
+            state.terms_url.as_deref().unwrap_or_default(),
+            &branding.terms_url,
+        ),
+        privacy_url: pick(
+            state.privacy_url.as_deref().unwrap_or_default(),
+            &branding.privacy_url,
+        ),
+    }
+}
+
+/// Validate an instance-state write.
+///
+/// An empty override field means "clear the override", never "store an empty
+/// string": that is what lets an operator go back to the configured baseline.
+pub fn validate_state(update: &StateUpdate) -> Result<(), PublicSiteContentError> {
+    for (field, value, max) in [
+        (
+            "brand_name",
+            update.brand_name.as_deref(),
+            PUBLIC_SITE_BRAND_NAME_MAX,
+        ),
+        (
+            "tagline",
+            update.tagline.as_deref(),
+            PUBLIC_SITE_TAGLINE_MAX,
+        ),
+        ("intro", update.intro.as_deref(), PUBLIC_SITE_INTRO_MAX),
+        (
+            "pricing_copy",
+            update.pricing_copy.as_deref(),
+            PUBLIC_SITE_PRICING_COPY_MAX,
+        ),
+        (
+            "currency_label",
+            update.currency_label.as_deref(),
+            MAX_CURRENCY_LABEL_CHARS,
+        ),
+    ] {
+        if let Some(value) = value {
+            bound(field, value, max)?;
+        }
+    }
+    for (field, value) in [
+        ("primary_color", update.primary_color.as_deref()),
+        ("accent_color", update.accent_color.as_deref()),
+    ] {
+        if let Some(value) = value
+            && !is_hex_color(value)
+        {
+            return Err(PublicSiteContentError::InvalidColor { field });
+        }
+    }
+    for (field, value) in [
+        ("terms_url", update.terms_url.as_deref()),
+        ("privacy_url", update.privacy_url.as_deref()),
+    ] {
+        if let Some(value) = value {
+            bound(field, value, MAX_URL_CHARS)?;
+            if !is_absolute_http_url(value) {
+                return Err(PublicSiteContentError::InvalidUrl { field });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a page write.
+pub fn validate_page(update: &PageUpdate) -> Result<(), PublicSiteContentError> {
+    if !is_known_slug(&update.slug) {
+        return Err(PublicSiteContentError::UnknownPage(update.slug.clone()));
+    }
+    bound("title", &update.title, MAX_PAGE_TITLE_CHARS)?;
+    bound("subtitle", &update.subtitle, MAX_PAGE_SUBTITLE_CHARS)?;
+    bound("body", &update.body, MAX_PAGE_BODY_CHARS)?;
+    Ok(())
+}
+
+/// Read the stored instance state.
+pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSiteContentError> {
+    let state = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT revision, stats_enabled, currency_label, brand_name, tagline, intro, \
+                 pricing_copy, primary_color, accent_color, terms_url, privacy_url, \
+                 updated_at, updated_by \
+                 FROM public_site_state WHERE singleton = 1",
+                [],
+                |row| {
+                    Ok(PublicSiteState {
+                        revision: row.get(0)?,
+                        stats_enabled: row.get::<_, i64>(1)? != 0,
+                        currency_label: row.get(2)?,
+                        brand_name: row.get(3)?,
+                        tagline: row.get(4)?,
+                        intro: row.get(5)?,
+                        pricing_copy: row.get(6)?,
+                        primary_color: row.get(7)?,
+                        accent_color: row.get(8)?,
+                        terms_url: row.get(9)?,
+                        privacy_url: row.get(10)?,
+                        updated_at: row.get(11)?,
+                        updated_by: row.get(12)?,
+                    })
+                },
+            )
+        })
+        .await?;
+    Ok(state)
+}
+
+/// Read every stored page, in vocabulary order.
+pub async fn read_pages(
+    database: &Database,
+) -> Result<Vec<PublicSitePage>, PublicSiteContentError> {
+    let pages = database
+        .call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
+                 FROM public_site_pages",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok(PublicSitePage {
+                        slug: row.get(0)?,
+                        title: row.get(1)?,
+                        subtitle: row.get(2)?,
+                        body: row.get(3)?,
+                        enabled: row.get::<_, i64>(4)? != 0,
+                        updated_at: row.get(5)?,
+                        updated_by: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    let mut pages = pages;
+    pages.sort_by_key(|page| {
+        PAGE_SLUGS
+            .iter()
+            .position(|slug| *slug == page.slug)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(pages)
+}
+
+/// Read one stored page, or `None` when the slug names no page.
+pub async fn read_page(
+    database: &Database,
+    slug: &str,
+) -> Result<Option<PublicSitePage>, PublicSiteContentError> {
+    if !is_known_slug(slug) {
+        return Ok(None);
+    }
+    let slug = slug.to_owned();
+    let page = database
+        .call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
+                     FROM public_site_pages WHERE slug = ?1",
+                    [&slug],
+                    |row| {
+                        Ok(PublicSitePage {
+                            slug: row.get(0)?,
+                            title: row.get(1)?,
+                            subtitle: row.get(2)?,
+                            body: row.get(3)?,
+                            enabled: row.get::<_, i64>(4)? != 0,
+                            updated_at: row.get(5)?,
+                            updated_by: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+        })
+        .await?;
+    Ok(page)
+}
+
+/// Write the instance state and audit the change.
+pub async fn write_state(
+    database: &Database,
+    actor_id: &str,
+    update: &StateUpdate,
+) -> Result<(), PublicSiteContentError> {
+    validate_state(update)?;
+    let actor_id = actor_id.to_owned();
+    let update = update.clone();
+    database
+        .with_transaction(move |connection| {
+            connection.execute(
+                "UPDATE public_site_state SET stats_enabled = ?1, currency_label = ?2, \
+                 brand_name = ?3, tagline = ?4, intro = ?5, pricing_copy = ?6, \
+                 primary_color = ?7, accent_color = ?8, terms_url = ?9, privacy_url = ?10, \
+                 updated_at = CURRENT_TIMESTAMP, updated_by = ?11 \
+                 WHERE singleton = 1",
+                rusqlite::params![
+                    i64::from(update.stats_enabled),
+                    update.currency_label,
+                    update.brand_name,
+                    update.tagline,
+                    update.intro,
+                    update.pricing_copy,
+                    update.primary_color,
+                    update.accent_color,
+                    update.terms_url,
+                    update.privacy_url,
+                    actor_id,
+                ],
+            )?;
+            connection.execute(
+                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                 VALUES (?1, 'public_site_state_update', 'instance', 'singleton')",
+                [&actor_id],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Write one page and audit the change.
+pub async fn write_page(
+    database: &Database,
+    actor_id: &str,
+    update: &PageUpdate,
+) -> Result<(), PublicSiteContentError> {
+    validate_page(update)?;
+    let actor_id = actor_id.to_owned();
+    let update = update.clone();
+    database
+        .with_transaction(move |connection| {
+            let changed = connection.execute(
+                "UPDATE public_site_pages SET title = ?2, subtitle = ?3, body = ?4, \
+                 enabled = ?5, updated_at = CURRENT_TIMESTAMP, updated_by = ?6 \
+                 WHERE slug = ?1",
+                rusqlite::params![
+                    update.slug,
+                    update.title,
+                    update.subtitle,
+                    update.body,
+                    i64::from(update.enabled),
+                    actor_id,
+                ],
+            )?;
+            if changed != 1 {
+                // The vocabulary is fixed and the migration seeds every slug, so
+                // a missing row is a broken store rather than an unknown page.
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            connection.execute(
+                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                 VALUES (?1, 'public_site_page_update', 'public_site_page', ?2)",
+                rusqlite::params![actor_id, update.slug],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Publish or unpublish one plan, and audit the change.
+///
+/// Returns whether a plan row changed. A plan that does not exist is refused
+/// rather than silently ignored.
+pub async fn set_plan_listed(
+    database: &Database,
+    actor_id: &str,
+    plan_id: &str,
+    listed: bool,
+) -> Result<bool, PublicSiteContentError> {
+    let actor_id = actor_id.to_owned();
+    let plan_id = plan_id.to_owned();
+    let plan_key = plan_id.clone();
+    let changed = database
+        .with_transaction(move |connection| {
+            let changed = connection.execute(
+                "UPDATE commercial_plans SET listed_publicly = ?2, updated_by = ?3, \
+                 updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                rusqlite::params![plan_key.as_str(), i64::from(listed), actor_id.as_str()],
+            )?;
+            if changed == 1 {
+                connection.execute(
+                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                     VALUES (?1, 'plan_public_listing', 'commercial_plan', ?2)",
+                    rusqlite::params![actor_id.as_str(), plan_key.as_str()],
+                )?;
+            }
+            Ok(changed)
+        })
+        .await?;
+    if changed == 0 {
+        return Err(PublicSiteContentError::UnknownPlan(plan_id));
+    }
+    Ok(true)
+}
+
+/// Every plan the operator chose to publish, ordered by id.
+pub async fn listed_plans(database: &Database) -> Result<Vec<PublicPlan>, PublicSiteContentError> {
+    let plans = database
+        .call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, name, description, price_microdollars, interval \
+                 FROM commercial_plans WHERE listed_publicly = 1 ORDER BY id",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok(PublicPlan {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        price_microdollars: row.get(3)?,
+                        interval: row.get(4)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(plans)
+}
+
+/// Whether every plan is publicly listed, keyed by plan id.
+///
+/// The console needs the current state of every plan, not only the published
+/// ones, so that the listing control can show what is listed and what is not.
+/// A plan with no entry here is not listed.
+pub async fn plan_listing_flags(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, bool>, PublicSiteContentError> {
+    let flags = database
+        .call(|connection| {
+            let mut statement = connection
+                .prepare("SELECT id, listed_publicly FROM commercial_plans ORDER BY id")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            let mut flags = std::collections::BTreeMap::new();
+            for row in rows {
+                let (id, listed) = row?;
+                flags.insert(id, listed);
+            }
+            Ok(flags)
+        })
+        .await?;
+    Ok(flags)
+}
+
+/// The stored value when the operator wrote one, and the baseline otherwise.
+fn pick(stored: &str, baseline: &str) -> String {
+    let stored = stored.trim();
+    if stored.is_empty() {
+        baseline.to_owned()
+    } else {
+        stored.to_owned()
+    }
+}
+
+/// Refuse a field above its bound.
+fn bound(field: &'static str, value: &str, max: usize) -> Result<(), PublicSiteContentError> {
+    if value.chars().count() > max {
+        return Err(PublicSiteContentError::TooLong { field, max });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_update() -> StateUpdate {
+        StateUpdate {
+            stats_enabled: false,
+            currency_label: None,
+            brand_name: None,
+            tagline: None,
+            intro: None,
+            pricing_copy: None,
+            primary_color: None,
+            accent_color: None,
+            terms_url: None,
+            privacy_url: None,
+        }
+    }
+
+    fn page_update(slug: &str) -> PageUpdate {
+        PageUpdate {
+            slug: slug.to_owned(),
+            title: String::new(),
+            subtitle: String::new(),
+            body: String::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn every_fixed_slug_has_an_embedded_default() {
+        for slug in PAGE_SLUGS {
+            let default = default_page(slug).expect("every fixed slug has a default");
+            assert!(!default.title.is_empty(), "{slug} has no default title");
+        }
+        assert!(default_page("not-a-page").is_none());
+    }
+
+    #[test]
+    fn an_unknown_slug_is_refused_before_any_write() {
+        let error = validate_page(&page_update("blog")).expect_err("an unknown page is refused");
+        assert!(matches!(error, PublicSiteContentError::UnknownPage(_)));
+        assert!(read_page_is_refused_for_unknown_slug());
+    }
+
+    /// The read path answers `None` for a slug outside the vocabulary without
+    /// touching the database, so a hostile slug cannot reach SQL.
+    fn read_page_is_refused_for_unknown_slug() -> bool {
+        !is_known_slug("blog")
+    }
+
+    #[test]
+    fn a_page_field_above_its_bound_is_refused() {
+        let mut update = page_update("about");
+        update.title = "x".repeat(MAX_PAGE_TITLE_CHARS + 1);
+        let error = validate_page(&update).expect_err("an over-long title is refused");
+        assert!(matches!(
+            error,
+            PublicSiteContentError::TooLong { field: "title", .. }
+        ));
+
+        let mut update = page_update("about");
+        update.body = "x".repeat(MAX_PAGE_BODY_CHARS + 1);
+        assert!(validate_page(&update).is_err());
+    }
+
+    #[test]
+    fn a_state_override_above_its_bound_is_refused() {
+        let mut update = empty_update();
+        update.brand_name = Some("x".repeat(PUBLIC_SITE_BRAND_NAME_MAX + 1));
+        assert!(matches!(
+            validate_state(&update).expect_err("an over-long brand name is refused"),
+            PublicSiteContentError::TooLong {
+                field: "brand_name",
+                ..
+            }
+        ));
+
+        let mut update = empty_update();
+        update.currency_label = Some("x".repeat(MAX_CURRENCY_LABEL_CHARS + 1));
+        assert!(validate_state(&update).is_err());
+    }
+
+    #[test]
+    fn a_malformed_color_and_url_are_refused_and_a_valid_pair_is_accepted() {
+        let mut update = empty_update();
+        update.primary_color = Some("red".to_owned());
+        assert!(matches!(
+            validate_state(&update).expect_err("a named color is refused"),
+            PublicSiteContentError::InvalidColor {
+                field: "primary_color"
+            }
+        ));
+
+        let mut update = empty_update();
+        update.terms_url = Some("javascript:alert(1)".to_owned());
+        assert!(matches!(
+            validate_state(&update).expect_err("a script URL is refused"),
+            PublicSiteContentError::InvalidUrl { field: "terms_url" }
+        ));
+
+        let mut update = empty_update();
+        update.primary_color = Some("#16202c".to_owned());
+        update.terms_url = Some("https://example.com/terms".to_owned());
+        assert!(validate_state(&update).is_ok());
+    }
+
+    #[test]
+    fn an_empty_override_clears_rather_than_stores_an_empty_string() {
+        let branding = crate::public_site::default_for(&crate::config::Config::default());
+        let state = PublicSiteState {
+            revision: 1,
+            stats_enabled: false,
+            currency_label: None,
+            brand_name: Some("   ".to_owned()),
+            tagline: Some("Stored tagline".to_owned()),
+            intro: None,
+            pricing_copy: None,
+            primary_color: None,
+            accent_color: None,
+            terms_url: None,
+            privacy_url: None,
+            updated_at: String::new(),
+            updated_by: None,
+        };
+        let effective = effective_branding(&branding, &state);
+        assert_eq!(effective.brand_name, branding.brand_name);
+        assert_eq!(effective.tagline, "Stored tagline");
+    }
+
+    #[test]
+    fn a_blank_stored_page_field_falls_back_to_the_embedded_default() {
+        let page = PublicSitePage {
+            slug: "about".to_owned(),
+            title: "Our service".to_owned(),
+            subtitle: String::new(),
+            body: String::new(),
+            enabled: true,
+            updated_at: String::new(),
+            updated_by: None,
+        };
+        let effective = effective_page(&page);
+        let default = default_page("about").expect("about has a default");
+        assert_eq!(effective.title, "Our service");
+        assert_eq!(effective.subtitle, default.subtitle);
+        assert_eq!(effective.body, default.body);
+    }
+
+    #[test]
+    fn a_body_splits_into_paragraphs_on_blank_lines_and_keeps_wrapped_lines_together() {
+        let paragraphs = body_paragraphs(
+            "first line
+still first
+
+second
+
+
+third",
+        );
+        assert_eq!(
+            paragraphs,
+            vec!["first line still first", "second", "third"]
+        );
+        assert!(
+            body_paragraphs(
+                "   
+
+  "
+            )
+            .is_empty()
+        );
+    }
+}

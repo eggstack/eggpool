@@ -99,6 +99,36 @@ metric label, or forwarded upstream. See [Model routing](model-routing.md).
 | `GET` | `/api/status` | Authenticated compact proxy/provider health snapshot (`schema_version: 1`; no outbound provider probes) |
 | `GET` | `/api/integrations/v1/profile` | Authenticated versioned sanitized integration profile (`schema_version: 1`, deterministic `revision`/ETag, bounded, no credentials) |
 
+## Public site
+
+These pages are unauthenticated only under an operator-public deployment profile. A `local`
+profile does not mount them.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/site` | Public home page |
+| `GET` | `/site/stats` | Public statistics when enabled; answers `429` when the per-IP read budget is exhausted |
+| `GET` | `/site/pricing` | Public pricing and listed plans |
+| `GET` | `/site/about` | Public about page |
+| `GET` | `/site/faq` | Public frequently asked questions |
+| `GET` | `/site/terms` | Public terms page |
+| `GET` | `/site/privacy` | Public privacy page |
+| `GET` | `/site/quickstart` | Public quickstart page |
+| `GET` | `/site/docs` | Code-owned documentation index |
+| `GET` | `/site/docs/quickstart` | Code-owned `quickstart` documentation topic, titled *Endpoint quickstart* |
+| `GET` | `/site/docs/api` | Code-owned `api` documentation topic |
+| `GET` | `/site/docs/clients` | Code-owned `clients` documentation topic |
+| `GET` | `/site/docs/models` | Code-owned `models` documentation topic |
+| `GET` | `/site/docs/limits` | Code-owned `limits` documentation topic |
+| `GET` | `/site/docs/troubleshooting` | Code-owned `troubleshooting` documentation topic |
+
+The stored `/site/quickstart` page and the code-owned `/site/docs/quickstart` topic are
+different destinations and carry different titles: the stored page is titled *Quickstart*,
+and the code-owned topic is titled *Endpoint quickstart*. A visitor never meets two
+entries with one name on the same page.
+
+Documentation paths are exact routes, not a `/site/docs/*` prefix. An unknown topic slug gets the same generic response as any other nonexistent path: `401` with `{"detail":"Sign in required"}` on a managed instance, or `404` with an empty body on a legacy-unmigrated instance. Neither case serves the public shell or a styled 404 page.
+
 ## Stats & Diagnostics
 
 | Method | Path | Auth | Description |
@@ -140,7 +170,10 @@ CLI without HTTP.
 
 When `[dashboard].enabled = true`, a multi-page dashboard is served at `/`
 (overview, accounts, models, latency, events, timeseries, bandwidth, pings,
-reliability, routing, traces, runtime, cache). Pages render server-side HTML;
+reliability, routing, traces, runtime, cache). Under an operator-public
+deployment profile that root is also the public front door: a visitor who is
+not a signed-in operator is served the public home page there, and a signed-in
+operator session still receives the overview. Pages render server-side HTML;
 chart APIs are `/api/stats/summary`, `/api/timeseries`, and
 `/api/timeseries/grouped`. Runtime/cache statistics are also available from
 the five dashboard-gated `/api/stats/{transcoding,cache-observability,canonical-request-segmentation,cache-stability,request-shaping}` routes. Ratios are null when their denominator is not measured; provider cache-hit rate remains unavailable because eligible-input denominators are not persisted. The dashboard is public
@@ -213,8 +246,13 @@ Requests denied because a hard rule cannot be bounded return HTTP 429 with
 machine code `hard_budget_not_enforceable` before any upstream submission.
 The response gives corrective guidance for an explicit output cap and, when
 applicable, an operator tariff. Exhausted rules use the code
-`budget_exceeded`. `remaining` reports, for the target user's own current
-UTC day and month rules, each ceiling minus settled usage minus active holds.
+`budget_exceeded`. Profile concurrency and requested-token-rate ceilings also
+use HTTP 429 with this code when exceeded. A profile requests-per-minute cap
+uses the existing short-window bucket and its `short_window_rate_limited`
+response. A requested-token-rate cap without a conservative proof uses the
+existing `hard_budget_not_enforceable` refusal. No request or response shape
+changed. `remaining` reports, for the target user's own current UTC day and
+month rules, each ceiling minus settled usage minus active holds.
 A dimension with no ceiling has `remaining: null`. Both member and
 administrator responses include `instance_rules`, the configured shared
 ceilings. Administrator responses additionally include `instance_usage`.
@@ -225,7 +263,8 @@ An optional `[admission_fairness]` policy can add process-local short-window
 request throttles before request-body collection. A throttle returns HTTP 429
 with `Retry-After`, code `short_window_rate_limited`, and
 `X-EggPool-Admission-Scope`; accepted responses expose the remaining allowance
-in `X-EggPool-Admission-Remaining`. These short-window counters reset on
+in `X-EggPool-Admission-Remaining` and the window in
+`X-EggPool-Admission-Window-Seconds`. These short-window counters reset on
 restart and do not replace durable daily/monthly user or instance budgets.
 
 With `[dashboard].enabled = true`, the dashboard also serves browser-session
@@ -252,8 +291,9 @@ rows. `POST /admin/billing/grant` opens one plan period and writes one
 bounded audited credit or debit and answers `409` instead of taking a bucket
 below zero; `POST /admin/billing/topup/reenable` clears one top-up failure and
 requires current consent. The member billing panel on `/my-account` posts to
-`/account/billing/overflow`, `/account/billing/topup`, `/account/billing/plan`,
-`/account/billing/consent`, and `/account/billing/auto-topup`; every one takes
+`/account/billing/overflow`, `/account/billing/spend-order`,
+`/account/billing/topup`, `/account/billing/plan`, `/account/billing/consent`,
+and `/account/billing/auto-topup`; every one takes
 the account from the session and never from a form field.
 
 `POST /payments/credit` is the operator's machine route and is not part of the

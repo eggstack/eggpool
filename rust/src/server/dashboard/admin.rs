@@ -42,6 +42,10 @@ pub(in crate::server) struct ProfileCreateForm {
     profile_id: String,
     name: String,
     default_effect: String,
+    /// Optional so an older posted form keeps working. Absent or empty inherits.
+    max_concurrent: Option<String>,
+    max_requests_per_minute: Option<String>,
+    max_tokens_per_second: Option<String>,
     csrf: String,
 }
 
@@ -50,6 +54,10 @@ pub(in crate::server) struct ProfileUpdateForm {
     profile_id: String,
     name: String,
     default_effect: String,
+    /// Optional so an older posted form keeps working. Absent or empty inherits.
+    max_concurrent: Option<String>,
+    max_requests_per_minute: Option<String>,
+    max_tokens_per_second: Option<String>,
     version: i64,
     csrf: String,
 }
@@ -270,15 +278,15 @@ pub(super) fn admin_only(session: &crate::web_session::Principal) -> bool {
     session.role == "admin" && !session.must_change_password
 }
 
-fn bad_request(message: &'static str) -> Response {
+pub(super) fn bad_request(message: &'static str) -> Response {
     (StatusCode::BAD_REQUEST, message).into_response()
 }
 
-fn mutation_redirect(path: &'static str) -> Response {
+pub(super) fn mutation_redirect(path: &'static str) -> Response {
     Redirect::to(path).into_response()
 }
 
-fn mutation_error(error: impl std::fmt::Display, fallback: &'static str) -> Response {
+pub(super) fn mutation_error(error: impl std::fmt::Display, fallback: &'static str) -> Response {
     tracing::warn!(error = %error, "user administration mutation failed");
     (StatusCode::BAD_REQUEST, fallback).into_response()
 }
@@ -645,21 +653,20 @@ pub(in crate::server) async fn profiles_page(
     let csrf = crate::web_session::csrf_cookie_value(&headers)
         .filter(|token| crate::web_session::verify_csrf(&session, token))
         .unwrap_or_default();
-    let profiles = match crate::model_policy::ModelPolicyService::new(state.database.clone())
-        .list_profiles()
-        .await
-    {
+    let policy = crate::model_policy::ModelPolicyService::new(state.database.clone());
+    let profiles = match policy.list_profiles().await {
         Ok(profiles) => profiles,
         Err(_) => return degraded("profile administration unavailable"),
     };
-    let rules = match crate::model_policy::ModelPolicyService::new(state.database.clone())
-        .list_profile_rules()
-        .await
-    {
+    let rules = match policy.list_profile_rules().await {
         Ok(rules) => rules,
         Err(_) => return degraded("profile administration unavailable"),
     };
-    let body = render_profiles_admin(&profiles, &rules, &csrf);
+    let prepaid_profile_id = match policy.prepaid_profile().await {
+        Ok(profile_id) => profile_id,
+        Err(_) => return degraded("profile administration unavailable"),
+    };
+    let body = render_profiles_admin(&profiles, &rules, &csrf, prepaid_profile_id.as_deref());
     dashboard_page_with_body(
         &state.server.dashboard_theme,
         "Profiles",
@@ -1041,6 +1048,31 @@ pub(in crate::server) async fn set_default_member_profile(
     mutation_redirect("/profiles")
 }
 
+pub(in crate::server) async fn set_prepaid_profile(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<DefaultMemberProfileForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let result = crate::model_policy::ModelPolicyService::new(state.database.clone())
+        .with_browser_admin_session(&session)
+        .set_prepaid_profile(
+            form.profile_id.as_deref().filter(|id| !id.is_empty()),
+            &session.user_id,
+        )
+        .await;
+    if let Err(error) = result {
+        return mutation_error(error, "Could not update the prepaid rate-tier profile.");
+    }
+    mutation_redirect("/profiles")
+}
+
 pub(in crate::server) async fn set_user_state(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
@@ -1113,6 +1145,33 @@ pub(in crate::server) async fn assign_user_profile(
     }
 }
 
+fn parse_profile_rate_tier(
+    max_concurrent: Option<&str>,
+    max_requests_per_minute: Option<&str>,
+    max_tokens_per_second: Option<&str>,
+) -> Option<crate::model_policy::ProfileRateTier> {
+    fn one(value: Option<&str>, maximum: u32) -> Option<Option<u32>> {
+        let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+            return Some(None);
+        };
+        text.parse::<u32>()
+            .ok()
+            .filter(|value| (1..=maximum).contains(value))
+            .map(Some)
+    }
+    Some(crate::model_policy::ProfileRateTier {
+        max_concurrent: one(max_concurrent, crate::model_policy::MAX_PROFILE_CONCURRENT)?,
+        max_requests_per_minute: one(
+            max_requests_per_minute,
+            crate::model_policy::MAX_PROFILE_REQUESTS_PER_MINUTE,
+        )?,
+        max_tokens_per_second: one(
+            max_tokens_per_second,
+            crate::model_policy::MAX_PROFILE_TOKENS_PER_SECOND,
+        )?,
+    })
+}
+
 pub(in crate::server) async fn create_profile(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
@@ -1125,12 +1184,20 @@ pub(in crate::server) async fn create_profile(
     if !admin_only(&session) {
         return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
     }
+    let Some(rate_tier) = parse_profile_rate_tier(
+        form.max_concurrent.as_deref(),
+        form.max_requests_per_minute.as_deref(),
+        form.max_tokens_per_second.as_deref(),
+    ) else {
+        return (StatusCode::BAD_REQUEST, "Rate ceiling is invalid.").into_response();
+    };
     match crate::model_policy::ModelPolicyService::new(state.database.clone())
         .with_browser_admin_session(&session)
         .create_profile(
             &form.profile_id,
             &form.name,
             &form.default_effect,
+            rate_tier,
             &session.user_id,
         )
         .await
@@ -1152,12 +1219,20 @@ pub(in crate::server) async fn update_profile(
     if !admin_only(&session) {
         return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
     }
+    let Some(rate_tier) = parse_profile_rate_tier(
+        form.max_concurrent.as_deref(),
+        form.max_requests_per_minute.as_deref(),
+        form.max_tokens_per_second.as_deref(),
+    ) else {
+        return (StatusCode::BAD_REQUEST, "Rate ceiling is invalid.").into_response();
+    };
     match crate::model_policy::ModelPolicyService::new(state.database.clone())
         .with_browser_admin_session(&session)
         .update_profile(
             &form.profile_id,
             &form.name,
             &form.default_effect,
+            rate_tier,
             form.version,
             &session.user_id,
         )
@@ -1364,7 +1439,16 @@ pub(in crate::server) async fn plans_page(
         .into_iter()
         .map(|user| (user.id, user.username))
         .collect();
-    let body = render_plans_admin(&details, &assignments, &names, &csrf);
+    let listing_flags = crate::public_site_content::plan_listing_flags(&state.database)
+        .await
+        .ok();
+    let body = render_plans_admin(
+        &details,
+        &assignments,
+        &names,
+        &csrf,
+        listing_flags.as_ref(),
+    );
     dashboard_page_with_body(
         &state.server.dashboard_theme,
         "Plans",

@@ -1,6 +1,6 @@
 # Public Deployment Roadmap
 
-Status: active
+Status: closing
 
 Long-term references:
 
@@ -18,9 +18,25 @@ Related ADRs:
 - Accepted: `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md`
   (the billing settlement boundary). Email delivery needs no decision record: it
   is standard SMTP over operator configuration, and verification is optional
-  (see M006).
+  (see M006). M011 to M013 add no decision record as scoped; each plan carries a
+  stop condition that names the review finding which would require one.
 - Accepted: `plans/adrs/ADR-0015-prepaid-balance-plan-allowance-and-operator-payment-boundary.md`
   (prepaid balance, plan allowance, and the operator payment boundary).
+- Accepted: `plans/adrs/ADR-0016-member-directed-spend-order-and-funding-source-rate-tiers.md`
+  (member-directed spend order; supersedes ADR-0015 decision 2's fixed order and
+  leaves every other decision of that record in force).
+- Accepted: `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md`
+  (console-editable public site content, the public stats disclosure boundary,
+  the default-hidden plan listing flag, and the signup shell; supersedes
+  nothing and leaves M005's nine restart-required leaves in force).
+- Accepted: `plans/adrs/ADR-0018-public-front-door-for-operator-public-instances.md`
+  (the public front door; supersedes nothing and leaves the profile-blind
+  public list unchanged).
+- Accepted: `plans/adrs/ADR-0019-public-information-experience-docs-series-and-visual-refresh.md`
+  (the public information experience: a code-owned documentation section, a
+  fixed-window statistics series rendered as markup, a visual refresh, and a
+  public content security policy; supersedes nothing and does not widen
+  ADR-0017's fixed window or its eight-page vocabulary).
 
 ## 1. Purpose and ownership boundary
 
@@ -29,8 +45,9 @@ installation to an opt-in public deployment: the profile selector and its
 fail-closed prerequisites, downstream limit windows that can express
 subscription-style periods, plans as durable commercial policy bundles,
 per-account redistribution attestation, a public site surface with operator
-customization, self-service registration, and the metering/settlement boundary
-that a paid profile charges from.
+customization, self-service registration or administrator-issued email
+invitations, member rate tiers, free models usable without a balance, and the
+metering/settlement boundary that a paid profile charges from.
 
 It consumes, and does not own:
 
@@ -82,7 +99,17 @@ gate, streaming bridge, or `current_thread` runtime (§5).
 - A public site renders operator branding and a public entry point separate
   from the admin dashboard.
 - Self-service registration with email verification, for operators who enable
-  it.
+  it; or administrator-issued email invitations for an operator who keeps the
+  intake closed.
+- Member rate tiers: concurrency, requests per minute, and requested tokens per
+  second, settable per member class.
+- A member-directed spend order: plan first by default, prepaid first for a
+  chosen burst, or prepaid disabled entirely, with the rate ceilings following
+  whichever source funds the request (ADR-0016).
+- Free models usable by a member with no plan and no balance, priced explicitly
+  at zero.
+- Upstream capacity caps per provider, per provider model, and per account
+  (owned jointly with the routing-policy-capacity roadmap).
 - Paid access with usage metered and settled through a billing boundary.
 
 ### Infrastructure
@@ -114,7 +141,8 @@ gate, streaming bridge, or `current_thread` runtime (§5).
 - Changing any `local`-profile default, including bind address, auth mode,
   dashboard exposure, or the measured envelope.
 - A general-purpose CMS. Customization is a bounded branding and content
-  surface.
+  surface. Console editing of a fixed page set with bounded plain-text fields is
+  inside that boundary (ADR-0017); operator-authored pages are not.
 
 ## 4. Current state
 
@@ -122,14 +150,23 @@ Baseline: branch `feat/routing-exposure-provider-family-correction` at
 `3ac4f8b8` plus an uncommitted change set (M005/M010) and the ADR-0013
 amendment.
 
-**Identity and access.** Creation is operator-only: `create_member*` and the
-fenced variants in `rust/src/identity.rs`, surfaced as `POST /admin/users/create`
-and `eggpool users add`. There is no registration route, no email delivery of
-any kind, and no CAPTCHA or proof-of-work. `rust/src/web_session.rs` throttles
-`/login` per username and per IP over a 15-minute window; nothing throttles an
-unauthenticated signup. Admin mutations carry a session fence and write admin
-audit rows; a public path has no actor to fence on and needs its own authority
-statement.
+This section records the state at that baseline and is not re-audited per
+milestone. Where a closed milestone changed a fact, its section below and its
+closure record are authoritative; the paragraphs marked after M006 have been
+corrected once, because a stale fact here misleads an implementing agent.
+
+**Identity and access (corrected after M006).** Administrator creation is
+`create_member*` and the fenced variants in `rust/src/identity.rs`, surfaced as
+`POST /admin/users/create` and `eggpool users add`; it sets a temporary password
+and forces a change. M006 added the only non-administrator path:
+`rust/src/registration.rs` with `create_member_row`, the reserved
+`REGISTRATION_ACTOR`, the `pending_registrations` address-to-member record,
+selector-and-digest tokens, and a fail-closed per-peer throttle. There is still
+no invitation path, so open registration is the invited profile's only intake and
+`deployment.rs` refuses to start an invited instance without it. No CAPTCHA,
+proof of work, or other human-presence check exists on any surface. Admin
+mutations carry a session fence and write admin audit rows; a public path has no
+actor to fence on and uses its own reserved authority statement.
 
 **Downstream limits.** `BudgetWindow` (`rust/src/user_budget.rs`) is
 `Day | Month`. Migration `0059_user_budgets.sql` enforces
@@ -296,6 +333,25 @@ envelope and needs its own decision.
   rather than naming a provider, and qualification needs a reachable endpoint.
 - M008 → representative hardware (operational): a claim about a profile needs
   measurements on hardware that can run it.
+- M009 → M011 (hard): the free path is a property of the admission split, so the
+  split must exist before a zero hold can be expressed.
+- M007 → M011 (hard): an explicit zero is a stored fact on a tariff revision,
+  not an inference from a missing row.
+- M003 → M012 (hard): a plan materializes limits onto the profile a tier rides,
+  so the profile reference must exist before a tier can hang from it.
+- M001, M005, and M006 → M013 (hard): the profile prerequisite, the public route
+  group, and the template intake path.
+- M011 and M012 → M013 (soft): neither gates an invitation; together they decide
+  what an invited member can use and at what rate.
+- M009 → M014 (hard): the split and its reservation record are what the spend
+  order is snapshotted into.
+- M012 → M014 (hard): the funding-source selection chooses between two ceiling
+  sets, so the ceilings must exist first.
+- M011 → M014 (soft): a free request holds zero, draws on neither bucket, and
+  keeps the member's own ceiling.
+- ADR-0016 → M014 (decision, satisfied): the record is accepted and supersedes
+  ADR-0015 decision 2's fixed order, so the contract M014 implements is in
+  force.
 
 ## 7. Milestones
 
@@ -549,6 +605,311 @@ stored, or exported; an absent `[payments]` section behaves exactly as today.
 Deferred work: tax, invoicing, rail refunds, and the operator's regulatory
 posture.
 
+### Milestone 11 — Free-model admission and explicit zero pricing
+
+Class: capability
+
+Objective: a model the operator prices at exactly zero is usable by a member
+with no plan allowance and no prepaid balance. The member's rate limit is the
+only gate, and the request settles at zero without a posting. Free is an
+explicit operator price of zero for one provider and model, never the absence of
+a price.
+
+Dependencies: M009 (hard) for the admission split and the `402` refusal; M007
+(hard) for the stored free marker on a tariff revision; M012 (soft), because a
+free model still obeys the member's tier.
+
+Deliverable boundary: a zero hold whenever the admitted price is explicitly
+zero, removal of the balance requirement for that case, a distinct typed outcome
+when accounting is enabled and no complete price exists, and an operator surface
+that distinguishes priced, free, and unpriced. No schema change, no new price
+field, and no change to settlement arithmetic.
+
+Identifier: `plans/implementation/public-deployment/011-free-model-admission.md`.
+
+User or operator value: an operator can host entirely free models, or a free
+tier beside paid ones, and a member with nothing to spend can use them.
+
+Exit conditions: a zero-balance member's free-model request admits, completes,
+and settles at zero; the same member's priced request still refuses `402`; an
+unpriced model under accounting refuses with its own outcome instead of
+admitting at zero; the operator can tell the three states apart; no posting is
+written at zero.
+
+Deferred work: per-model free allowances, promotional windows, plan pricing, and
+any use of the unread `routing.unknown_request_reservation_microdollars` leaf,
+which stays a dead leaf until a separate decision gives it an owner.
+
+### Milestone 12 — Member rate tiers
+
+Class: capability
+
+Objective: each member class carries its own concurrency, requests-per-minute,
+and requested-tokens-per-second ceilings. The ceilings live on the
+authorization profile a plan already references, and the default member profile
+is the no-plan fallback, so a prepaid consumer can carry a generous tier while a
+low-priced plan carries a tight concurrency ceiling.
+
+Dependencies: M003 (hard, closed), because assignment materializes plan limits
+onto a referenced profile; M011 (soft); interface on
+`ModelPolicyService::snapshot` and the process-local fairness bucket.
+
+Deliverable boundary: three nullable ceilings on `policy_profiles` by append-only
+migration, snapshot projection with default-profile fallback, intersection with
+the existing user, instance, and fairness ceilings, the minute rate in the
+existing bucket, the token rate in one new process-local bucket, admin and CLI
+rendering, and documentation of the restart reset. No per-model downstream tier
+and no durable rate counter.
+
+Identifier: `plans/implementation/public-deployment/012-member-rate-tiers.md`.
+
+User or operator value: an operator sets a per-class posture instead of editing
+rules per user, and the tightest applicable ceiling always wins.
+
+Exit conditions: two members on different profiles observe different ceilings
+under one load; the smallest applicable ceiling wins and no ceiling widens
+another; a refusal creates no request row, consumes no attempt, and leaves
+account health untouched; with every ceiling unset the instance behaves exactly
+as the baseline; the four-value window vocabulary is unchanged.
+
+Deferred work: per-model downstream tiers, durable rate counters, priority
+classes, and the funding-source selection that Milestone 14 adds under
+ADR-0016.
+
+### Milestone 13 — Invitation provisioning
+
+Class: capability
+
+Objective: an operator can invite one person by email to become a member, and
+that person can accept once from a link, without open registration being
+enabled. The invitation is single-use, expiring, revocable, address bound, and
+stored as a selector and a digest; issuing and revoking it require an active
+administrator and write an audit row.
+
+Dependencies: M001, M005, and M006 (hard). The invited profile's prerequisite
+must accept an intake path rather than registration specifically, the public
+route group must exist, and the token, throttle, and creation machinery must be
+reusable.
+
+Deliverable boundary: an additive invitation store; a
+`[registration].invitations_enabled` setting; the prerequisite correction from
+registration to an intake path, with the mail requirement named when invitations
+are on; administrator issue, list, and revoke surfaces; one public acceptance
+path behind the sessionless CSRF cookie and the per-peer throttle; synchronous
+delivery with a compensating delete; and member creation through the existing
+non-administrator path. No CLI command, no resend, no bulk invitation, and no
+change to administrator creation.
+
+Identifier: `plans/implementation/public-deployment/013-invitation-provisioning.md`.
+
+User or operator value: a small team on a public instance that is not on the
+operator's LAN gets accounts without open registration and without payment, and
+the operator no longer has to distribute temporary passwords.
+
+Exit conditions: an instance starts with registration off and invitations on and
+serves only the invitation path; an issued invitation exists in storage only as
+a selector and a digest and is delivered as one link; acceptance creates exactly
+one member who can sign in, holds the configured or default profile, and appears
+under the reserved audit actor; replay, expiry, revocation, and an unknown token
+all render one indistinguishable refusal; an undelivered invitation leaves no
+row and reports a typed failure; `local` and every instance with invitations off
+behave exactly as the baseline.
+
+Deferred work: CLI parity, resend, bulk or domain invitations, retention of
+expired rows, invitation-scoped onboarding pages, and any human-presence check.
+
+### Milestone 14 — Funding-source rate tiers and member-directed spend order
+
+Class: capability
+
+Objective: the ceiling a request runs under follows the source that funds it. A
+member holding both a plan allowance and a prepaid balance draws the plan first
+by default and runs at the plan's tighter ceiling; when the plan is exhausted,
+later requests draw prepaid at the higher ceiling. The member can invert the
+order deliberately, for a bounded burst, to buy that higher ceiling at the
+higher price.
+
+Dependencies: M009 (hard) and M012 (hard) - the selection chooses between two
+ceiling sets, so the ceilings must exist first. ADR-0016 is accepted, so the
+spend-order contract is settled. M011 is soft.
+
+Deliverable boundary: a three-state member preference with an optional absolute
+expiry and a recorded acknowledgement; a stored order in the admission split;
+the prepaid-first allocation and its settlement symmetry; two ceiling sets in
+the policy snapshot - the plan's profile and a designated prepaid profile that
+falls back to the member's own - with a resolver that keeps model authorization
+out of the choice; a predicted source for the two process-local rate buckets while the
+concurrency and money decisions stay exact; one shared concurrency pool; the
+member control with the price warning and duration presets; read-only
+administrator visibility; and the legacy overflow route mapped onto the new
+states. No second concurrency pool, no prepaid entitlement beyond the plan, no
+administrative write, and no scheduled expiry.
+
+Identifier: `plans/implementation/public-deployment/014-funding-source-rate-tiers.md`.
+
+User or operator value: a member buys concurrency for a short burst without a
+second account or a second billing relationship, and the default order stays
+the cheapest source.
+
+Exit conditions: a default member draws plan first and runs at the plan ceiling,
+then draws prepaid at the higher ceiling once the plan is exhausted; an
+inverted order takes effect only after the acknowledgement and carries its
+expiry; the default returns by itself when the expiry passes, with no task; a
+member who disables prepaid is refused with `402` while their balance is
+positive; the split names the order in force and the settlement posts exactly
+that order; and with no preference stored the instance behaves exactly as the
+baseline.
+
+Deferred work: per-source durable counters, a per-plan prepaid discount,
+prepaid access to models outside the plan's entitlement, an administrative
+override of a member's order, and any automatic selection by time, depth, or
+health.
+
+### Milestone 15 — Console-editable public site, public stats, and signup continuity
+
+Class: capability
+
+Objective: an operator running a public instance edits the site's pages,
+branding, stats switch, and public plan listing from the console with no
+restart; a visitor reads totals and per-model latency without learning a
+provider, an account, or a cost; and signup renders the same product as the
+site it belongs to.
+
+Dependencies: M003 (hard), M005 (hard), and M006 (hard) - the plan row, the
+public site surface, and the registration surface are the three things this
+milestone extends. ADR-0017 is accepted, so the content store, the fixed page
+vocabulary, the disclosure boundary, and the default-off switch are settled.
+M011 and M013 are soft.
+
+Deliverable boundary: a stored content override that wins over the configured
+baseline with no new configuration leaf; a fixed page set with bounded
+plain-text fields; branding overrides carrying the configuration's own bounds
+and grammars; a separate public stats projection over a fixed window that
+selects no provider, account, cost, byte, error-text, or request-identity
+column, cached in a process-local single slot with a single-flight refresh and
+fronted by a per-IP read budget that denies at capacity; a stats switch that
+defaults off; an additive default-hidden plan listing flag with an
+operator-supplied currency label; seven new public pages and one embedded
+stylesheet; the signup pages moved onto the public shell with every registration
+gate unchanged; and a console editor whose writes are CSRF-checked,
+administrator-fenced, audited, and redirecting. No operator-authored pages, no
+markdown, no caller-selected period, no CLI command, and no HTTP-triggered
+generation rebuild.
+
+Identifier: `plans/implementation/public-deployment/015-console-editable-public-site-and-public-stats.md`.
+
+User or operator value: an operator runs their public site without editing a
+configuration file or restarting a process, and a visitor sees what the service
+does, what it costs, and how to sign up in one coherent product.
+
+Exit conditions: an administrator changes a page title, a page body, the brand
+name, the stats switch, and a plan's listing from the console and each change is
+visible on the next public request with no restart; with the switch off no
+statistics render and no stats query runs; with it on the page shows totals and
+per-model names and latency and no provider, account, cost, or request identity;
+an unlisted plan never appears publicly; every public page is unauthenticated
+under an operator-public profile and 404 under `local`; every signup page
+renders the public shell and every registration gate still refuses what it
+refused before; and every console write is CSRF-checked, administrator-fenced,
+audited, and redirecting.
+
+Deferred work: operator-authored or operator-deletable pages, markdown and raw
+HTML, additional image slots, a caller-selected stats period and historical
+charts, any per-provider or per-account public figure, a CLI command for site
+content, and an HTTP-triggered generation rebuild.
+
+### Milestone 16 — The public front door of an operator-public instance
+
+Class: capability
+
+Objective: an operator running a public instance can open the instance root in
+a browser and see the public site with no sign-in, while the dashboard console
+stays at the same path for a signed-in operator session; a closed instance is
+unchanged.
+
+Dependencies: M005 (hard) - the public site surface is what the front door
+serves. ADR-0018 is accepted, so the front-door rule, the profile-aware gate,
+the member treatment, and the no-configuration decision are settled. M015 is
+soft: the front door renders the landing page the stored content backs.
+
+Deliverable boundary: one profile-aware path predicate in the authentication
+middleware; one front-door handler that renders the public landing page for a
+visitor and the dashboard overview for an operator session; a router that mounts
+the apex exactly once on mutually exclusive branches; a member treated as a
+visitor at the apex and refused everywhere else; a rejected session served the
+public page; three HTTP-level tests and one tooling guard. No second public
+URL, no console relocation, no operator switch, no configuration leaf, and no
+migration.
+
+Identifier: `plans/implementation/public-deployment/016-public-front-door-for-operator-public-instances.md`.
+
+User or operator value: a public instance can be inspected the way a visitor
+sees it, and the operator does not have to learn a second URL for the console.
+
+Exit conditions: an anonymous visitor at the instance root receives the public
+landing page under an operator-public profile with no sign-in handoff and no
+cookie; a signed-in operator session at the same path receives the dashboard
+overview with its query parameters; a member session receives the public page
+there and is still refused every console page; a rejected session receives the
+public page there and is still refused every console page; a closed instance
+still answers the anonymous root with the sign-in handoff, mounts no public
+path, and serves the console to an operator session; and the apex is absent
+from the profile-blind public list and mounted exactly once.
+
+Deferred work: a second public URL, a console at another path, an operator
+switch for the front door alone, and a lenient query parser for the apex.
+
+### Milestone 17 — The public information experience
+
+Class: capability
+
+Objective: a visitor to an operator-public instance can learn how to call it
+from a documentation section the runtime ships, can read the shape of the
+trailing 24 hours as a chart that states its own freshness, and finds the
+public site reading as a product surface rather than a default page.
+
+Dependencies: M005 (hard) - the public site surface is what the documentation
+section and the refreshed stylesheet extend. ADR-0019 is accepted, so the
+code-owned documentation boundary, the fixed-window series, the markup-only
+chart, the exact-path rule, and the no-configuration decision are settled.
+M015 and M016 are soft: this milestone builds on their surfaces, and neither
+blocks nor is blocked by it.
+
+Deliverable boundary: a code-owned documentation module compiled into the
+binary over a fixed six-topic vocabulary; seven exact public paths for the
+index and the topics; one additional hourly aggregate over the same fixed
+24-hour window the statistics page already scans, rendered as a
+server-generated inline SVG chart with a summary sentence and a freshness
+line; a token-driven public stylesheet with a hero, a card grid, a
+documentation sidebar, refreshed metric and table presentation, and a footer;
+a public-only content security policy that forbids script by default; and
+Rust HTTP tests and tooling guards. No operator-editable documentation, no
+caller-selected period, no historical chart, no stored state, no
+configuration leaf, and no migration.
+
+Identifier: `plans/implementation/public-deployment/017-public-information-experience.md`.
+
+User or operator value: a visitor can use the instance without an operator,
+and an operator's public site reads as a product rather than as a default
+page, without editing a file, restarting a process, or storing anything.
+
+Exit conditions: an anonymous visitor at `/site/docs` receives the index
+listing exactly the six topics, and an anonymous visitor at each topic path
+receives that topic with its sections, lists, code blocks, and fact tables; a
+closed profile serves none of the documentation paths and mounts no public
+route; the statistics page renders a summary sentence, a freshness line
+naming the window and the generation time, an SVG chart with one column per
+hour in the window, and the per-model table; the series aggregate uses the
+same fixed 24-hour window, accepts no caller-supplied parameter, and selects
+no forbidden column; no public page contains a script element or an external
+resource reference, and the public response policy forbids script by default;
+the stored page vocabulary remains exactly eight slugs; and a `local`
+instance is behaviourally identical to the baseline.
+
+Deferred work: operator-editable documentation, a caller-selected statistics
+period and any historical chart, a public model catalogue, a public health
+indicator, a public status feed, and any restyling of the console.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -560,7 +921,10 @@ shapes and the `/v1/models` response are unchanged. Inference surfaces stay as
 they are; a public profile changes who may call them, not what they are.
 
 **Security and auth.** Unauthenticated surfaces arrive with per-IP budgets,
-bounded state, and no credential in diagnostics. Admin authority is unchanged.
+bounded state, and no credential in diagnostics. Every intake credential is
+stored as a selector and a digest, is single use, expiring, and revocable, and is
+bound to the address it was issued for; accepting an invitation issues no session
+and creates only a member. Admin authority is unchanged.
 Session and CSRF behaviour for existing paths is untouched. Rate limiting for
 unauthenticated paths must be bounded in memory and fail closed at capacity.
 
@@ -610,7 +974,31 @@ focused-target index in the development skill). Scale claims cite
   machinery serves resend and password recovery. An installation with no mail
   server still runs registration when verification is off, and when it is on
   a delivery failure is reported to the registrant rather than silently
-  dropping the account.
+  dropping the account. Invitations require a working `[email]` section by
+  contrast, because an invitation that cannot be mailed is a dead end the
+  visitor never sees; the failure is reported to the administrator and no
+  undelivered row is kept.
+- **Free is an explicit zero.** A model with no complete price is not free. Under
+  allowance accounting it refuses with its own outcome rather than admitting at a
+  zero hold, because a missing price is an operator omission and a zero price is
+  an operator decision. The admission split reads the stored fact and nothing
+  else.
+- **Paying more by mistake.** A member can invert the spend order and pay the
+  API price while a discounted grant sits unused. Mitigation: a server-enforced
+  acknowledgement, a visible warning, a bounded default duration, and an expiry
+  that returns the default with no task to fail.
+- **One pool, visible queueing.** During a burst, a plan-funded request can wait
+  behind prepaid-funded work. That is the intended protection of one upstream
+  budget, and it must be documented rather than discovered.
+- **Prediction boundary.** The minute and second rate buckets can be charged at
+  the predicted ceiling for one request around a funding boundary. Money and
+  concurrency stay exact, and a secret-free counter makes the case observable.
+- **An invitation is a bearer credential in an inbox.** It is delivered by mail,
+  so it can be forwarded or read from a compromised mailbox. Mitigation: single
+  use, a bounded lifetime, an address-bound acceptance that cannot be redirected,
+  the same sessionless CSRF and per-peer throttle as the other public writes, and
+  an indistinguishable refusal that reveals nothing about whether a token
+  existed.
 - **Public-surface threat model.** Registration, sign-in, and password reset on
   an internet-facing surface need a security review before M006, not after.
 - **Unauthenticated rate limiting.** The current limiter keys on an
@@ -665,3 +1053,10 @@ invariant in §2 regressed.
 | 8 | blocked | `plans/implementation/public-deployment/008-public-profile-scale-qualification.md` | — | Operational: representative hardware. The measured envelope covers at most 16 concurrent streams. |
 | 9 | closed | `plans/implementation/public-deployment/009-prepaid-allowance-ledger-and-admission-debit.md` | `plans/closure/public-deployment/009-status.md` | — |
 | 10 | blocked | `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md` | — | Interface: the operator's billing service. M009 is closed; the implementation is in place and no closure can be claimed until a real operator-side run verifies checkout, the credit confirmation, and a top-up delivery. |
+| 11 | ready | `plans/implementation/public-deployment/011-free-model-admission.md` | — | None. Hard dependencies M007 and M009 are closed. |
+| 12 | implemented | `plans/implementation/public-deployment/012-member-rate-tiers.md` | — | None. Hard dependency M003 is closed; M011 is soft. Implemented on the working tree at baseline `941b5403`; closure pending. |
+| 13 | ready | `plans/implementation/public-deployment/013-invitation-provisioning.md` | — | None. Hard dependencies M001, M005, and M006 are closed. |
+| 14 | implemented | `plans/implementation/public-deployment/014-funding-source-rate-tiers.md` | — | M012 is implemented and ADR-0016 is accepted, so no dependency or decision blocks it. Implemented on the working tree at baseline `941b5403`; closure pending. |
+| 15 | implemented | `plans/implementation/public-deployment/015-console-editable-public-site-and-public-stats.md` | `plans/closure/public-deployment/015-status.md` | None. Hard dependencies M003, M005, and M006 are closed and ADR-0017 is accepted; M011 and M013 are soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
+| 16 | closed | `plans/implementation/public-deployment/016-public-front-door-for-operator-public-instances.md` | `plans/closure/public-deployment/016-status.md` | None. Hard dependency M005 is closed and ADR-0018 is accepted; M015 is soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
+| 17 | closed | `plans/implementation/public-deployment/017-public-information-experience.md` | `plans/closure/public-deployment/017-status.md` | None. Hard dependency M005 is closed and ADR-0019 is accepted; M015 and M016 are soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |

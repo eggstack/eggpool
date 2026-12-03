@@ -16,7 +16,7 @@ use eggpool::{
         CommercialPlanError, CommercialPlanLimit, CommercialPlanService, PlanDefinition,
     },
     config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
-    coordinator::{PublicationError, PublicationInput, PublicationService},
+    coordinator::{PublicationError, PublicationInput, PublicationOutcome, PublicationService},
     db::{Account, Database, DatabaseConfig, MigrationRunner},
     health::HealthManager,
     instance_budget::InstanceBudgetService,
@@ -744,4 +744,165 @@ async fn a_non_admin_cannot_manage_plans() {
         "{error:?}"
     );
     fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_plan_rate_tier_does_not_widen_a_tighter_member_rule_for_either_funding_source() {
+    for (source, plan_funded) in [("plan", true), ("prepaid", false)] {
+        let fixture = fixture().await;
+        let budgets = UserBudgetService::new(fixture.database.clone());
+        budgets
+            .set_rule(
+                "plan-admin",
+                "plan-member",
+                None,
+                BudgetWindow::Day,
+                BudgetLimits {
+                    concurrent: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("member concurrency rule set");
+        let plans = CommercialPlanService::new(fixture.database.clone());
+        plans
+            .create("plan-admin", &plan_definition("starter", 10))
+            .await
+            .expect("plan created");
+        plans
+            .assign("plan-admin", "plan-member", "starter", None)
+            .await
+            .expect("plan assigned");
+        if plan_funded {
+            fixture
+                .database
+                .call(|connection| {
+                    connection.execute(
+                        "UPDATE commercial_plans SET grant_microdollars = 1000000 \
+                         WHERE id = 'starter'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("plan grant configured");
+            eggpool::billing::ledger::open_plan_period(
+                &fixture.database,
+                eggpool::billing::ledger::PlanGrantRequest {
+                    account_id: "plan-member",
+                    plan_id: "starter",
+                    actor: "plan-admin",
+                    period_start: "2020-01-01 00:00:00",
+                    period_end: "2999-01-01 00:00:00",
+                    rail_reference: None,
+                },
+            )
+            .await
+            .expect("plan allowance opens");
+        } else {
+            eggpool::billing::ledger::apply_adjustment(
+                &fixture.database,
+                "plan-member",
+                eggpool::billing::ledger::Bucket::Prepaid,
+                1000000,
+                "plan-admin",
+                "test fixture credit",
+            )
+            .await
+            .expect("prepaid balance opens");
+        }
+
+        let tier = eggpool::model_policy::ProfileRateTier {
+            max_concurrent: Some(12),
+            ..Default::default()
+        };
+        let service = PublicationService::new(fixture.database.clone()).with_accounting(true, None);
+        let mut first_input = PublicationInput::new(
+            format!("plan-rule-{source}-a"),
+            "openai",
+            "openai",
+            false,
+            1,
+        );
+        first_input.plan_rate_tier = tier;
+        first_input.prepaid_rate_tier = tier;
+        let first = service
+            .publish_attributed(claim(&fixture).await, first_input, Some(attribution()))
+            .await
+            .expect("first request fits the broader rate tier");
+        let PublicationOutcome::Published(first) = first else {
+            panic!("first request should publish");
+        };
+        first
+            .claim
+            .release_active_claim()
+            .expect("local claim releases while durable reservation remains active");
+
+        let (plan_amount, prepaid_amount): (i64, i64) = fixture
+            .database
+            .call(|connection| {
+                connection.query_row(
+                    "SELECT SUM(plan_microdollars), SUM(prepaid_microdollars) \
+                     FROM billing_reservation_splits WHERE account_id = 'plan-member'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .expect("first request funding split");
+        if plan_funded {
+            assert!(plan_amount > 0);
+            assert_eq!(prepaid_amount, 0);
+        } else {
+            assert_eq!(plan_amount, 0);
+            assert!(prepaid_amount > 0);
+        }
+
+        let mut second_input = PublicationInput::new(
+            format!("plan-rule-{source}-b"),
+            "openai",
+            "openai",
+            false,
+            1,
+        );
+        second_input.plan_rate_tier = tier;
+        second_input.prepaid_rate_tier = tier;
+        let second = service
+            .publish_attributed(claim(&fixture).await, second_input, Some(attribution()))
+            .await;
+        assert!(
+            matches!(second, Err(PublicationError::BudgetExceeded)),
+            "the existing user concurrency rule remains tighter than the {source} rate tier"
+        );
+        let rows = fixture
+            .database
+            .call(|connection| {
+                Ok((
+                    connection.query_row("SELECT COUNT(*) FROM requests", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row("SELECT COUNT(*) FROM request_attempts", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM user_budget_reservations",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM billing_reservation_splits",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("refusal row counts");
+        assert_eq!(
+            rows,
+            (1, 1, 1, 1),
+            "the refusal writes no attempt or reservation"
+        );
+        fixture.database.close().await.unwrap();
+    }
 }

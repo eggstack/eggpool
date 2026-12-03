@@ -9,6 +9,7 @@ pub mod body;
 pub mod embeddings;
 pub mod limits;
 pub(crate) mod resource_budget;
+pub(crate) mod token_rate;
 
 pub use admission::{
     AdmissionError, AdmissionOptions, AdmittedRequest, BudgetAdmissionFacts,
@@ -20,6 +21,7 @@ pub use admission::{
 pub(crate) use admission_fairness::{
     AdmissionFairnessDecision, AdmissionFairnessLimiter, AdmissionFairnessPolicy,
 };
+pub(crate) use token_rate::{TokenRateDecision, TokenRateLimiter};
 
 pub(crate) use admission::{
     ParsedRequestBody, admit_compact_parsed_request, admit_parsed_request,

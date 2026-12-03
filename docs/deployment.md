@@ -84,11 +84,33 @@ restart-required, so a running instance keeps the eligible set it was published 
 
 ## Public site
 
-Under an operator-public deployment profile, EggPool serves a small public page set: a landing
-page at `/site`, a pricing page at `/site/pricing`, and an entry point to sign-in. The pages
-are unauthenticated, set no cookie, and carry no admin data, no model list, and no usage figure.
+Under an operator-public deployment profile, EggPool serves eight fixed stored public pages: the
+home page at `/site`, plus `/site/stats`, `/site/pricing`, `/site/about`, `/site/faq`,
+`/site/terms`, `/site/privacy`, and `/site/quickstart`, along with the sign-in entry point. It also
+serves code-owned documentation at `/site/docs`, `/site/docs/quickstart`, `/site/docs/api`,
+`/site/docs/clients`, `/site/docs/models`, `/site/docs/limits`, and
+`/site/docs/troubleshooting`. The index and six topics are compiled into the binary; they are not
+operator-editable or stored with the public pages. They add no configuration leaf, migration, or
+stored state: for these documentation routes, the deployment profile remains the only switch,
+with no new restart/reload-sensitive setting. A `local` profile mounts none of these public pages
+or documentation routes. The public pages are unauthenticated and set no cookie. The stats page
+publishes figures only when its console switch is enabled.
 
-The pages are branded from the `[public_site]` section:
+Visitors reach the documentation through the landing-page hero buttons and its always-present
+Documentation and topic cards, and through the Documentation and Troubleshooting footer links on
+non-registration pages. The top navigation continues to list only enabled stored public pages.
+The code-owned topic titles never repeat a stored page title, so the stored `quickstart` page
+(*Quickstart*) and the code-owned quickstart topic (*Endpoint quickstart*) are two differently
+named destinations rather than one name for two pages.
+
+The front door is the instance root. Under an operator-public profile `GET /` answers with the
+public home page for a visitor who is not a signed-in operator, and with the dashboard overview
+for a signed-in operator session, so the console stays where an operator expects it and a public
+instance can be inspected without a sign-in. A closed profile keeps the dashboard at `/` and
+hands an anonymous browser to the sign-in page. The front door is profile-gated in the same two
+places as the rest of the site and sets no cookie.
+
+The configured `[public_site]` section supplies the branding baseline:
 
 ```toml
 [public_site]
@@ -117,7 +139,44 @@ is read.
 | `primary_color`, `accent_color` | Empty or exactly `#rrggbb`. |
 | `terms_url`, `privacy_url` | Empty or an absolute `http`/`https` URL. |
 
-Every key is restart-required: the branding belongs to the published runtime generation.
+The console editor at `/admin/site` manages the stored branding overrides and the fixed page
+set. Stored values are bounded in characters and page bodies are plain text (not markup):
+
+| Stored field | Bound |
+|---|---|
+| Brand name | At most 120 characters. |
+| Tagline | At most 200 characters. |
+| Intro | At most 2000 characters. |
+| Pricing copy | At most 4000 characters. |
+| Currency label | At most 8 characters. |
+| Terms URL, privacy URL | At most 2048 characters each. |
+| Page title | At most 120 characters. |
+| Page subtitle | At most 300 characters. |
+| Page body | At most 4000 characters. |
+
+A stored value wins over the corresponding configured `[public_site]` leaf. If both are set,
+the console value is the one visitors see; when no stored override exists, the configured value
+is used before the embedded default. Every configured key remains restart-required because its
+branding belongs to the published runtime generation. Operator branding colors are emitted after
+the public stylesheet so the selected colors take effect.
+
+Public stats cover the fixed trailing 24 hours and use a short-lived process-local cache. When
+`stats_enabled` is on, aggregate totals include request, success and error counts, input/output
+tokens, average latency, median and 99th-percentile time to first token, tokens per second, and a
+distinct-model count. Per-model rows show model names, request/error counts, and latency. The
+projection never selects a provider, an account, or a cost column. The page adds a one-sentence
+summary, a freshness line naming when figures were generated and stating that visitors cannot
+change the fixed window, and an inline SVG chart titled “Traffic by hour,” stacked by model across
+hours with traffic.
+
+Public HTML uses its own content security policy: `default-src 'none'; style-src 'unsafe-inline';
+img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Public pages run no
+script and load no third-party asset; the console keeps its separate policy.
+
+Plans appear on the public pricing page only when the operator enables the plan's
+`listed_publicly` flag on the plans page; migration v79 defaults the flag to hidden. The optional
+currency label names the unit displayed beside a plan price. If it is empty, EggPool shows no
+unit and invents no currency symbol. Plan prices remain display metadata, not amounts owed.
 
 **Operator assets.** `assets_dir` may contain a `logo` and a `favicon`, with an `svg`, `png`,
 `jpg`, `jpeg`, `webp`, or `ico` extension. The file name must be a bare name: a name with a
@@ -411,6 +470,58 @@ unmounts, and the billing panels render nothing new. Postings, plan periods,
 consent rows, and top-up requests stay readable and are never deleted or
 rewritten.
 
+## Member rate tiers
+
+Migration v77 adds three nullable ceilings to `policy_profiles`: `max_concurrent`
+(1..=1000), `max_requests_per_minute` (1..=100000), and
+`max_tokens_per_second` (1..=10000000). `NULL` means inherit; a stored zero is
+invalid. No configuration key was added or removed.
+
+The tier belongs to a member's authorization profile. A plan assignment inherits
+the referenced profile's tier. If a member has no profile assignment,
+`policy_state.default_member_profile_id` supplies the tier only; model
+authorization is unchanged.
+
+Effective concurrency is the smallest of the profile ceiling, any matching
+`user_budget_rules.max_concurrent`, and the instance ceiling. Its active
+reservation count is per member across models and windows. The requests-per-minute
+profile ceiling caps the per-principal capacity of the existing process-local
+`[admission_fairness]` bucket: when both it and
+`requests_per_minute_per_principal` are configured, the smaller wins; a profile
+ceiling can enable that bucket when the configuration value is absent, but never
+widen a configured value. A configured global RPM limit is independent.
+Requested tokens per second uses an additional process-local, per-member bucket
+refilled per second and charged with the conservative worst-case token proof
+already used by budget holds; a declared ceiling without that proof is refused.
+
+All three ceiling refusals return HTTP 429. The minute and second buckets reset
+on process restart; concurrency uses durable reservations. These are admission
+decisions, not provider-capacity tiers: refusals do not mark a provider
+unhealthy. There is no per-model downstream tier; upstream provider capacity is
+separate and remains unimplemented (`routing-policy-capacity M003`).
+
+### Funding-source rate tiers and member spend order
+
+On the dashboard's **Profiles** page, designate an existing profile as the
+**Prepaid rate tier**. This designation selects ceilings only; it does not
+change model authorization. If no prepaid tier is designated, the fallback is
+the member's own profile, then the default member profile. With allowance
+accounting enabled, plan-funded requests use the plan tier; prepaid-funded and
+zero-hold/free requests use the prepaid tier. Without allowance accounting, the
+existing assignment-based tier applies. No configuration leaf is added.
+
+The selected tier is an additional ceiling: it never widens a matching
+per-member rule or an instance ceiling; the tighter applicable limit still
+refuses the request. A member can choose `plan_only` on the billing page. If the
+plan allowance is exhausted, a request then returns `402 insufficient_balance`
+even while the prepaid balance is positive. That is the selected spend order,
+not a balance or provider failure.
+
+A pre-body rate-bucket source prediction can disagree with the funding split
+made at admission. A disagreement can mis-tier only that request's rate budget;
+it does not change the funding split or concurrency decision. The Reliability
+page shows a secret-free, process-local disagreement count (since process
+start).
 
 ## Personal Use (Recommended for LAN/Raspberry Pi)
 

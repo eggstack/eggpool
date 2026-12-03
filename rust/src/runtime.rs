@@ -882,7 +882,13 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                 Policy::Create(args) => {
                     let actor = policy_actor_id(&database, &args.actor).await?;
                     crate::model_policy::ModelPolicyService::new(database.clone())
-                        .create_profile(&args.id, &args.name, &args.default_effect, &actor)
+                        .create_profile(
+                            &args.id,
+                            &args.name,
+                            &args.default_effect,
+                            crate::model_policy::ProfileRateTier::default(),
+                            &actor,
+                        )
                         .await
                         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
                     println!("Model policy profile {} created.", args.id);
@@ -940,6 +946,16 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                             println!("default_member_profile: {} ({})", profile.id, profile.name);
                             println!("new members only: true");
                             println!("existing assignments changed: false");
+                            let rate = |value: Option<u32>| {
+                                value
+                                    .map_or_else(|| "inherit".to_owned(), |value| value.to_string())
+                            };
+                            println!(
+                                "rate ceilings: concurrent {}, requests/minute {}, tokens/second {} (source: profile)",
+                                rate(profile.rate_tier.max_concurrent),
+                                rate(profile.rate_tier.max_requests_per_minute),
+                                rate(profile.rate_tier.max_tokens_per_second),
+                            );
                         } else {
                             return Err(command_error(
                                 EXIT_VALIDATION,

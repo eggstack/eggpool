@@ -710,6 +710,25 @@ pub struct ResolvedInference {
     pub virtual_resolution: Option<VirtualResolution>,
     pub selector_attempts: u32,
     pub selector_latency_ms: Option<f64>,
+    pub(crate) plan_rate_tier: crate::model_policy::ProfileRateTier,
+    pub(crate) prepaid_rate_tier: crate::model_policy::ProfileRateTier,
+}
+
+/// Admission policy facts resolved once, before the body is executed.
+#[derive(Clone, Default)]
+pub(crate) struct AdmissionContext {
+    pub(crate) policy: Option<std::sync::Arc<crate::model_policy::ModelPolicySnapshot>>,
+    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
+}
+
+/// The admission facts a coordinator forwards into durable publication.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdmissionBudget {
+    pub(crate) plan_rate_tier: crate::model_policy::ProfileRateTier,
+    pub(crate) prepaid_rate_tier: crate::model_policy::ProfileRateTier,
+    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
 }
 
 /// The one production endpoint decision made after bounded admission.
@@ -877,27 +896,35 @@ async fn resolve_concrete(
     proxy_request_id: &str,
     attribution: Option<&crate::identity::RequestAttribution>,
     routing_policy: &Arc<crate::routing_policy::RoutingPolicySnapshot>,
+    provided_policy: Option<&Arc<crate::model_policy::ModelPolicySnapshot>>,
 ) -> Result<ResolvedInference, EndpointError> {
     let model_value = model_field(parsed.object()?)?;
-    let policy = match attribution.and_then(|principal| principal.user_id.as_deref()) {
-        Some(user_id) => Some(
-            state
-                .model_policy
-                .as_ref()
-                .ok_or(EndpointError::Internal)?
-                .snapshot(user_id)
-                .await
-                .map_err(|error| match error {
-                    crate::model_policy::ModelPolicyError::UserUnavailable => {
-                        EndpointError::PrincipalChanged
-                    }
-                    crate::model_policy::ModelPolicyError::InvalidPolicyInput
-                    | crate::model_policy::ModelPolicyError::PreferredModelDenied
-                    | crate::model_policy::ModelPolicyError::DefaultProfileNotFound
-                    | crate::model_policy::ModelPolicyError::Database(_) => EndpointError::Internal,
-                })?,
-        ),
-        None => None,
+    // One snapshot per request: the middleware-resolved value wins so the
+    // rate buckets and the publication facts cannot observe two revisions.
+    let policy = match provided_policy {
+        Some(policy) => Some(Arc::clone(policy)),
+        None => match attribution.and_then(|principal| principal.user_id.as_deref()) {
+            Some(user_id) => Some(
+                state
+                    .model_policy
+                    .as_ref()
+                    .ok_or(EndpointError::Internal)?
+                    .snapshot(user_id)
+                    .await
+                    .map_err(|error| match error {
+                        crate::model_policy::ModelPolicyError::UserUnavailable => {
+                            EndpointError::PrincipalChanged
+                        }
+                        crate::model_policy::ModelPolicyError::InvalidPolicyInput
+                        | crate::model_policy::ModelPolicyError::PreferredModelDenied
+                        | crate::model_policy::ModelPolicyError::DefaultProfileNotFound
+                        | crate::model_policy::ModelPolicyError::Database(_) => {
+                            EndpointError::Internal
+                        }
+                    })?,
+            ),
+            None => None,
+        },
     };
     // An exact catalog id wins over the `model/provider` qualifier, so a model
     // whose own id ends in a configured provider id is not silently
@@ -938,9 +965,17 @@ async fn resolve_concrete(
             virtual_resolution: None,
             selector_attempts: 0,
             selector_latency_ms: None,
+            plan_rate_tier: policy
+                .as_ref()
+                .map(|policy| policy.rate_tier())
+                .unwrap_or_default(),
+            prepaid_rate_tier: policy
+                .as_ref()
+                .map(|policy| policy.prepaid_rate_tier())
+                .unwrap_or_default(),
         });
     };
-    resolve_virtual(
+    let mut resolved = resolve_virtual(
         state,
         surface,
         parsed,
@@ -951,7 +986,16 @@ async fn resolve_concrete(
         policy.as_deref(),
         routing_policy,
     )
-    .await
+    .await?;
+    resolved.plan_rate_tier = policy
+        .as_ref()
+        .map(|policy| policy.rate_tier())
+        .unwrap_or_default();
+    resolved.prepaid_rate_tier = policy
+        .as_ref()
+        .map(|policy| policy.prepaid_rate_tier())
+        .unwrap_or_default();
+    Ok(resolved)
 }
 
 fn ensure_model_allowed(
@@ -1134,6 +1178,8 @@ fn finish_virtual_resolution(
         }),
         selector_attempts,
         selector_latency_ms: None,
+        plan_rate_tier: Default::default(),
+        prepaid_rate_tier: Default::default(),
     })
 }
 
@@ -1163,14 +1209,13 @@ pub async fn execute_finite(
     }
 }
 
-/// Parse, classify, resolve, admit, and execute one inference request.  This
-/// is the only production entry point that decides finite versus streaming.
-pub(crate) async fn execute_embeddings_attributed(
+pub(crate) async fn execute_embeddings_attributed_with_context(
     state: &InferenceState,
     raw_body: Bytes,
     incoming_headers: HeaderMap,
     proxy_request_id: String,
     attribution: Option<crate::identity::RequestAttribution>,
+    context: AdmissionContext,
 ) -> Result<FiniteExecution, EndpointError> {
     use crate::request::embeddings::{
         EmbeddingRequest, EmbeddingRequestError, MAX_EMBEDDING_BODY_BYTES,
@@ -1210,6 +1255,7 @@ pub(crate) async fn execute_embeddings_attributed(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.policy.as_ref(),
     )
     .await?;
     if resolved.virtual_resolution.is_some() {
@@ -1241,6 +1287,12 @@ pub(crate) async fn execute_embeddings_attributed(
     routing_facts.budget_input_worst_case_tokens = input_bytes;
     routing_facts.budget_requested_output_tokens = Some(1);
     routing_facts.routing_policy = Some(routing_policy);
+    let budget = AdmissionBudget {
+        plan_rate_tier: resolved.plan_rate_tier,
+        prepaid_rate_tier: resolved.prepaid_rate_tier,
+        token_rate: context.token_rate.clone(),
+        predicted_source: context.predicted_source,
+    };
     state
         .finite
         .execute_embedding_admitted(
@@ -1250,6 +1302,7 @@ pub(crate) async fn execute_embeddings_attributed(
             embedding,
             routing_facts,
             attribution,
+            budget,
         )
         .await
         .map_err(map_finite_error)
@@ -1286,6 +1339,33 @@ pub(crate) async fn execute_endpoint_attributed(
     proxy_request_id: String,
     attribution: Option<crate::identity::RequestAttribution>,
 ) -> Result<EndpointExecution, EndpointError> {
+    execute_endpoint_attributed_with_context(
+        state,
+        surface,
+        raw_body,
+        incoming_headers,
+        session_header,
+        proxy_request_id,
+        attribution,
+        AdmissionContext::default(),
+    )
+    .await
+}
+
+/// The attributed entry point that also carries the admission context resolved
+/// before the body was read. It forwards the unchanged adapter envelope, so the
+/// parameter count is inherent to the two seams it joins.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_endpoint_attributed_with_context(
+    state: &InferenceState,
+    surface: ClientSurface,
+    raw_body: Bytes,
+    incoming_headers: HeaderMap,
+    session_header: Option<String>,
+    proxy_request_id: String,
+    attribution: Option<crate::identity::RequestAttribution>,
+    context: AdmissionContext,
+) -> Result<EndpointExecution, EndpointError> {
     let parsed = parse_request_body_off_thread(raw_body, state.max_body_bytes)
         .await
         .map_err(|error| match error {
@@ -1306,6 +1386,7 @@ pub(crate) async fn execute_endpoint_attributed(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.policy.as_ref(),
     )
     .await?;
     let admitted = admit_resolved(
@@ -1324,6 +1405,12 @@ pub(crate) async fn execute_endpoint_attributed(
     routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
+    let budget = AdmissionBudget {
+        plan_rate_tier: resolved.plan_rate_tier,
+        prepaid_rate_tier: resolved.prepaid_rate_tier,
+        token_rate: context.token_rate.clone(),
+        predicted_source: context.predicted_source,
+    };
     if stream {
         let request = StreamRequest::from_admitted(
             proxy_request_id,
@@ -1340,10 +1427,10 @@ pub(crate) async fn execute_endpoint_attributed(
             Some(attribution) => {
                 state
                     .streaming
-                    .execute_attributed(request, attribution)
+                    .execute_attributed_with_budget(request, attribution, budget)
                     .await
             }
-            None => state.streaming.execute(request).await,
+            None => state.streaming.execute_with_budget(request, budget).await,
         }
         .map_err(map_stream_error)?;
         Ok(EndpointExecution::Stream(
@@ -1363,8 +1450,13 @@ pub(crate) async fn execute_endpoint_attributed(
         // mapper already classifies as `Admission`.
         .map_err(map_finite_error)?;
         let execution = match attribution {
-            Some(attribution) => state.finite.execute_attributed(request, attribution).await,
-            None => state.finite.execute(request).await,
+            Some(attribution) => {
+                state
+                    .finite
+                    .execute_attributed_with_budget(request, attribution, budget)
+                    .await
+            }
+            None => state.finite.execute_with_budget(request, budget).await,
         }
         .map_err(map_finite_error)?;
         Ok(EndpointExecution::Finite(
@@ -1412,6 +1504,27 @@ pub(crate) async fn execute_compact_finite_attributed(
     proxy_request_id: String,
     attribution: Option<crate::identity::RequestAttribution>,
 ) -> Result<(FiniteExecution, Option<VirtualResolution>), EndpointError> {
+    execute_compact_finite_attributed_with_context(
+        state,
+        raw_body,
+        incoming_headers,
+        session_header,
+        proxy_request_id,
+        attribution,
+        AdmissionContext::default(),
+    )
+    .await
+}
+
+pub(crate) async fn execute_compact_finite_attributed_with_context(
+    state: &InferenceState,
+    raw_body: Bytes,
+    incoming_headers: HeaderMap,
+    session_header: Option<String>,
+    proxy_request_id: String,
+    attribution: Option<crate::identity::RequestAttribution>,
+    context: AdmissionContext,
+) -> Result<(FiniteExecution, Option<VirtualResolution>), EndpointError> {
     const SURFACE: ClientSurface = ClientSurface::Responses;
     let parsed = parse_request_body_off_thread(raw_body, state.max_body_bytes)
         .await
@@ -1441,6 +1554,7 @@ pub(crate) async fn execute_compact_finite_attributed(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.policy.as_ref(),
     )
     .await?;
     let compact = admit_compact_parsed_request(
@@ -1463,6 +1577,12 @@ pub(crate) async fn execute_compact_finite_attributed(
     routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
+    let budget = AdmissionBudget {
+        plan_rate_tier: resolved.plan_rate_tier,
+        prepaid_rate_tier: resolved.prepaid_rate_tier,
+        token_rate: context.token_rate.clone(),
+        predicted_source: context.predicted_source,
+    };
     let execution = state
         .finite
         .execute_compact_admitted(
@@ -1472,6 +1592,7 @@ pub(crate) async fn execute_compact_finite_attributed(
             compact,
             routing_facts,
             attribution,
+            budget,
         )
         .await
         .map_err(map_finite_error)?;

@@ -40,6 +40,30 @@ refunds, chargebacks, and adjustments are the only other posting kinds, and
 every posting is idempotent on `(source kind, source id, bucket, kind)` so a
 replayed confirmation posts nothing.
 
+## Member spend order
+
+The member billing page at `/my-account` lets a member choose how plan allowance
+and prepaid balance are used for a new request:
+
+- `auto` is the default: use plan allowance first, then prepaid for a remaining
+  hold.
+- `plan_only` uses plan allowance only. When the plan is exhausted, EggPool
+  returns `402 insufficient_balance` even if the prepaid balance is positive;
+  the choice explicitly prevents that prepaid balance from funding the request.
+- `prepaid_first` uses prepaid first and falls back to plan allowance. The
+  member must acknowledge the price warning before saving it: prepaid is charged
+  at the API price while plan allowance is a discounted grant, so the same work
+  may cost more.
+
+A prepaid-first choice can last until the member changes it, or use a 5, 15, 30,
+or 60 minute preset or a custom duration from 1 through 1440 minutes. Expiry is
+lazy: admission compares the stored expiry, with no scheduler or background
+write. After it passes, new requests use the plan-first order; a request admitted
+before expiry keeps its order through settlement. Settlement applies the order
+snapshotted with the request's funding split. See the
+[Billing settlement deep dive](../architecture/deep-dive-billing.md) for ledger
+allocation and settlement mechanics.
+
 ## Configuration
 
 The boundary is inert without `[payments]`: no route is mounted, no link is
@@ -172,9 +196,10 @@ and the period end, the overflow toggle, a plan purchase and a top-up link,
 the auto top-up setting, the consent state, and the last 20 postings. The
 account identity always comes from the session, never from a form field, so a
 member cannot address another account's ledger. The forms post to
-`/account/billing/overflow`, `/account/billing/topup`, `/account/billing/plan`,
-`/account/billing/consent`, and `/account/billing/auto-topup`; all five are
-mounted only when accounting is enabled.
+`/account/billing/overflow`, `/account/billing/spend-order`,
+`/account/billing/topup`, `/account/billing/plan`, `/account/billing/consent`,
+and `/account/billing/auto-topup`; all six are mounted only when accounting is
+enabled.
 
 `/admin/billing` adds both balances per account, a reconciliation view, the
 grant form, the adjustment form, the payment-boundary summary, and the pending

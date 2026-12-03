@@ -56,6 +56,15 @@ pub(in crate::server) struct MemberOverflowForm {
 }
 
 #[derive(Debug, Deserialize)]
+pub(in crate::server) struct MemberSpendPreferenceForm {
+    preference: String,
+    minutes: Option<String>,
+    custom_minutes: Option<String>,
+    acknowledged: Option<String>,
+    csrf: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(in crate::server) struct MemberCheckoutForm {
     amount_dollars: Option<String>,
     plan_id: Option<String>,
@@ -445,6 +454,10 @@ pub(super) async fn member_billing_panel(
     let balance = crate::billing::ledger::member_balance(&state.database, user_id)
         .await
         .map_err(|_| "balance unavailable")?;
+    let preference = crate::billing::ledger::BillingService::new(state.database.clone())
+        .spend_preference(user_id)
+        .await
+        .map_err(|_| "balance unavailable")?;
     let consent_current = crate::billing::payments::member_consent(&state.database, user_id)
         .await
         .map_err(|_| "balance unavailable")?;
@@ -458,6 +471,7 @@ pub(super) async fn member_billing_panel(
     let facts = payments_facts(state.server.payments());
     Ok(render::render_member_billing(render::MemberBillingInputs {
         balance: &balance,
+        preference: &preference,
         consent_current,
         history: &history,
         plans: &plans,
@@ -489,6 +503,75 @@ pub(in crate::server) async fn set_member_overflow(
     .await
     {
         Ok(()) => Redirect::to("/my-account").into_response(),
+        Err(_) => degraded("balance settings unavailable"),
+    }
+}
+
+/// Save the caller's own spend preference through the billing ledger's single writer.
+pub(in crate::server) async fn set_member_spend_preference(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<MemberSpendPreferenceForm>,
+) -> Response {
+    if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
+    }
+    let Some(preference) = crate::billing::ledger::SpendPreference::parse(&form.preference) else {
+        return bad_form("Choose a valid spending preference.");
+    };
+    let custom_minutes = form
+        .custom_minutes
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let minutes = if let Some(value) = custom_minutes {
+        let Ok(minutes) = value.parse::<u32>() else {
+            return bad_form("Custom duration must be between 1 and 1440 minutes.");
+        };
+        if !(1..=1440).contains(&minutes) {
+            return bad_form("Custom duration must be between 1 and 1440 minutes.");
+        }
+        Some(minutes)
+    } else {
+        match form
+            .minutes
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => None,
+            Some("5") => Some(5),
+            Some("15") => Some(15),
+            Some("30") => Some(30),
+            Some("60") => Some(60),
+            Some(_) => return bad_form("Choose a preset or enter a custom duration."),
+        }
+    };
+    let acknowledged = checkbox(form.acknowledged.as_deref());
+    if preference == crate::billing::ledger::SpendPreference::PrepaidFirst && !acknowledged {
+        return bad_form("Acknowledge the prepaid price warning before enabling prepaid-first.");
+    }
+    match crate::billing::ledger::BillingService::new(state.database.clone())
+        .set_spend_preference(
+            &session.user_id,
+            &session.user_id,
+            preference,
+            minutes,
+            acknowledged,
+        )
+        .await
+    {
+        Ok(_) => Redirect::to("/my-account").into_response(),
+        Err(crate::billing::BillingError::ConsentRequired) => {
+            bad_form("Acknowledge the prepaid price warning before enabling prepaid-first.")
+        }
+        Err(crate::billing::BillingError::InvalidAmount) => {
+            bad_form("The preference or burst duration is invalid.")
+        }
         Err(_) => degraded("balance settings unavailable"),
     }
 }

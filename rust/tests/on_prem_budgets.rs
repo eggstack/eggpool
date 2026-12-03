@@ -2614,3 +2614,237 @@ async fn retry_without_a_stored_anchor_fails_closed() {
     assert_eq!(period_row_count(&fixture.database).await, 1);
     fixture.database.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn profile_concurrency_ceiling_bounds_member_reservations_without_a_rule() {
+    let fixture = fixture().await;
+    let service = PublicationService::new(fixture.database.clone());
+    let tier = eggpool::model_policy::ProfileRateTier {
+        max_concurrent: Some(1),
+        ..eggpool::model_policy::ProfileRateTier::default()
+    };
+
+    let mut first = PublicationInput::new("profile-tier-a", "openai", "openai", false, 1);
+    first.plan_rate_tier = tier;
+    let outcome = service
+        .publish_attributed(claim(&fixture).await, first, Some(attribution()))
+        .await
+        .expect("the first request fits the profile ceiling");
+    let PublicationOutcome::Published(published) = outcome else {
+        panic!("the first request should publish");
+    };
+
+    let mut second = PublicationInput::new("profile-tier-b", "openai", "openai", false, 1);
+    second.plan_rate_tier = tier;
+    let denied = service
+        .publish_attributed(claim(&fixture).await, second, Some(attribution()))
+        .await;
+    assert!(
+        matches!(denied, Err(PublicationError::BudgetExceeded)),
+        "a second concurrent reservation exceeds the profile ceiling, got {denied:?}"
+    );
+    assert_eq!(
+        fixture
+            .database
+            .call(|connection| {
+                Ok((
+                    connection.query_row("SELECT count(*) FROM requests", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row("SELECT count(*) FROM request_attempts", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                ))
+            })
+            .await
+            .unwrap(),
+        (1, 1),
+        "a profile refusal writes no request row and consumes no attempt"
+    );
+
+    DurableFinalizer::new(fixture.database.clone())
+        .finalize_request(
+            &published.identity,
+            FinalizationData::default(),
+            Some(published.claim),
+        )
+        .await
+        .expect("terminal settlement releases the profile reservation");
+    let mut third = PublicationInput::new("profile-tier-c", "openai", "openai", false, 1);
+    third.plan_rate_tier = tier;
+    let admitted = service
+        .publish_attributed(claim(&fixture).await, third, Some(attribution()))
+        .await;
+    assert!(
+        matches!(admitted, Ok(PublicationOutcome::Published(_))),
+        "settlement frees the ceiling for the next request, got {admitted:?}"
+    );
+
+    let fourth = service.publish_attributed(
+        claim(&fixture).await,
+        PublicationInput::new("profile-free-a", "openai", "openai", false, 1),
+        Some(attribution()),
+    );
+    let fifth = service.publish_attributed(
+        claim(&fixture).await,
+        PublicationInput::new("profile-free-b", "openai", "openai", false, 1),
+        Some(attribution()),
+    );
+    let (fourth, fifth) = tokio::join!(fourth, fifth);
+    assert!(
+        matches!(fourth, Ok(PublicationOutcome::Published(_)))
+            && matches!(fifth, Ok(PublicationOutcome::Published(_))),
+        "without a profile ceiling the member holds two reservations: {fourth:?} {fifth:?}"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rate_tier_does_not_widen_the_instance_concurrency_ceiling_for_either_funding_source() {
+    for (source, plan_funded) in [("plan", true), ("prepaid", false)] {
+        let fixture = fixture().await;
+        eggpool::instance_budget::InstanceBudgetService::new(fixture.database.clone())
+            .set_rule(
+                "budget-admin",
+                None,
+                BudgetWindow::Day,
+                BudgetLimits {
+                    concurrent: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("instance concurrency rule set");
+        if plan_funded {
+            fixture
+                .database
+                .call(|connection| {
+                    connection.execute(
+                        "INSERT INTO commercial_plans \
+                         (id, name, price_microdollars, grant_microdollars) \
+                         VALUES ('budget-tier-plan', 'Budget tier plan', 0, 1000000)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("plan row inserts");
+            eggpool::billing::ledger::open_plan_period(
+                &fixture.database,
+                eggpool::billing::ledger::PlanGrantRequest {
+                    account_id: "budget-member",
+                    plan_id: "budget-tier-plan",
+                    actor: "budget-admin",
+                    period_start: "2020-01-01 00:00:00",
+                    period_end: "2999-01-01 00:00:00",
+                    rail_reference: None,
+                },
+            )
+            .await
+            .expect("plan allowance opens");
+        } else {
+            eggpool::billing::ledger::apply_adjustment(
+                &fixture.database,
+                "budget-member",
+                eggpool::billing::ledger::Bucket::Prepaid,
+                1000000,
+                "budget-admin",
+                "test fixture credit",
+            )
+            .await
+            .expect("prepaid balance opens");
+        }
+
+        let tier = eggpool::model_policy::ProfileRateTier {
+            max_concurrent: Some(12),
+            ..Default::default()
+        };
+        let service = PublicationService::new(fixture.database.clone()).with_accounting(true, None);
+        let mut first_input = PublicationInput::new(
+            format!("instance-tier-{source}-a"),
+            "openai",
+            "openai",
+            false,
+            1,
+        );
+        first_input.plan_rate_tier = tier;
+        first_input.prepaid_rate_tier = tier;
+        let first = service
+            .publish_attributed(claim(&fixture).await, first_input, Some(attribution()))
+            .await
+            .expect("first request fits the broader rate tier");
+        let PublicationOutcome::Published(first) = first else {
+            panic!("first request should publish");
+        };
+        first
+            .claim
+            .release_active_claim()
+            .expect("local claim releases while durable reservation remains active");
+        let split: (i64, i64) = fixture
+            .database
+            .call(|connection| {
+                connection.query_row(
+                    "SELECT plan_microdollars, prepaid_microdollars \
+                     FROM billing_reservation_splits WHERE account_id = 'budget-member'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .expect("first request funding split");
+        if plan_funded {
+            assert!(split.0 > 0);
+            assert_eq!(split.1, 0);
+        } else {
+            assert_eq!(split.0, 0);
+            assert!(split.1 > 0);
+        }
+
+        let mut second_input = PublicationInput::new(
+            format!("instance-tier-{source}-b"),
+            "openai",
+            "openai",
+            false,
+            1,
+        );
+        second_input.plan_rate_tier = tier;
+        second_input.prepaid_rate_tier = tier;
+        let second = service
+            .publish_attributed(claim(&fixture).await, second_input, Some(attribution()))
+            .await;
+        assert!(
+            matches!(second, Err(PublicationError::BudgetExceeded)),
+            "the existing instance concurrency ceiling remains tighter than the {source} rate tier"
+        );
+        let rows = fixture
+            .database
+            .call(|connection| {
+                Ok((
+                    connection.query_row("SELECT COUNT(*) FROM requests", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row("SELECT COUNT(*) FROM request_attempts", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM instance_budget_reservations",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM billing_reservation_splits",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("refusal row counts");
+        assert_eq!(
+            rows,
+            (1, 1, 1, 1),
+            "the refusal creates no request, attempt, or reservation"
+        );
+        fixture.database.close().await.unwrap();
+    }
+}

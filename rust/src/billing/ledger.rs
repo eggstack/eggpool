@@ -27,6 +27,90 @@ const MICRODOLLARS_PER_DOLLAR: i64 = 1_000_000;
 const BASIS_POINTS: i64 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendOrder {
+    PlanFirst,
+    PrepaidFirst,
+}
+
+impl SpendOrder {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PlanFirst => "plan_first",
+            Self::PrepaidFirst => "prepaid_first",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "plan_first" => Some(Self::PlanFirst),
+            "prepaid_first" => Some(Self::PrepaidFirst),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendPreference {
+    Auto,
+    PlanOnly,
+    PrepaidFirst,
+}
+
+impl SpendPreference {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PlanOnly => "plan_only",
+            Self::PrepaidFirst => "prepaid_first",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "plan_only" => Some(Self::PlanOnly),
+            "prepaid_first" => Some(Self::PrepaidFirst),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendPreferenceState {
+    pub preference: SpendPreference,
+    pub until: Option<String>,
+    pub acknowledged_at: Option<String>,
+    pub effective_order: SpendOrder,
+}
+
+#[must_use]
+pub fn effective_spend_order(
+    preference: Option<&str>,
+    until: Option<&str>,
+    now: &str,
+) -> SpendOrder {
+    match preference.and_then(SpendPreference::parse) {
+        Some(SpendPreference::PrepaidFirst) if until.is_some_and(|expiry| expiry <= now) => {
+            SpendOrder::PlanFirst
+        }
+        Some(SpendPreference::PrepaidFirst) => SpendOrder::PrepaidFirst,
+        Some(SpendPreference::Auto | SpendPreference::PlanOnly) | None => SpendOrder::PlanFirst,
+    }
+}
+
+#[must_use]
+pub fn preference_enables_overflow(preference: Option<&str>) -> bool {
+    !matches!(
+        preference.and_then(SpendPreference::parse),
+        Some(SpendPreference::PlanOnly)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bucket {
     PlanAllowance,
     Prepaid,
@@ -87,6 +171,7 @@ pub struct AdmissionSplit {
     pub prepaid_microdollars: i64,
     pub period_id: Option<String>,
     pub overflow_enabled: bool,
+    pub spend_order: SpendOrder,
     pub topup_hint_microdollars: Option<i64>,
     pub funded: bool,
 }
@@ -104,29 +189,45 @@ impl AdmissionSplit {
     }
 }
 
-/// Allocate one hold across the two buckets: plan allowance first, then
-/// prepaid only when the member left overflow enabled. Pure so the order is
-/// unit-testable without a database.
+/// Allocate one hold across the two buckets in the snapshotted order.
+/// Pure so the order is unit-testable without a database.
 #[must_use]
 pub fn split_hold(
     hold_microdollars: i64,
     plan_available_microdollars: i64,
     prepaid_available_microdollars: i64,
     overflow_enabled: bool,
+    spend_order: SpendOrder,
 ) -> AdmissionSplit {
     let hold = hold_microdollars.max(0);
-    let plan = hold.min(plan_available_microdollars.max(0));
-    let remaining = hold.saturating_sub(plan);
-    let prepaid = if overflow_enabled {
-        remaining.min(prepaid_available_microdollars.max(0))
-    } else {
-        0
+    let (plan, prepaid) = match spend_order {
+        SpendOrder::PlanFirst => {
+            let plan = hold.min(plan_available_microdollars.max(0));
+            let remaining = hold.saturating_sub(plan);
+            let prepaid = if overflow_enabled {
+                remaining.min(prepaid_available_microdollars.max(0))
+            } else {
+                0
+            };
+            (plan, prepaid)
+        }
+        SpendOrder::PrepaidFirst => {
+            let prepaid = if overflow_enabled {
+                hold.min(prepaid_available_microdollars.max(0))
+            } else {
+                0
+            };
+            let remaining = hold.saturating_sub(prepaid);
+            let plan = remaining.min(plan_available_microdollars.max(0));
+            (plan, prepaid)
+        }
     };
     AdmissionSplit {
         plan_microdollars: plan,
         prepaid_microdollars: prepaid,
         period_id: None,
         overflow_enabled,
+        spend_order,
         topup_hint_microdollars: None,
         funded: plan.saturating_add(prepaid) >= hold,
     }
@@ -278,18 +379,19 @@ pub(crate) fn admission_split(
             |row| row.get(0),
         )
         .optional()?;
-    let settings: Option<(i64, Option<i64>)> = connection
+    let settings: Option<(Option<String>, Option<String>, Option<i64>)> = connection
         .query_row(
-            "SELECT overflow_enabled, auto_topup_amount_microdollars
+            "SELECT spend_preference, spend_preference_until, auto_topup_amount_microdollars
              FROM billing_account_settings WHERE account_id = ?1",
             [account_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let overflow_enabled = settings.as_ref().is_none_or(|(value, _)| *value != 0);
-    let topup_hint = settings
-        .and_then(|(_, amount)| amount)
-        .or(default_topup_microdollars);
+    let (preference, until, configured_topup) = settings.unwrap_or((None, None, None));
+    let now: String = connection.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let spend_order = effective_spend_order(preference.as_deref(), until.as_deref(), &now);
+    let overflow_enabled = preference_enables_overflow(preference.as_deref());
+    let topup_hint = configured_topup.or(default_topup_microdollars);
     // An expired period stops funding admission before its expiry posting
     // lands, so this predicate is the only eligibility authority.
     let plan_available = match period {
@@ -304,6 +406,7 @@ pub(crate) fn admission_split(
         plan_available,
         prepaid_available,
         overflow_enabled,
+        spend_order,
     );
     split.period_id = period;
     split.topup_hint_microdollars = topup_hint;
@@ -320,8 +423,8 @@ pub(crate) fn write_split(
     connection.execute(
         "INSERT INTO billing_reservation_splits
          (request_id, account_id, plan_microdollars, prepaid_microdollars, period_id,
-          overflow_enabled, state, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', datetime('now', ?7))",
+          overflow_enabled, spend_order, state, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', datetime('now', ?8))",
         params![
             request_id,
             account_id,
@@ -329,6 +432,7 @@ pub(crate) fn write_split(
             split.prepaid_microdollars,
             split.period_id,
             i64::from(split.overflow_enabled),
+            split.spend_order.as_str(),
             format!("+{ttl_seconds} seconds"),
         ],
     )?;
@@ -360,10 +464,10 @@ pub(crate) fn settle_usage(
     source_kind: &str,
     source_id: &str,
 ) -> Result<Option<UsageOutcome>, tokio_rusqlite::rusqlite::Error> {
-    let split: Option<(String, i64, i64, Option<String>, i64)> = connection
+    let split: Option<(String, i64, i64, Option<String>, i64, String)> = connection
         .query_row(
             "SELECT account_id, plan_microdollars, prepaid_microdollars, period_id,
-                    overflow_enabled
+                    overflow_enabled, spend_order
              FROM billing_reservation_splits WHERE request_id = ?1",
             [request_id],
             |row| {
@@ -373,11 +477,13 @@ pub(crate) fn settle_usage(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((split_account, split_plan, split_prepaid, period_id, overflow)) = split else {
+    let Some((split_account, split_plan, split_prepaid, period_id, overflow, stored_order)) = split
+    else {
         // A request admitted before accounting existed holds no ledger funds,
         // so there is nothing to debit and nothing to invent.
         return Ok(None);
@@ -385,20 +491,43 @@ pub(crate) fn settle_usage(
     if split_account != account_id || amount_microdollars < 0 {
         return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
     }
-    let plan_balance = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
-    let plan_debit = amount_microdollars.min(split_plan).min(plan_balance);
-    let mut remaining = amount_microdollars.saturating_sub(plan_debit);
-    let mut prepaid_debit = 0;
-    if remaining > 0 && overflow != 0 {
-        let prepaid_balance = bucket_balance(connection, account_id, Bucket::Prepaid)?;
-        // The plan portion the hold reserved but did not spend is available to
-        // the prepaid draw too: it was the same request's money.
-        let share = split_prepaid
-            .max(0)
-            .saturating_add(split_plan.saturating_sub(plan_debit));
-        prepaid_debit = remaining.min(share).min(prepaid_balance);
-        remaining = remaining.saturating_sub(prepaid_debit);
-    }
+    let spend_order = SpendOrder::parse(&stored_order).unwrap_or(SpendOrder::PlanFirst);
+    let (plan_debit, prepaid_debit, remaining) = match spend_order {
+        SpendOrder::PlanFirst => {
+            let plan_balance = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
+            let plan_debit = amount_microdollars.min(split_plan).min(plan_balance);
+            let mut remaining = amount_microdollars.saturating_sub(plan_debit);
+            let mut prepaid_debit = 0;
+            if remaining > 0 && overflow != 0 {
+                let prepaid_balance = bucket_balance(connection, account_id, Bucket::Prepaid)?;
+                // The plan portion the hold reserved but did not spend is available to
+                // the prepaid draw too: it was the same request's money.
+                let share = split_prepaid
+                    .max(0)
+                    .saturating_add(split_plan.saturating_sub(plan_debit));
+                prepaid_debit = remaining.min(share).min(prepaid_balance);
+                remaining = remaining.saturating_sub(prepaid_debit);
+            }
+            (plan_debit, prepaid_debit, remaining)
+        }
+        SpendOrder::PrepaidFirst => {
+            let prepaid_balance = bucket_balance(connection, account_id, Bucket::Prepaid)?;
+            let prepaid_debit = if overflow != 0 {
+                amount_microdollars.min(split_prepaid).min(prepaid_balance)
+            } else {
+                0
+            };
+            let mut remaining = amount_microdollars.saturating_sub(prepaid_debit);
+            let plan_balance = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
+            // Any prepaid hold left unused is released to the plan fallback.
+            let share = split_plan
+                .max(0)
+                .saturating_add(split_prepaid.saturating_sub(prepaid_debit));
+            let plan_debit = remaining.min(share).min(plan_balance);
+            remaining = remaining.saturating_sub(plan_debit);
+            (plan_debit, prepaid_debit, remaining)
+        }
+    };
     let mut posted = false;
     let mut prepaid_posting_id = None;
     if plan_debit > 0 {
@@ -538,34 +667,188 @@ pub async fn member_balance(
         .await?)
 }
 
+#[derive(Clone)]
+pub struct BillingService {
+    database: Database,
+}
+
+impl BillingService {
+    #[must_use]
+    pub fn new(database: Database) -> Self {
+        Self { database }
+    }
+
+    pub async fn spend_preference(
+        &self,
+        account_id: &str,
+    ) -> Result<SpendPreferenceState, BillingError> {
+        if account_id.trim().is_empty() {
+            return Err(BillingError::InvalidAmount);
+        }
+        let account_id = account_id.to_owned();
+        Ok(self
+            .database
+            .call(move |connection| read_spend_preference_state(connection, &account_id))
+            .await?)
+    }
+
+    pub async fn set_spend_preference(
+        &self,
+        actor_id: &str,
+        account_id: &str,
+        preference: SpendPreference,
+        minutes: Option<u32>,
+        acknowledged: bool,
+    ) -> Result<SpendPreferenceState, BillingError> {
+        persist_spend_preference(
+            &self.database,
+            actor_id,
+            account_id,
+            preference,
+            minutes,
+            acknowledged,
+            "billing_spend_preference_update",
+        )
+        .await
+    }
+}
+
+type SpendPreferenceRow = (Option<String>, Option<String>, Option<String>, String);
+
+fn read_spend_preference_state(
+    connection: &Connection,
+    account_id: &str,
+) -> Result<SpendPreferenceState, tokio_rusqlite::rusqlite::Error> {
+    let row: Option<SpendPreferenceRow> = connection
+        .query_row(
+            "SELECT settings.spend_preference, settings.spend_preference_until,
+                    settings.spend_preference_acknowledged_at, datetime('now')
+             FROM users AS member
+             LEFT JOIN billing_account_settings AS settings ON settings.account_id = member.id
+             WHERE member.id = ?1 AND member.role = 'member'",
+            [account_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((preference, until, acknowledged_at, now)) = row else {
+        return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
+    };
+    let effective_order = effective_spend_order(preference.as_deref(), until.as_deref(), &now);
+    Ok(SpendPreferenceState {
+        preference: preference
+            .as_deref()
+            .and_then(SpendPreference::parse)
+            .unwrap_or(SpendPreference::Auto),
+        until,
+        acknowledged_at,
+        effective_order,
+    })
+}
+
+async fn persist_spend_preference(
+    database: &Database,
+    actor_id: &str,
+    account_id: &str,
+    preference: SpendPreference,
+    minutes: Option<u32>,
+    acknowledged: bool,
+    audit_action: &'static str,
+) -> Result<SpendPreferenceState, BillingError> {
+    if actor_id.trim().is_empty()
+        || account_id.trim().is_empty()
+        || actor_id.len() > 256
+        || actor_id != account_id
+        || minutes.is_some_and(|duration| !(1..=1440).contains(&duration))
+    {
+        return Err(BillingError::InvalidAmount);
+    }
+    if preference == SpendPreference::PrepaidFirst && !acknowledged {
+        return Err(BillingError::ConsentRequired);
+    }
+    let actor_id = actor_id.to_owned();
+    let account_id = account_id.to_owned();
+    let preference_value = preference.as_str().to_owned();
+    let overflow_enabled = preference_enables_overflow(Some(&preference_value));
+    database
+        .with_transaction(move |connection| {
+            let member: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'member')",
+                [&account_id],
+                |row| row.get(0),
+            )?;
+            if !member {
+                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
+            }
+            let written_at: String =
+                connection.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+            let until: Option<String> = if preference == SpendPreference::PrepaidFirst {
+                match minutes {
+                    Some(minutes) => {
+                        let modifier = format!("+{minutes} minutes");
+                        Some(connection.query_row(
+                            "SELECT datetime(?1, ?2)",
+                            (&written_at, modifier),
+                            |row| row.get(0),
+                        )?)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let acknowledged_at =
+                (preference == SpendPreference::PrepaidFirst).then(|| written_at.clone());
+            connection.execute(
+                "INSERT INTO billing_account_settings
+                    (account_id, overflow_enabled, spend_preference, spend_preference_until,
+                     spend_preference_acknowledged_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    overflow_enabled = excluded.overflow_enabled,
+                    spend_preference = excluded.spend_preference,
+                    spend_preference_until = excluded.spend_preference_until,
+                    spend_preference_acknowledged_at = excluded.spend_preference_acknowledged_at,
+                    updated_at = excluded.updated_at",
+                params![
+                    account_id,
+                    i64::from(overflow_enabled),
+                    preference_value,
+                    until,
+                    acknowledged_at,
+                    written_at,
+                ],
+            )?;
+            connection.execute(
+                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
+                 VALUES (?1, ?2, 'billing_account', ?3, ?4)",
+                params![actor_id, audit_action, account_id, written_at],
+            )?;
+            read_spend_preference_state(connection, &account_id)
+        })
+        .await
+        .map_err(Into::into)
+}
+
 pub async fn set_overflow(
     database: &Database,
     account_id: &str,
     enabled: bool,
     actor: &str,
 ) -> Result<(), BillingError> {
-    if account_id.trim().is_empty() || actor.trim().is_empty() || actor.len() > 256 {
-        return Err(BillingError::InvalidAmount);
-    }
-    let account_id = account_id.to_owned();
-    let actor = actor.to_owned();
-    database
-        .with_transaction(move |connection| {
-            connection.execute(
-                "INSERT INTO billing_account_settings(account_id, overflow_enabled, updated_at)
-                 VALUES (?1, ?2, CURRENT_TIMESTAMP)
-                 ON CONFLICT(account_id) DO UPDATE SET
-                     overflow_enabled = ?2, updated_at = CURRENT_TIMESTAMP",
-                params![account_id, i64::from(enabled)],
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-                 VALUES (?1, 'billing_overflow_update', 'billing_account', ?2, CURRENT_TIMESTAMP)",
-                params![actor, account_id],
-            )?;
-            Ok(())
-        })
-        .await?;
+    persist_spend_preference(
+        database,
+        actor,
+        account_id,
+        if enabled {
+            SpendPreference::Auto
+        } else {
+            SpendPreference::PlanOnly
+        },
+        None,
+        false,
+        "billing_overflow_update",
+    )
+    .await?;
     Ok(())
 }
 
@@ -997,7 +1280,7 @@ mod tests {
 
     #[test]
     fn the_plan_bucket_is_spent_before_prepaid() {
-        let split = split_hold(10_000, 4_000, 50_000, true);
+        let split = split_hold(10_000, 4_000, 50_000, true, SpendOrder::PlanFirst);
         assert_eq!(split.plan_microdollars, 4_000);
         assert_eq!(split.prepaid_microdollars, 6_000);
         assert!(split.funded);
@@ -1005,7 +1288,7 @@ mod tests {
 
     #[test]
     fn a_plan_only_account_never_touches_prepaid() {
-        let split = split_hold(5_000, 10_000, 0, true);
+        let split = split_hold(5_000, 10_000, 0, true, SpendOrder::PlanFirst);
         assert_eq!(split.plan_microdollars, 5_000);
         assert_eq!(split.prepaid_microdollars, 0);
         assert!(split.funded);
@@ -1013,7 +1296,7 @@ mod tests {
 
     #[test]
     fn a_prepaid_only_account_funds_from_the_overflow_bucket() {
-        let split = split_hold(5_000, 0, 9_000, true);
+        let split = split_hold(5_000, 0, 9_000, true, SpendOrder::PlanFirst);
         assert_eq!(split.plan_microdollars, 0);
         assert_eq!(split.prepaid_microdollars, 5_000);
         assert!(split.funded);
@@ -1021,7 +1304,7 @@ mod tests {
 
     #[test]
     fn overflow_off_refuses_rather_than_drawing_prepaid() {
-        let split = split_hold(5_000, 1_000, 90_000, false);
+        let split = split_hold(5_000, 1_000, 90_000, false, SpendOrder::PlanFirst);
         assert_eq!(split.plan_microdollars, 1_000);
         assert_eq!(split.prepaid_microdollars, 0);
         assert!(!split.funded);
@@ -1029,19 +1312,83 @@ mod tests {
 
     #[test]
     fn the_one_microdollar_boundary_is_funded_exactly() {
-        let split = split_hold(1, 1, 0, true);
+        let split = split_hold(1, 1, 0, true, SpendOrder::PlanFirst);
         assert!(split.funded);
         assert_eq!(split.total(), 1);
-        let split = split_hold(1, 0, 0, true);
+        let split = split_hold(1, 0, 0, true, SpendOrder::PlanFirst);
         assert!(!split.funded);
         assert_eq!(split.total(), 0);
     }
 
     #[test]
     fn a_zero_hold_is_always_fundable() {
-        let split = split_hold(0, 0, 0, false);
+        let split = split_hold(0, 0, 0, false, SpendOrder::PlanFirst);
         assert!(split.funded);
         assert_eq!(split.total(), 0);
+    }
+
+    #[test]
+    fn prepaid_first_draws_prepaid_then_falls_back_to_plan() {
+        let split = split_hold(10_000, 40_000, 50_000, true, SpendOrder::PrepaidFirst);
+        assert_eq!(split.plan_microdollars, 0);
+        assert_eq!(split.prepaid_microdollars, 10_000);
+        assert_eq!(split.spend_order, SpendOrder::PrepaidFirst);
+        assert!(split.funded);
+
+        let split = split_hold(10_000, 40_000, 3_000, true, SpendOrder::PrepaidFirst);
+        assert_eq!(split.plan_microdollars, 7_000);
+        assert_eq!(split.prepaid_microdollars, 3_000);
+        assert!(split.funded);
+
+        let split = split_hold(10_000, 4_000, 3_000, true, SpendOrder::PrepaidFirst);
+        assert_eq!(split.total(), 7_000);
+        assert!(!split.funded);
+    }
+
+    #[test]
+    fn spend_preference_derives_overflow_and_order() {
+        assert!(preference_enables_overflow(None));
+        assert!(preference_enables_overflow(Some("auto")));
+        assert!(!preference_enables_overflow(Some("plan_only")));
+        assert!(preference_enables_overflow(Some("prepaid_first")));
+
+        assert_eq!(
+            effective_spend_order(None, None, "2026-01-01"),
+            SpendOrder::PlanFirst
+        );
+        assert_eq!(
+            effective_spend_order(Some("auto"), None, "2026-01-01"),
+            SpendOrder::PlanFirst
+        );
+        assert_eq!(
+            effective_spend_order(Some("plan_only"), None, "2026-01-01"),
+            SpendOrder::PlanFirst
+        );
+        assert_eq!(
+            effective_spend_order(Some("invalid"), None, "2026-01-01"),
+            SpendOrder::PlanFirst
+        );
+    }
+
+    #[test]
+    fn prepaid_first_expiry_is_lazy_and_uses_the_boundary_as_expired() {
+        let now = "2026-01-01 00:00:00";
+        assert_eq!(
+            effective_spend_order(Some("prepaid_first"), Some("2026-01-01 00:00:01"), now),
+            SpendOrder::PrepaidFirst,
+        );
+        assert_eq!(
+            effective_spend_order(Some("prepaid_first"), Some(now), now),
+            SpendOrder::PlanFirst,
+        );
+        assert_eq!(
+            effective_spend_order(Some("prepaid_first"), Some("2025-12-31 23:59:59"), now),
+            SpendOrder::PlanFirst,
+        );
+        assert_eq!(
+            effective_spend_order(Some("prepaid_first"), None, now),
+            SpendOrder::PrepaidFirst,
+        );
     }
 
     #[test]

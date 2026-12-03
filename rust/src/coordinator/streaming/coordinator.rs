@@ -206,21 +206,31 @@ impl StreamingCoordinator {
         &self,
         request: StreamRequest,
     ) -> Result<StreamingExecution, StreamingCoordinatorError> {
-        self.execute_inner(request, None).await
+        self.execute_inner(request, None, Default::default()).await
     }
 
-    pub(crate) async fn execute_attributed(
+    pub(crate) async fn execute_with_budget(
+        &self,
+        request: StreamRequest,
+        budget: crate::coordinator::endpoints::AdmissionBudget,
+    ) -> Result<StreamingExecution, StreamingCoordinatorError> {
+        self.execute_inner(request, None, budget).await
+    }
+
+    pub(crate) async fn execute_attributed_with_budget(
         &self,
         request: StreamRequest,
         attribution: crate::identity::RequestAttribution,
+        budget: crate::coordinator::endpoints::AdmissionBudget,
     ) -> Result<StreamingExecution, StreamingCoordinatorError> {
-        self.execute_inner(request, Some(attribution)).await
+        self.execute_inner(request, Some(attribution), budget).await
     }
 
     async fn execute_inner(
         &self,
         request: StreamRequest,
         attribution: Option<crate::identity::RequestAttribution>,
+        budget: crate::coordinator::endpoints::AdmissionBudget,
     ) -> Result<StreamingExecution, StreamingCoordinatorError> {
         if request.admitted.canonical.origin.client_surface() != Some(request.client_surface)
             || request.routing_facts.canonical_model_id != request.admitted.canonical.model
@@ -430,6 +440,10 @@ impl StreamingCoordinator {
                     .max_microdollars_per_million_tokens
                     .and_then(|tariff| i64::try_from(tariff).ok()),
             ));
+            publication_input.plan_rate_tier = budget.plan_rate_tier;
+            publication_input.prepaid_rate_tier = budget.prepaid_rate_tier;
+            publication_input.predicted_source = budget.predicted_source;
+            publication_input.token_rate = budget.token_rate.clone();
             let published = match self
                 .publication
                 .publish_attributed(claim, publication_input, attribution.clone())

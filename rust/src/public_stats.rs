@@ -1,0 +1,518 @@
+//! Disclosure-safe public statistics, caching, and per-peer read budgeting.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Mutex;
+
+/// Length of the fixed trailing statistics window, in seconds.
+pub const PUBLIC_STATS_WINDOW_SECONDS: u64 = 24 * 60 * 60;
+
+/// Maximum reads admitted for one peer during a budget window.
+///
+/// The page is cache-backed, so sixty reads per minute permits ordinary
+/// navigation and a modest burst while bounding sustained reads to one per
+/// second for a single peer.
+pub const PUBLIC_STATS_READ_LIMIT: u32 = 60;
+
+/// Maximum peer buckets retained by the public read budget.
+///
+/// 2,048 buckets matches the established bounded unauthenticated-route
+/// profile; unknown peers are refused at capacity rather than displacing a
+/// live peer's budget.
+pub const PUBLIC_STATS_BUCKET_LIMIT: usize = 2048;
+
+/// Fixed window each public stats read bucket counts over.
+pub const PUBLIC_STATS_READ_WINDOW: Duration = Duration::from_secs(60);
+
+const CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Aggregate totals safe for the unauthenticated public stats page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicStatsTotals {
+    /// Total requests in the fixed window.
+    pub requests: i64,
+    /// Successful requests in the fixed window.
+    pub successes: i64,
+    /// Error requests in the fixed window.
+    pub errors: i64,
+    /// Total input tokens in the fixed window.
+    pub input_tokens: i64,
+    /// Total output tokens in the fixed window.
+    pub output_tokens: i64,
+    /// Average upstream latency in milliseconds.
+    pub avg_latency_ms: f64,
+    /// Median time-to-first-token in milliseconds.
+    pub p50_ttft_ms: f64,
+    /// 99th-percentile time-to-first-token in milliseconds.
+    pub p99_ttft_ms: f64,
+    /// Aggregate output-token throughput in tokens per second.
+    pub tokens_per_second: f64,
+    /// Distinct model count in the fixed window.
+    pub distinct_models: i64,
+}
+
+/// Public statistics for the fixed trailing 24-hour window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicStats {
+    /// Length of the reported window in seconds.
+    pub window_seconds: u64,
+    /// Database timestamp at which the totals were generated.
+    pub generated_at: String,
+    /// Aggregate totals for the reported window.
+    pub totals: PublicStatsTotals,
+    /// At most 25 per-model rows, ordered by request count descending.
+    pub models: Vec<PublicModelStat>,
+    /// The hourly series over the same window, bounded by the same busiest
+    /// models the per-model rows publish.
+    pub series: Vec<PublicSeriesPoint>,
+}
+
+/// Public aggregate for one model, with no provider or account dimensions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicModelStat {
+    /// Model identifier.
+    pub model_id: String,
+    /// Requests for this model in the fixed window.
+    pub requests: i64,
+    /// Error requests for this model in the fixed window.
+    pub errors: i64,
+    /// Average upstream latency in milliseconds.
+    pub avg_latency_ms: f64,
+    /// Median time-to-first-token in milliseconds.
+    pub p50_ttft_ms: f64,
+    /// 99th-percentile time-to-first-token in milliseconds.
+    pub p99_ttft_ms: f64,
+}
+
+/// One point of the public statistics series: one model's traffic in one
+/// hour of the fixed window.
+///
+/// The point carries no provider or account dimension, exactly like the
+/// per-model rows it accompanies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicSeriesPoint {
+    /// The hour the point covers, as a UTC YYYY-MM-DD HH:00:00 stamp.
+    pub hour: String,
+    /// The model the traffic belongs to.
+    pub model_id: String,
+    /// Requests in this hour.
+    pub requests: i64,
+    /// Error requests in this hour.
+    pub errors: i64,
+    /// Input tokens in this hour.
+    pub input_tokens: i64,
+    /// Output tokens in this hour.
+    pub output_tokens: i64,
+}
+
+/// Verdict for one public stats read-budget check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicStatsReadVerdict {
+    /// The request is within budget, or no peer address was supplied.
+    Admitted,
+    /// The peer has exhausted its fixed-window read limit.
+    Exceeded,
+    /// A new peer cannot be tracked because the bounded map is full.
+    AtCapacity,
+}
+
+struct BudgetBucket {
+    started: Instant,
+    count: u32,
+}
+
+/// Bounded, fail-closed per-peer budget for the unauthenticated stats read.
+///
+/// Like the registration throttle, this budget never evicts a live bucket to
+/// admit a new peer. Expired buckets are removed before capacity is checked.
+#[derive(Default)]
+pub struct PublicStatsReadBudget {
+    buckets: std::sync::Mutex<BTreeMap<IpAddr, BudgetBucket>>,
+}
+
+impl PublicStatsReadBudget {
+    /// Create an empty per-peer read budget.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count one public stats read and return its admission verdict.
+    ///
+    /// An absent peer address cannot be bucketed, so it is admitted without
+    /// consuming retained capacity.
+    pub fn check(&self, peer: Option<IpAddr>) -> PublicStatsReadVerdict {
+        let Some(peer) = peer else {
+            return PublicStatsReadVerdict::Admitted;
+        };
+        let now = Instant::now();
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buckets.retain(|_, bucket| now.duration_since(bucket.started) < PUBLIC_STATS_READ_WINDOW);
+        match buckets.get_mut(&peer) {
+            Some(bucket) => {
+                if bucket.count >= PUBLIC_STATS_READ_LIMIT {
+                    PublicStatsReadVerdict::Exceeded
+                } else {
+                    bucket.count += 1;
+                    PublicStatsReadVerdict::Admitted
+                }
+            }
+            None => {
+                if buckets.len() >= PUBLIC_STATS_BUCKET_LIMIT {
+                    return PublicStatsReadVerdict::AtCapacity;
+                }
+                buckets.insert(
+                    peer,
+                    BudgetBucket {
+                        started: now,
+                        count: 1,
+                    },
+                );
+                PublicStatsReadVerdict::Admitted
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn retained(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+struct CachedEntry {
+    fetched_at: Instant,
+    stats: Arc<PublicStats>,
+}
+
+struct SingleFlightCache {
+    entry: Mutex<Option<CachedEntry>>,
+    refreshes: AtomicUsize,
+    ttl: Duration,
+}
+
+impl Default for SingleFlightCache {
+    fn default() -> Self {
+        Self {
+            entry: Mutex::new(None),
+            refreshes: AtomicUsize::new(0),
+            ttl: CACHE_TTL,
+        }
+    }
+}
+
+impl SingleFlightCache {
+    async fn get_or_refresh<E, F, Fut>(&self, fetch: F) -> Result<Arc<PublicStats>, E>
+    where
+        E: Send,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<PublicStats, E>> + Send,
+    {
+        let mut entry = self.entry.lock().await;
+        if let Some(cached) = entry.as_ref()
+            && Instant::now().duration_since(cached.fetched_at) < self.ttl
+        {
+            return Ok(Arc::clone(&cached.stats));
+        }
+
+        self.refreshes.fetch_add(1, Ordering::Relaxed);
+        let stats = Arc::new(fetch().await?);
+        *entry = Some(CachedEntry {
+            fetched_at: Instant::now(),
+            stats: Arc::clone(&stats),
+        });
+        Ok(stats)
+    }
+}
+
+fn process_cache() -> &'static SingleFlightCache {
+    static CACHE: OnceLock<SingleFlightCache> = OnceLock::new();
+    CACHE.get_or_init(SingleFlightCache::default)
+}
+
+/// Read public statistics through a process-local 60-second single-flight cache.
+pub async fn cached(
+    database: &crate::db::Database,
+) -> Result<Arc<PublicStats>, crate::db::DatabaseError> {
+    let repository = crate::db::UsageRollupRepository::new(database);
+    process_cache()
+        .get_or_refresh(move || async move { repository.public_stats().await })
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CACHE_TTL, PUBLIC_STATS_BUCKET_LIMIT, PUBLIC_STATS_READ_LIMIT, PublicModelStat,
+        PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals,
+        SingleFlightCache,
+    };
+    use crate::db::repositories::{
+        PUBLIC_STATS_MODELS_SQL, PUBLIC_STATS_SERIES_SQL, PUBLIC_STATS_TOTALS_SQL,
+    };
+    use std::net::{IpAddr, Ipv6Addr};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    fn stats_fixture() -> PublicStats {
+        PublicStats {
+            window_seconds: super::PUBLIC_STATS_WINDOW_SECONDS,
+            generated_at: "2026-12-03 00:00:00".to_owned(),
+            totals: PublicStatsTotals::default(),
+            models: vec![PublicModelStat {
+                model_id: "model".to_owned(),
+                requests: 1,
+                errors: 0,
+                avg_latency_ms: 1.0,
+                p50_ttft_ms: 0.0,
+                p99_ttft_ms: 0.0,
+            }],
+            series: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn public_projection_sql_omits_every_forbidden_column() {
+        let forbidden = [
+            "provider_id",
+            "account_id",
+            "account_name",
+            "cost_microdollars",
+            "provider_cost_microdollars",
+            "local_cost_microdollars",
+            "bytes_received",
+            "bytes_emitted",
+            "error_class",
+            "error_message",
+            "proxy_request_id",
+            "request_id",
+            "requests.id",
+            "r.id",
+        ];
+        for sql in [
+            PUBLIC_STATS_TOTALS_SQL,
+            PUBLIC_STATS_MODELS_SQL,
+            PUBLIC_STATS_SERIES_SQL,
+        ] {
+            let sql = sql.to_ascii_lowercase();
+            for column in forbidden {
+                assert!(
+                    !sql.contains(column),
+                    "public stats SQL must not contain forbidden column {column}"
+                );
+            }
+            assert!(sql.contains("datetime('now', '-24 hours')"));
+            assert!(sql.contains("datetime('now')"));
+        }
+        assert!(PUBLIC_STATS_MODELS_SQL.contains("GROUP BY r.model_id"));
+        assert!(PUBLIC_STATS_MODELS_SQL.contains("LIMIT 25"));
+        // The hourly series aggregates the same fixed window, so no
+        // request can widen the scan, and it accepts no parameter.
+        assert!(
+            !PUBLIC_STATS_SERIES_SQL.contains('?'),
+            "the public series accepts no caller-supplied parameter"
+        );
+        assert!(PUBLIC_STATS_SERIES_SQL.contains("LIMIT 25"));
+        assert!(
+            PUBLIC_STATS_SERIES_SQL
+                .contains("GROUP BY strftime('%Y-%m-%d %H:00:00', r.started_at), r.model_id")
+        );
+        assert!(PUBLIC_STATS_SERIES_SQL.contains("model_id != '__deprecated__'"));
+    }
+
+    #[tokio::test]
+    async fn cache_refresh_is_single_flight_and_ttl_expiry_refreshes_once() {
+        const READERS: usize = 16;
+        let mut cache = Arc::new(SingleFlightCache::default());
+        let start = Arc::new(Barrier::new(READERS + 1));
+        let mut readers = Vec::with_capacity(READERS);
+
+        for _ in 0..READERS {
+            let cache = Arc::clone(&cache);
+            let start = Arc::clone(&start);
+            readers.push(tokio::spawn(async move {
+                start.wait().await;
+                cache
+                    .get_or_refresh(|| async { Ok::<_, ()>(stats_fixture()) })
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            start.wait().await;
+            for reader in readers {
+                reader
+                    .await
+                    .expect("cache reader task should join")
+                    .expect("fetch succeeds");
+            }
+        })
+        .await
+        .expect("concurrent cache readers should finish within the bound");
+        assert_eq!(
+            cache.refreshes.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        assert_eq!(CACHE_TTL, Duration::from_secs(60));
+        // Expire deterministically without sleeping or backdating the clock.
+        Arc::get_mut(&mut cache)
+            .expect("concurrent readers released the cache")
+            .ttl = Duration::ZERO;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            cache.get_or_refresh(|| async { Ok::<_, ()>(stats_fixture()) }),
+        )
+        .await
+        .expect("expired cache refresh should finish within the bound")
+        .expect("refresh succeeds");
+        assert_eq!(
+            cache.refreshes.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[test]
+    fn read_budget_denies_new_peers_at_capacity_without_evicting_live_buckets() {
+        let budget = PublicStatsReadBudget::new();
+        let live_peer = IpAddr::from([127, 0, 0, 1]);
+        for _ in 0..PUBLIC_STATS_READ_LIMIT {
+            assert_eq!(
+                budget.check(Some(live_peer)),
+                PublicStatsReadVerdict::Admitted
+            );
+        }
+        for index in 1..PUBLIC_STATS_BUCKET_LIMIT {
+            let segment = u16::try_from(index).expect("bucket index fits in u16");
+            let peer = IpAddr::V6(Ipv6Addr::from(u128::from(segment)));
+            assert_eq!(budget.check(Some(peer)), PublicStatsReadVerdict::Admitted);
+        }
+        assert_eq!(budget.retained(), PUBLIC_STATS_BUCKET_LIMIT);
+        assert_eq!(
+            budget.check(Some(IpAddr::from([192, 0, 2, 1]))),
+            PublicStatsReadVerdict::AtCapacity
+        );
+        assert_eq!(
+            budget.check(Some(live_peer)),
+            PublicStatsReadVerdict::Exceeded
+        );
+    }
+
+    #[test]
+    fn absent_peer_is_admitted_without_consuming_a_bucket() {
+        let budget = PublicStatsReadBudget::new();
+        assert_eq!(budget.check(None), PublicStatsReadVerdict::Admitted);
+        assert_eq!(budget.retained(), 0);
+    }
+
+    /// The catalog rewrites a withdrawn model's historical rows into the
+    /// shared `__deprecated__` bucket. That bucket is not a model a visitor
+    /// can ask for, so it must not appear in the per-model table and it must
+    /// not inflate the distinct-model count, while the traffic it carries
+    /// still counts in the published totals.
+    #[tokio::test]
+    async fn the_public_projection_omits_the_deprecated_bucket_but_keeps_its_traffic() {
+        use crate::db::repositories::UsageRollupRepository;
+        use crate::db::{Database, DatabaseConfig, MigrationRunner};
+        use tokio_rusqlite::rusqlite::params;
+
+        let directory = tempfile::TempDir::new().expect("a temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("public-stats.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("the database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("the schema migrates");
+
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO accounts(name, api_key_env, provider_id)
+                     VALUES ('m015-account-name', 'M015_PROBE_KEY', 'm015-secret-provider')",
+                    [],
+                )?;
+                let account_id = connection.query_row(
+                    "SELECT id FROM accounts WHERE name = 'm015-account-name'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                connection.execute(
+                    "INSERT INTO models(model_id, display_name, provider_id)
+                     VALUES ('m015-real-model', 'M015 real model', 'm015-secret-provider')",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT OR IGNORE INTO models(model_id, display_name, provider_id)
+                     VALUES ('__deprecated__', 'Deprecated models', 'm015-secret-provider')",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms)
+                     VALUES (?1, 'm015-real-model', 'completed', 100, 40, 10.0,
+                        'm015-secret-provider', datetime('now', '-1 hour'), 1, 5)",
+                    params![account_id],
+                )?;
+                connection.execute(
+                    "INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms)
+                     VALUES (?1, '__deprecated__', 'completed', 70, 30, 20.0,
+                        'm015-secret-provider', datetime('now', '-1 hour'), 1, 8)",
+                    params![account_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("the fixture rows are inserted");
+
+        let stats = UsageRollupRepository::new(&database)
+            .public_stats()
+            .await
+            .expect("the projection runs");
+
+        // The deprecated bucket is not a model, so it is neither published as
+        // a per-model row nor counted as a distinct model.
+        assert_eq!(
+            stats.models.len(),
+            1,
+            "the deprecated bucket is not a per-model row: {:?}",
+            stats.models
+        );
+        assert_eq!(stats.models[0].model_id, "m015-real-model");
+        assert_eq!(stats.totals.distinct_models, 1);
+        assert!(
+            !stats
+                .models
+                .iter()
+                .any(|model| model.model_id == "__deprecated__"),
+            "the deprecated bucket is never published: {:?}",
+            stats.models
+        );
+
+        // The traffic it carried is still real traffic, so the published
+        // totals keep counting it.
+        assert_eq!(stats.totals.requests, 2);
+        assert_eq!(stats.totals.successes, 2);
+        assert_eq!(stats.totals.input_tokens, 170);
+        assert_eq!(stats.totals.output_tokens, 70);
+    }
+}

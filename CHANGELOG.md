@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Public documentation and hourly traffic statistics.** Visitors on operator-public instances
+  can browse six documentation topics from the landing page and public-site footer. The statistics
+  page summarizes the fixed trailing 24 hours, says when its figures were generated, and charts
+  hourly traffic by model. The landing page, documentation, and statistics pages also receive a
+  visual refresh.
+
+- **A public front door for operator-public instances.** Under `public-invited` or
+  `public-paid`, `GET /` answers with the public home page for a visitor who is not a
+  signed-in operator, and with the dashboard overview for a signed-in operator session, so the
+  console stays where an operator expects it and a public instance can be inspected without a
+  sign-in. A `local` instance is unchanged.
+
+- **Console-editable public site and disclosure-safe public stats.** Migration v79
+  creates the bounded public content store, default-off stats switch, and default-hidden plan
+  listing flag. Administrators edit the fixed public pages and branding at `/admin/site`; the
+  cached 24-hour stats projection publishes aggregate totals and per-model names and latency only.
+- **Member-directed spend order and funding-source rate tiers.** Migration v78
+  adds `auto` (the plan-first default), `plan_only`, and acknowledged
+  `prepaid_first` to the member billing controls. Prepaid-first can expire after
+  a chosen duration, while each admitted request settles using its snapshotted
+  order. An exhausted plan under `plan_only` now returns `402` even when prepaid
+  balance remains. Operators can designate a prepaid profile on the dashboard's
+  Profiles page; the Reliability page shows a process-local counter when a rate
+  source prediction disagrees with the admission split. The member billing writes
+  themselves, including the new spend-order form, were previously refused to a
+  signed-in member by the browser-session authorization check; that refusal is
+  corrected.
+- **Member rate tiers on policy profiles.** Migration v77 adds optional
+  concurrency, requests-per-minute, and requested-tokens-per-second ceilings
+  to member authorization profiles.
 - **Prepaid balance and plan allowance as an append-only ledger.** Migration v75
   adds `billing_ledger_postings`, `billing_balance_cache`,
   `billing_account_settings`, `billing_plan_periods`,

@@ -1287,6 +1287,7 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
         name: "Team".to_owned(),
         default_effect: "deny".to_owned(),
         preferred_model_id: None,
+        rate_tier: Default::default(),
         version: 1,
         assigned_users: 1,
         model_rules: 0,

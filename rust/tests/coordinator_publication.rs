@@ -1099,3 +1099,269 @@ fn text_rows(
     })?;
     rows.collect()
 }
+
+async fn profile_tier_request(
+    fixture: &Fixture,
+    service: &PublicationService,
+    user_id: &str,
+    proxy_request_id: &str,
+    plan_rate_tier: eggpool::model_policy::ProfileRateTier,
+    prepaid_rate_tier: eggpool::model_policy::ProfileRateTier,
+    projected_tokens: i64,
+) -> Result<PublicationOutcome, PublicationError> {
+    let mut publication = PublicationInput::new(proxy_request_id, "openai", "openai", false, 1);
+    publication.plan_rate_tier = plan_rate_tier;
+    publication.prepaid_rate_tier = prepaid_rate_tier;
+    let mut request_facts = facts();
+    request_facts.projected_tokens = projected_tokens;
+    let selected_claim = fixture
+        .router
+        .select_and_claim(&request_facts, &BTreeSet::new())
+        .await
+        .expect("rate-tier claim succeeds")
+        .expect("fixture has a candidate");
+    let attribution = AuthenticatedPrincipal {
+        user_id: Some(user_id.to_owned()),
+        credential_id: None,
+        role: Some("member".into()),
+        scopes: vec!["inference".into()],
+        auth_epoch: Some(1),
+        kind: PrincipalKind::BrowserSession,
+    }
+    .request_attribution();
+    service
+        .publish_attributed(selected_claim, publication, Some(attribution))
+        .await
+}
+
+async fn active_billing_split_totals(database: &Database, user_id: &str) -> (i64, i64, i64) {
+    let user_id = user_id.to_owned();
+    database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(plan_microdollars), 0), \
+                 COALESCE(SUM(prepaid_microdollars), 0) \
+                 FROM billing_reservation_splits \
+                 WHERE account_id = ?1 AND state = 'active'",
+                [user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .await
+        .expect("billing split totals")
+}
+
+#[tokio::test]
+async fn funding_split_selects_concurrency_tier_without_changing_authorization() {
+    let fixture = fixture().await;
+    fixture
+        .database
+        .call(|connection| {
+            for (id, role) in [
+                ("rate-admin", "admin"),
+                ("plan-member", "member"),
+                ("prepaid-member", "member"),
+                ("free-member", "member"),
+            ] {
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash) \
+                     VALUES (?1, ?1, ?1, ?2, 'test-hash')",
+                    (id, role),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("rate-tier users insert");
+
+    let plan_tier = eggpool::model_policy::ProfileRateTier {
+        max_concurrent: Some(2),
+        ..Default::default()
+    };
+    let member_tier = eggpool::model_policy::ProfileRateTier {
+        max_concurrent: Some(8),
+        ..Default::default()
+    };
+    let policy = eggpool::model_policy::ModelPolicyService::new(fixture.database.clone());
+    policy
+        .create_profile(
+            "plan-entitlement",
+            "Plan entitlement",
+            "deny",
+            plan_tier,
+            "rate-admin",
+        )
+        .await
+        .expect("plan entitlement profile");
+    policy
+        .set_profile_rule("plan-entitlement", "model-a", "allow", "rate-admin")
+        .await
+        .expect("entitled model rule");
+    policy
+        .create_profile(
+            "member-own",
+            "Member own",
+            "allow",
+            member_tier,
+            "rate-admin",
+        )
+        .await
+        .expect("member profile");
+    for user_id in ["plan-member", "prepaid-member", "free-member"] {
+        policy
+            .assign_profile(user_id, "member-own", "rate-admin")
+            .await
+            .expect("member profile assigned");
+        policy
+            .assign_profile(user_id, "plan-entitlement", "rate-admin")
+            .await
+            .expect("plan entitlement profile assigned");
+    }
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans \
+                 (id, name, policy_profile_id, price_microdollars, grant_microdollars) \
+                 VALUES ('rate-plan', 'Rate plan', 'plan-entitlement', 0, 100000000)",
+                [],
+            )?;
+            for user_id in ["plan-member", "prepaid-member", "free-member"] {
+                connection.execute(
+                    "INSERT INTO user_plan_assignments \
+                     (user_id, plan_id, assigned_by, displaced_profile_id) \
+                     VALUES (?1, 'rate-plan', 'rate-admin', 'member-own')",
+                    [user_id],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("plan entitlement assignments");
+    eggpool::billing::ledger::open_plan_period(
+        &fixture.database,
+        eggpool::billing::ledger::PlanGrantRequest {
+            account_id: "plan-member",
+            plan_id: "rate-plan",
+            actor: "rate-admin",
+            period_start: "2020-01-01 00:00:00",
+            period_end: "2999-01-01 00:00:00",
+            rail_reference: None,
+        },
+    )
+    .await
+    .expect("plan allowance opens");
+    eggpool::billing::ledger::apply_adjustment(
+        &fixture.database,
+        "prepaid-member",
+        eggpool::billing::ledger::Bucket::Prepaid,
+        1_000_000,
+        "rate-admin",
+        "test fixture credit",
+    )
+    .await
+    .expect("prepaid balance opens");
+
+    for user_id in ["plan-member", "prepaid-member", "free-member"] {
+        let snapshot = policy.snapshot(user_id).await.expect("policy snapshot");
+        assert_eq!(snapshot.rate_tier(), plan_tier);
+        assert_eq!(snapshot.prepaid_rate_tier(), member_tier);
+        assert!(snapshot.allows("model-a", None));
+        assert!(
+            !snapshot.allows("not-in-plan", None),
+            "a prepaid ceiling must not grant model authorization to {user_id}"
+        );
+    }
+
+    let service = PublicationService::new(fixture.database.clone()).with_accounting(true, None);
+    let disagreements_before = eggpool::coordinator::spend_source_disagreements();
+    for (user_id, limit, plan_funded) in
+        [("plan-member", 2_usize, true), ("prepaid-member", 8, false)]
+    {
+        for ordinal in 1..=limit + 1 {
+            let proxy_request_id = format!("{user_id}-{ordinal}");
+            let result = profile_tier_request(
+                &fixture,
+                &service,
+                user_id,
+                &proxy_request_id,
+                plan_tier,
+                member_tier,
+                42,
+            )
+            .await;
+            if ordinal <= limit {
+                let Ok(PublicationOutcome::Published(published)) = result else {
+                    panic!("the {user_id} request within its source tier must publish");
+                };
+                published
+                    .claim
+                    .release_active_claim()
+                    .expect("local claim releases while durable reservation stays active");
+            } else {
+                assert!(
+                    matches!(result, Err(PublicationError::BudgetExceeded)),
+                    "the {user_id} request beyond its source tier must be refused"
+                );
+            }
+        }
+        let (count, plan_microdollars, prepaid_microdollars) =
+            active_billing_split_totals(&fixture.database, user_id).await;
+        assert_eq!(count, limit as i64);
+        if plan_funded {
+            assert!(plan_microdollars > 0);
+            assert_eq!(prepaid_microdollars, 0);
+        } else {
+            assert_eq!(plan_microdollars, 0);
+            assert!(prepaid_microdollars > 0);
+        }
+    }
+    assert_eq!(
+        row_counts(&fixture.database).await,
+        (10, 10, 10, 10),
+        "the two over-ceiling refusals add no durable request, attempt, reservation, or routing row"
+    );
+
+    // Direct PublicationInput callers cannot set the crate-private prediction.
+    // A zero-cost hold still exercises the prepaid/member ceiling and leaves
+    // the money split empty; the mismatch-increment path remains inaccessible
+    // through this integration API.
+    for ordinal in 1..=9 {
+        let proxy_request_id = format!("free-member-{ordinal}");
+        let result = profile_tier_request(
+            &fixture,
+            &service,
+            "free-member",
+            &proxy_request_id,
+            plan_tier,
+            member_tier,
+            0,
+        )
+        .await;
+        if ordinal <= 8 {
+            let Ok(PublicationOutcome::Published(published)) = result else {
+                panic!("zero-cost requests use the member's prepaid ceiling of eight");
+            };
+            published
+                .claim
+                .release_active_claim()
+                .expect("local free-request claim releases");
+        } else {
+            assert!(
+                matches!(result, Err(PublicationError::BudgetExceeded)),
+                "the ninth zero-cost request exceeds the member's ceiling"
+            );
+        }
+    }
+    assert_eq!(
+        active_billing_split_totals(&fixture.database, "free-member").await,
+        (8, 0, 0)
+    );
+    assert_eq!(row_counts(&fixture.database).await, (18, 18, 18, 18));
+    assert_eq!(
+        eggpool::coordinator::spend_source_disagreements(),
+        disagreements_before,
+        "this API supplies no predicted source, so it cannot observe the disagreement counter increment"
+    );
+    fixture.database.close().await.expect("database closes");
+}

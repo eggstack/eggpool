@@ -4,7 +4,9 @@ Status: describes the `public-paid` settlement boundary accepted in
 [ADR-0014](../plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md),
 the prepaid ledger and plan allowance accepted in
 [ADR-0015](../plans/adrs/ADR-0015-prepaid-balance-plan-allowance-and-operator-payment-boundary.md),
-and the operator payment boundary that credits that ledger.
+and member-directed spend order and funding-source rate tiers in
+[ADR-0016](../plans/adrs/ADR-0016-member-directed-spend-order-and-funding-source-rate-tiers.md).
+It also covers the operator payment boundary that credits the ledger.
 
 ## Ownership boundary
 
@@ -196,17 +198,24 @@ display price.
 
 ## The admission split and the refusal
 
-`admission_split` allocates one hold across the two buckets before anything is
-written: the plan allowance first, then prepaid only when the account left
-overflow enabled. `active_holds` subtracts the account's non-expired in-flight
-splits from both buckets, so two concurrent admissions cannot spend the same
-microdollar and a crashed request cannot hold funds past its TTL.
+`billing_account_settings` stores the member's spend preference and its optional
+expiry. `admission_split` reads them and compares expiry lazily inside the
+admission transaction. A missing or `auto` preference and an
+expired `prepaid_first` preference resolve to plan-first; `plan_only` also uses
+plan-first but excludes prepaid; `prepaid_first` allocates prepaid first and
+uses plan allowance as its fallback. `active_holds` subtracts the account's
+non-expired in-flight splits from both buckets, so two concurrent admissions
+cannot spend the same microdollar and a crashed request cannot hold funds past
+its TTL.
 
 Inside the publication transaction and before the request row is inserted, the
-split is fixed and written to `billing_reservation_splits`. That row is the
-snapshot: plan and prepaid portions, the period, the overflow decision, and the
-expiry. It is never recomputed, so a grant, a top-up, or a settings change
-during the request cannot change what the request was admitted against.
+split is fixed and written to `billing_reservation_splits`. Its `spend_order` is
+the order snapshot, alongside the plan and prepaid portions, period, overflow
+decision, and reservation-hold expiry. It is never recomputed, so a later
+preference change or expiry cannot reorder an in-flight request. The member
+preference has one persistence writer, `persist_spend_preference`: the new spend
+order handler and the legacy overflow handler both use it, with the latter
+mapping only to `auto` or `plan_only` rather than creating a second write path.
 
 An unfunded split returns `PublicationError::InsufficientFunds` and the write
 step commits no request row, which is the whole point of refusing before the
@@ -223,10 +232,13 @@ An admission hold moves no money. Only settlement does.
 
 Inside the existing finalization closure, after the terminal transition that
 this attempt owns and before the budget folds, `settle_usage` reads the request's
-split and debits exactly its snapshot: the plan bucket first, then prepaid, and
-prepaid only when overflow was enabled at admission. Each bucket posts at most
-one `usage` row, sourced by the settlement id when a settlement exists and
-otherwise by the request id, and the split is released in the same transaction.
+split, including its stored `spend_order`, and applies that admission-time order
+when debiting the buckets. It does not re-read the member preference or expiry.
+Plan-first consumes plan allowance before any permitted prepaid draw;
+prepaid-first consumes prepaid before falling back to plan allowance. Each bucket
+posts at most one `usage` row, sourced by the settlement id when a settlement
+exists and otherwise by the request id, and the split is released in the same
+transaction.
 
 A cost above the split does not become a negative bucket and does not move the
 debit to a later request. The excess is written to
