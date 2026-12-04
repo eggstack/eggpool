@@ -20,6 +20,13 @@ pub(in crate::server) struct PublicSiteStateForm {
     accent_color: Option<String>,
     terms_url: Option<String>,
     privacy_url: Option<String>,
+    theme: Option<String>,
+    page_color: Option<String>,
+    surface_color: Option<String>,
+    surface_alt_color: Option<String>,
+    text_color: Option<String>,
+    muted_color: Option<String>,
+    border_color: Option<String>,
     csrf: String,
 }
 
@@ -46,6 +53,28 @@ fn state_override(value: Option<String>, stored: Option<String>) -> Option<Strin
         Some(value) => Some(value),
         None => stored,
     }
+}
+
+/// The colours the editor names as the inherited baselines.
+///
+/// Each baseline is the colour the public page renders when that role's
+/// override is cleared, under the theme currently in force. A configured
+/// branding colour is checked against the theme's surfaces and moved when it
+/// would ship unreadable, so the baseline names the colour the page actually
+/// renders rather than the raw configured value.
+fn appearance_baselines(
+    theme: &str,
+    configured_primary: &str,
+    configured_accent: &str,
+) -> crate::theme::PublicPalette {
+    crate::theme::public_palette(
+        theme,
+        &crate::theme::PublicPaletteOverrides {
+            primary: configured_primary.to_owned(),
+            accent: configured_accent.to_owned(),
+            ..crate::theme::PublicPaletteOverrides::default()
+        },
+    )
 }
 
 /// Read a switch the editor always submits as `1` or `0`.
@@ -89,7 +118,30 @@ pub(in crate::server) async fn site_editor_page(
         Err(_) => return degraded("public site administration unavailable"),
     };
     let branding = lease.generation().public_site().clone();
-    let body = render_site_admin(&site_state, &pages, branding.as_ref(), &csrf);
+    // The editor names the colour the page renders, not the raw configured
+    // one. A configured branding colour is moved when it would ship
+    // unreadable on the theme's surfaces, so the raw value is not what a
+    // visitor sees.
+    // The theme in force is the stored one when it names a bundled theme
+    // and the console's otherwise, and the baselines are computed under it
+    // so the editor names what the page will actually render.
+    let effective_theme = crate::theme::resolve_public_theme(
+        site_state.theme.as_deref().unwrap_or_default(),
+        &state.server.dashboard_theme,
+    );
+    let baselines = appearance_baselines(
+        effective_theme,
+        &branding.primary_color,
+        &branding.accent_color,
+    );
+    let body = render_site_admin(
+        &site_state,
+        &pages,
+        branding.as_ref(),
+        &baselines,
+        effective_theme,
+        &csrf,
+    );
     dashboard_page_with_body(
         &state.server.dashboard_theme,
         "Public site",
@@ -133,6 +185,13 @@ pub(in crate::server) async fn set_public_site_state(
         accent_color: state_override(form.accent_color, stored.accent_color),
         terms_url: state_override(form.terms_url, stored.terms_url),
         privacy_url: state_override(form.privacy_url, stored.privacy_url),
+        theme: state_override(form.theme, stored.theme),
+        page_color: state_override(form.page_color, stored.page_color),
+        surface_color: state_override(form.surface_color, stored.surface_color),
+        surface_alt_color: state_override(form.surface_alt_color, stored.surface_alt_color),
+        text_color: state_override(form.text_color, stored.text_color),
+        muted_color: state_override(form.muted_color, stored.muted_color),
+        border_color: state_override(form.border_color, stored.border_color),
     };
     match crate::public_site_content::write_state(&state.database, &session.user_id, &update).await
     {
@@ -212,6 +271,58 @@ pub(in crate::server) async fn set_plan_public_listing(
         Ok(_) => super::admin::mutation_redirect("/admin/plans"),
         Err(error) => {
             super::admin::mutation_error(error, "Could not update the plan's public listing.")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::appearance_baselines;
+
+    /// The baseline the editor names is the colour the public page renders,
+    /// so an operator who reads it sees what a visitor will see.
+    #[test]
+    fn the_baseline_names_the_colour_the_page_renders() {
+        let theme = "Cyber Red";
+        let configured = "#16202c";
+        let baselines = appearance_baselines(theme, configured, "");
+        let palette = crate::theme::public_palette(
+            theme,
+            &crate::theme::PublicPaletteOverrides {
+                primary: configured.to_owned(),
+                ..crate::theme::PublicPaletteOverrides::default()
+            },
+        );
+        assert_eq!(baselines.primary, palette.primary);
+        // The configured navy is unreadable on this theme's dark page, so
+        // the baseline names the moved colour rather than the raw one.
+        assert_ne!(baselines.primary.to_lowercase(), configured);
+        let ratio = crate::theme::theme_contrast_ratio(&baselines.primary, &palette.page)
+            .unwrap_or_default();
+        assert!(
+            ratio >= crate::theme::PUBLIC_CONTROL_MINIMUM_CONTRAST,
+            "{} on {} is {ratio}",
+            baselines.primary,
+            palette.page
+        );
+    }
+
+    /// Every colour role has a baseline, so the editor never shows an empty
+    /// inherited value for a role the theme supplies.
+    #[test]
+    fn every_colour_role_has_an_inherited_baseline() {
+        let baselines = appearance_baselines("Cyber Red", "", "");
+        for (role, colour) in [
+            ("page", baselines.page.as_str()),
+            ("surface", baselines.surface.as_str()),
+            ("surface_alt", baselines.surface_alt.as_str()),
+            ("text", baselines.text.as_str()),
+            ("muted", baselines.muted.as_str()),
+            ("border", baselines.border.as_str()),
+            ("primary", baselines.primary.as_str()),
+            ("accent", baselines.accent.as_str()),
+        ] {
+            assert!(colour.starts_with('#'), "the {role} baseline is {colour}");
         }
     }
 }

@@ -482,7 +482,7 @@ Exit conditions:
 
 ## 8. Cross-cutting requirements
 
-Storage and migration: this roadmap authorizes no schema change. WAL/NORMAL and the current schema (migration chain v1–v79) remain authoritative.
+Storage and migration: this roadmap authorizes no schema change. WAL/NORMAL and the current schema (migration chain v1–v80) remain authoritative.
 
 Protocol and compatibility: no HTTP, wire, CLI, config, or public Rust API change.
 

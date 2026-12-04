@@ -41,6 +41,65 @@ fn text_area(label: &str, name: &str, value: &str, max: usize, baseline: &str) -
     )
 }
 
+/// The public site's theme picker.
+///
+/// The catalogue is the same one the console's own theme picker offers, so an
+/// operator picks a theme the product already ships. The inheritance entry is
+/// explicit, and the effective theme is named so the operator can see which
+/// theme is in force.
+fn theme_select(stored: &str, effective_theme: &str) -> String {
+    let stored = stored.trim();
+    let mut options = String::new();
+    let default_selected = if stored.is_empty() { " selected" } else { "" };
+    options.push_str(&format!(
+        r#"<option value=""{}>Public default</option>"#,
+        default_selected
+    ));
+    let console_selected = if stored == crate::theme::PUBLIC_CONSOLE_THEME_ALIAS {
+        " selected"
+    } else {
+        ""
+    };
+    options.push_str(&format!(
+        r#"<option value="{}"{}>Match the console theme</option>"#,
+        crate::theme::PUBLIC_CONSOLE_THEME_ALIAS,
+        console_selected
+    ));
+    for name in crate::theme::THEME_NAMES {
+        let selected = if *name == stored { " selected" } else { "" };
+        options.push_str(&format!(
+            r#"<option value="{}"{}>{}</option>"#,
+            html_escape(name),
+            selected,
+            html_escape(name)
+        ));
+    }
+    // A stored name that is not in the catalogue stays visible, so the
+    // operator can see it and clear it rather than losing it silently.
+    if !stored.is_empty()
+        && stored != crate::theme::PUBLIC_CONSOLE_THEME_ALIAS
+        && !crate::theme::THEME_NAMES.contains(&stored)
+    {
+        options.push_str(&format!(
+            r#"<option value="{}" selected>{} (unavailable)</option>"#,
+            html_escape(stored),
+            html_escape(stored)
+        ));
+    }
+    // The hint names the palette that actually renders, not the stored value,
+    // because "Public default" is a name an operator cannot look up.
+    let rendered = if effective_theme == crate::theme::PUBLIC_DEFAULT_PALETTE {
+        "the code-owned public default"
+    } else {
+        effective_theme
+    };
+    format!(
+        r#"<label>Public site theme <select name="theme">{}</select></label><small>Rendered palette: {}.</small>"#,
+        options,
+        html_escape(rendered)
+    )
+}
+
 fn switch_select(label: &str, name: &str, enabled: bool) -> String {
     let off_selected = if enabled { "" } else { " selected" };
     let on_selected = if enabled { " selected" } else { "" };
@@ -57,6 +116,8 @@ pub(in crate::server::dashboard) fn render_site_admin(
     state: &crate::public_site_content::PublicSiteState,
     pages: &[crate::public_site_content::PublicSitePage],
     baseline: &crate::public_site::PublicSiteBranding,
+    baselines: &crate::theme::PublicPalette,
+    effective_theme: &str,
     csrf: &str,
 ) -> String {
     let fields = [
@@ -104,7 +165,7 @@ pub(in crate::server::dashboard) fn render_site_admin(
             state.primary_color.as_deref().unwrap_or(""),
             7,
             "text",
-            &baseline.primary_color,
+            &baselines.primary,
         ),
         text_input(
             "Accent color (#rrggbb)",
@@ -112,7 +173,55 @@ pub(in crate::server::dashboard) fn render_site_admin(
             state.accent_color.as_deref().unwrap_or(""),
             7,
             "text",
-            &baseline.accent_color,
+            &baselines.accent,
+        ),
+        text_input(
+            "Page color (#rrggbb)",
+            "page_color",
+            state.page_color.as_deref().unwrap_or(""),
+            7,
+            "text",
+            &baselines.page,
+        ),
+        text_input(
+            "Surface color (#rrggbb)",
+            "surface_color",
+            state.surface_color.as_deref().unwrap_or(""),
+            7,
+            "text",
+            &baselines.surface,
+        ),
+        text_input(
+            "Tinted surface color (#rrggbb)",
+            "surface_alt_color",
+            state.surface_alt_color.as_deref().unwrap_or(""),
+            7,
+            "text",
+            &baselines.surface_alt,
+        ),
+        text_input(
+            "Text color (#rrggbb)",
+            "text_color",
+            state.text_color.as_deref().unwrap_or(""),
+            7,
+            "text",
+            &baselines.text,
+        ),
+        text_input(
+            "Muted text color (#rrggbb)",
+            "muted_color",
+            state.muted_color.as_deref().unwrap_or(""),
+            7,
+            "text",
+            &baselines.muted,
+        ),
+        text_input(
+            "Border color (#rrggbb)",
+            "border_color",
+            state.border_color.as_deref().unwrap_or(""),
+            7,
+            "text",
+            &baselines.border,
         ),
         text_input(
             "Terms URL (absolute http(s) URL)",
@@ -133,13 +242,14 @@ pub(in crate::server::dashboard) fn render_site_admin(
     ]
     .join("<p>");
     let instance = format!(
-        r#"<section class="panel"><h1>Public site content</h1><p>Overrides are pre-filled from stored values. Empty an override to return to its inherited configured baseline. Content is plain text; the public site escapes it when rendered.</p><form method="post" action="/admin/site/state"><input type="hidden" name="csrf" value="{}"><p>{}</p><p>{fields}</p><button type="submit">Save site settings</button></form></section>"#,
+        r#"<section class="panel"><h1>Public site content</h1><p>Overrides are pre-filled from stored values. Empty an override to return to its inherited configured baseline. Content is plain text; the public site escapes it when rendered.</p><form method="post" action="/admin/site/state"><input type="hidden" name="csrf" value="{}"><p>{}</p><p>{}</p><p>{fields}</p><button type="submit">Save site settings</button></form></section>"#,
         html_escape(csrf),
         switch_select(
             "Publish public statistics",
             "stats_enabled",
             state.stats_enabled
         ),
+        theme_select(state.theme.as_deref().unwrap_or_default(), effective_theme),
     );
     let mut page_editors = String::new();
     for slug in crate::public_site_content::PAGE_SLUGS {

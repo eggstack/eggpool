@@ -78,6 +78,7 @@
     "0076_payment_boundary.sql": "f6c1580ab7abb884c34dee7d7002958f5dbf542cf15cb9d5ffed417fd1cc6a1e",
     "0077_member_rate_tiers.sql": "ebd137aba8f8ed8c2ba067c40bb5c3e6922d073db513b24e08fdd46ea88cb9dd",
     "0078_spend_order_and_funding_tiers.sql": "f7a41c418536fddf44d42948fa1c42a9c6b1350f548846e40e29995f94fe9f66",
-    "0079_public_site_content.sql": "567b9fc9fae2af3d5cd47d45726308089eb48705f55f1d138abd37ea7ce6a4f5"
+    "0079_public_site_content.sql": "567b9fc9fae2af3d5cd47d45726308089eb48705f55f1d138abd37ea7ce6a4f5",
+    "0080_public_site_appearance.sql": "2ce81df9b4106bab4a97eca81eb9c15a0d52c40c0ed9144f2e8210e5a9139079"
   }
 }

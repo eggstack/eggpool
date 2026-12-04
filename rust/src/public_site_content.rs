@@ -53,6 +53,8 @@ pub const MAX_PAGE_BODY_CHARS: usize = 4_000;
 pub const MAX_CURRENCY_LABEL_CHARS: usize = 8;
 /// Longest terms or privacy URL, in characters.
 pub const MAX_URL_CHARS: usize = 2_048;
+/// Longest stored theme name, in characters.
+pub const MAX_THEME_NAME_CHARS: usize = 128;
 
 /// Why a public site content operation was refused.
 #[derive(Debug, thiserror::Error)]
@@ -80,6 +82,9 @@ pub enum PublicSiteContentError {
         /// The refused field.
         field: &'static str,
     },
+    /// The theme name is not one of the bundled themes.
+    #[error("unknown public site theme: {0}")]
+    UnknownTheme(String),
     /// The plan does not exist.
     #[error("unknown plan: {0}")]
     UnknownPlan(String),
@@ -116,6 +121,20 @@ pub struct PublicSiteState {
     pub terms_url: Option<String>,
     /// Override for the configured privacy URL.
     pub privacy_url: Option<String>,
+    /// The public site's theme, absent when it inherits the console's.
+    pub theme: Option<String>,
+    /// Override for the page canvas colour.
+    pub page_color: Option<String>,
+    /// Override for the card surface colour.
+    pub surface_color: Option<String>,
+    /// Override for the tinted surface colour.
+    pub surface_alt_color: Option<String>,
+    /// Override for the body text colour.
+    pub text_color: Option<String>,
+    /// Override for the secondary text colour.
+    pub muted_color: Option<String>,
+    /// Override for the hairline colour.
+    pub border_color: Option<String>,
     /// When the row last changed.
     pub updated_at: String,
     /// Which administrator last changed it.
@@ -184,6 +203,20 @@ pub struct StateUpdate {
     pub terms_url: Option<String>,
     /// The privacy URL override, or `None` to clear it.
     pub privacy_url: Option<String>,
+    /// The public site's theme, or `None` to inherit the console's.
+    pub theme: Option<String>,
+    /// The page canvas colour override, or `None` to clear it.
+    pub page_color: Option<String>,
+    /// The card surface colour override, or `None` to clear it.
+    pub surface_color: Option<String>,
+    /// The tinted surface colour override, or `None` to clear it.
+    pub surface_alt_color: Option<String>,
+    /// The body text colour override, or `None` to clear it.
+    pub text_color: Option<String>,
+    /// The secondary text colour override, or `None` to clear it.
+    pub muted_color: Option<String>,
+    /// The hairline colour override, or `None` to clear it.
+    pub border_color: Option<String>,
 }
 
 /// A validated page write.
@@ -220,6 +253,31 @@ pub struct EffectiveBranding {
     pub terms_url: String,
     /// The privacy URL, empty when none is configured.
     pub privacy_url: String,
+}
+
+/// The operator's stored appearance, as the palette's role overrides.
+///
+/// The two branding colours arrive through the effective branding because
+/// their baseline is the configured leaf; the other roles have no configured
+/// baseline, so an absent override is empty and the theme supplies them.
+///
+/// An empty role is not a colour: it is the instruction to inherit, which is
+/// what lets an operator go back to the theme's palette.
+pub fn appearance_overrides(
+    state: Option<&PublicSiteState>,
+    branding: &EffectiveBranding,
+) -> crate::theme::PublicPaletteOverrides {
+    let stored = |value: Option<&String>| value.cloned().unwrap_or_default();
+    crate::theme::PublicPaletteOverrides {
+        page: stored(state.and_then(|state| state.page_color.as_ref())),
+        surface: stored(state.and_then(|state| state.surface_color.as_ref())),
+        surface_alt: stored(state.and_then(|state| state.surface_alt_color.as_ref())),
+        text: stored(state.and_then(|state| state.text_color.as_ref())),
+        muted: stored(state.and_then(|state| state.muted_color.as_ref())),
+        border: stored(state.and_then(|state| state.border_color.as_ref())),
+        primary: branding.primary_color.clone(),
+        accent: branding.accent_color.clone(),
+    }
 }
 
 /// The copy a page actually renders, after the embedded default is applied.
@@ -427,11 +485,39 @@ pub fn validate_state(update: &StateUpdate) -> Result<(), PublicSiteContentError
     for (field, value) in [
         ("primary_color", update.primary_color.as_deref()),
         ("accent_color", update.accent_color.as_deref()),
+        ("page_color", update.page_color.as_deref()),
+        ("surface_color", update.surface_color.as_deref()),
+        ("surface_alt_color", update.surface_alt_color.as_deref()),
+        ("text_color", update.text_color.as_deref()),
+        ("muted_color", update.muted_color.as_deref()),
+        ("border_color", update.border_color.as_deref()),
     ] {
         if let Some(value) = value
             && !is_hex_color(value)
         {
             return Err(PublicSiteContentError::InvalidColor { field });
+        }
+    }
+    // The theme name has to name a bundled theme, because a name that names
+    // nothing would resolve to the default and the operator would not know
+    // their choice was ignored.
+    if let Some(theme) = update.theme.as_deref() {
+        let trimmed = theme.trim();
+        if trimmed.chars().count() > MAX_THEME_NAME_CHARS {
+            return Err(PublicSiteContentError::TooLong {
+                field: "theme",
+                max: MAX_THEME_NAME_CHARS,
+            });
+        }
+        // Three accepted states: empty (the code-owned public default), the
+        // console alias, and a bundled theme name. Anything else is refused
+        // here rather than normalised silently, so a typo is reported to the
+        // operator who made it.
+        if !trimmed.is_empty()
+            && trimmed != crate::theme::PUBLIC_CONSOLE_THEME_ALIAS
+            && !crate::theme::THEME_NAMES.contains(&trimmed)
+        {
+            return Err(PublicSiteContentError::UnknownTheme(trimmed.to_owned()));
         }
     }
     for (field, value) in [
@@ -466,7 +552,8 @@ pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSi
             connection.query_row(
                 "SELECT revision, stats_enabled, currency_label, brand_name, tagline, intro, \
                  pricing_copy, primary_color, accent_color, terms_url, privacy_url, \
-                 updated_at, updated_by \
+                 theme, page_color, surface_color, surface_alt_color, text_color, \
+                 muted_color, border_color, updated_at, updated_by \
                  FROM public_site_state WHERE singleton = 1",
                 [],
                 |row| {
@@ -482,8 +569,15 @@ pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSi
                         accent_color: row.get(8)?,
                         terms_url: row.get(9)?,
                         privacy_url: row.get(10)?,
-                        updated_at: row.get(11)?,
-                        updated_by: row.get(12)?,
+                        theme: row.get(11)?,
+                        page_color: row.get(12)?,
+                        surface_color: row.get(13)?,
+                        surface_alt_color: row.get(14)?,
+                        text_color: row.get(15)?,
+                        muted_color: row.get(16)?,
+                        border_color: row.get(17)?,
+                        updated_at: row.get(18)?,
+                        updated_by: row.get(19)?,
                     })
                 },
             )
@@ -577,7 +671,9 @@ pub async fn write_state(
                 "UPDATE public_site_state SET stats_enabled = ?1, currency_label = ?2, \
                  brand_name = ?3, tagline = ?4, intro = ?5, pricing_copy = ?6, \
                  primary_color = ?7, accent_color = ?8, terms_url = ?9, privacy_url = ?10, \
-                 updated_at = CURRENT_TIMESTAMP, updated_by = ?11 \
+                 theme = ?11, page_color = ?12, surface_color = ?13, \
+                 surface_alt_color = ?14, text_color = ?15, muted_color = ?16, \
+                 border_color = ?17, updated_at = CURRENT_TIMESTAMP, updated_by = ?18 \
                  WHERE singleton = 1",
                 rusqlite::params![
                     i64::from(update.stats_enabled),
@@ -590,6 +686,13 @@ pub async fn write_state(
                     update.accent_color,
                     update.terms_url,
                     update.privacy_url,
+                    update.theme,
+                    update.page_color,
+                    update.surface_color,
+                    update.surface_alt_color,
+                    update.text_color,
+                    update.muted_color,
+                    update.border_color,
                     actor_id,
                 ],
             )?;
@@ -765,6 +868,13 @@ mod tests {
             accent_color: None,
             terms_url: None,
             privacy_url: None,
+            theme: None,
+            page_color: None,
+            surface_color: None,
+            surface_alt_color: None,
+            text_color: None,
+            muted_color: None,
+            border_color: None,
         }
     }
 
@@ -833,6 +943,150 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_theme_name_is_refused_and_a_bundled_one_is_accepted() {
+        let mut update = empty_update();
+        update.theme = Some("not-a-bundled-theme".to_owned());
+        let error = validate_state(&update).expect_err("an unknown theme is refused");
+        assert!(matches!(
+            error,
+            PublicSiteContentError::UnknownTheme(ref name) if name == "not-a-bundled-theme"
+        ));
+
+        let mut update = empty_update();
+        update.theme = Some("Nord".to_owned());
+        assert!(validate_state(&update).is_ok());
+
+        // An empty theme is the instruction to inherit, not a bad name.
+        let mut update = empty_update();
+        update.theme = Some(String::new());
+        assert!(validate_state(&update).is_ok());
+    }
+
+    #[test]
+    fn a_malformed_appearance_colour_is_refused() {
+        for field in [
+            "page_color",
+            "surface_color",
+            "surface_alt_color",
+            "text_color",
+            "muted_color",
+            "border_color",
+        ] {
+            let mut update = empty_update();
+            match field {
+                "page_color" => update.page_color = Some("blue".to_owned()),
+                "surface_color" => update.surface_color = Some("#12345".to_owned()),
+                "surface_alt_color" => update.surface_alt_color = Some("rgb(0,0,0)".to_owned()),
+                "text_color" => update.text_color = Some("#GGGGGG".to_owned()),
+                "muted_color" => update.muted_color = Some("red".to_owned()),
+                _ => update.border_color = Some("#fff".to_owned()),
+            }
+            let error = validate_state(&update).expect_err("a malformed colour is refused");
+            assert!(
+                matches!(error, PublicSiteContentError::InvalidColor { .. }),
+                "{field} must be refused as a colour"
+            );
+        }
+    }
+
+    /// A state row an operator never edited: every optional column is absent.
+    fn plain_state() -> PublicSiteState {
+        PublicSiteState {
+            revision: 1,
+            stats_enabled: false,
+            currency_label: None,
+            brand_name: None,
+            tagline: None,
+            intro: None,
+            pricing_copy: None,
+            primary_color: None,
+            accent_color: None,
+            terms_url: None,
+            privacy_url: None,
+            theme: None,
+            page_color: None,
+            surface_color: None,
+            surface_alt_color: None,
+            text_color: None,
+            muted_color: None,
+            border_color: None,
+            updated_at: String::new(),
+            updated_by: None,
+        }
+    }
+
+    #[test]
+    fn an_absent_appearance_override_inherits_and_a_set_one_is_carried() {
+        let branding = crate::public_site::default_for(&crate::config::Config::default());
+        let state = plain_state();
+        let effective = effective_branding(&branding, &state);
+        let inherited = appearance_overrides(Some(&state), &effective);
+        assert!(
+            inherited.page.is_empty()
+                && inherited.surface.is_empty()
+                && inherited.surface_alt.is_empty()
+                && inherited.text.is_empty()
+                && inherited.muted.is_empty()
+                && inherited.border.is_empty()
+                && inherited.primary.is_empty()
+                && inherited.accent.is_empty(),
+            "an absent override must stay empty so the theme supplies it"
+        );
+
+        let mut chosen = state.clone();
+        chosen.page_color = Some("#101820".to_owned());
+        chosen.text_color = Some("#f2f2f2".to_owned());
+        let effective = effective_branding(&branding, &chosen);
+        let overrides = appearance_overrides(Some(&chosen), &effective);
+        assert_eq!(overrides.page, "#101820");
+        assert_eq!(overrides.text, "#f2f2f2");
+    }
+
+    #[test]
+    fn a_configured_brand_colour_seeds_the_palette_and_an_absent_one_does_not() {
+        // The two branding colours are the only palette roles whose baseline
+        // is a configuration leaf rather than the theme. An instance that
+        // never set one must stay empty here, because that empty value is
+        // what lets the code-owned default render: if a leaf carried a
+        // default colour, the designed accent would be inert on every
+        // instance and the public face would be brand-seeded after all.
+        let mut config = crate::config::Config::default();
+        let unset = crate::public_site::default_for(&config);
+        let overrides = appearance_overrides(None, &effective_branding(&unset, &plain_state()));
+        assert!(
+            overrides.accent.is_empty() && overrides.primary.is_empty(),
+            "an unconfigured instance must inherit the theme's accent and filled action"
+        );
+        let inherited =
+            crate::theme::public_palette(crate::theme::PUBLIC_DEFAULT_PALETTE, &overrides);
+        assert_eq!(
+            inherited.accent,
+            crate::theme::default_public_palette().accent,
+            "an unconfigured instance renders the designed accent"
+        );
+
+        config.public_site.accent_color = "#2f7d5c".to_owned();
+        config.public_site.primary_color = "#16202c".to_owned();
+        let configured = crate::public_site::default_for(&config);
+        let overrides =
+            appearance_overrides(None, &effective_branding(&configured, &plain_state()));
+        assert_eq!(
+            overrides.accent, "#2f7d5c",
+            "the configured accent is the seed"
+        );
+        assert_eq!(
+            overrides.primary, "#16202c",
+            "the configured filled action is the seed"
+        );
+        let seeded = crate::theme::public_palette(crate::theme::PUBLIC_DEFAULT_PALETTE, &overrides);
+        assert_ne!(
+            seeded.accent,
+            crate::theme::default_public_palette().accent,
+            "a configured brand colour wins over the designed accent"
+        );
+    }
+
+    #[test]
     fn a_malformed_color_and_url_are_refused_and_a_valid_pair_is_accepted() {
         let mut update = empty_update();
         update.primary_color = Some("red".to_owned());
@@ -871,6 +1125,13 @@ mod tests {
             accent_color: None,
             terms_url: None,
             privacy_url: None,
+            theme: None,
+            page_color: None,
+            surface_color: None,
+            surface_alt_color: None,
+            text_color: None,
+            muted_color: None,
+            border_color: None,
             updated_at: String::new(),
             updated_by: None,
         };

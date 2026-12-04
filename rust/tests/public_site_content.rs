@@ -56,7 +56,66 @@ fn empty_state() -> StateUpdate {
         accent_color: None,
         terms_url: None,
         privacy_url: None,
+        theme: None,
+        page_color: None,
+        surface_color: None,
+        surface_alt_color: None,
+        text_color: None,
+        muted_color: None,
+        border_color: None,
     }
+}
+
+/// The stored appearance round-trips and is audited with the rest.
+#[tokio::test]
+async fn the_stored_appearance_round_trips_and_is_audited() {
+    let (_directory, database) = database().await;
+    let mut update = empty_state();
+    update.theme = Some("Nord".to_owned());
+    update.page_color = Some("#101820".to_owned());
+    update.surface_color = Some("#1b2530".to_owned());
+    update.surface_alt_color = Some("#232f3b".to_owned());
+    update.text_color = Some("#f2f2f2".to_owned());
+    update.muted_color = Some("#b6c2cf".to_owned());
+    update.border_color = Some("#3a4756".to_owned());
+    write_state(&database, "m019-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let state = read_state(&database).await.expect("the state reads");
+    assert_eq!(state.theme.as_deref(), Some("Nord"));
+    assert_eq!(state.page_color.as_deref(), Some("#101820"));
+    assert_eq!(state.surface_color.as_deref(), Some("#1b2530"));
+    assert_eq!(state.surface_alt_color.as_deref(), Some("#232f3b"));
+    assert_eq!(state.text_color.as_deref(), Some("#f2f2f2"));
+    assert_eq!(state.muted_color.as_deref(), Some("#b6c2cf"));
+    assert_eq!(state.border_color.as_deref(), Some("#3a4756"));
+
+    let rows = audit_rows(&database).await;
+    assert!(
+        rows.iter()
+            .any(|(_, action, _, _)| action == "public_site_state_update"),
+        "the appearance write is audited: {rows:?}"
+    );
+}
+
+/// An unknown theme name is refused before any write.
+#[tokio::test]
+async fn an_unknown_theme_name_is_refused_and_nothing_is_written() {
+    let (_directory, database) = database().await;
+    let mut update = empty_state();
+    update.theme = Some("not-a-bundled-theme".to_owned());
+    let error = write_state(&database, "m019-admin", &update)
+        .await
+        .expect_err("an unknown theme is refused");
+    assert!(
+        matches!(error, PublicSiteContentError::UnknownTheme(_)),
+        "{error}"
+    );
+    assert!(
+        audit_rows(&database).await.is_empty(),
+        "a refused write leaves no audit row"
+    );
 }
 
 /// Every audit row the store wrote, newest last.
