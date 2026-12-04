@@ -25,13 +25,15 @@ use super::{
     dashboard::{PeriodQuery, html_escape, public_html_response},
 };
 use crate::{
-    public_site::{BrandAsset, PublicSiteBranding, SITE_CSS},
+    public_site::{PublicSiteBranding, SITE_CSS},
     public_site_content::{
         EffectiveBranding, EffectivePage, PublicSitePage, PublicSiteState, appearance_overrides,
         body_paragraphs, default_page, effective_branding, effective_page, listed_plans, read_page,
         read_pages, read_state,
     },
-    public_site_docs::{DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic},
+    public_site_docs::{
+        DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic, with_origin,
+    },
     theme::{PublicPalette, public_palette, public_palette_css, resolve_public_theme},
 };
 
@@ -86,9 +88,10 @@ pub(in crate::server) async fn site_landing(State(state): State<AppState>) -> Re
         &site.branding,
         site.pages.as_deref(),
         state.server.registration().is_some(),
+        site.origin.as_deref(),
     );
     public_html_response(render_shell(
-        &page.title,
+        &PageIdentity::stored(&page, &site.branding),
         &content,
         &site,
         &navigation,
@@ -122,7 +125,7 @@ pub(in crate::server) async fn site_stats(
             format!("{page_copy}<p class=\"site-note\">Statistics are not published.</p>");
         let body = render_page_content(&page, &content);
         return public_html_response(render_shell(
-            &page.title,
+            &PageIdentity::stored(&page, &site.branding),
             &body,
             &site,
             &navigation,
@@ -144,7 +147,7 @@ pub(in crate::server) async fn site_stats(
         );
         let body = render_page_content(&page, &content);
         let html = render_shell(
-            &page.title,
+            &PageIdentity::stored(&page, &site.branding),
             &body,
             &site,
             &navigation,
@@ -165,7 +168,7 @@ pub(in crate::server) async fn site_stats(
     };
     let body = render_page_content(&page, &content);
     public_html_response(render_shell(
-        &page.title,
+        &PageIdentity::stored(&page, &site.branding),
         &body,
         &site,
         &navigation,
@@ -175,6 +178,11 @@ pub(in crate::server) async fn site_stats(
 }
 
 /// The public pricing page.
+///
+/// The page states the offer a listed plan grants and the metered rate the
+/// active tariff revision charges. Both projections are provider-free: the
+/// offer carries caps and the rate carries a model and a price, never the
+/// account that serves it.
 pub(in crate::server) async fn site_pricing(State(state): State<AppState>) -> Response {
     let Some(site) = site_content(&state).await else {
         return public_site_unavailable();
@@ -183,28 +191,34 @@ pub(in crate::server) async fn site_pricing(State(state): State<AppState>) -> Re
         return not_found();
     };
     let navigation = navigation_markup(&site);
+    let registration_available = state.server.registration().is_some();
     let mut content = render_paragraphs(&copy);
     let plan_copy = match listed_plans(&state.database).await {
         Ok(plans) if plans.is_empty() => {
             "<p class=\"site-note\">No plans are currently published.</p>".to_owned()
         }
-        Ok(plans) => render_plan_table(&plans, site.currency_label()),
+        Ok(plans) => render_plan_cards(&plans, site.currency_label(), registration_available),
         Err(_) => {
-            tracing::warn!("public plan list read failed; the table is omitted");
+            tracing::warn!("public plan list read failed; the offer block is omitted");
             "<p class=\"site-note\">The public plan list is unavailable.</p>".to_owned()
         }
     };
     content.push_str(&plan_copy);
+    match crate::public_site_content::public_rates(&state.database).await {
+        Ok(rates) if rates.is_empty() => {}
+        Ok(rates) => content.push_str(&render_rate_table(&rates, site.currency_label())),
+        Err(_) => tracing::warn!("public rate read failed; the rate table is omitted"),
+    }
     content.push_str(
-        "<p class=\"site-note\">A listed price is published pricing and not an invoice.</p>",
+        "<p class=\"site-note\">A listed price is published pricing and not an invoice, and a rate is a list price per million tokens rather than a charge to any visitor.</p>",
     );
     let body = render_page_content(&page, &content);
     public_html_response(render_shell(
-        &page.title,
+        &PageIdentity::stored(&page, &site.branding),
         &body,
         &site,
         &navigation,
-        state.server.registration().is_some(),
+        registration_available,
         false,
     ))
 }
@@ -241,8 +255,8 @@ pub(in crate::server) async fn site_docs_index(State(state): State<AppState>) ->
     };
     let navigation = navigation_markup(&site);
     public_html_response(render_shell(
-        DOC_INDEX_TITLE,
-        &render_docs_index(),
+        &PageIdentity::page(DOC_INDEX_TITLE, DOC_INDEX_SUMMARY, "/site/docs"),
+        &render_docs_index(site.origin.as_deref()),
         &site,
         &navigation,
         state.server.registration().is_some(),
@@ -296,13 +310,127 @@ async fn documentation_page(state: &AppState, slug: &str) -> Response {
     };
     let navigation = navigation_markup(&site);
     public_html_response(render_shell(
-        topic.title,
-        &render_docs_topic(topic),
+        &PageIdentity::page(
+            topic.title,
+            topic.summary,
+            crate::public_site_docs::topic_path(topic.slug).unwrap_or("/site/docs"),
+        ),
+        &render_docs_topic(topic, site.origin.as_deref()),
         &site,
         &navigation,
         state.server.registration().is_some(),
         false,
     ))
+}
+
+/// `/site/robots.txt`, the crawler policy for this instance.
+///
+/// The document is code-owned because it must describe the surface the router
+/// actually mounts: the public prefix is allowed and everything else is
+/// disallowed, so the console, the API, and the asset routes are never named
+/// and never invited. The sitemap line appears only when the operator declared
+/// an origin, because a relative sitemap is not a sitemap.
+pub(in crate::server) async fn site_robots(State(state): State<AppState>) -> Response {
+    discovery_response(
+        "text/plain; charset=utf-8",
+        render_robots(state.server.public_origin()),
+    )
+}
+
+/// `/site/sitemap.xml`, the pages this instance publishes.
+///
+/// An instance that declared no origin serves none: every URL in a sitemap is
+/// absolute, and the only origin this surface may name is the one the operator
+/// declared.
+pub(in crate::server) async fn site_sitemap(State(state): State<AppState>) -> Response {
+    let Some(site) = site_content(&state).await else {
+        return public_site_unavailable();
+    };
+    let Some(origin) = site.origin.as_deref() else {
+        return not_found();
+    };
+    discovery_response(
+        "application/xml; charset=utf-8",
+        render_sitemap(&site, origin),
+    )
+}
+
+/// The crawler policy, rendered.
+fn render_robots(origin: Option<&str>) -> String {
+    let mut document = String::from("User-agent: *\nAllow: /site\nDisallow: /\n");
+    if let Some(origin) = origin {
+        document.push_str(&format!("\nSitemap: {origin}/site/sitemap.xml\n"));
+    }
+    document
+}
+
+/// The sitemap, rendered.
+///
+/// The set is the mounted page set: every enabled stored page at its own
+/// route, the documentation index, and the six code-owned topics. It is derived
+/// from the same vocabulary the pages are rendered from, so it cannot advertise
+/// a page this instance does not serve.
+fn render_sitemap(site: &SiteContent, origin: &str) -> String {
+    let mut document = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+    );
+    for path in sitemap_paths(site) {
+        document.push_str(&format!(
+            "<url><loc>{}</loc></url>",
+            html_escape(format!("{origin}{path}"))
+        ));
+    }
+    document.push_str("</urlset>");
+    document
+}
+
+/// The paths the sitemap lists, in navigation order.
+fn sitemap_paths(site: &SiteContent) -> Vec<&'static str> {
+    let mut paths: Vec<&'static str> = Vec::new();
+    for slug in crate::public_site_content::PAGE_SLUGS {
+        if !page_enabled(site.pages.as_deref(), slug) {
+            continue;
+        }
+        let path = local_page_path(slug);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let documentation = std::iter::once("/site/docs").chain(
+        DOC_TOPICS
+            .iter()
+            .filter_map(|topic| crate::public_site_docs::topic_path(topic.slug)),
+    );
+    for path in documentation {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// A discovery document response.
+///
+/// The document is code-owned text with no markup a visitor controls, so it
+/// leaves under a policy that forbids every source and with a type stated
+/// rather than sniffed.
+fn discovery_response(content_type: &'static str, body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                axum::http::HeaderName::from_static("x-content-type-options"),
+                "nosniff",
+            ),
+            (
+                axum::http::HeaderName::from_static("content-security-policy"),
+                "default-src 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// The operator logo, addressed by its digest.
@@ -321,11 +449,17 @@ pub(in crate::server) async fn site_favicon(
     asset_response(&state, &digest, AssetSlot::Favicon).await
 }
 
-/// Serve one operator asset.
+/// Serve one operator asset, or the code-owned fallback icon.
 ///
 /// A digest that is not the current one, or a slot with no asset, is a 404:
-/// never another generation's bytes and never a fallback to a default image.
+/// never another generation's bytes. The one exception is the favicon, which
+/// has a code-owned fallback under a fixed name so a page is never icon-less.
+/// A logo has no such default, because a stranger's logo is not a thing to
+/// invent.
 async fn asset_response(state: &AppState, digest: &str, slot: AssetSlot) -> Response {
+    if matches!(slot, AssetSlot::Favicon) && digest == FALLBACK_FAVICON_DIGEST {
+        return asset_body_response("image/svg+xml", fallback_favicon().into_bytes());
+    }
     let Some(branding) = branding(state).await else {
         return public_site_unavailable();
     };
@@ -334,20 +468,31 @@ async fn asset_response(state: &AppState, digest: &str, slot: AssetSlot) -> Resp
         AssetSlot::Favicon => branding.favicon.as_ref(),
     };
     match asset {
-        Some(asset) if asset.digest == digest => branded_asset_response(asset),
+        Some(asset) if asset.digest == digest => {
+            asset_body_response(asset.media_type, asset.bytes.to_vec())
+        }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-/// The asset response.
+/// The digest of the code-owned fallback icon.
+///
+/// An operator digest is a content hash, so this name collides with none of
+/// them, and a fixed name is cacheable because the bytes behind it never
+/// change.
+const FALLBACK_FAVICON_DIGEST: &str = "brand";
+
+/// The icon response.
 ///
 /// An operator asset is untrusted input: the media type comes from an
 /// allowlist, the size is bounded, and the response forbids any execution
-/// context so a hostile SVG cannot act as a document.
-fn branded_asset_response(asset: &BrandAsset) -> Response {
+/// context so a hostile SVG cannot act as a document. A code-owned icon
+/// leaves under the same headers, because a second policy for it would be a
+/// second thing to get wrong.
+fn asset_body_response(media_type: &'static str, bytes: Vec<u8>) -> Response {
     (
         [
-            (header::CONTENT_TYPE, asset.media_type),
+            (header::CONTENT_TYPE, media_type),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
             (
                 axum::http::HeaderName::from_static("x-content-type-options"),
@@ -358,7 +503,7 @@ fn branded_asset_response(asset: &BrandAsset) -> Response {
                 "default-src 'none'",
             ),
         ],
-        asset.bytes.to_vec(),
+        bytes,
     )
         .into_response()
 }
@@ -378,6 +523,12 @@ struct SiteContent {
     pages: Option<Vec<PublicSitePage>>,
     /// The palette the console's theme projects onto the public surface.
     palette: PublicPalette,
+    /// The origin this instance declared for absolute public URLs.
+    ///
+    /// Every canonical, social URL, sitemap entry, and documentation example
+    /// is built from this one value, and every one of them is omitted when it
+    /// is absent. A request header never supplies it.
+    origin: Option<String>,
 }
 
 impl SiteContent {
@@ -428,6 +579,7 @@ async fn site_content(state: &AppState) -> Option<SiteContent> {
         state: stored,
         pages,
         palette,
+        origin: state.server.public_origin().map(str::to_owned),
     })
 }
 
@@ -535,19 +687,32 @@ fn navigation_link(href: &str, label: &str) -> String {
     )
 }
 
-fn page_route<'a>(slug: &'a str, branding: &'a EffectiveBranding) -> &'a str {
+/// The route this instance serves for one page.
+///
+/// A canonical link and a sitemap entry use this function, because both name
+/// a page on this origin; `page_route` layers the operator's own external
+/// legal document on top for links only. The slugs are the stored vocabulary,
+/// so a page cannot gain a route here without existing in `PAGE_SLUGS`.
+fn local_page_path(slug: &str) -> &'static str {
     match slug {
-        "home" => "/site",
         "stats" => "/site/stats",
         "pricing" => "/site/pricing",
         "about" => "/site/about",
         "faq" => "/site/faq",
-        "terms" if !branding.terms_url.is_empty() => &branding.terms_url,
         "terms" => "/site/terms",
-        "privacy" if !branding.privacy_url.is_empty() => &branding.privacy_url,
         "privacy" => "/site/privacy",
         "quickstart" => "/site/quickstart",
+        // The landing page, and any slug the vocabulary does not carry,
+        // resolve to the one page the surface always serves.
         _ => "/site",
+    }
+}
+
+fn page_route<'a>(slug: &'a str, branding: &'a EffectiveBranding) -> &'a str {
+    match slug {
+        "terms" if !branding.terms_url.is_empty() => &branding.terms_url,
+        "privacy" if !branding.privacy_url.is_empty() => &branding.privacy_url,
+        _ => local_page_path(slug),
     }
 }
 
@@ -572,7 +737,7 @@ async fn informational_page(state: &AppState, slug: &str) -> Response {
     };
     let body = render_page_content(&page, &content);
     public_html_response(render_shell(
-        &page.title,
+        &PageIdentity::stored(&page, &site.branding),
         &body,
         &site,
         &navigation,
@@ -586,6 +751,7 @@ fn render_home(
     branding: &EffectiveBranding,
     pages: Option<&[PublicSitePage]>,
     registration_available: bool,
+    origin: Option<&str>,
 ) -> String {
     let intro = render_paragraphs(&branding.intro);
     let body = render_paragraphs(&page.body);
@@ -598,7 +764,7 @@ fn render_home(
         )
     };
     let cards = render_home_cards(pages);
-    let command = html_escape(EXAMPLE_REQUEST);
+    let command = html_escape(with_origin(EXAMPLE_REQUEST, origin));
     let response = html_escape(EXAMPLE_RESPONSE);
     // The first action is the one a developer actually takes. Registration is
     // the only route that produces a credential, so it leads when the operator
@@ -627,10 +793,11 @@ fn render_home(
 
 /// The example request the landing page shows.
 ///
-/// The placeholder host and model id are the ones the public documentation
-/// uses, so the example describes the public contract rather than this
-/// instance's own address. The key is a shell variable, never a credential.
-const EXAMPLE_REQUEST: &str = r#"https://gateway.example.com/v1/chat/completions \
+/// The model id is a placeholder and the key is a shell variable, never a
+/// credential. The base URL is the same origin token the documentation uses,
+/// so the example names this instance's own address when the operator
+/// declared one and a visible stand-in when it did not.
+const EXAMPLE_REQUEST: &str = r#"{origin}/v1/chat/completions \
   -H "Authorization: Bearer $EGGPOOL_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model":"<model-id>","messages":[{"role":"user","content":"hello"}]}'"#;
@@ -671,12 +838,44 @@ fn pixel_sprite(rows: &[&str]) -> String {
     svg
 }
 
+/// The brand mark, as an eight-by-eight grid of pixels.
+///
+/// The surface has one mark: the shell draws it inline, and the same grid
+/// becomes the fallback favicon, so a page and its icon cannot disagree.
+const BRAND_MARK_GRID: [&str; 8] = [
+    "...##...", "..####..", ".##..##.", "##....##", "##....##", ".##..##.", "..####..", "...##...",
+];
+
 /// The brand mark, drawn as pixels.
 fn brand_sprite() -> String {
-    pixel_sprite(&[
-        "...##...", "..####..", ".##..##.", "##....##", "##....##", ".##..##.", "..####..",
-        "...##...",
-    ])
+    pixel_sprite(&BRAND_MARK_GRID)
+}
+
+/// The code-owned fallback icon document.
+///
+/// A page whose operator supplied no favicon still gets one, and it must be
+/// same-origin: the public policy is `img-src 'self'`, so a `data:` icon would
+/// be refused by the very policy that keeps this surface script-free. The
+/// icon is fixed rather than theme-projected, because an immutable cached
+/// asset cannot follow a palette.
+fn fallback_favicon() -> String {
+    let mut svg = String::from(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" width="32" height="32" shape-rendering="crispEdges"><rect width="20" height="20" rx="4" fill="#111827"/><g fill="#f9fafb">"##,
+    );
+    for (y, row) in BRAND_MARK_GRID.iter().enumerate() {
+        for (x, cell) in row.chars().enumerate() {
+            if cell != '#' {
+                continue;
+            }
+            svg.push_str(&format!(
+                r#"<rect x="{}" y="{}" width="2" height="2"/>"#,
+                x * 2 + 2,
+                y * 2 + 2
+            ));
+        }
+    }
+    svg.push_str("</g></svg>");
+    svg
 }
 
 /// The dart the request path uses between its steps.
@@ -817,18 +1016,18 @@ fn page_enabled(pages: Option<&[PublicSitePage]>, slug: &str) -> bool {
 ///
 /// The topic list is code-owned, so the index never drifts from the routes
 /// the router mounts.
-fn render_docs_index() -> String {
+fn render_docs_index(origin: Option<&str>) -> String {
     let mut html = format!(
         r#"<section class="site-hero"><h1>{}</h1><p class="site-hero-copy">{}</p><div class="site-actions"><a class="site-button" href="/site/docs/quickstart">Start with the endpoint quickstart</a></div></section><section class="site-cards">"#,
         html_escape(DOC_INDEX_TITLE),
-        html_escape(DOC_INDEX_SUMMARY)
+        html_escape(with_origin(DOC_INDEX_SUMMARY, origin))
     );
     for topic in &DOC_TOPICS {
         html.push_str(&format!(
             r#"<a class="site-card-link" href="{}"><h3>{}</h3><p>{}</p></a>"#,
             html_escape(crate::public_site_docs::topic_path(topic.slug).unwrap_or("/site/docs")),
             html_escape(topic.title),
-            html_escape(topic.summary)
+            html_escape(with_origin(topic.summary, origin))
         ));
     }
     html.push_str("</section>");
@@ -836,7 +1035,7 @@ fn render_docs_index() -> String {
 }
 
 /// One documentation topic body, with the topic navigation beside it.
-fn render_docs_topic(topic: &DocTopic) -> String {
+fn render_docs_topic(topic: &DocTopic, origin: Option<&str>) -> String {
     let mut html = String::from(
         r#"<div class="site-docs"><nav class="site-docs-nav" aria-label="Documentation"><p class="site-docs-nav-title">Topics</p><ul>"#,
     );
@@ -858,7 +1057,7 @@ fn render_docs_topic(topic: &DocTopic) -> String {
     html.push_str(&format!(
         r#"<section class="site-hero"><h1>{}</h1><p class="site-hero-copy">{}</p></section>"#,
         html_escape(topic.title),
-        html_escape(topic.summary)
+        html_escape(with_origin(topic.summary, origin))
     ));
     for section in topic.sections {
         html.push_str(&format!(
@@ -866,7 +1065,7 @@ fn render_docs_topic(topic: &DocTopic) -> String {
             html_escape(section.heading)
         ));
         for block in section.blocks {
-            html.push_str(&render_doc_block(block));
+            html.push_str(&render_doc_block(block, origin));
         }
         html.push_str("</section>");
     }
@@ -878,20 +1077,25 @@ fn render_docs_topic(topic: &DocTopic) -> String {
 ///
 /// The documentation text is plain text and a code block is verbatim, so
 /// every value here is escaped before it reaches the page.
-fn render_doc_block(block: &DocBlock) -> String {
+fn render_doc_block(block: &DocBlock, origin: Option<&str>) -> String {
     match block {
-        DocBlock::Paragraph(text) => format!(r#"<p>{}</p>"#, html_escape(*text)),
+        DocBlock::Paragraph(text) => {
+            format!(r#"<p>{}</p>"#, html_escape(with_origin(text, origin)))
+        }
         DocBlock::List(items) => {
             let mut html = String::from(r#"<ul class="site-list">"#);
             for item in items.iter().copied() {
-                html.push_str(&format!(r#"<li>{}</li>"#, html_escape(item)));
+                html.push_str(&format!(
+                    r#"<li>{}</li>"#,
+                    html_escape(with_origin(item, origin))
+                ));
             }
             html.push_str("</ul>");
             html
         }
         DocBlock::Code(code) => format!(
             r#"<pre class="site-code"><code>{}</code></pre>"#,
-            html_escape(*code)
+            html_escape(with_origin(code, origin))
         ),
         DocBlock::Facts(facts) => {
             let mut html =
@@ -899,8 +1103,8 @@ fn render_doc_block(block: &DocBlock) -> String {
             for &(label, value) in facts.iter() {
                 html.push_str(&format!(
                     r#"<tr><th scope="row">{}</th><td>{}</td></tr>"#,
-                    html_escape(label),
-                    html_escape(value)
+                    html_escape(with_origin(label, origin)),
+                    html_escape(with_origin(value, origin))
                 ));
             }
             html.push_str("</tbody></table></div>");
@@ -931,27 +1135,162 @@ fn render_paragraphs(body: &str) -> String {
         .collect()
 }
 
-fn render_plan_table(
+/// The published plan cards.
+///
+/// Each card states what the plan is quoted at and what it grants. The action
+/// follows the instance's intake: a visitor who can register is offered
+/// registration, and an instance with registration closed offers sign-in.
+fn render_plan_cards(
     plans: &[crate::public_site_content::PublicPlan],
     currency_label: Option<&str>,
+    registration_available: bool,
 ) -> String {
-    let mut rows = String::new();
+    let currency = currency_label.map(html_escape).unwrap_or_default();
+    let action = if registration_available {
+        r#"<a class="site-button alt" href="/site/register">Create an account</a>"#
+    } else {
+        r#"<a class="site-button" href="/login">Sign in</a>"#
+    };
+    let mut cards = String::new();
     for plan in plans {
-        let mut price = decimal_microdollars(plan.price_microdollars);
-        if let Some(currency) = currency_label {
-            price.push(' ');
-            price.push_str(currency);
+        let price = decimal_microdollars(plan.price_microdollars);
+        let currency_markup = if currency.is_empty() {
+            String::new()
+        } else {
+            format!(r#" <span class="site-plan-currency">{currency}</span>"#)
+        };
+        let interval = interval_markup(&plan.interval);
+        let mut limits = String::new();
+        for limit in &plan.limits {
+            let phrase = plan_limit_phrase(limit);
+            if phrase.is_empty() {
+                continue;
+            }
+            limits.push_str(&format!(r#"<li>{}</li>"#, html_escape(&phrase)));
+        }
+        let limits = if limits.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<ul class="site-plan-limits">{limits}</ul>"#)
+        };
+        cards.push_str(&format!(
+            r#"<article class="site-plan"><h2>{}</h2><p class="site-plan-price"><span class="site-plan-amount">{}</span>{currency_markup}{interval}</p><p class="site-plan-copy">{}</p>{limits}{action}</article>"#,
+            html_escape(&plan.name),
+            html_escape(&price),
+            html_escape(&plan.description),
+        ));
+    }
+    format!(r#"<section class="site-plans" aria-label="Published plans">{cards}</section>"#)
+}
+
+/// The interval a plan price is quoted on, as small print on the price line.
+fn interval_markup(interval: &str) -> String {
+    match interval {
+        "day" => r#" <span class="site-plan-interval">per day</span>"#.to_owned(),
+        "week" => r#" <span class="site-plan-interval">per week</span>"#.to_owned(),
+        "month" => r#" <span class="site-plan-interval">per month</span>"#.to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// One published cap row, in the words a buyer reads.
+fn plan_limit_phrase(limit: &crate::public_site_content::PublicPlanLimit) -> String {
+    let mut caps: Vec<String> = Vec::new();
+    if let Some(value) = limit.max_requests {
+        caps.push(format!("{} requests", group_digits(value)));
+    }
+    if let Some(value) = limit.max_tokens {
+        caps.push(format!("{} tokens", group_digits(value)));
+    }
+    if let Some(value) = limit.max_concurrent {
+        caps.push(format!("{} concurrent requests", group_digits(value)));
+    }
+    if let Some(value) = limit.max_microdollars {
+        caps.push(format!("a {} usage cap", decimal_microdollars(value)));
+    }
+    if caps.is_empty() {
+        return String::new();
+    }
+    let mut phrase = caps.join(" · ");
+    phrase.push(' ');
+    phrase.push_str(window_phrase(&limit.window));
+    if let Some(model) = limit.model_id.as_deref() {
+        phrase.push_str(" for ");
+        phrase.push_str(model);
+    }
+    phrase
+}
+
+/// The window a cap applies over, in words.
+fn window_phrase(window: &str) -> &'static str {
+    match window {
+        "day" => "per day",
+        "five_hour" => "per five hours",
+        "week" => "per week",
+        "month" => "per month",
+        _ => "per window",
+    }
+}
+
+/// An integer with thousands separators, so a token cap is readable.
+fn group_digits(value: i64) -> String {
+    let negative = value.is_negative();
+    let digits = value.unsigned_abs().to_string();
+    let mut grouped = String::new();
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(character);
+    }
+    if negative {
+        format!("-{grouped}")
+    } else {
+        grouped
+    }
+}
+
+/// The active revision's metered rates, one row per model.
+///
+/// The caption states the unit and the upper-bound rule, so a row that is the
+/// highest of several provider rates is not read as a quote for a provider a
+/// visitor could choose.
+fn render_rate_table(
+    rates: &[crate::public_site_content::PublicRate],
+    currency_label: Option<&str>,
+) -> String {
+    let currency = currency_label.map(html_escape).unwrap_or_default();
+    let unit = if currency.is_empty() {
+        "quoted per million tokens".to_owned()
+    } else {
+        format!("quoted in {currency} per million tokens")
+    };
+    let mut rows = String::new();
+    for rate in rates {
+        let model = if rate.upper_bound {
+            format!(
+                r#"{} <span class="site-rate-bound">upper bound</span>"#,
+                html_escape(&rate.model_id)
+            )
+        } else {
+            html_escape(&rate.model_id)
+        };
+        if rate.free {
+            rows.push_str(&format!(
+                r#"<tr><td>{model}</td><td colspan="4">Free</td></tr>"#
+            ));
+            continue;
         }
         rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
-            html_escape(&plan.name),
-            html_escape(&plan.description),
-            html_escape(&price),
-            html_escape(&plan.interval)
+            r#"<tr><td>{model}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+            html_escape(decimal_microdollars(rate.input_price)),
+            html_escape(decimal_microdollars(rate.output_price)),
+            html_escape(decimal_microdollars(rate.cache_read_price)),
+            html_escape(decimal_microdollars(rate.cache_write_price)),
         ));
     }
     format!(
-        r#"<div class="site-table-wrap"><table><thead><tr><th>Plan</th><th>Description</th><th>Published price</th><th>Interval</th></tr></thead><tbody>{rows}</tbody></table></div>"#
+        r#"<section class="site-rates"><h2>Metered rates</h2><p class="site-note">From the active tariff revision, {unit}. A model marked upper bound is served by more than one provider at different rates; this instance routes by load rather than price, so the highest component is shown. A rate is a list price, not an invoice.</p><div class="site-table-wrap"><table><thead><tr><th scope="col">Model</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Cache read</th><th scope="col">Cache write</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#
     )
 }
 
@@ -993,25 +1332,111 @@ const CHART_DIVISIONS: i64 = 4;
 /// The page says what it shows, when the figures were made, and the shape of
 /// the window before it shows the numbers.
 fn render_stats(stats: &crate::public_stats::PublicStats) -> String {
+    let week = &stats.week;
     let mut html = String::new();
-    html.push_str(&render_stats_summary(stats));
+    html.push_str(&render_week_summary(week));
     html.push_str(&render_stats_freshness(stats));
-    html.push_str(&render_stats_chart(stats));
+    html.push_str(&render_week_metrics(week));
+    html.push_str(&render_week_chart(week));
+    html.push_str(&render_week_models(week));
     html.push_str(&render_stats_metrics(stats));
+    html.push_str(&render_stats_chart(stats));
     html.push_str(&render_stats_models(stats));
     html
 }
 
-/// The one-sentence summary of the published window.
-fn render_stats_summary(stats: &crate::public_stats::PublicStats) -> String {
-    let totals = &stats.totals;
+/// The one-sentence summary of the published week.
+fn render_week_summary(week: &crate::public_stats::PublicWeek) -> String {
+    let totals = &week.totals;
     format!(
-        r#"<p class="site-summary">Over the trailing {} hours this instance served {} requests across {} models, with {} errors.</p>"#,
-        stats.window_seconds / 3600,
-        totals.requests,
+        r#"<p class="site-summary">Over the trailing {} days this instance served {} requests across {} models, with {} errors.</p>"#,
+        week.window_seconds / 86_400,
+        group_digits(totals.requests),
         totals.distinct_models,
-        totals.errors
+        group_digits(totals.errors)
     )
+}
+
+/// The published week's aggregate metrics.
+fn render_week_metrics(week: &crate::public_stats::PublicWeek) -> String {
+    let totals = &week.totals;
+    let metrics = [
+        ("Requests", group_digits(totals.requests)),
+        ("Errors", group_digits(totals.errors)),
+        ("Input tokens", group_digits(totals.input_tokens)),
+        ("Output tokens", group_digits(totals.output_tokens)),
+        ("Cache reads", group_digits(totals.cache_read_tokens)),
+        ("Cache writes", group_digits(totals.cache_write_tokens)),
+        (
+            "Cache read share",
+            format!("{:.1}%", totals.cache_read_share_pct),
+        ),
+        ("Tokens per second", rounded_rate(totals.tokens_per_second)),
+        ("Distinct models", totals.distinct_models.to_string()),
+    ];
+    let mut html = format!(
+        r#"<section class="site-card"><h2>Last {} days</h2><dl class="site-metrics">"#,
+        week.window_seconds / 86_400
+    );
+    for (label, value) in metrics {
+        html.push_str(&format!(
+            r#"<div class="site-metric"><dt>{}</dt><dd>{}</dd></div>"#,
+            html_escape(label),
+            html_escape(&value)
+        ));
+    }
+    html.push_str("</dl></section>");
+    html
+}
+
+/// The daily traffic chart, rendered from the week's rollup series.
+fn render_week_chart(week: &crate::public_stats::PublicWeek) -> String {
+    let series: Vec<crate::public_stats::PublicSeriesPoint> = week
+        .series
+        .iter()
+        .map(|day| crate::public_stats::PublicSeriesPoint {
+            hour: day.day.clone(),
+            model_id: day.model_id.clone(),
+            requests: day.requests,
+            errors: day.errors,
+            input_tokens: day.input_tokens,
+            output_tokens: day.output_tokens,
+        })
+        .collect();
+    let Some(chart) = build_stats_chart(
+        &series,
+        "Requests per day over the trailing 7 days",
+        day_label,
+    ) else {
+        return String::new();
+    };
+    format!(r#"<h2>Traffic by day</h2>{chart}"#)
+}
+
+/// The week's per-model rows, each with its share of the week.
+fn render_week_models(week: &crate::public_stats::PublicWeek) -> String {
+    let mut html = String::from(r#"<section class="site-card"><h2>By model, last 7 days</h2>"#);
+    if week.models.is_empty() {
+        html.push_str("<p>No per-model statistics are available for this window.</p>");
+    } else {
+        html.push_str(
+            r#"<div class="site-table-wrap"><table><thead><tr><th>Model</th><th>Requests</th><th>Share</th><th>Errors</th><th>Input tokens</th><th>Output tokens</th></tr></thead><tbody>"#,
+        );
+        for model in &week.models {
+            html.push_str(&format!(
+                r#"<tr><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+                html_escape(&model.model_id),
+                group_digits(model.requests),
+                model.share_pct,
+                group_digits(model.errors),
+                group_digits(model.input_tokens),
+                group_digits(model.output_tokens)
+            ));
+        }
+        html.push_str("</tbody></table></div>");
+    }
+    html.push_str("</section>");
+    html
 }
 
 /// The freshness line.
@@ -1022,10 +1447,9 @@ fn render_stats_freshness(stats: &crate::public_stats::PublicStats) -> String {
     let generated = stats.generated_at.trim();
     let machine = format!("{}Z", generated.replace(' ', "T"));
     format!(
-        r#"<p class="site-freshness">Figures generated at <time datetime="{}">{}</time> UTC, over the trailing {} hours. The window is fixed and no visitor can change it.</p>"#,
+        r#"<p class="site-freshness">Figures generated at <time datetime="{}">{}</time> UTC. The week is built from aggregates that are flushed periodically, so its most recent minutes can lag behind the day. Both windows are fixed and no visitor can change them.</p>"#,
         html_escape(&machine),
-        html_escape(generated),
-        stats.window_seconds / 3600
+        html_escape(generated)
     )
 }
 
@@ -1036,7 +1460,11 @@ fn render_stats_freshness(stats: &crate::public_stats::PublicStats) -> String {
 /// folds the rest into one bucket, so the number of columns is the number of
 /// hours that carry traffic.
 fn render_stats_chart(stats: &crate::public_stats::PublicStats) -> String {
-    let Some(chart) = build_stats_chart(stats) else {
+    let Some(chart) = build_stats_chart(
+        &stats.series,
+        "Requests per hour over the trailing 24 hours",
+        hour_label,
+    ) else {
         return String::new();
     };
     format!(r#"<h2>Traffic by hour</h2>{chart}"#)
@@ -1044,9 +1472,13 @@ fn render_stats_chart(stats: &crate::public_stats::PublicStats) -> String {
 
 /// Draw the stacked column chart, or nothing when the window carries no
 /// traffic.
-fn build_stats_chart(stats: &crate::public_stats::PublicStats) -> Option<String> {
+fn build_stats_chart(
+    series: &[crate::public_stats::PublicSeriesPoint],
+    aria_label: &str,
+    label: fn(&str) -> String,
+) -> Option<String> {
     let mut hours: Vec<&str> = Vec::new();
-    for point in &stats.series {
+    for point in series {
         if !hours.contains(&point.hour.as_str()) {
             hours.push(point.hour.as_str());
         }
@@ -1059,7 +1491,7 @@ fn build_stats_chart(stats: &crate::public_stats::PublicStats) -> Option<String>
     // The busiest models are a presentational selection: every published row
     // still comes from the same disclosure-safe projection.
     let mut totals: Vec<(&str, i64)> = Vec::new();
-    for point in &stats.series {
+    for point in series {
         match totals
             .iter_mut()
             .find(|(model, _)| *model == point.model_id.as_str())
@@ -1082,7 +1514,7 @@ fn build_stats_chart(stats: &crate::public_stats::PublicStats) -> Option<String>
 
     let mut busiest = 0i64;
     for hour in &hours {
-        busiest = busiest.max(hour_total(stats, hour));
+        busiest = busiest.max(hour_total(series, hour));
     }
     if busiest <= 0 {
         return None;
@@ -1100,7 +1532,7 @@ fn build_stats_chart(stats: &crate::public_stats::PublicStats) -> Option<String>
         r#"<svg class="site-chart" viewBox="0 0 {} {}" role="img" aria-label="{}"><g class="site-chart-grid">"#,
         CHART_WIDTH as i64,
         CHART_HEIGHT as i64,
-        html_escape("Requests per hour over the trailing window")
+        html_escape(aria_label)
     ));
     for division in 0..=CHART_DIVISIONS {
         let value = top * division / CHART_DIVISIONS;
@@ -1133,7 +1565,7 @@ fn build_stats_chart(stats: &crate::public_stats::PublicStats) -> Option<String>
             r#"<text x="{:.1}" y="{:.1}">{}</text>"#,
             CHART_LEFT + band * index as f64 + band / 2.0,
             baseline + 20.0,
-            html_escape(hour_label(hour))
+            html_escape(label(hour))
         ));
     }
     svg.push_str("</g><g>");
@@ -1141,7 +1573,7 @@ fn build_stats_chart(stats: &crate::public_stats::PublicStats) -> Option<String>
         let x = CHART_LEFT + band * index as f64 + (band - bar) / 2.0;
         let mut drawn = 0.0f64;
         for (segment, model) in named.iter().enumerate() {
-            let value = hour_model_requests(stats, hour, model);
+            let value = hour_model_requests(series, hour, model);
             if value <= 0 {
                 continue;
             }
@@ -1158,9 +1590,9 @@ fn build_stats_chart(stats: &crate::public_stats::PublicStats) -> Option<String>
         }
         let named_total: i64 = named
             .iter()
-            .map(|model| hour_model_requests(stats, hour, model))
+            .map(|model| hour_model_requests(series, hour, model))
             .sum();
-        let other = hour_total(stats, hour) - named_total;
+        let other = hour_total(series, hour) - named_total;
         if other > 0 {
             let height = ((other as f64 / top as f64) * plot_height).max(1.0);
             svg.push_str(&format!(
@@ -1197,9 +1629,8 @@ fn render_chart_legend(named: &[&str], other_requests: i64) -> String {
 }
 
 /// The requests of one hour of the series.
-fn hour_total(stats: &crate::public_stats::PublicStats, hour: &str) -> i64 {
-    stats
-        .series
+fn hour_total(series: &[crate::public_stats::PublicSeriesPoint], hour: &str) -> i64 {
+    series
         .iter()
         .filter(|point| point.hour == hour)
         .map(|point| point.requests)
@@ -1207,9 +1638,12 @@ fn hour_total(stats: &crate::public_stats::PublicStats, hour: &str) -> i64 {
 }
 
 /// The requests of one model in one hour of the series.
-fn hour_model_requests(stats: &crate::public_stats::PublicStats, hour: &str, model: &str) -> i64 {
-    stats
-        .series
+fn hour_model_requests(
+    series: &[crate::public_stats::PublicSeriesPoint],
+    hour: &str,
+    model: &str,
+) -> i64 {
+    series
         .iter()
         .filter(|point| point.hour == hour && point.model_id == model)
         .map(|point| point.requests)
@@ -1233,6 +1667,15 @@ fn nice_ceiling(value: i64) -> i64 {
         _ => 10,
     };
     step * magnitude
+}
+
+/// The day label of a week series point, as MM-DD.
+fn day_label(day: &str) -> String {
+    let trimmed = day.trim();
+    trimmed
+        .get(5..10)
+        .map(str::to_owned)
+        .unwrap_or_else(|| trimmed.to_owned())
 }
 
 /// The hour label of a series point, as a UTC clock time.
@@ -1285,7 +1728,7 @@ fn render_stats_metrics(stats: &crate::public_stats::PublicStats) -> String {
 
 /// The published per-model rows.
 fn render_stats_models(stats: &crate::public_stats::PublicStats) -> String {
-    let mut html = String::from(r#"<section class="site-card"><h2>By model</h2>"#);
+    let mut html = String::from(r#"<section class="site-card"><h2>By model, last 24 hours</h2>"#);
     if stats.models.is_empty() {
         html.push_str("<p>No per-model statistics are available for this window.</p>");
     } else {
@@ -1346,12 +1789,110 @@ pub(super) async fn registration_document(
     body: &str,
 ) -> Option<String> {
     let site = site_content(state).await?;
-    Some(render_shell(title, body, &site, "", false, true))
+    Some(render_shell(
+        &PageIdentity::without_canonical(title, &site.branding.tagline),
+        body,
+        &site,
+        "",
+        false,
+        true,
+    ))
+}
+
+/// The longest meta description, in characters.
+///
+/// A description is read in a search result rather than in a paragraph, and a
+/// search result truncates a longer one anyway.
+const MAX_DESCRIPTION_CHARS: usize = 160;
+
+/// What one public page is, for the head that describes it.
+///
+/// Three facts travel from a handler to the shell: what the page is called,
+/// one sentence about it, and the route it lives at. The route only becomes a
+/// canonical when the operator declared an origin, and a page with no route
+/// of its own publishes no canonical at all.
+struct PageIdentity<'a> {
+    title: &'a str,
+    description: String,
+    path: Option<&'a str>,
+}
+
+impl<'a> PageIdentity<'a> {
+    /// The identity of a page on this instance's own route.
+    fn page(title: &'a str, description: &str, path: &'a str) -> Self {
+        Self {
+            title,
+            description: summarize(description, title),
+            path: Some(path),
+        }
+    }
+
+    /// The identity of a stored page, at its own route.
+    ///
+    /// Every stored page is served by this instance, so its canonical is its
+    /// own path even when the operator's legal link points off-site: what a
+    /// canonical names is this page, not the document it recommends.
+    fn stored(page: &'a EffectivePage, branding: &'a EffectiveBranding) -> Self {
+        Self::page(
+            &page.title,
+            page_description(page, branding),
+            local_page_path(&page.slug),
+        )
+    }
+
+    /// The identity of a page whose URL must not be published.
+    ///
+    /// A registration page carries a one-time token in its query. A canonical
+    /// that dropped the token would name a different page, and one that kept it
+    /// would publish a credential, so the surface publishes neither and a form
+    /// page states its description alone.
+    fn without_canonical(title: &'a str, description: &str) -> Self {
+        Self {
+            title,
+            description: summarize(description, title),
+            path: None,
+        }
+    }
+}
+
+/// One bounded, single-line description, falling back to the title.
+///
+/// A stored body may span lines and a description is one attribute, so
+/// whitespace collapses. The cut lands on a character boundary rather than a
+/// byte, and the tail is marked, so a long page reads as summarized rather
+/// than as cut off mid-word.
+fn summarize(raw: &str, fallback: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bounded = if collapsed.is_empty() {
+        fallback.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        collapsed
+    };
+    let mut description: String = bounded.chars().take(MAX_DESCRIPTION_CHARS).collect();
+    if bounded.chars().count() > MAX_DESCRIPTION_CHARS {
+        description.push('…');
+    }
+    description
+}
+
+/// The description a page states about itself.
+///
+/// The operator's stored subtitle is their own sentence about the page, so it
+/// wins; the branding intro is the next best statement of what the instance
+/// is; an empty answer lets the shell fall back to the title.
+fn page_description<'a>(page: &'a EffectivePage, branding: &'a EffectiveBranding) -> &'a str {
+    if !page.subtitle.trim().is_empty() {
+        return &page.subtitle;
+    }
+    if !branding.intro.trim().is_empty() {
+        return &branding.intro;
+    }
+    ""
 }
 
 /// Render the page shell, never the admin dashboard shell.
 fn render_shell(
-    title: &str,
+    page: &PageIdentity<'_>,
     body: &str,
     site: &SiteContent,
     navigation: &str,
@@ -1359,6 +1900,8 @@ fn render_shell(
     registration_page: bool,
 ) -> String {
     let brand = html_escape(&site.branding.brand_name);
+    let title = html_escape(page.title);
+    let description = html_escape(&page.description);
     let tagline_text = if registration_page {
         String::new()
     } else {
@@ -1386,17 +1929,19 @@ fn render_shell(
         // An operator who supplies no logo still gets the brand mark, drawn
         // in pixels by the server rather than fetched as an image.
         .unwrap_or_else(brand_sprite);
-    let favicon = site
+    // A page is never icon-less. The operator's own icon wins, and the
+    // code-owned fallback is same-origin because the content security policy
+    // admits no other source than this instance.
+    let favicon_digest = site
         .snapshot
         .favicon
         .as_ref()
-        .map(|asset| {
-            format!(
-                r#"<link rel="icon" href="/site/static/favicon/{}">"#,
-                html_escape(&asset.digest)
-            )
-        })
-        .unwrap_or_default();
+        .map(|asset| asset.digest.clone())
+        .unwrap_or_else(|| FALLBACK_FAVICON_DIGEST.to_owned());
+    let favicon = format!(
+        r#"<link rel="icon" href="/site/static/favicon/{}">"#,
+        html_escape(favicon_digest)
+    );
     let navigation = if registration_page {
         r#"<nav class="site-nav site-back" aria-label="Site navigation"><a href="/site">Back to site</a></nav>"#.to_owned()
     } else {
@@ -1420,13 +1965,39 @@ fn render_shell(
     // the embedded defaults instead of being overridden by them. The
     // operator's own colours are already folded into it.
     let palette = public_palette_css(&site.palette);
+    let description_tag = if page.description.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<meta name="description" content="{description}">"#)
+    };
+    // Every absolute URL in the head comes from the one origin the operator
+    // declared. A request's `Host` header never reaches a page, so the
+    // canonical cannot be poisoned through a proxy in front of the instance.
+    // Without that origin the page states its description alone: a preview
+    // without a URL describes a page nobody can open, and a guess would name
+    // an instance that is not this one.
+    let (canonical_tag, social) = match page.path.zip(site.origin.as_deref()) {
+        Some((path, origin)) => {
+            let url = html_escape(format!("{origin}{path}"));
+            (
+                format!(r#"<link rel="canonical" href="{url}">"#),
+                format!(
+                    r#"<meta property="og:type" content="website"><meta property="og:site_name" content="{brand}"><meta property="og:title" content="{title}"><meta property="og:description" content="{description}"><meta property="og:url" content="{url}"><meta name="twitter:card" content="summary"><meta name="twitter:title" content="{title}"><meta name="twitter:description" content="{description}">"#
+                ),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
     format!(
         r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{}</title>
+<title>{title}</title>
+{description_tag}
+{canonical_tag}
+{social}
 {favicon}
 <style>
 {css}
@@ -1447,7 +2018,6 @@ fn render_shell(
 </body>
 </html>
 "##,
-        html_escape(title),
     )
 }
 

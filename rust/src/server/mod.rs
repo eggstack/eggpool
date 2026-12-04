@@ -19,7 +19,7 @@ use crate::server::public_site::{
     site_about, site_docs_api, site_docs_clients, site_docs_index, site_docs_limits,
     site_docs_models, site_docs_quickstart, site_docs_troubleshooting, site_faq, site_favicon,
     site_front_door, site_landing, site_logo, site_pricing, site_privacy, site_quickstart,
-    site_stats, site_terms,
+    site_robots, site_sitemap, site_stats, site_terms,
 };
 use crate::server::registration::{
     site_recover_page, site_recover_submit, site_register_page, site_register_submit,
@@ -48,12 +48,13 @@ use dashboard::{
     usage_page, users_page,
 };
 use dashboard::{
+    create_plan, set_plan_public_listing, set_public_site_page, set_public_site_state,
+    site_editor_page, update_plan,
+};
+use dashboard::{
     grant_account_allowance, member_auto_topup, member_consent_submit, member_plan_checkout,
     member_topup_checkout, reenable_account_topup, set_member_overflow,
     set_member_spend_preference,
-};
-use dashboard::{
-    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
 };
 use health::{
     healthz, integration_profile, models_api, readyz, runtime_status, status_api, update_status,
@@ -832,6 +833,15 @@ pub struct ServerState {
     /// verification baseline are published-generation facts, so a request can
     /// never observe a different set than the one the router was built from.
     self_service: Option<std::sync::Arc<crate::registration::RegistrationService>>,
+    /// The one origin this instance declares for an absolute public URL.
+    ///
+    /// It is `[registration].base_url` projected, not duplicated: that leaf
+    /// exists because a verification link must not be built from the request's
+    /// `Host` header, and a canonical link has exactly the same reason. An
+    /// empty leaf yields `None`, so a caller omits an absolute URL rather than
+    /// guessing one, and the trailing slash is already gone because every
+    /// caller joins a path onto it.
+    public_origin: Option<String>,
     /// Whether admission is funded by a plan allowance and a prepaid balance.
     ///
     /// Restart-required, so the router mount, the published generation, and
@@ -854,6 +864,11 @@ impl ServerState {
         &self,
     ) -> Option<&std::sync::Arc<crate::registration::RegistrationService>> {
         self.self_service.as_ref()
+    }
+
+    /// The declared origin for an absolute public URL, if the operator set one.
+    pub(crate) fn public_origin(&self) -> Option<&str> {
+        self.public_origin.as_deref()
     }
 
     /// Whether the prepaid ledger funds admission on this instance.
@@ -909,6 +924,19 @@ impl ServerState {
         } else {
             None
         };
+        // One origin, projected from the leaf that already exists. The public
+        // surface may only publish an absolute URL the operator declared.
+        let public_origin = {
+            let declared = config.registration.base_url.trim().trim_end_matches('/');
+            // A published URL is one line. A leaf carrying a whitespace or
+            // control character is treated as undeclared rather than echoed
+            // into a canonical, a social tag, or a one-line document.
+            let usable = !declared.is_empty()
+                && !declared
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control());
+            usable.then(|| declared.to_owned())
+        };
         Self {
             api_key: config.resolved_server_api_key(),
             deployment_profile: config.deployment_profile(),
@@ -924,6 +952,7 @@ impl ServerState {
             allow_insecure_web_auth: config.security.allow_insecure_web_auth,
             started_at: Instant::now(),
             self_service,
+            public_origin,
             accounting_enabled: config.billing.allowance_accounting,
             payments: config.payments.clone(),
         }
@@ -1546,7 +1575,12 @@ pub fn build_router(state: AppState) -> Router {
             .route("/site/docs/limits", get(site_docs_limits))
             .route("/site/docs/troubleshooting", get(site_docs_troubleshooting))
             .route("/site/static/logo/{digest}", get(site_logo))
-            .route("/site/static/favicon/{digest}", get(site_favicon));
+            .route("/site/static/favicon/{digest}", get(site_favicon))
+            // The two discovery documents are code-owned and describe what
+            // this instance publishes. They are mounted with the surface they
+            // describe, so a closed profile serves neither.
+            .route("/site/robots.txt", get(site_robots))
+            .route("/site/sitemap.xml", get(site_sitemap));
     }
 
     if registration {
@@ -1605,6 +1639,8 @@ pub fn build_router(state: AppState) -> Router {
             .route("/admin/site", get(site_editor_page))
             .route("/admin/site/state", post(set_public_site_state))
             .route("/admin/site/page", post(set_public_site_page))
+            .route("/admin/plans/create", post(create_plan))
+            .route("/admin/plans/update", post(update_plan))
             .route("/admin/plans/listing", post(set_plan_public_listing))
             .route("/admin/routing/mode", post(set_routing_mode))
             .route(
@@ -1753,6 +1789,7 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            public_origin: None,
         }
     }
 

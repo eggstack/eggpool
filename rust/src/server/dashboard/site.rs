@@ -244,6 +244,143 @@ pub(in crate::server) async fn set_public_site_page(
     }
 }
 
+/// The console's plan authoring form.
+///
+/// The create and edit forms share one shape. `plan_id` is the new plan's id
+/// on create and the stored plan's id on update, so a rename is a new plan
+/// rather than a silent identity change.
+#[derive(Deserialize)]
+pub(in crate::server) struct PlanAuthoringForm {
+    plan_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    price_microdollars: Option<String>,
+    interval: Option<String>,
+    policy_profile_id: Option<String>,
+    limits: Option<String>,
+    csrf: String,
+}
+
+/// Build a plan definition from the console form.
+///
+/// The limit grammar is the CLI's grammar: one comma-separated `key=value`
+/// line per cap, parsed by the same function, so the browser cannot drift into
+/// a second dialect. Every refusal names the field and never echoes a value.
+fn plan_definition(
+    form: &PlanAuthoringForm,
+) -> Result<crate::commercial_plan::PlanDefinition, &'static str> {
+    let id = form.plan_id.trim();
+    if id.is_empty() || id.len() > 64 {
+        return Err("The plan id must be between 1 and 64 characters.");
+    }
+    let name = form.name.as_deref().unwrap_or_default().trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err("The plan name must be between 1 and 64 characters.");
+    }
+    let description = form.description.as_deref().unwrap_or_default().trim();
+    if description.len() > 512 {
+        return Err("The plan description must be at most 512 characters.");
+    }
+    let price = form
+        .price_microdollars
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let price_microdollars = if price.is_empty() {
+        0
+    } else {
+        price
+            .parse::<i64>()
+            .map_err(|_| "The price must be a whole number of microdollars.")?
+    };
+    if price_microdollars < 0 {
+        return Err("The price must not be negative.");
+    }
+    let interval =
+        crate::commercial_plan::parse_interval(form.interval.as_deref().unwrap_or("none").trim())
+            .map_err(|_| "The interval must be one of none, day, week, or month.")?;
+    let policy_profile_id = form
+        .policy_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let mut limits = Vec::new();
+    for line in form.limits.as_deref().unwrap_or_default().lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        limits.push(
+            crate::commercial_plan::parse_limit_spec(line)
+                .map_err(|_| "A limit line is not valid; use window=day,max_requests=100.")?,
+        );
+    }
+    Ok(crate::commercial_plan::PlanDefinition {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        policy_profile_id,
+        price_microdollars,
+        interval,
+        limits,
+    })
+}
+
+/// POST /admin/plans/create
+pub(in crate::server) async fn create_plan(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<PlanAuthoringForm>,
+) -> Response {
+    if !super::admin::csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !super::admin::admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let definition = match plan_definition(&form) {
+        Ok(definition) => definition,
+        Err(message) => return super::admin::bad_request(message),
+    };
+    match crate::commercial_plan::CommercialPlanService::new(state.database.clone())
+        .with_browser_admin_session(&session)
+        .create(&session.user_id, &definition)
+        .await
+    {
+        Ok(()) => super::admin::mutation_redirect("/admin/plans"),
+        Err(error) => super::admin::mutation_error(error, "Could not create the plan."),
+    }
+}
+
+/// POST /admin/plans/update
+pub(in crate::server) async fn update_plan(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<PlanAuthoringForm>,
+) -> Response {
+    if !super::admin::csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !super::admin::admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let definition = match plan_definition(&form) {
+        Ok(definition) => definition,
+        Err(message) => return super::admin::bad_request(message),
+    };
+    match crate::commercial_plan::CommercialPlanService::new(state.database.clone())
+        .with_browser_admin_session(&session)
+        .update(&session.user_id, definition.id.as_str(), &definition)
+        .await
+    {
+        Ok(()) => super::admin::mutation_redirect("/admin/plans"),
+        Err(error) => super::admin::mutation_error(error, "Could not save the plan."),
+    }
+}
+
 /// POST /admin/plans/listing
 pub(in crate::server) async fn set_plan_public_listing(
     State(state): State<AppState>,

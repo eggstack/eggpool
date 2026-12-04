@@ -171,11 +171,21 @@ is used before the embedded default. Existing configuration leaves remain restar
 published runtime generation; the separate stored appearance overrides are read per request
 and are live.
 
-Public stats cover the fixed trailing 24 hours and use a short-lived process-local cache. When
-`stats_enabled` is on, aggregate totals include request, success and error counts, input/output
-tokens, average latency, median and 99th-percentile time to first token, tokens per second, and a
-distinct-model count. Per-model rows show model names, request/error counts, and latency. The
-projection never selects a provider, an account, or a cost column. The page adds a one-sentence
+Public stats publish two fixed windows and use a short-lived process-local cache.
+
+- **Last 7 days** is read from `usage_rollups`: request and error counts, input, output,
+  cache-read, and cache-write tokens, a cache read share, output tokens per second, the
+  distinct-model count, a daily series, and at most 25 per-model rows each carrying its share
+  of the week. An instance whose rollups are empty publishes an empty week; the aggregate is
+  flushed periodically, so the most recent minutes of the week can lag.
+- **Last 24 hours** stays request-backed: success and error counts, average latency, and the
+  median and 99th-percentile time to first token, which the aggregate store cannot supply
+  because it keeps sums rather than a distribution.
+
+Neither projection selects a provider, an account, a cost column, a request identity, or a
+geography, and neither window is caller-controlled. The cache read share is cache-read tokens
+divided by input tokens plus cache-read tokens; it is not called a hit rate, because providers
+disagree about whether an input count already includes a cache read. The page adds a one-sentence
 summary, a freshness line naming when figures were generated and stating that visitors cannot
 change the fixed window, and an inline SVG chart titled “Traffic by hour,” stacked by model across
 hours with traffic.
@@ -185,9 +195,21 @@ img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Pu
 script and load no third-party asset; the console keeps its separate policy.
 
 Plans appear on the public pricing page only when the operator enables the plan's
-`listed_publicly` flag on the plans page; migration v79 defaults the flag to hidden. The optional
-currency label names the unit displayed beside a plan price. If it is empty, EggPool shows no
-unit and invents no currency symbol. Plan prices remain display metadata, not amounts owed.
+`listed_publicly` flag on the plans page; migration v79 defaults the flag to hidden. A plan is
+authored at `/admin/plans`, as a new plan or as an edit of an existing one, and the console and
+`eggpool users plan create|update` share one validation path and one audit record
+(`plan.create`, `plan.update`). The optional currency label names the unit displayed beside a
+plan price. If it is empty, EggPool shows no unit and invents no currency symbol. Plan prices
+remain display metadata, not amounts owed.
+
+A published plan shows its price and interval and, for each limit, the model scope, the window,
+and the request, token, concurrency, and spend caps. The spend cap is worded as a usage cap so
+that no visitor reads it as a charge, and the plan's policy profile and enforcement mode stay
+private. The page also publishes the active tariff's per-model input, output, cache-read, and
+cache-write prices from the highest `billing_tariff_revisions` revision. Provider names are
+omitted because routing is load-based; where providers disagree on a component, the highest
+value is published and the row is marked as an upper bound. Offers and prices are read per
+request, so an edit is live on the next request without a restart.
 
 **Operator assets.** `assets_dir` may contain a `logo` and a `favicon`, with an `svg`, `png`,
 `jpg`, `jpeg`, `webp`, or `ico` extension. The file name must be a bare name: a name with a
@@ -239,6 +261,17 @@ sign-in nobody can be issued is a half-configured instance.
 `base_url` is required and must be an absolute `http`/`https` URL. It is where
 verification and recovery links point; a link is never built from the request's
 `Host` header, which the client controls.
+
+The same leaf is the instance's one declared origin for the public surface, and setting it
+is the whole opt-in. With it, a public page carries a canonical link and the social tags
+that accompany it, `/site/sitemap.xml` is served, `/site/robots.txt` advertises it, and the
+documentation examples name your origin instead of a stand-in. Without it, a page states its
+meta description alone, the sitemap is absent rather than relative, and the examples keep a
+visible `{origin}` token. There is no second leaf to keep in step: a canonical and a
+verification link must name the same host, so `[registration].base_url` is the only place
+that host is written down. It applies whether or not `[registration].enabled` is set, and a
+value carrying whitespace or a control character is treated as undeclared rather than
+published.
 
 | Key | Bound |
 |---|---|

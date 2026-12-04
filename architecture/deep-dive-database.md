@@ -34,8 +34,10 @@ column per palette role. It adds no table and rewrites no row, so an absent colu
 resolves through the bundled catalogue the console uses, and every stored colour is a seed for
 the same readability derivation the theme's own colours go through.
 
-The public stats repository projection is separate from dashboard projections: it scans a fixed
-trailing 24-hour window, groups per-model figures by model ID alone, and is cached in process.
+The public stats repository projections are separate from the dashboard's, and there are two of
+them: a week aggregated from `usage_rollups` over every key dimension except the model, and a
+day scanned from `requests` so the percentiles survive. Both group per-model figures by model ID
+alone and are served from one process cache.
 Its stored switch defaults off, so no public stats are read or published until an operator enables
 it.
 

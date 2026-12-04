@@ -24,7 +24,9 @@ MINIMUM_TARGET_PIXELS = 44
 MAXIMUM_RAISED_RULES = 4
 
 # The rules that may name the monospace stack. Monospace means code, a
-# protocol label, a metric, or navigation; it does not mean a headline.
+# protocol label, a metric, or navigation; it does not mean a headline. A
+# published price is a metric and an upper-bound marker is a label, so the
+# pricing page names the same stack for its aligned figures.
 MONO_SELECTORS = (
     ".site-brand",
     ".site-button",
@@ -37,6 +39,8 @@ MONO_SELECTORS = (
     ".site-metric",
     ".site-nav a",
     ".site-pipeline-index",
+    ".site-plan-price",
+    ".site-rate-bound",
     ".site-skip",
     ".site-spec-term",
     ".site-spec-value",

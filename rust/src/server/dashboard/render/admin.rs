@@ -316,6 +316,87 @@ pub(in crate::server::dashboard) fn render_member_upstream(
 /// materializes ordinary budget rules and a policy-profile assignment, so a
 /// plan can only tighten an existing rule. The price shown here is display
 /// metadata and is never an invoice.
+fn interval_select(interval: &str) -> String {
+    let mut options = String::new();
+    for value in ["none", "day", "week", "month"] {
+        let selected = if value == interval { " selected" } else { "" };
+        options.push_str(&format!(
+            r#"<option value="{value}"{selected}>{value}</option>"#
+        ));
+    }
+    format!(r#"<label>Interval <select name="interval">{options}</select></label>"#)
+}
+
+/// The shared field set of the create and edit forms.
+///
+/// The create form owns the id; the edit form carries it hidden, so a stored
+/// plan is never silently renamed. The limit textarea uses the CLI grammar, so
+/// a plan round-trips between the two surfaces unchanged.
+struct PlanFormFields<'a> {
+    plan_id: &'a str,
+    editable_id: bool,
+    name: &'a str,
+    description: &'a str,
+    price_microdollars: i64,
+    interval: &'a str,
+    profile: &'a str,
+    limits: &'a str,
+}
+
+fn plan_fields(fields: PlanFormFields<'_>) -> String {
+    let PlanFormFields {
+        plan_id,
+        editable_id,
+        name,
+        description,
+        price_microdollars,
+        interval,
+        profile,
+        limits,
+    } = fields;
+    let id_field = if editable_id {
+        format!(
+            r#"<label>Plan id <input name="plan_id" value="{}" maxlength="64" required></label>"#,
+            html_escape(plan_id)
+        )
+    } else {
+        format!(
+            r#"<input type="hidden" name="plan_id" value="{}">"#,
+            html_escape(plan_id)
+        )
+    };
+    let interval_select = interval_select(interval);
+    format!(
+        r#"{id_field}<label>Name <input name="name" value="{}" maxlength="64" required></label><label>Description <textarea name="description" maxlength="512" rows="2">{}</textarea></label><label>Price in microdollars (15 USD = 15000000) <input type="number" min="0" step="1" name="price_microdollars" value="{price_microdollars}"></label>{interval_select}<label>Policy profile id (optional) <input name="policy_profile_id" value="{}" maxlength="64"></label><label>Limits, one comma-separated line per cap <textarea name="limits" rows="3" placeholder="window=day,max_requests=100">{}</textarea></label><button type="submit">Save plan</button>"#,
+        html_escape(name),
+        html_escape(description),
+        html_escape(profile),
+        html_escape(limits),
+    )
+}
+
+/// One stored limit in the grammar `parse_limit_spec` accepts.
+fn limit_spec(limit: &crate::commercial_plan::CommercialPlanLimit) -> String {
+    let mut parts = vec![format!("window={}", limit.window.as_str())];
+    if let Some(model_id) = limit.model_id.as_deref() {
+        parts.push(format!("model_id={model_id}"));
+    }
+    if let Some(value) = limit.max_requests {
+        parts.push(format!("max_requests={value}"));
+    }
+    if let Some(value) = limit.max_tokens {
+        parts.push(format!("max_tokens={value}"));
+    }
+    if let Some(value) = limit.max_microdollars {
+        parts.push(format!("max_microdollars={value}"));
+    }
+    if let Some(value) = limit.max_concurrent {
+        parts.push(format!("max_concurrent={value}"));
+    }
+    parts.push(format!("enforcement={}", limit.enforcement.as_str()));
+    parts.join(",")
+}
+
 pub(in crate::server::dashboard) fn render_plans_admin(
     plans: &[crate::commercial_plan::CommercialPlanDetail],
     assignments: &[crate::commercial_plan::PlanAssignment],
@@ -385,8 +466,28 @@ pub(in crate::server::dashboard) fn render_plans_admin(
                 html_escape(csrf),
                 html_escape(&detail.plan.id),
             );
+            let limit_lines = detail
+                .limits
+                .iter()
+                .map(limit_spec)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let edit_form = format!(
+                r#"<details class="plan-editor"><summary>Edit plan</summary><form method="post" action="/admin/plans/update"><input type="hidden" name="csrf" value="{}">{}</form></details>"#,
+                html_escape(csrf),
+                plan_fields(PlanFormFields {
+                    plan_id: &detail.plan.id,
+                    editable_id: false,
+                    name: &detail.plan.name,
+                    description: &detail.plan.description,
+                    price_microdollars: detail.plan.price_microdollars,
+                    interval: &detail.plan.interval,
+                    profile: detail.plan.policy_profile_id.as_deref().unwrap_or(""),
+                    limits: &limit_lines,
+                }),
+            );
             format!(
-                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · interval: {} · profile: {}</p><p>{}</p><p>{status_label}</p>{listing_controls}<ul>{limits}</ul></section>",
+                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · interval: {} · profile: {}</p><p>{}</p><p>{status_label}</p>{listing_controls}{edit_form}<ul>{limits}</ul></section>",
                 html_escape(&detail.plan.name),
                 html_escape(&detail.plan.id),
                 detail.plan.price_microdollars,
@@ -415,8 +516,22 @@ pub(in crate::server::dashboard) fn render_plans_admin(
             )
         })
         .collect::<String>();
+    let create_form = format!(
+        r#"<section class="panel"><h3>Create a plan</h3><p>A listed plan publishes its name, description, price, interval, and offer caps. It never publishes its policy profile or enforcement mode. The price is display metadata and is never an invoice.</p><form method="post" action="/admin/plans/create"><input type="hidden" name="csrf" value="{}">{}</form></section>"#,
+        html_escape(csrf),
+        plan_fields(PlanFormFields {
+            plan_id: "",
+            editable_id: true,
+            name: "",
+            description: "",
+            price_microdollars: 0,
+            interval: "month",
+            profile: "",
+            limits: "",
+        }),
+    );
     format!(
-        "<h2>Plans</h2><p>A plan bundles model authorization with per-window limits. Assigning a plan materializes ordinary budget rules and a policy-profile assignment, so a plan can only tighten a rule and never loosens one. The price is display metadata and is never an invoice.</p><section class=\"panel\"><h3>Assign a plan</h3><form method=\"post\" action=\"/admin/users/plan\"><label>Plan <select name=\"plan_id\" required>{plan_options}</select></label><label>User <select name=\"user_id\" required>{user_options}</select></label><label>Expected version <input name=\"expected_version\" inputmode=\"numeric\"></label><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button type=\"submit\">Assign plan</button></form></section><section class=\"panel\"><h3>Current assignments</h3>{DASHBOARD_TABLE_OPEN}<thead><tr><th>User</th><th>Plan</th><th>Version</th><th>Displaced profile</th><th>Actions</th></tr></thead><tbody>{assignment_rows}</tbody></table></section><section class=\"panel\"><h3>Defined plans</h3>{plan_sections}</section>",
+        "<h2>Plans</h2><p>A plan bundles model authorization with per-window limits. Assigning a plan materializes ordinary budget rules and a policy-profile assignment, so a plan can only tighten a rule and never loosens one. The price is display metadata and is never an invoice.</p><section class=\"panel\"><h3>Assign a plan</h3><form method=\"post\" action=\"/admin/users/plan\"><label>Plan <select name=\"plan_id\" required>{plan_options}</select></label><label>User <select name=\"user_id\" required>{user_options}</select></label><label>Expected version <input name=\"expected_version\" inputmode=\"numeric\"></label><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button type=\"submit\">Assign plan</button></form></section><section class=\"panel\"><h3>Current assignments</h3>{DASHBOARD_TABLE_OPEN}<thead><tr><th>User</th><th>Plan</th><th>Version</th><th>Displaced profile</th><th>Actions</th></tr></thead><tbody>{assignment_rows}</tbody></table></section>{create_form}<section class=\"panel\"><h3>Defined plans</h3>{plan_sections}</section>",
         plan_options = plan_options,
         user_options = user_options,
         csrf = html_escape(csrf),

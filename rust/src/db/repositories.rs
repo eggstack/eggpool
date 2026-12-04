@@ -2332,6 +2332,74 @@ GROUP BY strftime('%Y-%m-%d %H:00:00', r.started_at), r.model_id
 ORDER BY strftime('%Y-%m-%d %H:00:00', r.started_at), COUNT(*) DESC
 "#;
 
+/// The public week's totals, read from the aggregate store.
+///
+/// The rollup counters are additive, so a sum over every provider and account
+/// is the safe direction: the week reveals less than any per-provider row.
+pub(crate) const PUBLIC_WEEK_TOTALS_SQL: &str = r#"
+SELECT datetime('now'),
+  COALESCE(SUM(request_count), 0),
+  COALESCE(SUM(error_count), 0),
+  COALESCE(SUM(input_tokens), 0),
+  COALESCE(SUM(output_tokens), 0),
+  COALESCE(SUM(cache_read_tokens), 0),
+  COALESCE(SUM(cache_write_tokens), 0),
+  CASE
+    WHEN COALESCE(SUM(latency_ms_sum), 0) > 0
+    THEN CAST(SUM(output_tokens) AS REAL) * 1000.0 / SUM(latency_ms_sum)
+    ELSE 0.0
+  END,
+  COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', '-7 days')
+  AND bucket_start < datetime('now')
+"#;
+
+/// The public per-model week query. It groups by model ID alone, so no
+/// provider or account dimension can reach the page.
+pub(crate) const PUBLIC_WEEK_MODELS_SQL: &str = r#"
+SELECT model_id,
+  COALESCE(SUM(request_count), 0),
+  COALESCE(SUM(error_count), 0),
+  COALESCE(SUM(input_tokens), 0),
+  COALESCE(SUM(output_tokens), 0)
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', '-7 days')
+  AND bucket_start < datetime('now')
+  AND model_id != '__deprecated__'
+GROUP BY model_id
+ORDER BY SUM(request_count) DESC
+LIMIT 25
+"#;
+
+/// The public daily series over the week.
+///
+/// A daily bucket is derived from `bucket_start` with `date()`, so the
+/// writer's bucket size is never assumed. The series is bounded by the same
+/// busiest-model set the per-model rows publish.
+pub(crate) const PUBLIC_WEEK_SERIES_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id
+  FROM usage_rollups
+  WHERE bucket_start >= datetime('now', '-7 days')
+    AND bucket_start < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id
+  ORDER BY SUM(request_count) DESC
+  LIMIT 25
+)
+SELECT date(u.bucket_start), u.model_id,
+  COALESCE(SUM(u.request_count), 0),
+  COALESCE(SUM(u.error_count), 0),
+  COALESCE(SUM(u.input_tokens), 0),
+  COALESCE(SUM(u.output_tokens), 0)
+FROM usage_rollups AS u
+JOIN top_models ON top_models.model_id = u.model_id
+WHERE u.bucket_start >= datetime('now', '-7 days')
+  AND u.bucket_start < datetime('now')
+GROUP BY date(u.bucket_start), u.model_id
+ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
+"#;
 #[derive(Debug)]
 struct PublicStatsTotalsRow {
     generated_at: String,
@@ -2350,6 +2418,37 @@ struct PublicStatsTotalsRow {
 #[derive(Debug)]
 struct PublicStatsSeriesRow {
     hour: String,
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+}
+
+#[derive(Debug)]
+struct PublicWeekTotalsRow {
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    tokens_per_second: f64,
+    distinct_models: i64,
+}
+
+#[derive(Debug)]
+struct PublicWeekModelRow {
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+}
+
+#[derive(Debug)]
+struct PublicWeekDayRow {
+    day: String,
     model_id: String,
     requests: i64,
     errors: i64,
@@ -2419,6 +2518,43 @@ impl UsageRollupRepository {
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                let week_totals = connection.query_row(PUBLIC_WEEK_TOTALS_SQL, [], |row| {
+                    Ok(PublicWeekTotalsRow {
+                        requests: row.get(1)?,
+                        errors: row.get(2)?,
+                        input_tokens: row.get(3)?,
+                        output_tokens: row.get(4)?,
+                        cache_read_tokens: row.get(5)?,
+                        cache_write_tokens: row.get(6)?,
+                        tokens_per_second: row.get(7)?,
+                        distinct_models: row.get(8)?,
+                    })
+                })?;
+                let mut week_model_statement = connection.prepare(PUBLIC_WEEK_MODELS_SQL)?;
+                let week_models = week_model_statement
+                    .query_map([], |row| {
+                        Ok(PublicWeekModelRow {
+                            model_id: row.get(0)?,
+                            requests: row.get(1)?,
+                            errors: row.get(2)?,
+                            input_tokens: row.get(3)?,
+                            output_tokens: row.get(4)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut week_series_statement = connection.prepare(PUBLIC_WEEK_SERIES_SQL)?;
+                let week_series = week_series_statement
+                    .query_map([], |row| {
+                        Ok(PublicWeekDayRow {
+                            day: row.get(0)?,
+                            model_id: row.get(1)?,
+                            requests: row.get(2)?,
+                            errors: row.get(3)?,
+                            input_tokens: row.get(4)?,
+                            output_tokens: row.get(5)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(crate::public_stats::PublicStats {
                     window_seconds: crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS,
                     generated_at: totals.generated_at,
@@ -2456,6 +2592,48 @@ impl UsageRollupRepository {
                             output_tokens: point.output_tokens,
                         })
                         .collect(),
+                    week: crate::public_stats::PublicWeek {
+                        window_seconds: crate::public_stats::PUBLIC_WEEK_WINDOW_SECONDS,
+                        totals: crate::public_stats::PublicWeekTotals {
+                            requests: week_totals.requests,
+                            errors: week_totals.errors,
+                            input_tokens: week_totals.input_tokens,
+                            output_tokens: week_totals.output_tokens,
+                            cache_read_tokens: week_totals.cache_read_tokens,
+                            cache_write_tokens: week_totals.cache_write_tokens,
+                            tokens_per_second: week_totals.tokens_per_second,
+                            distinct_models: week_totals.distinct_models,
+                            cache_read_share_pct: crate::public_stats::cache_read_share_pct(
+                                week_totals.cache_read_tokens,
+                                week_totals.input_tokens,
+                            ),
+                        },
+                        models: week_models
+                            .into_iter()
+                            .map(|model| crate::public_stats::PublicWeekModel {
+                                share_pct: crate::public_stats::share_pct(
+                                    model.requests,
+                                    week_totals.requests,
+                                ),
+                                model_id: model.model_id,
+                                requests: model.requests,
+                                errors: model.errors,
+                                input_tokens: model.input_tokens,
+                                output_tokens: model.output_tokens,
+                            })
+                            .collect(),
+                        series: week_series
+                            .into_iter()
+                            .map(|day| crate::public_stats::PublicWeekDay {
+                                day: day.day,
+                                model_id: day.model_id,
+                                requests: day.requests,
+                                errors: day.errors,
+                                input_tokens: day.input_tokens,
+                                output_tokens: day.output_tokens,
+                            })
+                            .collect(),
+                    },
                 })
             })
             .await

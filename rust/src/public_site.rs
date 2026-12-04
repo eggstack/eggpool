@@ -232,6 +232,19 @@ vertical-align:top;overflow-wrap:anywhere}
 font-size:.7rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
 .site-table-wrap tbody tr:last-child td{border-bottom:0}
 .site-table-wrap tbody tr:hover{background:var(--site-surface-2)}
+.site-plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr));gap:1rem;margin:1.5rem 0 2rem}
+.site-plan{display:flex;flex-direction:column;gap:.7rem;min-width:0;padding:1.1rem 1.15rem;background:var(--site-surface);border:1px solid var(--site-border)}
+.site-plan h2{margin:0;font-size:1.1rem}
+.site-plan-price{display:flex;flex-wrap:wrap;align-items:baseline;gap:.35rem;margin:0;font-family:var(--site-mono);color:var(--site-text)}
+.site-plan-amount{font-size:1.9rem;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.site-plan-currency,.site-plan-interval{font-size:.76rem;color:var(--site-muted);letter-spacing:.06em;text-transform:uppercase}
+.site-plan-copy{margin:0;color:var(--site-muted)}
+.site-plan-limits{display:grid;gap:.4rem;margin:0;padding:0;list-style:none}
+.site-plan-limits li{position:relative;padding-left:.85rem;color:var(--site-muted)}
+.site-plan-limits li::before{content:"";position:absolute;left:0;top:.62em;width:.35rem;height:1px;background:var(--site-accent)}
+.site-plan .site-button{margin-top:auto}
+.site-rates{margin-top:2rem}
+.site-rate-bound{font-family:var(--site-mono);font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:var(--site-accent)}
 .site-main form p{margin:.9rem 0}
 .site-main label{font-weight:600}
 .site-main input{width:100%;max-width:30rem;min-height:44px;padding:.55rem .65rem;border:1px solid var(--site-border-strong);

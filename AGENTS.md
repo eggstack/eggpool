@@ -40,7 +40,8 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   `public_site.rs` public-site branding snapshot, `public_site_content.rs`
   stored public-site content and the plan listing flag, `public_site_docs.rs`
   code-owned public documentation topics, `public_stats.rs`
-  disclosure-safe public statistics projection, cache, and read budget,
+  disclosure-safe public statistics projections (a rollup-backed week and a
+  request-backed day), cache, and read budget,
   `email.rs` outbound SMTP + `registration.rs` pending registrations,
   tokens, and throttles (the non-admin authority path), `billing/` tariff,
   settlement record, and delivery (the `public-paid` boundary),
@@ -129,7 +130,16 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   seven `/site/docs` paths are exact literals in
   `server/middleware.rs::is_public_site_path`. Extend the vocabulary in the
   module, never in the database, and never as a stored page; the stored page
-  vocabulary stays at eight slugs.
+  vocabulary stays at eight slugs. Discovery is code-owned too: `/site/robots.txt`
+  and `/site/sitemap.xml` are exact literals in the same predicate, never in
+  `is_unconditionally_public`, the robots document names neither the console nor
+  the API, and the sitemap is generated from `PAGE_SLUGS` plus `topic_path` rather
+  than from a second list. One origin supplies every absolute public URL —
+  canonical, social, sitemap, and the documentation `{origin}` token — and it is
+  `[registration].base_url` projected onto `ServerState`, never a reflected `Host`
+  header; a leaf carrying whitespace or a control character counts as undeclared.
+  The favicon fallback is same-origin (`/site/static/favicon/brand`) because
+  `img-src 'self'` would block a `data:` icon.
 - The public appearance is operator-stored on the existing `public_site_state`
   singleton (nullable overrides added by migration v80), not configuration. The
   stored theme has three states: empty renders the code-owned
@@ -140,6 +150,26 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   the theme's own colours, and a theme-projected *neutral* is capped at 12%
   saturation first; a stored colour is never capped. Do not add a public
   appearance config leaf or a second state table, or bypass the derivation.
+- The public pricing page publishes an offer and rates, never a policy:
+  `rust/src/public_site_content.rs::listed_plans` selects no `policy_profile_id`
+  and no `enforcement`, and `server/public_site.rs` words a spend cap as a usage
+  cap. `public_rates` aggregates the highest `billing_tariff_revisions`
+  revision per `model_id` alone and never selects `provider_id`; when providers
+  disagree on a component the published value is the highest and the row is
+  marked an upper bound. Console plan authoring calls
+  `CommercialPlanService` under `with_browser_admin_session` and reuses
+  `parse_limit_spec`; do not write the plan tables from a handler, add a price
+  configuration leaf, or cache either projection.
+- The public statistics page publishes two fixed windows from two stores, and
+  never blends them: a week aggregated from `usage_rollups` (every key
+  dimension except the model summed away) and a day scanned from `requests`,
+  which is the only source of the p50/p99 time-to-first-token the page
+  publishes. The week must not become a seven-day request scan, and the day's
+  SQL must not move onto the aggregate store, because a sum cannot produce a
+  percentile. Neither window may become caller-controlled: no query parameter
+  changes a window, a granularity, or a series bound. Cache share is
+  cache-read over input plus cache-read, defined once in
+  `public_stats.rs::cache_read_share_pct`, and is never called a hit rate.
 - `rust/src/public_site.rs::SITE_CSS` owns the public pixel design system. Its
   geometry uses projected palette roles and works across all fifty bundled
   themes; sprites are server-rendered SVG rectangles, not image assets. Keep the

@@ -251,6 +251,11 @@ async fn a_closed_profile_serves_no_public_path() {
         "/site/pricing",
         "/site/static/logo/00000000",
         "/site/static/favicon/00000000",
+        // The discovery documents describe a surface a closed profile does
+        // not mount, so it advertises nothing.
+        "/site/robots.txt",
+        "/site/sitemap.xml",
+        "/site/static/favicon/brand",
     ] {
         let (status, _headers, _body) = get(&app, path).await;
         assert_eq!(status, 404, "{path}");
@@ -747,6 +752,20 @@ async fn insert_probe_request(database: &Database) {
                     'm015-secret-proxy-request')",
                 params![account_id],
             )?;
+            // The rollup week is written from the same probe, so the two
+            // published windows describe one instance.
+            connection.execute(
+                "INSERT INTO usage_rollups(
+                    bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                    protocol, streamed, status, request_count, error_count,
+                    input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_tokens, latency_ms_sum, first_byte_ms_sum,
+                    first_byte_ms_count)
+                 VALUES (datetime('now', '-2 days'), 300, 'm015-secret-provider',
+                    'm015-probe-model', ?1, 'openai', 1, 'completed', 4, 1,
+                    100, 200, 300, 50, 1000, 68, 4)",
+                params![account_id],
+            )?;
             Ok(())
         })
         .await
@@ -1001,6 +1020,84 @@ async fn a_listed_plan_appears_publicly_and_an_unlisted_one_does_not() {
         !body.contains("M015 Unlisted Plan"),
         "an unlisted plan is not published: {body}"
     );
+}
+
+#[tokio::test]
+async fn the_pricing_page_publishes_the_plan_offer_and_the_active_rates() {
+    let (_directory, database) = database().await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(
+                    id, name, description, price_microdollars, interval, version,
+                    listed_publicly)
+                 VALUES ('m021-plan', 'M021 Starter', 'A plan with an offer',
+                    15000000, 'month', 1, 1)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO commercial_plan_limits(
+                    plan_id, model_id, window, max_requests, max_tokens,
+                    max_concurrent, enforcement)
+                 VALUES ('m021-plan', 'm021-model', 'day', 100, 5000000, 4, 'hard')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO commercial_plan_limits(
+                    plan_id, model_id, window, max_microdollars, enforcement)
+                 VALUES ('m021-plan', NULL, 'month', 60000000, 'estimated')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO billing_tariff_revisions(
+                    revision, provider_id, model_id, input_price, output_price,
+                    cache_read_price, cache_write_price, free, created_at)
+                 VALUES (1, 'm021-provider-a', 'm021-model', 3000000, 12000000,
+                    300000, 3750000, 0, CURRENT_TIMESTAMP)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO billing_tariff_revisions(
+                    revision, provider_id, model_id, input_price, output_price,
+                    cache_read_price, cache_write_price, free, created_at)
+                 VALUES (1, 'm021-provider-b', 'm021-model', 1000000, 20000000,
+                    300000, 3750000, 0, CURRENT_TIMESTAMP)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the pricing fixture is inserted");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("M021 Starter"), "{body}");
+    assert!(body.contains("site-plan-amount"), "{body}");
+    assert!(body.contains("100 requests"), "{body}");
+    assert!(body.contains("5,000,000 tokens"), "{body}");
+    assert!(body.contains("4 concurrent requests"), "{body}");
+    assert!(body.contains("a 60 usage cap"), "{body}");
+    assert!(body.contains("per day"), "{body}");
+    assert!(body.contains("Metered rates"), "{body}");
+    assert!(body.contains("m021-model"), "{body}");
+    assert!(body.contains("upper bound"), "{body}");
+    assert!(
+        body.contains(">20<"),
+        "the highest provider output rate is published: {body}"
+    );
+    // The rate is provider-free and the offer is policy-free.
+    for forbidden in [
+        "m021-provider-a",
+        "m021-provider-b",
+        "enforcement",
+        "estimated",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "the pricing page discloses {forbidden}: {body}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,6 +1408,26 @@ async fn the_stats_page_publishes_the_summary_the_freshness_line_and_the_chart()
     assert!(
         body.contains("24 hours"),
         "the page states the window length: {body}"
+    );
+    // The page publishes two labelled windows and never blends them: the
+    // rollup-backed week beside the request-backed day.
+    assert!(body.contains("Last 7 days"), "the week is labelled: {body}");
+    assert!(
+        body.contains("Traffic by day"),
+        "the week chart is published: {body}"
+    );
+    assert!(
+        body.contains("Cache read share"),
+        "the cache share is published: {body}"
+    );
+    // 300 cache-read tokens against 100 input tokens plus those reads.
+    assert!(
+        body.contains("75.0%"),
+        "the cache share is the defined ratio: {body}"
+    );
+    assert!(
+        body.contains("By model, last 7 days"),
+        "the week leaderboard is published: {body}"
     );
     // The chart is server-rendered markup, not a script and not an asset.
     assert!(
@@ -1720,4 +1837,235 @@ async fn the_registration_surface_shares_the_themed_control_rules() {
             "the card-scoped rule {retired} does not reach the registration surface"
         );
     }
+}
+
+/// A configuration whose instance declared one public origin.
+///
+/// Registration stays closed on purpose: the origin is a separate fact, and
+/// an instance that declared it gains every absolute artefact without
+/// opening the registration surface.
+fn public_config_with_origin() -> Config {
+    let mut config = public_config();
+    config.registration.base_url = "https://gateway.example.test".to_owned();
+    config
+}
+
+/// The value of one attribute that follows a fixed prefix.
+fn attribute_after(body: &str, prefix: &str) -> Option<String> {
+    let start = body.find(prefix)? + prefix.len();
+    let rest = &body[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+#[tokio::test]
+async fn a_public_page_describes_itself_from_the_one_declared_origin() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config_with_origin(), database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let description = attribute_after(&body, r#"<meta name="description" content=""#)
+        .expect("the page states a description");
+    assert!(
+        !description.trim().is_empty(),
+        "the description is not empty: {body}"
+    );
+    // The page names itself, not the request that fetched it.
+    assert_eq!(
+        attribute_after(&body, r#"<link rel="canonical" href=""#).as_deref(),
+        Some("https://gateway.example.test/site"),
+        "{body}"
+    );
+    assert_eq!(
+        attribute_after(&body, r#"<meta property="og:url" content=""#).as_deref(),
+        Some("https://gateway.example.test/site"),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"<meta property="og:site_name" content="Acme Gateway">"#),
+        "the social card names the instance: {body}"
+    );
+    assert!(
+        body.contains(r#"<meta name="twitter:card" content="summary">"#),
+        "the social card declares its shape: {body}"
+    );
+    // No operator icon is configured, so the code-owned fallback is linked
+    // and it is same-origin, which is the only source the policy admits.
+    assert_eq!(
+        attribute_after(&body, r#"<link rel="icon" href=""#).as_deref(),
+        Some("/site/static/favicon/brand"),
+        "{body}"
+    );
+
+    // Documentation examples name the declared origin rather than a
+    // stand-in, so a reader can copy one and run it.
+    let (status, _headers, docs) = get(&app, "/site/docs/quickstart").await;
+    assert_eq!(status, 200, "{docs}");
+    assert!(
+        docs.contains("https://gateway.example.test/v1/chat/completions"),
+        "the quickstart names the declared origin: {docs}"
+    );
+    assert!(
+        !docs.contains("{origin}"),
+        "no unresolved stand-in survives: {docs}"
+    );
+    assert_eq!(
+        attribute_after(&docs, r#"<link rel="canonical" href=""#).as_deref(),
+        Some("https://gateway.example.test/site/docs/quickstart"),
+        "{docs}"
+    );
+}
+
+#[tokio::test]
+async fn a_page_without_a_declared_origin_publishes_no_absolute_url() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    // The description needs no origin and is always stated.
+    assert!(
+        attribute_after(&body, r#"<meta name="description" content=""#)
+            .is_some_and(|description| !description.trim().is_empty()),
+        "the page states a description: {body}"
+    );
+    for absent in [r#"rel="canonical""#, "og:", "twitter:"] {
+        assert!(
+            !body.contains(absent),
+            "the page publishes no {absent} without a declared origin: {body}"
+        );
+    }
+
+    // The documentation keeps the visible stand-in rather than inventing a
+    // host that belongs to nobody.
+    let (status, _headers, docs) = get(&app, "/site/docs/quickstart").await;
+    assert_eq!(status, 200, "{docs}");
+    assert!(
+        docs.contains("{origin}/v1/chat/completions"),
+        "the quickstart keeps its stand-in: {docs}"
+    );
+    assert!(!docs.contains("gateway.example.test"), "{docs}");
+
+    // A sitemap of relative URLs is invalid, so an instance with no origin
+    // serves none, and robots advertises none.
+    let (status, _headers, _body) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 404);
+    let (status, _headers, robots) = get(&app, "/site/robots.txt").await;
+    assert_eq!(status, 200, "{robots}");
+    assert_eq!(
+        robots, "User-agent: *\nAllow: /site\nDisallow: /\n",
+        "{robots}"
+    );
+}
+
+#[tokio::test]
+async fn the_discovery_documents_name_only_what_the_instance_publishes() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config_with_origin(), database).await);
+
+    let (status, headers, robots) = get(&app, "/site/robots.txt").await;
+    assert_eq!(status, 200, "{robots}");
+    assert_eq!(
+        header(&headers, "content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    // Each directive is its own line: a single line would leave a crawler
+    // with one unparsable record and no policy at all.
+    assert_eq!(
+        robots,
+        "User-agent: *\nAllow: /site\nDisallow: /\n\nSitemap: https://gateway.example.test/site/sitemap.xml\n",
+        "{robots}"
+    );
+    // The console, the API, and the asset routes are excluded by the root
+    // rather than named, so a future route is private by default.
+    for absent in ["/admin", "/v1/", "/static/", "/login"] {
+        assert!(!robots.contains(absent), "robots names {absent}: {robots}");
+    }
+
+    let (status, headers, sitemap) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 200, "{sitemap}");
+    assert_eq!(
+        header(&headers, "content-type"),
+        Some("application/xml; charset=utf-8")
+    );
+    let locations: Vec<&str> = sitemap
+        .split("<loc>")
+        .skip(1)
+        .filter_map(|rest| rest.split("</loc>").next())
+        .collect();
+    assert_eq!(
+        locations,
+        vec![
+            "https://gateway.example.test/site",
+            "https://gateway.example.test/site/stats",
+            "https://gateway.example.test/site/pricing",
+            "https://gateway.example.test/site/about",
+            "https://gateway.example.test/site/faq",
+            "https://gateway.example.test/site/terms",
+            "https://gateway.example.test/site/privacy",
+            "https://gateway.example.test/site/quickstart",
+            "https://gateway.example.test/site/docs",
+            "https://gateway.example.test/site/docs/quickstart",
+            "https://gateway.example.test/site/docs/api",
+            "https://gateway.example.test/site/docs/clients",
+            "https://gateway.example.test/site/docs/models",
+            "https://gateway.example.test/site/docs/limits",
+            "https://gateway.example.test/site/docs/troubleshooting",
+        ],
+        "{sitemap}"
+    );
+    // The operator's own legal documents live on another origin, so the
+    // sitemap names this instance's page for them and never that origin.
+    assert!(!sitemap.contains("https://example.test"), "{sitemap}");
+    // Nothing the console or the API serves is advertised.
+    for absent in ["/admin", "/v1/", "/login", "/api/"] {
+        assert!(
+            !sitemap.contains(absent),
+            "the sitemap names {absent}: {sitemap}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_page_leaves_the_sitemap() {
+    let (_directory, database) = database().await;
+    write_page(
+        &database,
+        "m015-admin",
+        &PageUpdate {
+            slug: "faq".to_owned(),
+            title: "A stored question".to_owned(),
+            subtitle: String::new(),
+            body: String::new(),
+            enabled: false,
+        },
+    )
+    .await
+    .expect("the page writes");
+    let app = build_router(app_state(public_config_with_origin(), database.clone()).await);
+    let (status, _headers, sitemap) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 200, "{sitemap}");
+    // The page is not served, so advertising it would invite a crawler to a
+    // 404.
+    assert!(!sitemap.contains("/site/faq"), "{sitemap}");
+    // The rest of the vocabulary is untouched.
+    assert!(sitemap.contains("/site/docs/models"), "{sitemap}");
+}
+
+#[tokio::test]
+async fn the_fallback_icon_is_same_origin_and_carries_no_execution_context() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, headers, icon) = get(&app, "/site/static/favicon/brand").await;
+    assert_eq!(status, 200, "{icon}");
+    assert_eq!(header(&headers, "content-type"), Some("image/svg+xml"));
+    assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
+    assert!(icon.starts_with("<svg "), "{icon}");
+    // The fallback is an icon, not a document: no script and no reference to
+    // a source the policy would have to admit.
+    for absent in ["<script", "href", "<image", "url("] {
+        assert!(!icon.contains(absent), "the icon carries {absent}: {icon}");
+    }
+    // A digest that is neither the operator's nor the fallback is a 404.
+    let (status, _headers, _body) = get(&app, "/site/static/favicon/00000000").await;
+    assert_eq!(status, 404);
 }

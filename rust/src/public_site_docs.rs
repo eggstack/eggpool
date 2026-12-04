@@ -55,13 +55,13 @@ pub const DOC_TOPICS: [DocTopic; 6] = [
             DocSection {
                 heading: "Set the endpoint",
                 blocks: &[DocBlock::Paragraph(
-                    "Use the compatible base URL https://gateway.example.com in these examples, replacing that host with your instance's base URL.",
+                    "These examples use this instance's base URL. Replace it with the base URL of whichever instance you call.",
                 )],
             },
             DocSection {
                 heading: "Send a request",
                 blocks: &[DocBlock::Code(
-                    "curl https://gateway.example.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $EGGPOOL_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"<model-id>\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'",
+                    "curl {origin}/v1/chat/completions \\\n  -H \"Authorization: Bearer $EGGPOOL_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"<model-id>\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'",
                 )],
             },
             DocSection {
@@ -131,7 +131,7 @@ pub const DOC_TOPICS: [DocTopic; 6] = [
                         "The Responses endpoint is stateless only; background: true is not supported and is refused.",
                     ),
                     DocBlock::Code(
-                        "curl https://gateway.example.com/v1/responses \\\n  -H \"Authorization: Bearer $EGGPOOL_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"<model-id>\",\"input\":\"Summarize this text.\"}'",
+                        "curl {origin}/v1/responses \\\n  -H \"Authorization: Bearer $EGGPOOL_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"<model-id>\",\"input\":\"Summarize this text.\"}'",
                     ),
                 ],
             },
@@ -261,7 +261,7 @@ pub const DOC_TOPICS: [DocTopic; 6] = [
                         "GET /v1/models requires a credential and returns an model list with object set to list and entries in data.",
                     ),
                     DocBlock::Code(
-                        "curl https://gateway.example.com/v1/models \\\n  -H \"Authorization: Bearer $EGGPOOL_API_KEY\"",
+                        "curl {origin}/v1/models \\\n  -H \"Authorization: Bearer $EGGPOOL_API_KEY\"",
                     ),
                 ],
             },
@@ -470,9 +470,31 @@ pub fn topic_path(slug: &str) -> Option<&'static str> {
     }
 }
 
+/// The token the renderer replaces with this instance's declared origin.
+///
+/// An example that names a host must name the reader's host or none at all,
+/// so the compiled text carries this token wherever a host belongs and never a
+/// domain of its own. The token is the only place a host can appear, which is
+/// why one substitution is enough to make every topic instance-aware.
+pub const DOC_ORIGIN_TOKEN: &str = "{origin}";
+
+/// Substitute the declared origin into one piece of documentation text.
+///
+/// An instance that declared no origin keeps the token, which reads as the
+/// stand-in it is; inventing a host there would publish an address that
+/// belongs to nobody. The substitution is textual and total, so a code example
+/// stays verbatim and copyable once the origin is known.
+#[must_use]
+pub fn with_origin(text: &str, origin: Option<&str>) -> String {
+    match origin {
+        Some(origin) => text.replace(DOC_ORIGIN_TOKEN, origin),
+        None => text.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DOC_TOPICS, topic, topic_path};
+    use super::{DOC_ORIGIN_TOKEN, DOC_TOPICS, DocBlock, topic, topic_path, with_origin};
 
     #[test]
     fn every_topic_has_a_title_summary_and_section() {
@@ -579,6 +601,85 @@ mod tests {
         assert!(
             topic_path("unknown").is_none(),
             "unknown topic must not produce a public path"
+        );
+    }
+
+    /// Every compiled string one block carries, in render order.
+    fn block_texts(block: &DocBlock) -> Vec<&'static str> {
+        match block {
+            DocBlock::Paragraph(text) => vec![*text],
+            DocBlock::List(items) => items.to_vec(),
+            DocBlock::Code(code) => vec![*code],
+            DocBlock::Facts(facts) => facts
+                .iter()
+                .flat_map(|&(label, value)| [label, value])
+                .collect(),
+        }
+    }
+
+    /// No topic names a host of its own.
+    ///
+    /// The reader's origin is the only host a page may name, and the compiled
+    /// text reaches it through one token. A literal host in the source would be
+    /// some other instance's address published by every instance.
+    #[test]
+    fn no_topic_names_a_host_of_its_own() {
+        for topic in &DOC_TOPICS {
+            for section in topic.sections {
+                for block in section.blocks {
+                    for text in block_texts(block) {
+                        assert!(
+                            !text.contains("http://") && !text.contains("https://"),
+                            "{} names a literal host: {text}",
+                            topic.slug
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The token is what an example uses where a host belongs.
+    ///
+    /// Every curl example in the fixed vocabulary names a base URL, so the
+    /// substitution must have something to replace or the topics would publish
+    /// commands a reader cannot run.
+    #[test]
+    fn every_curl_example_names_the_origin_token() {
+        for topic in &DOC_TOPICS {
+            for section in topic.sections {
+                for block in section.blocks {
+                    let DocBlock::Code(code) = block else {
+                        continue;
+                    };
+                    if code.contains("curl ") {
+                        assert!(
+                            code.contains(DOC_ORIGIN_TOKEN),
+                            "a {} example names no origin: {code}",
+                            topic.slug
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn origin_substitution_names_the_declared_origin_or_keeps_the_token() {
+        assert_eq!(
+            with_origin("curl {origin}/v1/models", Some("https://gateway.test")),
+            "curl https://gateway.test/v1/models",
+            "a declared origin replaces the token",
+        );
+        assert_eq!(
+            with_origin("curl {origin}/v1/models", None),
+            "curl {origin}/v1/models",
+            "an undeclared origin leaves the token rather than inventing a host",
+        );
+        assert_eq!(
+            with_origin("no host here", Some("https://gateway.test")),
+            "no host here",
+            "text without the token is unchanged",
         );
     }
 }

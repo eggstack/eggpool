@@ -41,6 +41,10 @@ NON_REGISTRATION_SITE_PATHS = {
     "/site/docs/models",
     "/site/docs/limits",
     "/site/docs/troubleshooting",
+    # The two discovery documents are public-site paths that issue no
+    # credential, so they are not registration routes.
+    "/site/robots.txt",
+    "/site/sitemap.xml",
 }
 
 

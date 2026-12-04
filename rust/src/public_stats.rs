@@ -12,6 +12,9 @@ use tokio::sync::Mutex;
 /// Length of the fixed trailing statistics window, in seconds.
 pub const PUBLIC_STATS_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 
+/// Length of the fixed trailing week the rollup projection covers, in seconds.
+pub const PUBLIC_WEEK_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
+
 /// Maximum reads admitted for one peer during a budget window.
 ///
 /// The page is cache-backed, so sixty reads per minute permits ordinary
@@ -70,6 +73,8 @@ pub struct PublicStats {
     /// The hourly series over the same window, bounded by the same busiest
     /// models the per-model rows publish.
     pub series: Vec<PublicSeriesPoint>,
+    /// The rollup-backed week published beside the request-backed day.
+    pub week: PublicWeek,
 }
 
 /// Public aggregate for one model, with no provider or account dimensions.
@@ -108,6 +113,102 @@ pub struct PublicSeriesPoint {
     pub input_tokens: i64,
     /// Output tokens in this hour.
     pub output_tokens: i64,
+}
+
+/// Aggregate totals of the rollup-backed week.
+///
+/// The week carries no latency distribution, because the aggregate store keeps
+/// sums and counts rather than per-request rows. The day beside it keeps the
+/// percentiles.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicWeekTotals {
+    /// Total requests in the week.
+    pub requests: i64,
+    /// Error requests in the week.
+    pub errors: i64,
+    /// Total input tokens in the week.
+    pub input_tokens: i64,
+    /// Total output tokens in the week.
+    pub output_tokens: i64,
+    /// Tokens served from a provider cache.
+    pub cache_read_tokens: i64,
+    /// Tokens written to a provider cache.
+    pub cache_write_tokens: i64,
+    /// Output tokens per second of summed upstream latency.
+    pub tokens_per_second: f64,
+    /// Distinct model count in the week.
+    pub distinct_models: i64,
+    /// Cache reads as a share of input plus cache reads, in percent.
+    pub cache_read_share_pct: f64,
+}
+
+/// One model over the week, with its share of the week's requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicWeekModel {
+    /// Model identifier.
+    pub model_id: String,
+    /// Requests for this model in the week.
+    pub requests: i64,
+    /// Error requests for this model in the week.
+    pub errors: i64,
+    /// Input tokens for this model in the week.
+    pub input_tokens: i64,
+    /// Output tokens for this model in the week.
+    pub output_tokens: i64,
+    /// This model's share of the week's requests, in percent.
+    pub share_pct: f64,
+}
+
+/// One model's traffic on one day of the published week.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicWeekDay {
+    /// The UTC day, as YYYY-MM-DD.
+    pub day: String,
+    /// The model the traffic belongs to.
+    pub model_id: String,
+    /// Requests on this day.
+    pub requests: i64,
+    /// Error requests on this day.
+    pub errors: i64,
+    /// Input tokens on this day.
+    pub input_tokens: i64,
+    /// Output tokens on this day.
+    pub output_tokens: i64,
+}
+
+/// The public week read from the aggregate store.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicWeek {
+    /// Length of the reported week in seconds.
+    pub window_seconds: u64,
+    /// Aggregate totals for the week.
+    pub totals: PublicWeekTotals,
+    /// At most 25 per-model rows, ordered by request count descending.
+    pub models: Vec<PublicWeekModel>,
+    /// The daily series, bounded by the same busiest models.
+    pub series: Vec<PublicWeekDay>,
+}
+
+/// A part as a percentage of a whole, rounded to one decimal place.
+///
+/// A zero or negative whole yields zero rather than an undefined ratio, so an
+/// empty week renders as zero instead of as a division error.
+pub fn share_pct(part: i64, whole: i64) -> f64 {
+    if whole <= 0 || part < 0 {
+        return 0.0;
+    }
+    let pct = part as f64 * 100.0 / whole as f64;
+    (pct * 10.0).round() / 10.0
+}
+
+/// Cache reads as a share of input plus cache reads, rounded to one decimal.
+///
+/// The denominator adds the two because providers disagree about whether an
+/// input count already contains a cache read. This is the ratio the page
+/// states, and it is never called a hit rate.
+pub fn cache_read_share_pct(cache_read: i64, input: i64) -> f64 {
+    let total = input.max(0).saturating_add(cache_read.max(0));
+    share_pct(cache_read.max(0), total)
 }
 
 /// Verdict for one public stats read-budget check.
@@ -253,11 +354,12 @@ pub async fn cached(
 mod tests {
     use super::{
         CACHE_TTL, PUBLIC_STATS_BUCKET_LIMIT, PUBLIC_STATS_READ_LIMIT, PublicModelStat,
-        PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals,
-        SingleFlightCache,
+        PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals, PublicWeek,
+        SingleFlightCache, cache_read_share_pct, share_pct,
     };
     use crate::db::repositories::{
         PUBLIC_STATS_MODELS_SQL, PUBLIC_STATS_SERIES_SQL, PUBLIC_STATS_TOTALS_SQL,
+        PUBLIC_WEEK_MODELS_SQL, PUBLIC_WEEK_SERIES_SQL, PUBLIC_WEEK_TOTALS_SQL,
     };
     use std::net::{IpAddr, Ipv6Addr};
     use std::sync::Arc;
@@ -278,6 +380,7 @@ mod tests {
                 p99_ttft_ms: 0.0,
             }],
             series: Vec::new(),
+            week: PublicWeek::default(),
         }
     }
 
@@ -328,6 +431,64 @@ mod tests {
                 .contains("GROUP BY strftime('%Y-%m-%d %H:00:00', r.started_at), r.model_id")
         );
         assert!(PUBLIC_STATS_SERIES_SQL.contains("model_id != '__deprecated__'"));
+    }
+
+    #[test]
+    fn the_week_projection_reads_the_aggregate_store_and_omits_every_forbidden_column() {
+        let forbidden = [
+            "provider_id",
+            "account_id",
+            "account_name",
+            "cost_microdollars",
+            "error_message",
+            "request_id",
+            "bucket_size_s",
+            "protocol",
+            "streamed",
+            "account",
+        ];
+        for sql in [
+            PUBLIC_WEEK_TOTALS_SQL,
+            PUBLIC_WEEK_MODELS_SQL,
+            PUBLIC_WEEK_SERIES_SQL,
+        ] {
+            let sql = sql.to_ascii_lowercase();
+            for column in forbidden {
+                assert!(
+                    !sql.contains(column),
+                    "public week SQL must not contain forbidden column {column}"
+                );
+            }
+            assert!(sql.contains("from usage_rollups") || sql.contains("join usage_rollups"));
+            assert!(sql.contains("datetime('now', '-7 days')"));
+            assert!(
+                !sql.contains('?'),
+                "the public week accepts no caller-supplied parameter"
+            );
+        }
+        assert!(PUBLIC_WEEK_MODELS_SQL.contains("GROUP BY model_id"));
+        assert!(PUBLIC_WEEK_MODELS_SQL.contains("LIMIT 25"));
+        assert!(PUBLIC_WEEK_SERIES_SQL.contains("date(u.bucket_start)"));
+        assert!(PUBLIC_WEEK_SERIES_SQL.contains("LIMIT 25"));
+        // The day keeps its own source, so the percentiles survive.
+        assert!(PUBLIC_STATS_TOTALS_SQL.contains("FROM requests"));
+    }
+
+    #[test]
+    fn share_and_cache_ratios_are_defined_at_zero_and_non_zero_denominators() {
+        assert_eq!(share_pct(0, 0), 0.0);
+        assert_eq!(share_pct(5, 0), 0.0);
+        assert_eq!(share_pct(0, 10), 0.0);
+        assert_eq!(share_pct(10, 10), 100.0);
+        assert_eq!(share_pct(1, 3), 33.3);
+        assert_eq!(share_pct(-1, 10), 0.0);
+        // Cache reads are compared with input plus cache reads, not with
+        // input alone: providers disagree about whether input already
+        // contains a cache read.
+        assert_eq!(cache_read_share_pct(0, 0), 0.0);
+        assert_eq!(cache_read_share_pct(50, 50), 50.0);
+        assert_eq!(cache_read_share_pct(25, 75), 25.0);
+        assert_eq!(cache_read_share_pct(-5, 0), 0.0);
     }
 
     #[tokio::test]

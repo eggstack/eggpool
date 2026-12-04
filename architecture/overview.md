@@ -171,8 +171,9 @@ only when `[payments]` carries a grant credential); operator-public surface at
 `/site/terms`, `/site/privacy`, `/site/quickstart`, the code-owned
 documentation section at `/site/docs`, `/site/docs/quickstart`, `/site/docs/api`,
 `/site/docs/clients`, `/site/docs/models`, `/site/docs/limits`,
-`/site/docs/troubleshooting`, `/site/static/logo/{digest}`,
-`/site/static/favicon/{digest}`, and the self-service registration routes
+`/site/docs/troubleshooting`, `/site/robots.txt`, `/site/sitemap.xml`,
+`/site/static/logo/{digest}`, `/site/static/favicon/{digest}`, and the self-service
+registration routes
 `/site/register`, `/site/register/resend`, `/site/verify`, `/site/recover`,
 `/site/reset` (mounted only under an operator-public deployment profile with
 `[registration].enabled`); dashboard pages at
@@ -190,6 +191,7 @@ admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/users/plan/remove`,
 `/admin/users/override/remove`, `/admin/users/budget`,
 `/admin/site/state`, `/admin/site/page`, `/admin/plans/listing`,
+`/admin/plans/create`, `/admin/plans/update`,
 `/admin/users/upstream/default`, `/admin/users/upstream/grant`,
 `/admin/users/upstream/remove`,
 `/admin/budget/instance`, `/admin/budget/instance/remove`,
@@ -641,7 +643,7 @@ Deep dives: [Core](deep-dive-core.md), [Deployment](deep-dive-deployment.md).
 | Config, reload policy, reload | `rust/src/config.rs`, `rust/src/config_reload_policy.rs`, `rust/src/reload.rs`, `rust/build.rs`, `rust/build_support.rs` | [Core](deep-dive-core.md), [Control](deep-dive-control.md), [Runtime](deep-dive-runtime.md) |
 | HTTP adapters | `rust/src/server/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Dashboard](deep-dive-dashboard.md), [Runtime](deep-dive-runtime.md) |
 | On-prem user access | `rust/src/identity.rs`, `rust/src/web_session.rs`, `rust/src/model_policy.rs`, `rust/src/user_budget.rs`, `rust/src/instance_budget.rs`, `rust/src/personal_upstream.rs`, `rust/src/server/auth.rs`, `rust/src/server/dashboard/admin.rs` | [On-prem user access](deep-dive-on-prem-user-access.md) |
-| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot and embedded `SITE_CSS` pixel design system), `rust/src/public_site_content.rs` (operator-stored content and appearance on `public_site_state`, migration v80), `rust/src/theme.rs` (shared console theme, the code-owned public default palette, and the derived public palette), `rust/src/server/public_site.rs` (the `/site` route group), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, tokens, throttles), `rust/src/server/registration.rs` (the five unauthenticated routes) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
+| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot and embedded `SITE_CSS` pixel design system), `rust/src/public_site_content.rs` (operator-stored content and appearance on `public_site_state`, migration v80, plus the provider-free plan-offer and tariff-rate projections), `rust/src/theme.rs` (shared console theme, the code-owned public default palette, and the derived public palette), `rust/src/server/public_site.rs` (the `/site` route group, including the two code-owned discovery documents and the fallback icon), `rust/src/public_site_docs.rs` (the six code-owned documentation topics and the origin token their examples carry), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, tokens, throttles), `rust/src/server/registration.rs` (the five unauthenticated routes) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
 | Billing settlement and prepaid ledger | `rust/src/billing/` (tariff, settlement, delivery, contract, ledger, payments), `rust/src/coordinator/publication.rs` (the admission snapshot and the admission split), `rust/src/coordinator/finalization.rs` (the durable settlement insert and the ledger debit), `rust/src/server/payments.rs` (the operator credit route) | [Billing settlement](deep-dive-billing.md), [the payment boundary](../docs/payment-boundary.md) |
 | Admission | `rust/src/request/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Transcoder](deep-dive-transcoder.md) |
 | Coordinator finite/streaming | `rust/src/coordinator/`, `rust/src/coordinator/streaming/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Retry](deep-dive-retry.md) |

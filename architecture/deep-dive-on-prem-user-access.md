@@ -384,10 +384,12 @@ absent from `is_unconditionally_public`, which cannot express that profile condi
 topic slug is not a public path and falls through the normal refusal for a nonexistent route; it
 does not render a public shell or styled documentation error page.
 
-Public statistics use separate cached repository projections rather than the dashboard rows. The
-totals, per-model, and hourly-series projections share a fixed trailing 24-hour window; the series
-query accepts no caller-supplied period, buckets requests by hour, uses the same busiest-25-model
-set as the per-model projection, and excludes `__deprecated__`. The switch defaults off, so an
+Public statistics use separate cached repository projections rather than the dashboard rows, and
+they come in two windows. The week is aggregated from `usage_rollups` across every key dimension
+except the model, buckets by day with `date(bucket_start)`, and uses the busiest-25-model set for
+its series. The day keeps the request-backed totals, per-model, and hourly-series projections;
+its series query buckets by hour and excludes `__deprecated__`. Neither query accepts a
+caller-supplied period, and neither can be widened by a request. The switch defaults off, so an
 upgrade publishes no statistics until an administrator enables it. The page now includes a
 one-sentence summary, a freshness line naming when figures were generated and stating that the
 window cannot be changed by a visitor, and an inline SVG “Traffic by hour” chart stacked by model

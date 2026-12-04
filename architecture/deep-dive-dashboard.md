@@ -156,6 +156,54 @@ The public renderer reads the stored appearance per request, so a save is live w
 restart. `rust/src/theme.rs` owns the public palette projection and readability derivation;
 stored colors enter that same derivation as seeds rather than bypassing it.
 
+### Discovery metadata and the declared origin
+
+Every public page carries a meta description built from its own stored subtitle, or the
+branding intro when the subtitle is blank, or its title when both are: one bounded line,
+whitespace collapsed, cut on a character boundary. `rust/src/server/public_site.rs`'s
+`render_shell` takes a `PageIdentity` — title, description, and the page's own route — and
+emits the canonical and the Open Graph and Twitter tags only inside the
+`page.path.zip(site.origin.as_deref())` match, so a page without an origin states its
+description alone rather than a guessed URL.
+
+The origin is `ServerState::public_origin`, a projection of `[registration].base_url` with the
+trailing slash removed, where a leaf carrying whitespace or a control character counts as
+undeclared. It lives on the state rather than a request because the `Host` header is
+caller-controlled, so a canonical built from it would be a cache-poisoning vector for any
+proxy in front of the instance. `local_page_path` owns the mounted route per slug and
+`page_route` layers the operator's external legal document on top for links only, so a
+canonical and a sitemap entry always name this instance.
+
+The two discovery documents read no row beyond the page-enabled flags, so neither can fail
+into a `500`. `/site/robots.txt` allows `/site` and disallows the root — naming neither the
+console nor the API — and appends `Sitemap:` only when an origin exists; `/site/sitemap.xml`
+answers `404` without one, because a sitemap of relative URLs is invalid. `sitemap_paths`
+reads `PAGE_SLUGS` and `topic_path`, so the document cannot drift from the routes the router
+mounts. A registration page passes `PageIdentity::without_canonical`, since its query carries
+a one-time token a canonical would either drop or publish, and the favicon fallback is a
+code-owned digest on the same route as an operator icon because `img-src 'self'` would refuse
+an embedded one.
+
+### Plan authoring in the console
+
+`/admin/plans` is the primary authoring surface for a plan. Its create and edit forms post to
+`/admin/plans/create` and `/admin/plans/update`, which pass the CSRF check and the administrator
+fence and then call `CommercialPlanService` under `with_browser_admin_session`. No handler
+writes the plan tables directly: validation, the `plan.create`/`plan.update` audit rows, and the
+version bump stay single-sourced with the CLI, and the console's limit editor is the CLI's own
+`parse_limit_spec` grammar, so the two surfaces cannot drift. Stored limits round-trip back
+through that grammar, so an edit starts from what is stored instead of from a default. A
+rejected submission renders the service's refusal and leaves stored state unchanged.
+
+The public projection lives in `rust/src/public_site_content.rs`. `listed_plans` reads the
+listed plans with one `LEFT JOIN commercial_plan_limits` and groups in Rust; it selects neither
+`policy_profile_id` nor `enforcement`, so the page publishes the offer without the policy.
+`public_rates` reads the highest `billing_tariff_revisions` revision and aggregates per
+`model_id` alone — the maximum per component, `upper_bound` when the tuples disagree, and
+`free` only when every row is free — and it omits `provider_id`, because routing is load-based
+and a visitor cannot pick a cheaper provider. Both reads run per request; neither is cached,
+and neither has a configuration leaf or a second store.
+
 Legacy auth posture: `[dashboard].public` defaults to `true`, so ordinary
 pages and non-sensitive stats data in `legacy_unmigrated` deployments render
 without an API key. After identity initialization, dashboard pages and every

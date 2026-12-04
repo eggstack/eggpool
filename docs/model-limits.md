@@ -288,7 +288,8 @@ A plan is a named bundle of model authorization and per-window limits. It lets
 an operator describe "the starter plan" once and assign it to many users
 instead of writing the same rule per user and window.
 
-A plan is created with `eggpool users plan create` and carries:
+A plan is created with `eggpool users plan create` or at `/admin/plans` in the administrator
+console, and carries:
 
 - an optional model-policy profile it grants,
 - one limit per model scope and window, drawn from the same four windows as
@@ -310,14 +311,21 @@ overwrote.
 **The price is display metadata.** A plan's price and interval are what an
 operator would show a customer. Nothing in admission, settlement, or
 diagnostics treats them as money owed, and EggPool produces no invoice or
-charge from a plan.
+charge from a plan. A plan's `listed_publicly` flag publishes it on
+`/site/pricing`, where the page shows the price, the interval, and one line per
+limit naming the window, the model scope, and the request, token, concurrency,
+and spend caps. The spend cap is worded as a usage cap, and the plan's policy
+profile and enforcement mode are never published.
 
 **Audit.** Creating, updating, assigning, and clearing a plan appends a row to
 the administrative audit trail. Re-assignment adds history and never edits it,
 and an assignment carries a version so a stale operator action fails closed
 instead of overwriting a newer assignment.
 
-**Operator surfaces.** `eggpool users plan create|update|list|show|assign|unassign`
-and the dashboard's Plans page (`/admin/plans`) both manage plans. The
-dashboard shows every plan with its windows and limits, the current
-assignments, and the assignment controls.
+**Operator surfaces.** The dashboard's Plans page (`/admin/plans`) authors and
+prices plans and runs the assignment controls, and
+`eggpool users plan create|update|list|show|assign|unassign` remains the CLI
+surface. Both authoring paths go through one service, so validation, the
+`plan.create`/`plan.update` audit rows, and the limit grammar are the same
+whichever surface wrote the plan. The dashboard shows every plan with its
+windows and limits, the current assignments, and the assignment controls.

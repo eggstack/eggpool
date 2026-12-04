@@ -415,6 +415,11 @@ fn is_public_site_path(path: &str) -> bool {
         || path == "/site/docs/models"
         || path == "/site/docs/limits"
         || path == "/site/docs/troubleshooting"
+        // The two discovery documents. They describe the pages above and are
+        // listed exactly for the same reason: they exist only while the
+        // surface they describe is mounted.
+        || path == "/site/robots.txt"
+        || path == "/site/sitemap.xml"
         || path.starts_with("/site/static/logo/")
         || path.starts_with("/site/static/favicon/")
         // Self-service registration. The five paths are listed exactly: a
@@ -1179,6 +1184,7 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            public_origin: None,
         };
         for path in [
             "/api/unknown",
@@ -1297,6 +1303,10 @@ mod tests {
             "/site/docs/models",
             "/site/docs/limits",
             "/site/docs/troubleshooting",
+            // The discovery documents join the same gate, so a closed
+            // profile advertises nothing it does not serve.
+            "/site/robots.txt",
+            "/site/sitemap.xml",
         ] {
             assert!(is_public_site_path(path), "{path} is a public path");
             assert!(
@@ -1310,6 +1320,12 @@ mod tests {
             "/site/docs/quickstart/extra",
             "/site/docsindex",
             "/site/docs-api",
+            // The discovery documents are exact names, not a prefix: an
+            // operator cannot reach a public file through one.
+            "/site/robots",
+            "/site/robots.txt/extra",
+            "/site/sitemap",
+            "/site/sitemap.xml/extra",
         ] {
             assert!(!is_public_site_path(path), "{path} is not a public path");
         }

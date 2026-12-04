@@ -180,5 +180,6 @@ pub(super) use routes::{
     sync_accounts, timeseries_page, traces_page,
 };
 pub(super) use site::{
-    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
+    create_plan, set_plan_public_listing, set_public_site_page, set_public_site_state,
+    site_editor_page, update_plan,
 };

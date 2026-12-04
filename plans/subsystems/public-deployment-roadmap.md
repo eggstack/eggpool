@@ -1070,6 +1070,141 @@ Deferred work: a live public model catalogue, a public status feed, per-page
 theming, a visitor-facing theme toggle, an operator-editable transparency
 statement, and any restyling of the console's layout.
 
+### Milestone 21 — Console plan authoring and a pricing page built from real prices
+
+Class: capability
+
+Objective: an operator authors and prices a plan in the console, lists it, and
+the public pricing page renders that plan's offer beside the metered rates the
+active tariff revision actually charges - with no provider identity and no plan
+internals published.
+
+Dependencies: M003 (hard) - the durable plan bundle and its limits are the
+object this milestone authors, and M003 is closed. M005 and M015 (hard) - the
+public site surface and the console content editor are where the page and its
+editor live, and both are closed. ADR-0023 is accepted, so the offer
+projection, the rate projection, the upper-bound rule, and the console-authoring
+boundary are settled. M007 and M009 are soft, because the tariff already exists
+and is revisioned.
+
+Deliverable boundary: a create form and a per-plan edit form on `/admin/plans`
+that call the existing service through the browser session fence; a reviewed
+offer projection on `PublicPlan` and a provider-free projection of the active
+tariff revision; a pricing page rebuilt as plan cards with an offer block, a
+per-model rate table, and an intake-aware call to action; the stylesheet rules
+those blocks need; and the guards that keep provider, account, profile, and
+enforcement facts off the page. No migration, no configuration leaf, no new
+store, no public plan-detail route, no checkout link, and no change to the
+settlement boundary or the tariff revision semantics.
+
+Identifier: `plans/implementation/public-deployment/021-console-plan-authoring-and-public-pricing.md`.
+
+User or operator value: an operator changes a price from the console, and a
+visitor compares plans by what they include and what metered usage costs,
+without either of them learning which provider serves a model.
+
+Exit conditions: a plan created in the console with limits appears on the public
+page once listed and disappears when unlisted; the page renders the plan price
+and interval, its caps per window, and the active revision's per-model rates per
+million tokens; a model with two provider rates publishes the higher component
+and the upper-bound marker; no page or projection carries a provider id, an
+account id, a cost, a profile id, or an enforcement mode; the call to action
+follows the registration setting; and a `local` instance is behaviourally
+identical to the baseline.
+
+Deferred work: a public plan-detail route, a checkout link, per-provider rate
+comparison, tax and invoice display, and a self-service plan change.
+
+### Milestone 22 — A rollup-backed week and a request-backed day on the public statistics page
+
+Class: capability
+
+Objective: `/site/stats` publishes a week of traffic, tokens, cache share,
+per-model share, and a daily series read from `usage_rollups`, beside the
+existing day of success, error, latency, and p50/p99 time-to-first-token read
+from `requests` - each labelled with its own window, with no caller-controlled
+parameter and no new disclosure.
+
+Dependencies: M015 (hard) - the console-editable public site and the existing
+public statistics projection with its cache and read budget are where the page
+and its guards live, and it is closed. M017 (hard) - the statistics page, its
+chart, and its content security policy are the surface this milestone widens,
+and it is closed. ADR-0024 is accepted, so the two-window rule, the source
+split, the cache-share definition, and the no-parameter rule are settled. M020
+is soft, because the page's stylesheet is where the new blocks land.
+
+Deliverable boundary: a rollup-backed week projection and its query family; the
+page rebuilt into two labelled windows with a leaderboard carrying each model's
+share, a cache-share block, and a daily chart; the stylesheet rules those blocks
+need; and the guards that keep the day's SQL unchanged and both windows fixed.
+No migration, no configuration leaf, no stored state, no caller-controlled
+parameter, no seven-day percentile, and no change to the flush task, the rollup
+bucket size, or retention.
+
+Identifier: `plans/implementation/public-deployment/022-rollup-week-and-request-day-on-the-public-statistics-page.md`.
+
+User or operator value: a visitor sees a week of real traffic and a cache
+figure on an instance where a single day is a handful of requests, and can
+still read the latency percentiles the page already published, without either
+window being blended into the other or becoming caller-selectable.
+
+Exit conditions: the page carries *Last 7 days* and *Last 24 hours* and no
+figure appears without its window; the week comes from `usage_rollups` and the
+day's percentiles from the unchanged `requests` queries; the leaderboard
+carries each model's share of the week; the cache share is published as
+cache-read over input plus cache-read, beside the absolute counters; no
+provider, account, cost, request identity, or geography appears; no query
+parameter changes a window, a granularity, or a bound; an instance whose
+rollups are empty renders an empty week and an unchanged day; and a `local`
+instance is behaviourally identical.
+
+Deferred work: seven-day percentiles, distribution counters in the rollup
+writer, a caller-selectable period, a share toggle, and any per-provider or
+per-geography breakdown.
+
+### Milestone 23 — Discovery metadata, discovery artefacts, and an instance-aware public surface
+
+Class: capability
+
+Objective: a crawler, a link preview, and a visitor can describe a public page
+and find the instance's own pages - a meta description, a canonical URL, and
+social tags built from one declared origin, `/site/robots.txt` and
+`/site/sitemap.xml` naming exactly what is published, documentation examples
+that name the operator's origin instead of `https://gateway.example.com`, and a
+same-origin fallback icon on every page.
+
+Dependencies: M005 (hard) - the public site surface and its gate, closed. M017
+(hard) - the code-owned documentation vocabulary and its content security
+policy, closed. M019 and M020 (soft) - the appearance and the type system the
+new markup inherits. ADR-0025 is accepted, so the origin source, the two new
+public paths, the sitemap's contents, and the same-origin icon are settled.
+
+Deliverable boundary: shell metadata, the two code-owned discovery documents
+behind the existing gate, instance-aware documentation substitution, the
+embedded fallback icon, and the guards that keep the paths out of the
+profile-blind list and the Host header out of every URL. No migration, no new
+configuration leaf, no stored description, no operator-editable social image,
+no structured data, and no change to the eight stored slugs or the six
+documentation topics.
+
+Identifier: `plans/implementation/public-deployment/023-discovery-metadata-and-instance-aware-surface.md`.
+
+User or operator value: a shared link renders with a description and a title
+instead of a bare URL, a search engine can index the public pages without
+finding the console, and the documentation stops telling every operator to call
+a domain that does not exist.
+
+Exit conditions: a public page carries a meta description and, when an origin is
+declared, a canonical URL and social tags; `/site/robots.txt` and
+`/site/sitemap.xml` answer under an operator-public profile, name only published
+pages, and are not mounted under `local`; the sitemap's URLs are absolute and
+its set equals the mounted page set; documentation examples name the declared
+origin or no domain at all; every page carries a same-origin fallback icon under
+the unchanged policy; and the full matrix is green.
+
+Deferred work: per-page stored descriptions, operator-editable social images,
+structured data, hreflang, and crawler verification tokens.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1223,3 +1358,6 @@ invariant in §2 regressed.
 | 18 | closed | `plans/implementation/public-deployment/018-public-surface-adopts-the-console-theme.md` | `plans/closure/public-deployment/018-status.md` | None. Hard dependencies M005 and M017 are closed and ADR-0020 is accepted; M015 and M016 are soft. Implemented and closed at baseline `abbc3966`; the closure is `closed`. |
 | 19 | closed | `plans/implementation/public-deployment/019-operator-settable-public-appearance-and-developer-grade-public-site.md` | `plans/closure/public-deployment/019-status.md` | None. Hard dependencies M005, M017, and M018 are closed and ADR-0021 is accepted; M015 and M016 are soft. Implemented and closed at baseline `abbc3966`; the closure is `closed`. |
 | 20 | closed | `plans/implementation/public-deployment/020-public-surface-default-palette-type-system-and-reading-rhythm.md` | `plans/closure/public-deployment/020-status.md` | None. Hard dependency M019 is closed and ADR-0022 is accepted; M017, M015, and M016 are soft. Implemented and closed at baseline `abbc3966`; the closure is `closed`. |
+| 21 | closed | `plans/implementation/public-deployment/021-console-plan-authoring-and-public-pricing.md` | `plans/closure/public-deployment/021-status.md` | None. Hard dependencies M003, M005, and M015 are closed and ADR-0023 is accepted; M007 and M009 are soft. Implemented and closed at baseline `d2559775`; the closure is `closed`. |
+| 22 | closed | `plans/implementation/public-deployment/022-rollup-week-and-request-day-on-the-public-statistics-page.md` | `plans/closure/public-deployment/022-status.md` | None. Hard dependencies M015 and M017 are closed and ADR-0024 is accepted; M020 is soft. Implemented and closed at baseline `d2559775`; the closure is `closed`. |
+| 23 | closed | `plans/implementation/public-deployment/023-discovery-metadata-and-instance-aware-surface.md` | `plans/closure/public-deployment/023-status.md` | None. Hard dependencies M005 and M017 are closed and ADR-0025 is accepted; M019 and M020 are soft. Implemented and closed at baseline `d2559775`; the closure is `closed`. |

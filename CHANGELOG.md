@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Discovery metadata, two discovery documents, and one declared origin.** A public page now
+  states a meta description and, when the operator declared `[registration].base_url`, a
+  canonical link plus the Open Graph and Twitter tags that accompany it — never from the
+  request's `Host` header, which a proxy in front of the instance could poison.
+  `/site/robots.txt` allows the public prefix and disallows the rest without naming the
+  console, the API, or an asset route; `/site/sitemap.xml` lists each enabled stored page, the
+  documentation index, and the six code-owned topics as absolute URLs, and answers `404` when
+  no origin is declared rather than publishing a relative sitemap. Documentation and
+  landing-page examples substitute the declared origin for a `{origin}` token instead of
+  naming `https://gateway.example.com`, and a page whose operator supplied no favicon gets a
+  code-owned same-origin icon, because `img-src 'self'` would refuse an embedded one. No
+  migration and no new configuration leaf: the origin is the registration leaf that already
+  exists.
+
+- **A rollup-backed week beside a request-backed day on the public statistics page.**
+  `/site/stats` now publishes two labelled windows instead of one. *Last 7 days* is aggregated
+  from `usage_rollups` across every dimension except the model: request and error counts,
+  input, output, cache-read, and cache-write tokens, a cache read share, output tokens per
+  second, the distinct-model count, a daily series, and at most 25 per-model rows each carrying
+  its share of the week. *Last 24 hours* keeps the request-backed success and error counts,
+  average latency, and the median and 99th-percentile time to first token, because the aggregate
+  store keeps sums rather than a distribution. Neither window is caller-controlled, neither
+  projection selects a provider, an account, a cost, or a geography, and the cache share is
+  defined as cache reads over input plus cache reads rather than as a hit rate. No migration, no
+  configuration leaf, and no new route.
+
+- **Console plan authoring and a pricing page built from real prices.** Plans are created and
+  edited at `/admin/plans` through the same `CommercialPlanService`, validation, and audit rows
+  (`plan.create`, `plan.update`) the CLI uses, so the browser and `eggpool users plan
+  create|update` cannot drift, and the console's limit editor is the CLI's own limit grammar.
+  `/site/pricing` publishes each listed plan's price, interval, and per-limit model scope,
+  window, and request, token, concurrency, and spend caps — the spend cap worded as a usage cap,
+  and never the plan's policy profile or enforcement mode — beside the active tariff's
+  per-model input, output, cache-read, and cache-write prices. Rates omit the provider and
+  publish the highest component with an upper-bound marker when providers disagree, because
+  routing is load-based. Offers and prices are read per request, and there is no migration and
+  no new configuration leaf: every published field already existed.
+
 - **A code-owned public palette, type system, and reading rhythm.** The public site no longer
   inherits a palette designed for a dense console. An empty stored theme now renders a designed
   default (graphite canvas, one neutral ink, one rule, one accent), `console` is an explicit

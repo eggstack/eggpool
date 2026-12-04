@@ -2646,3 +2646,124 @@ async fn the_plan_listing_toggle_publishes_a_plan_and_unpublishes_it_again() {
     shutdown(handle, task).await;
     database.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_administrator_authors_and_updates_a_plan_from_the_console() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    let (_session, _csrf, admin_cookies) = administrator_session(address).await;
+    let origin = format!("http://{address}");
+
+    let plans = http_request(
+        address,
+        "GET",
+        "/admin/plans",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(plans.starts_with("HTTP/1.1 200"), "{plans}");
+    assert!(
+        plans.contains("/admin/plans/create"),
+        "the plans page offers the create form: {plans}"
+    );
+    let field = hidden_csrf(&plans);
+
+    let created = browser_form_post(
+        address,
+        "/admin/plans/create",
+        &format!(
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+console+plan&price_microdollars=15000000&interval=month&limits=window%3Dday%2Cmax_requests%3D100&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(created.starts_with("HTTP/1.1 303"), "{created}");
+    assert_eq!(
+        response_header(&created, "location").as_deref(),
+        Some("/admin/plans"),
+        "{created}"
+    );
+
+    let service = eggpool::commercial_plan::CommercialPlanService::new(database.clone());
+    let stored = service.show("m021-plan").await.expect("the plan is stored");
+    assert_eq!(stored.plan.price_microdollars, 15_000_000);
+    assert_eq!(stored.plan.interval, "month");
+    assert_eq!(stored.limits.len(), 1);
+    assert_eq!(stored.limits[0].max_requests, Some(100));
+    assert_eq!(stored.limits[0].window.as_str(), "day");
+
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "plan.create" && entry.target_id == "m021-plan"),
+        "a console plan creation is audited"
+    );
+
+    let plans = http_request(
+        address,
+        "GET",
+        "/admin/plans",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    let field = hidden_csrf(&plans);
+    let updated = browser_form_post(
+        address,
+        "/admin/plans/update",
+        &format!(
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=25000000&interval=month&limits=window%3Dmonth%2Cmax_tokens%3D1000000&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(updated.starts_with("HTTP/1.1 303"), "{updated}");
+    let stored = service
+        .show("m021-plan")
+        .await
+        .expect("the plan is still stored");
+    assert_eq!(stored.plan.price_microdollars, 25_000_000);
+    assert_eq!(stored.limits.len(), 1);
+    assert_eq!(stored.limits[0].max_tokens, Some(1_000_000));
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "plan.update" && entry.target_id == "m021-plan"),
+        "a console plan update is audited"
+    );
+
+    // A zero cap is refused before any write, and the stored plan is unchanged.
+    let refused = browser_form_post(
+        address,
+        "/admin/plans/update",
+        &format!(
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=99000000&interval=month&limits=window%3Dday%2Cmax_requests%3D0&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    let stored = service
+        .show("m021-plan")
+        .await
+        .expect("the plan is still stored");
+    assert_eq!(
+        stored.plan.price_microdollars, 25_000_000,
+        "a refused write changes nothing"
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}

@@ -162,10 +162,11 @@ pub struct PublicSitePage {
 
 /// One plan the operator chose to publish.
 ///
-/// The projection is deliberately narrow: a public price list shows what a plan
-/// is called, what it says about itself, and what it is quoted at. It carries
-/// no policy profile and no limit, because those describe the operator's
-/// internal entitlement model rather than an offer.
+/// The projection is a reviewed offer: what the plan is called, what it says
+/// about itself, what it is quoted at, and the caps a buyer receives. It
+/// deliberately carries no policy profile and no enforcement mode, because
+/// those describe the operator's internal entitlement model rather than an
+/// offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicPlan {
     /// The plan id.
@@ -178,6 +179,53 @@ pub struct PublicPlan {
     pub price_microdollars: i64,
     /// The billing interval the price is quoted on.
     pub interval: String,
+    /// The caps the plan grants, one row per window and model scope.
+    pub limits: Vec<PublicPlanLimit>,
+}
+
+/// One cap row of a published plan.
+///
+/// The spend cap is published because it is the fact a buyer compares, and it
+/// is labelled as a cap rather than a charge. The enforcement mode and the
+/// profile reference are not published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicPlanLimit {
+    /// The model the cap is scoped to, or `None` for every model.
+    pub model_id: Option<String>,
+    /// The window the cap applies over: day, five_hour, week, or month.
+    pub window: String,
+    /// The request cap, when the plan carries one.
+    pub max_requests: Option<i64>,
+    /// The token cap, when the plan carries one.
+    pub max_tokens: Option<i64>,
+    /// The spend cap in microdollars, when the plan carries one.
+    pub max_microdollars: Option<i64>,
+    /// The concurrency cap, when the plan carries one.
+    pub max_concurrent: Option<i64>,
+}
+
+/// One model's metered rate from the active tariff revision.
+///
+/// The projection is provider-free by decision: when a model is served by
+/// several providers at different rates, each component is the highest of
+/// them and `upper_bound` is set, because load-based routing means a caller
+/// cannot choose the cheaper provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicRate {
+    /// The model identifier.
+    pub model_id: String,
+    /// Input price in microdollars per million tokens.
+    pub input_price: i64,
+    /// Output price in microdollars per million tokens.
+    pub output_price: i64,
+    /// Cache-read price in microdollars per million tokens.
+    pub cache_read_price: i64,
+    /// Cache-write price in microdollars per million tokens.
+    pub cache_write_price: i64,
+    /// Whether every provider path for this model is free.
+    pub free: bool,
+    /// Whether more than one distinct provider rate backs this row.
+    pub upper_bound: bool,
 }
 
 /// A validated instance-state write.
@@ -283,6 +331,12 @@ pub fn appearance_overrides(
 /// The copy a page actually renders, after the embedded default is applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectivePage {
+    /// The stored slug, which is also the page's route key.
+    ///
+    /// A page that carries its own slug cannot be rendered at another
+    /// page's canonical: the route is read from the copy, never guessed from
+    /// a title.
+    pub slug: String,
     /// The page title.
     pub title: String,
     /// The page subtitle.
@@ -362,6 +416,7 @@ pub fn default_page(slug: &str) -> Option<EffectivePage> {
         _ => return None,
     };
     Some(EffectivePage {
+        slug: slug.to_owned(),
         title: title.to_owned(),
         subtitle: subtitle.to_owned(),
         body: body.to_owned(),
@@ -372,11 +427,13 @@ pub fn default_page(slug: &str) -> Option<EffectivePage> {
 /// the embedded default when the stored field is blank.
 pub fn effective_page(page: &PublicSitePage) -> EffectivePage {
     let fallback = default_page(&page.slug).unwrap_or(EffectivePage {
+        slug: page.slug.clone(),
         title: String::new(),
         subtitle: String::new(),
         body: String::new(),
     });
     EffectivePage {
+        slug: page.slug.clone(),
         title: pick(&page.title, &fallback.title),
         subtitle: pick(&page.subtitle, &fallback.subtitle),
         body: pick(&page.body, &fallback.body),
@@ -784,28 +841,163 @@ pub async fn set_plan_listed(
 }
 
 /// Every plan the operator chose to publish, ordered by id.
+///
+/// One query returns a listed plan joined with each of its caps, so a plan
+/// with no caps still appears exactly once. The join selects only the offer
+/// columns: no profile reference and no enforcement mode reach this struct.
 pub async fn listed_plans(database: &Database) -> Result<Vec<PublicPlan>, PublicSiteContentError> {
     let plans = database
         .call(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id, name, description, price_microdollars, interval \
-                 FROM commercial_plans WHERE listed_publicly = 1 ORDER BY id",
+                "SELECT p.id, p.name, p.description, p.price_microdollars, p.interval, \
+                        l.model_id, l.window, l.max_requests, l.max_tokens, \
+                        l.max_microdollars, l.max_concurrent \
+                 FROM commercial_plans AS p \
+                 LEFT JOIN commercial_plan_limits AS l ON l.plan_id = p.id \
+                 WHERE p.listed_publicly = 1 \
+                 ORDER BY p.id, ifnull(l.model_id, ''), l.window",
             )?;
             let rows = statement
                 .query_map([], |row| {
-                    Ok(PublicPlan {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        description: row.get(2)?,
-                        price_microdollars: row.get(3)?,
-                        interval: row.get(4)?,
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, Option<i64>>(10)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut plans: Vec<PublicPlan> = Vec::new();
+            for (
+                id,
+                name,
+                description,
+                price,
+                interval,
+                model_id,
+                window,
+                requests,
+                tokens,
+                microdollars,
+                concurrent,
+            ) in rows
+            {
+                let index = match plans.iter().position(|plan| plan.id == id) {
+                    Some(index) => index,
+                    None => {
+                        plans.push(PublicPlan {
+                            id: id.clone(),
+                            name,
+                            description,
+                            price_microdollars: price,
+                            interval,
+                            limits: Vec::new(),
+                        });
+                        plans.len() - 1
+                    }
+                };
+                if let Some(window) = window {
+                    plans[index].limits.push(PublicPlanLimit {
+                        model_id,
+                        window,
+                        max_requests: requests,
+                        max_tokens: tokens,
+                        max_microdollars: microdollars,
+                        max_concurrent: concurrent,
+                    });
+                }
+            }
+            Ok(plans)
+        })
+        .await?;
+    Ok(plans)
+}
+
+/// One active-revision row before per-model aggregation.
+#[derive(Debug)]
+struct PublicRateRow {
+    model_id: String,
+    input_price: i64,
+    output_price: i64,
+    cache_read_price: i64,
+    cache_write_price: i64,
+    free: bool,
+}
+
+/// The metered rates of the active tariff revision, one row per model.
+///
+/// The active revision is the highest one stored. Rows are aggregated by model
+/// alone so provider identity never enters the projection: when a model is
+/// served by several providers at different component rates, each component is
+/// the highest of them and the row is marked an upper bound. A model is free
+/// only when every provider path for it is free.
+pub async fn public_rates(database: &Database) -> Result<Vec<PublicRate>, PublicSiteContentError> {
+    let rows = database
+        .call(|connection| {
+            let revision: Option<i64> = connection.query_row(
+                "SELECT MAX(revision) FROM billing_tariff_revisions",
+                [],
+                |row| row.get(0),
+            )?;
+            let Some(revision) = revision else {
+                return Ok(Vec::new());
+            };
+            let mut statement = connection.prepare(
+                "SELECT model_id, input_price, output_price, cache_read_price, \
+                        cache_write_price, free \
+                 FROM billing_tariff_revisions WHERE revision = ?1 \
+                 ORDER BY model_id LIMIT 5000",
+            )?;
+            let rows = statement
+                .query_map([revision], |row| {
+                    Ok(PublicRateRow {
+                        model_id: row.get(0)?,
+                        input_price: row.get(1)?,
+                        output_price: row.get(2)?,
+                        cache_read_price: row.get(3)?,
+                        cache_write_price: row.get(4)?,
+                        free: row.get::<_, i64>(5)? != 0,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
         .await?;
-    Ok(plans)
+
+    let mut rates: Vec<PublicRate> = Vec::new();
+    for row in rows {
+        match rates.iter_mut().find(|rate| rate.model_id == row.model_id) {
+            Some(rate) => {
+                let differs = rate.input_price != row.input_price
+                    || rate.output_price != row.output_price
+                    || rate.cache_read_price != row.cache_read_price
+                    || rate.cache_write_price != row.cache_write_price;
+                rate.upper_bound |= differs;
+                rate.input_price = rate.input_price.max(row.input_price);
+                rate.output_price = rate.output_price.max(row.output_price);
+                rate.cache_read_price = rate.cache_read_price.max(row.cache_read_price);
+                rate.cache_write_price = rate.cache_write_price.max(row.cache_write_price);
+                rate.free &= row.free;
+            }
+            None => rates.push(PublicRate {
+                model_id: row.model_id,
+                input_price: row.input_price,
+                output_price: row.output_price,
+                cache_read_price: row.cache_read_price,
+                cache_write_price: row.cache_write_price,
+                free: row.free,
+                upper_bound: false,
+            }),
+        }
+    }
+    Ok(rates)
 }
 
 /// Whether every plan is publicly listed, keyed by plan id.

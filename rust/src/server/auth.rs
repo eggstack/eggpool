@@ -697,6 +697,7 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            public_origin: None,
         }
     }
 
@@ -1094,6 +1095,7 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            public_origin: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -1141,6 +1143,7 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            public_origin: None,
         };
         let connection = |remote_addr| {
             eggserve_primitives::connection_info::ConnectionInfo::new(
@@ -1183,6 +1186,7 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            public_origin: None,
         };
         let trusted_peer = eggserve_primitives::connection_info::ConnectionInfo::new(
             None,

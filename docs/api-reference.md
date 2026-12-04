@@ -108,7 +108,7 @@ profile does not mount them.
 |--------|------|-------------|
 | `GET` | `/site` | Public home page |
 | `GET` | `/site/stats` | Public statistics when enabled; answers `429` when the per-IP read budget is exhausted |
-| `GET` | `/site/pricing` | Public pricing and listed plans |
+| `GET` | `/site/pricing` | Public pricing: published plan offers and the active tariff's per-model rates |
 | `GET` | `/site/about` | Public about page |
 | `GET` | `/site/faq` | Public frequently asked questions |
 | `GET` | `/site/terms` | Public terms page |
@@ -121,6 +121,8 @@ profile does not mount them.
 | `GET` | `/site/docs/models` | Code-owned `models` documentation topic |
 | `GET` | `/site/docs/limits` | Code-owned `limits` documentation topic |
 | `GET` | `/site/docs/troubleshooting` | Code-owned `troubleshooting` documentation topic |
+| `GET` | `/site/robots.txt` | Code-owned crawler policy: the public prefix is allowed, everything else is disallowed |
+| `GET` | `/site/sitemap.xml` | Code-owned sitemap of the mounted public pages; `404` when the operator declared no origin |
 
 The stored `/site/quickstart` page and the code-owned `/site/docs/quickstart` topic are
 different destinations and carry different titles: the stored page is titled *Quickstart*,
@@ -128,6 +130,34 @@ and the code-owned topic is titled *Endpoint quickstart*. A visitor never meets 
 entries with one name on the same page.
 
 Documentation paths are exact routes, not a `/site/docs/*` prefix. An unknown topic slug gets the same generic response as any other nonexistent path: `401` with `{"detail":"Sign in required"}` on a managed instance, or `404` with an empty body on a legacy-unmigrated instance. Neither case serves the public shell or a styled 404 page.
+
+### Discovery metadata and the declared origin
+
+Every public page states a meta description. A canonical link, the Open Graph and Twitter
+tags that accompany it, and every URL in the two discovery documents come from one origin:
+`[registration].base_url`, the leaf that already exists because a verification link must not
+be built from the request's `Host` header. A canonical has the same reason, so the header is
+never reflected — a caller-controlled header in a canonical is a cache-poisoning vector for
+any proxy in front of the instance.
+
+| Situation | Description tag | Canonical and social tags | `/site/sitemap.xml` |
+|---|---|---|---|
+| `[registration].base_url` set | Present | Present | Served |
+| unset | Present | Omitted entirely | `404` |
+
+`/site/robots.txt` is served in both cases. It allows `/site` and disallows the rest, so the
+console, the API, and the asset routes are excluded by the root rather than named, and a
+`Sitemap:` line appears only when an origin is declared. The sitemap lists only what the
+instance publishes — each enabled stored page at its own route, the documentation index, and
+the six code-owned topics — as one absolute URL each. An operator's own legal document on
+another origin is linked, never listed.
+
+Documentation and landing-page examples carry `{origin}` where a host belongs, and the
+renderer substitutes the declared origin. An instance that declared none shows that stand-in
+rather than a domain that belongs to nobody. A page whose operator supplied no favicon is
+served one from `/site/static/favicon/brand`, a code-owned digest on the same route as an
+operator icon: the public policy is `img-src 'self'`, so an embedded `data:` icon would be
+refused by the policy that keeps the surface script-free.
 
 The public-site appearance is edited in the administrator console at `/admin/site`
 (“Public site content”). Its theme picker has three stored states: **Public default** (the
@@ -154,8 +184,48 @@ renders. Every stored color is a seed for the same readability derivation used f
 colors: readable choices are emitted unchanged, while a seed that would ship unreadable is
 adjusted against the surfaces where its role is used. The appearance is read from stored
 state per public-page request, so a save takes effect on the next request without a restart
-or a new configuration leaf. The landing page does not publish statistics; the existing
-`/site/stats` page, fixed trailing 24-hour window, and per-peer read budget remain unchanged.
+or a new configuration leaf. The landing page does not publish statistics; the existing `/site/stats` page
+publishes two fixed windows — a rollup-backed week and a request-backed day, described
+below — behind the unchanged per-peer read budget.
+
+### Public pricing
+
+`/site/pricing` publishes two projections and no policy.
+
+The **offer** is every plan whose `listed_publicly` flag is set, authored at `/admin/plans` or
+with `eggpool users plan create|update`. A published plan carries its name, description, price,
+and interval, and for each limit its model scope, window, and request, token, concurrency, and
+spend caps. A spend cap is rendered as a usage cap because it is what a buyer compares, not an
+amount owed. `policy_profile_id` and `enforcement` are never selected or rendered.
+
+The **rates** are the highest `billing_tariff_revisions` revision, one row per model, with the
+input, output, cache-read, and cache-write price per million tokens and a free marker. The
+provider is omitted: routing is load-based, so a visitor cannot choose a cheaper provider, and
+a name with no choice behind it would mislead. When providers disagree on a component within
+that revision, the published value is the highest and the row is marked as an upper bound.
+
+Both projections are read per request, so an edit is live on the next request without a
+restart. There is no configuration leaf for a price and no second store.
+
+### Public statistics
+
+`/site/stats` publishes two fixed windows and never blends them.
+
+**Last 7 days** is aggregated from `usage_rollups`, summing away every key dimension except the
+model: request and error counts, input, output, cache-read, and cache-write tokens, a cache read
+share, output tokens per second, the distinct-model count, a daily series, and at most 25
+per-model rows each with its share of the week. The aggregate store keeps sums and counts, so it
+carries no distribution; it is flushed periodically, which the freshness line states.
+
+**Last 24 hours** stays request-backed and keeps the facts the aggregate store cannot supply:
+success and error counts, average latency, and the median and 99th-percentile time to first
+token, plus per-model rows carrying those percentiles.
+
+Neither window is caller-controlled — there is no period, granularity, or share parameter — and
+neither projection selects a provider, an account, a cost, a request identity, or a geography.
+The cache read share is cache-read tokens divided by input tokens plus cache-read tokens, and it
+is never called a hit rate, because providers disagree about whether an input count already
+includes a cache read.
 
 ## Stats & Diagnostics
 
