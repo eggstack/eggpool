@@ -122,7 +122,6 @@ mod routes;
 mod site;
 #[cfg(test)]
 mod tests;
-mod theme;
 
 use api::{
     escape_script_end_tags, grouped_timeseries_json, grouped_timeseries_projection,
@@ -131,6 +130,7 @@ use api::{
 use format::*;
 // The public-site renderer reuses the dashboard's escaping and HTML response
 // helpers instead of owning a second copy of either.
+use crate::theme::*;
 pub(in crate::server) use format::html_escape;
 use render::{
     DASHBOARD_TABLE_OPEN, USAGE_ROW_CAP, UserAdminFacts, dashboard_page_with_body,
@@ -150,7 +150,6 @@ use render::{
 pub(in crate::server) use response::html_response;
 pub(in crate::server) use response::public_html_response;
 use response::static_response;
-use theme::*;
 
 pub(super) use admin::{
     add_member_upstream, assign_user_plan, assign_user_profile, audit_export, audit_page,

@@ -397,6 +397,19 @@ across hours that carry traffic. It uses no script, chart library, or third-part
 `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action
 'self'; frame-ancestors 'none'`. The console retains its own policy.
 
+The public surface is themed by the console. `rust/src/theme.rs` owns the bundled theme assets
+and the projection of a selected theme onto the public roles, so `[dashboard].theme` drives both
+surfaces and no second palette can drift from the other. The projection derives each public role
+from the console token that already carries it and moves a colour only when it would otherwise
+ship unreadable: text, muted text, and the accent clear 4.5:1 against the page, the card, and the
+tinted surface; a control boundary clears 3:1 against the page; and the text on a filled button
+clears 4.5:1 against that fill. The theme block is emitted after the stylesheet, so it wins over
+the embedded defaults, and it declares `color-scheme` rather than deferring to the operating
+system's colour preference — that preference was the source of the unreadable dark palette. The
+chart's six categorical series are not themed, because a monochrome theme cannot supply six
+hue-distinct series; the chart's axis text, grid, and legend take the theme's muted and border
+colours.
+
 ## Public front door
 
 Under an operator-public deployment profile the instance root is a public surface.

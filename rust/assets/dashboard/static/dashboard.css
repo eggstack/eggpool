@@ -745,6 +745,46 @@ td.operator-disabled {
   cursor: pointer;
 }
 
+/* Generic themed form controls.
+
+   The console stylesheet themes the controls that belong to a named
+   component — the period selector, the filter form, the number stepper —
+   but a form that renders a bare <input> or <textarea> fell through to the
+   browser's native control. On a dark theme that native control is a white
+   box: the public site editor, which is nothing but text entry, was a panel
+   of white rectangles. These rules give every plain control the theme's own
+   colours.
+
+   Checkboxes and radio buttons are excluded because the browser draws their
+   own widget, and hidden inputs are excluded because they are not rendered
+   at all.
+
+   The selector list is wrapped in :where() so this rule carries no
+   specificity. A bare `input:not([type="checkbox"])` would outrank
+   `.filter-form input` and `.number-stepper > input[type="number"]`,
+   because each :not() adds its attribute argument to the specificity, so
+   the generic rule would quietly restyle the controls that already have a
+   component treatment. A zero-specificity rule is outranked by every
+   component rule, so a control that has a treatment keeps it and a bare
+   control still gets the theme. */
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])),
+:where(textarea),
+:where(select) {
+  font: inherit;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--card-border);
+  border-radius: 2px;
+  background: var(--card-bg);
+  color: var(--page-text);
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  resize: vertical;
+}
+
 /* Number stepper — themed -/+ boxes flanking the input on the traces
    page.  Visually replaces the browser's native spinner buttons
    (which sit stacked on the right and can't be themed to look like

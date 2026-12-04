@@ -5,7 +5,7 @@
       "path": "db/migrations/checksums.json",
       "category": "sqlite-migrations",
       "source": "rust/assets/db/migrations/checksums.json",
-      "sha256": "3d62c8784a8d6c916be2bc29342de71ac81e9a6915ff8d8393f98df6bbf7e043",
+      "sha256": "8576c987b4fb175d6cbac6af94b6e31b6cfa5e6badfa913f41e19799ef63de3f",
       "identity": "exact"
     },
     {
@@ -47,11 +47,11 @@
       "path": "dashboard/manifest.json",
       "category": "dashboard-assets",
       "source": "rust/assets/dashboard/manifest.json",
-      "sha256": "621fb2f91f0817f02d368df72748d79d76a4b38df0ad72dae38bc9ce6a60b0cb",
+      "sha256": "a3d00c5f72940021054beee87b8cc60088b621826b4de857067328214d313cfa",
       "identity": "exact"
     }
   ],
-  "schema_migration_count": 79,
+  "schema_migration_count": 80,
   "schema_change": true,
   "ownership": "Rust build/runtime embeds these assets; source paths are canonical repository inputs",
   "rollback": "restore the source tree from Git history"

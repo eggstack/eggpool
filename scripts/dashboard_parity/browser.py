@@ -24,6 +24,10 @@ ORACLE_CANDIDATE_CORRECTIONS = {
         "retire the update indicator, account breakdown filter and compact chart "
         "container rules that no renderer produces, and add the skip link, focus "
         "indicators and print rules",
+        "theme the generic form controls with the theme's own tokens so a bare "
+        "input, textarea, or select is no longer a native white box, and carry "
+        "the rule with no specificity so the component-scoped treatments keep "
+        "their own look",
     ),
     "static/dashboard.js": (
         "submit the timeseries filter form natively so the server renders the "

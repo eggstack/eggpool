@@ -42,6 +42,7 @@ mod secret;
 pub(crate) mod security_events;
 pub mod server;
 pub mod task_supervisor;
+pub mod theme;
 pub mod user_budget;
 pub mod version;
 pub mod web_session;
