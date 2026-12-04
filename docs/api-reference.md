@@ -129,6 +129,34 @@ entries with one name on the same page.
 
 Documentation paths are exact routes, not a `/site/docs/*` prefix. An unknown topic slug gets the same generic response as any other nonexistent path: `401` with `{"detail":"Sign in required"}` on a managed instance, or `404` with an empty body on a legacy-unmigrated instance. Neither case serves the public shell or a styled 404 page.
 
+The public-site appearance is edited in the administrator console at `/admin/site`
+(“Public site content”). Its theme picker has three stored states: **Public default** (the
+code-owned palette: an empty value), **Match the console theme** (the stored value `console`,
+which follows `[dashboard].theme`), and a bundled theme name. A stored name that is none of
+those normalises to **Public default** rather than to the console's theme. The color fields are:
+
+| Field | Role | Inherited baseline |
+|---|---|---|
+| `primary_color` | Filled primary action | Configured `[public_site].primary_color` |
+| `accent_color` | Links, secondary action, and status rule | Configured `[public_site].accent_color` |
+| `page_color` | Page canvas | Active public theme |
+| `surface_color` | Card surface | Active public theme |
+| `surface_alt_color` | Tinted surface, including metric tiles, table headers, and code blocks | Active public theme |
+| `text_color` | Body text | Active public theme |
+| `muted_color` | Secondary text | Active public theme |
+| `border_color` | Hairline between surfaces | Active public theme |
+
+A stored value wins over its baseline; an absent value inherits, and an empty field clears
+the override. A theme-projected neutral role is capped at 12% saturation before it seeds the
+public palette, because a body colour saturated enough for a dense console is not a reading
+surface; a stored colour is never capped. The editor's “Inherited baseline” hints show the color the page actually
+renders. Every stored color is a seed for the same readability derivation used for theme
+colors: readable choices are emitted unchanged, while a seed that would ship unreadable is
+adjusted against the surfaces where its role is used. The appearance is read from stored
+state per public-page request, so a save takes effect on the next request without a restart
+or a new configuration leaf. The landing page does not publish statistics; the existing
+`/site/stats` page, fixed trailing 24-hour window, and per-peer read budget remain unchanged.
+
 ## Stats & Diagnostics
 
 | Method | Path | Auth | Description |

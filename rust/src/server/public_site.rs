@@ -27,11 +27,12 @@ use super::{
 use crate::{
     public_site::{BrandAsset, PublicSiteBranding, SITE_CSS},
     public_site_content::{
-        EffectiveBranding, EffectivePage, PAGE_SLUGS, PublicSitePage, PublicSiteState,
+        EffectiveBranding, EffectivePage, PublicSitePage, PublicSiteState, appearance_overrides,
         body_paragraphs, default_page, effective_branding, effective_page, listed_plans, read_page,
         read_pages, read_state,
     },
     public_site_docs::{DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic},
+    theme::{PublicPalette, public_palette, public_palette_css, resolve_public_theme},
 };
 
 static PUBLIC_STATS_READ_BUDGET: std::sync::OnceLock<crate::public_stats::PublicStatsReadBudget> =
@@ -80,7 +81,12 @@ pub(in crate::server) async fn site_landing(State(state): State<AppState>) -> Re
         return not_found();
     };
     let navigation = navigation_markup(&site);
-    let content = render_home(&page, &site.branding, site.pages.as_deref());
+    let content = render_home(
+        &page,
+        &site.branding,
+        site.pages.as_deref(),
+        state.server.registration().is_some(),
+    );
     public_html_response(render_shell(
         &page.title,
         &content,
@@ -370,6 +376,8 @@ struct SiteContent {
     branding: EffectiveBranding,
     state: Option<PublicSiteState>,
     pages: Option<Vec<PublicSitePage>>,
+    /// The palette the console's theme projects onto the public surface.
+    palette: PublicPalette,
 }
 
 impl SiteContent {
@@ -402,11 +410,24 @@ async fn site_content(state: &AppState) -> Option<SiteContent> {
             None
         }
     };
+    // The palette is the theme's, projected onto the public surface, with the
+    // operator's stored appearance applied to it. A stored theme wins over
+    // the console's when it names a bundled theme, and an absent one
+    // inherits the console's.
+    let theme = resolve_public_theme(
+        stored
+            .as_ref()
+            .and_then(|state| state.theme.as_deref())
+            .unwrap_or_default(),
+        &state.server.dashboard_theme,
+    );
+    let palette = public_palette(theme, &appearance_overrides(stored.as_ref(), &effective));
     Some(SiteContent {
         snapshot,
         branding: effective,
         state: stored,
         pages,
+        palette,
     })
 }
 
@@ -478,25 +499,30 @@ fn navigation_markup(site: &SiteContent) -> String {
 }
 
 fn render_navigation(pages: &[PublicSitePage], branding: &EffectiveBranding) -> String {
+    // The labels are code-owned and short. A stored page title is a sentence,
+    // and a sentence in a navigation row is what wrapped the old one onto two
+    // lines. The legal pages are not navigation: they live in the footer.
     let mut links = String::new();
-    for slug in PAGE_SLUGS {
-        let Some(page) = pages.iter().find(|page| page.slug == slug && page.enabled) else {
-            continue;
-        };
-        links.push_str(&navigation_link(
-            page_route(slug, branding),
-            &effective_page(page).title,
-        ));
+    links.push_str(&navigation_link("/site/docs", "Documentation"));
+    for (slug, label) in [
+        ("quickstart", "Quickstart"),
+        ("pricing", "Pricing"),
+        ("stats", "Statistics"),
+        ("about", "About"),
+        ("faq", "FAQ"),
+    ] {
+        if page_enabled(Some(pages), slug) {
+            links.push_str(&navigation_link(page_route(slug, branding), label));
+        }
     }
     format!(r#"<nav class="site-nav" aria-label="Public site">{links}</nav>"#)
 }
 
 fn snapshot_navigation(branding: &EffectiveBranding) -> String {
     let mut links = String::new();
-    for slug in ["home", "pricing"] {
-        if let Some(page) = default_page(slug) {
-            links.push_str(&navigation_link(page_route(slug, branding), &page.title));
-        }
+    links.push_str(&navigation_link("/site/docs", "Documentation"));
+    if default_page("pricing").is_some() {
+        links.push_str(&navigation_link(page_route("pricing", branding), "Pricing"));
     }
     format!(r#"<nav class="site-nav" aria-label="Public site">{links}</nav>"#)
 }
@@ -559,6 +585,7 @@ fn render_home(
     page: &EffectivePage,
     branding: &EffectiveBranding,
     pages: Option<&[PublicSitePage]>,
+    registration_available: bool,
 ) -> String {
     let intro = render_paragraphs(&branding.intro);
     let body = render_paragraphs(&page.body);
@@ -571,10 +598,160 @@ fn render_home(
         )
     };
     let cards = render_home_cards(pages);
+    let command = html_escape(EXAMPLE_REQUEST);
+    let response = html_escape(EXAMPLE_RESPONSE);
+    // The first action is the one a developer actually takes. Registration is
+    // the only route that produces a credential, so it leads when the operator
+    // has opened it; the endpoint quickstart leads when it has not.
+    let (primary, secondary) = if registration_available {
+        (
+            r#"<a class="site-button alt" href="/site/register">Create an account</a>"#,
+            r#"<a class="site-button" href="/site/docs/quickstart">Endpoint quickstart</a>"#,
+        )
+    } else {
+        (
+            r#"<a class="site-button alt" href="/site/docs/quickstart">Endpoint quickstart</a>"#,
+            r#"<a class="site-button" href="/site/docs">Read the documentation</a>"#,
+        )
+    };
     format!(
-        r#"<section class="site-hero"><h1>{}</h1>{subtitle}<div class="site-hero-copy site-intro">{intro}</div><div class="site-actions"><a class="site-button" href="/site/docs/quickstart">Start with the endpoint quickstart</a><a class="site-button alt" href="/site/docs">Read the documentation</a></div></section><section class="site-cards">{cards}</section><section class="site-card site-prose">{body}</section>"#,
-        html_escape(&page.title)
+        r#"<section class="site-hero site-hero-landing"><div class="site-hero-grid"><div class="site-hero-lead"><p class="site-eyebrow"><span class="site-pip" aria-hidden="true"></span>OpenAI-compatible inference gateway</p><h1 class="site-display">{}</h1>{subtitle}<div class="site-hero-copy site-intro">{intro}</div><div class="site-actions">{primary}{secondary}</div></div><div class="site-terminal" aria-label="An example request and its response"><div class="site-terminal-bar"><span class="site-terminal-dot" aria-hidden="true"></span><span class="site-terminal-dot" aria-hidden="true"></span><span class="site-terminal-dot" aria-hidden="true"></span><span class="site-terminal-title">POST /v1/chat/completions</span></div><div class="site-terminal-block"><span class="site-terminal-label">Request</span><pre class="site-terminal-body"><code><span class="site-terminal-key">curl</span> {command}<span class="site-terminal-caret" aria-hidden="true"></span></code></pre></div><div class="site-terminal-block"><span class="site-terminal-label">Response</span><pre class="site-terminal-body"><code><span class="site-terminal-key">200 OK</span>
+<span class="site-terminal-response">{response}</span></code></pre></div></div></div></section>{ticker}<section class="site-band site-band-grid"><div class="site-band-head"><h2>What you actually call</h2><p>Four facts about the wire surface. Everything past them is documentation.</p></div>{spec}</section>{pipeline}{transparency}<section class="site-section"><div class="site-section-head"><h2>Where to start</h2><p>The endpoints, the credential form, the client setup, and the limits that apply.</p></div><div class="site-cards">{cards}</div></section><section class="site-section site-prose">{body}</section>"#,
+        html_escape(&page.title),
+        ticker = render_ticker(),
+        spec = render_spec_strip(),
+        pipeline = render_pipeline(),
+        transparency = render_transparency(),
     )
+}
+
+/// The example request the landing page shows.
+///
+/// The placeholder host and model id are the ones the public documentation
+/// uses, so the example describes the public contract rather than this
+/// instance's own address. The key is a shell variable, never a credential.
+const EXAMPLE_REQUEST: &str = r#"https://gateway.example.com/v1/chat/completions \
+  -H "Authorization: Bearer $EGGPOOL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"<model-id>","messages":[{"role":"user","content":"hello"}]}'"#;
+
+/// The example response the landing page shows.
+///
+/// It is the same shape the endpoint returns, with placeholder identifiers.
+const EXAMPLE_RESPONSE: &str = r#"{"object":"chat.completion","model":"<model-id>","choices":[{"message":{"role":"assistant","content":"Hello!"}}]}"#;
+
+/// One pixel sprite, drawn as a grid of rectangles.
+///
+/// The sprite is a character grid the server expands into one rectangle per
+/// filled cell, so the public surface carries pixel art without an image
+/// asset and without a font download.
+fn pixel_sprite(rows: &[&str]) -> String {
+    let width = rows
+        .iter()
+        .map(|row| row.chars().count())
+        .max()
+        .unwrap_or_default();
+    let height = rows.len();
+    let mut svg = format!(
+        "<svg class=\"site-sprite\" viewBox=\"0 0 {width} {height}\" width=\"{}\" height=\"{}\" shape-rendering=\"crispEdges\" aria-hidden=\"true\" focusable=\"false\">",
+        width * 2,
+        height * 2
+    );
+    for (y, row) in rows.iter().enumerate() {
+        for (x, cell) in row.chars().enumerate() {
+            if cell != '#' {
+                continue;
+            }
+            svg.push_str(&format!(
+                "<rect x=\"{x}\" y=\"{y}\" width=\"1\" height=\"1\"/>"
+            ));
+        }
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+/// The brand mark, drawn as pixels.
+fn brand_sprite() -> String {
+    pixel_sprite(&[
+        "...##...", "..####..", ".##..##.", "##....##", "##....##", ".##..##.", "..####..",
+        "...##...",
+    ])
+}
+
+/// The dart the request path uses between its steps.
+fn arrow_sprite() -> String {
+    // A dart, not a diamond: two chevrons read as movement at 24px, and a
+    // filled lozenge reads as a bullet.
+    pixel_sprite(&[
+        "........", ".##.....", ".###....", ".####...", ".#####..", ".####...", ".###....",
+        ".##.....",
+    ])
+}
+
+/// The technical ticker.
+///
+/// The strip states the properties of the public contract. It carries two
+/// identical halves so the loop is seamless, and the second copy is hidden
+/// from assistive technology so the strip is not read twice.
+fn render_ticker() -> String {
+    let items = [
+        "OPENAI-COMPATIBLE /V1",
+        "SSE STREAMING",
+        "PER-ACCOUNT ROUTING",
+        "QUOTA WINDOWS",
+        "AUDITED USAGE HISTORY",
+        "FIXED 24-HOUR PUBLIC STATISTICS",
+    ];
+    let mut half = String::new();
+    for item in items {
+        half.push_str(&format!(
+            "<span class=\"site-ticker-item\">{}</span>",
+            html_escape(item)
+        ));
+    }
+    format!(
+        "<div class=\"site-ticker\"><div class=\"site-ticker-track\"><div class=\"site-ticker-half\">{half}</div><div class=\"site-ticker-half\" aria-hidden=\"true\">{half}</div></div></div>"
+    )
+}
+
+/// The four facts a developer checks before writing any code.
+///
+/// They are code-owned because they describe the wire contract itself, and
+/// they agree with the documentation the same page links to.
+fn render_spec_strip() -> String {
+    let items = [
+        ("Endpoint", "POST /v1/chat/completions"),
+        ("Discovery", "GET /v1/models"),
+        ("Credential", "Bearer <token>"),
+        ("Streaming", "text/event-stream"),
+    ];
+    let mut html = String::new();
+    for (term, value) in items {
+        html.push_str(&format!(
+            r#"<div class="site-spec-item"><span class="site-spec-term">{}</span><span class="site-spec-value">{}</span></div>"#,
+            html_escape(term),
+            html_escape(value)
+        ));
+    }
+    format!(r#"<div class="site-spec">{html}</div>"#)
+}
+
+/// The request path, from the caller's client to the upstream that serves it.
+fn render_pipeline() -> String {
+    let arrow = arrow_sprite();
+    format!(
+        r#"<section class="site-pipeline" aria-label="The request path"><div class="site-pipeline-node"><span class="site-pipeline-index">01</span><h3>Your client</h3><p>Any OpenAI-compatible SDK, or a plain HTTP call carrying your personal token.</p></div><div class="site-pipeline-arrow" aria-hidden="true">{arrow}</div><div class="site-pipeline-node"><span class="site-pipeline-index">02</span><h3>This gateway</h3><p>Admission, quota windows, model selection, per-account routing, and an audited usage record.</p></div><div class="site-pipeline-arrow" aria-hidden="true">{arrow}</div><div class="site-pipeline-node"><span class="site-pipeline-index">03</span><h3>The upstream</h3><p>The eligible account that serves the model, chosen by load and health rather than by price.</p></div></section>"#
+    )
+}
+
+/// What the instance publishes, and what it never publishes.
+///
+/// The statement is code-owned because it describes the disclosure boundary
+/// itself: an operator cannot publish a claim the projection does not keep.
+fn render_transparency() -> String {
+    r#"<section class="site-band site-transparency"><div class="site-band-head"><h2>What this instance publishes</h2><p>Aggregate traffic is published over a fixed trailing 24-hour window when the operator has enabled it, and the projection behind those figures selects aggregates only. No visitor can widen the window or change the figures.</p></div><div class="site-table-wrap site-facts"><table><thead><tr><th scope="col">Published</th><th scope="col">Never published</th></tr></thead><tbody><tr><td>Request totals, and how many of them errored</td><td>Which upstream provider served a request</td></tr><tr><td>Input and output token totals</td><td>Which account, member, or credential made a request</td></tr><tr><td>Average upstream latency, and p50 and p99 time to first token</td><td>Any request body, prompt, or response</td></tr><tr><td>Per-model request counts, errors, and latency</td><td>Cost, billing, and settlement figures</td></tr><tr><td>How many models are in use</td><td>Request identifiers, and why a request failed</td></tr></tbody></table></div><p class="site-actions"><a class="site-button" href="/site/stats">Open the statistics page</a></p></section>"#
+        .to_string()
 }
 
 /// The landing-page card grid.
@@ -1206,7 +1383,9 @@ fn render_shell(
                 brand
             )
         })
-        .unwrap_or_default();
+        // An operator who supplies no logo still gets the brand mark, drawn
+        // in pixels by the server rather than fetched as an image.
+        .unwrap_or_else(brand_sprite);
     let favicon = site
         .snapshot
         .favicon
@@ -1235,22 +1414,14 @@ fn render_shell(
             r#"<div class="site-actions"><a class="site-button" href="/login">Sign in</a>{register}</div>"#
         )
     };
-    let primary = theme_color(
-        &site.branding.primary_color,
-        &site.snapshot.primary_color,
-        "#16202c",
-    );
-    let accent = theme_color(
-        &site.branding.accent_color,
-        &site.snapshot.accent_color,
-        "#2f7d5c",
-    );
-    let footer = render_footer(&brand, &tagline_text, registration_page);
+    let footer = render_footer(site, &brand, &tagline_text, registration_page);
     let css = SITE_CSS;
-    // The operator's own colors are declared after the stylesheet, so they
-    // win over the embedded defaults instead of being overridden by them.
+    // The theme's palette is declared after the stylesheet, so it wins over
+    // the embedded defaults instead of being overridden by them. The
+    // operator's own colours are already folded into it.
+    let palette = public_palette_css(&site.palette);
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1259,38 +1430,39 @@ fn render_shell(
 {favicon}
 <style>
 {css}
-:root{{--site-primary:{};--site-accent:{}}}
+{palette}
 </style>
 </head>
 <body>
+<a class="site-skip" href="#main">Skip to content</a>
 <div class="site-shell">
 <header class="site-header">
 <div class="site-identity">{logo}<div class="site-brand-text"><a class="site-brand" href="/site">{brand}</a>{tagline}</div></div>
 {actions}
 </header>
 {navigation}
-<main class="site-main">{body}</main>
+<main class="site-main" id="main">{body}</main>
 {footer}
 </div>
 </body>
 </html>
-"#,
+"##,
         html_escape(title),
-        html_escape(&primary),
-        html_escape(&accent),
     )
 }
 
 /// The page footer.
 ///
-/// The footer links only to the code-owned documentation, which is always
-/// mounted, so it never points at a page the operator has withdrawn.
-fn render_footer(brand: &str, tagline: &str, registration_page: bool) -> String {
-    let links = if registration_page {
-        r#"<a href="/site">Back to site</a>"#
-    } else {
-        r#"<a href="/site/docs">Documentation</a><a href="/site/docs/troubleshooting">Troubleshooting</a>"#
-    };
+/// Three columns of small print: the documentation and the quickstart, the
+/// pages the operator has left enabled, and the legal pages. A column never
+/// links to a page the operator has withdrawn, and the legal links moved here
+/// from the navigation because that is where a reader looks for them.
+fn render_footer(
+    site: &SiteContent,
+    brand: &str,
+    tagline: &str,
+    registration_page: bool,
+) -> String {
     let tagline = if tagline.trim().is_empty() {
         String::new()
     } else {
@@ -1299,17 +1471,42 @@ fn render_footer(brand: &str, tagline: &str, registration_page: bool) -> String 
             html_escape(tagline)
         )
     };
-    format!(
-        r#"<footer class="site-footer"><span class="site-footer-brand">{brand}</span>{tagline}<span class="site-footer-links">{links}</span></footer>"#
-    )
-}
-
-fn theme_color(effective: &str, snapshot: &str, default: &str) -> String {
-    if !effective.trim().is_empty() {
-        effective.to_owned()
-    } else if !snapshot.trim().is_empty() {
-        snapshot.to_owned()
-    } else {
-        default.to_owned()
+    if registration_page {
+        return format!(
+            r#"<footer class="site-footer"><div><span class="site-footer-brand">{brand}</span>{tagline}</div><div class="site-footer-col"><span class="site-footer-heading">Site</span><div class="site-footer-links"><a href="/site">Back to site</a></div></div></footer>"#
+        );
     }
+    let pages = site.pages.as_deref();
+    let mut product = String::new();
+    product.push_str(r#"<a href="/site/docs">Documentation</a>"#);
+    if page_enabled(pages, "quickstart") {
+        product.push_str(&format!(
+            r#"<a href="{}">Quickstart</a>"#,
+            html_escape(page_route("quickstart", &site.branding))
+        ));
+    }
+    product.push_str(r#"<a href="/site/docs/models">Models and routing</a>"#);
+    let mut service = String::new();
+    for (slug, label) in [
+        ("about", "About"),
+        ("pricing", "Pricing"),
+        ("stats", "Statistics"),
+        ("faq", "FAQ"),
+    ] {
+        if page_enabled(pages, slug) {
+            service.push_str(&format!(
+                r#"<a href="{}">{}</a>"#,
+                html_escape(page_route(slug, &site.branding)),
+                label
+            ));
+        }
+    }
+    let legal = format!(
+        r#"<a href="{}">Terms of use</a><a href="{}">Privacy</a>"#,
+        html_escape(page_route("terms", &site.branding)),
+        html_escape(page_route("privacy", &site.branding))
+    );
+    format!(
+        r#"<footer class="site-footer"><div><span class="site-footer-brand">{brand}</span>{tagline}</div><div class="site-footer-col"><span class="site-footer-heading">Product</span><div class="site-footer-links">{product}</div></div><div class="site-footer-col"><span class="site-footer-heading">Service</span><div class="site-footer-links">{service}</div></div><div class="site-footer-col"><span class="site-footer-heading">Legal</span><div class="site-footer-links">{legal}<a href="/site/docs/troubleshooting">Troubleshooting</a></div></div></footer>"#
+    )
 }

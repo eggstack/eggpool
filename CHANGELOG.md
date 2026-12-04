@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A code-owned public palette, type system, and reading rhythm.** The public site no longer
+  inherits a palette designed for a dense console. An empty stored theme now renders a designed
+  default (graphite canvas, one neutral ink, one rule, one accent), `console` is an explicit
+  choice that follows `[dashboard].theme`, and a bundled theme name still renders that theme;
+  a name that is none of those normalises to the default instead of to the console's. A
+  theme-projected neutral is capped at 12% saturation, and a stored colour is never capped, so
+  an operator's own palette is served as chosen. The stylesheet splits type by role — headlines
+  in the UI sans stack, monospace only for code, labels, metrics, and navigation — and adds a
+  band rhythm, a dedicated elevation tier capped at four raised elements per page, a visible
+  focus ring, a skip link, 44px targets, and a single scrolling navigation row. The landing page
+  is rebuilt around a raised hero and request example, a specification strip, the request-path
+  pipeline, and the transparency section. Still script-free, still no third-party asset, still
+  every animation inside `prefers-reduced-motion`.
+
+- **The public site now follows the console's theme.** `[dashboard].theme` selects the palette
+  for the console and the public site alike, and the public palette is derived from the theme's
+  own tokens so every public text colour clears WCAG AA in every bundled theme. An operator's
+  configured `primary_color` or `accent_color` still wins over the theme's, and the embedded
+  navy-and-green defaults are retired in favour of the theme's colours. The console's own form
+  controls are themed too, so the site editor no longer renders native white boxes on a dark
+  theme.
+
+- **Operator-stored public appearance and pixel design system.** Migration v80 adds nullable
+  theme and color-role overrides to the existing `public_site_state` singleton. Operators use
+  `/admin/site` to select a bundled public theme and edit the role colors; empty values inherit,
+  and unreadable color seeds are adjusted through the same derivation as theme colors. The public
+  pages read stored appearance per request, so changes need no restart. The landing page's
+  code-owned pixel geometry is palette-driven and includes server-drawn SVG sprites, a technical
+  request example, a request-path pipeline, and a transparency section. It runs no script, loads
+  no third-party asset, and keeps CSS animation rules behind `prefers-reduced-motion`. Public
+  statistics remain on `/site/stats` behind the existing read budget; the route set and `local`
+  profile behavior are unchanged.
+
 - **Public documentation and hourly traffic statistics.** Visitors on operator-public instances
   can browse six documentation topics from the landing page and public-site footer. The statistics
   page summarizes the fixed trailing 24 hours, says when its figures were generated, and charts

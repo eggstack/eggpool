@@ -119,8 +119,6 @@ brand_name = "Acme Gateway"
 tagline = "One gateway, many upstreams."
 intro = "A single endpoint in front of several upstream providers."
 pricing_copy = "Ask the operator for the plans and terms that apply to you."
-primary_color = "#16202c"
-accent_color = "#2f7d5c"
 terms_url = "https://example.com/terms"
 privacy_url = "https://example.com/privacy"
 ```
@@ -136,8 +134,21 @@ is read.
 | `tagline` | At most 200 characters. |
 | `intro` | At most 2000 characters. |
 | `pricing_copy` | At most 4000 characters. |
-| `primary_color`, `accent_color` | Empty or exactly `#rrggbb`. |
+| `primary_color`, `accent_color` | Empty or exactly `#rrggbb`. Empty inherits the active public theme's colour. |
 | `terms_url`, `privacy_url` | Empty or an absolute `http`/`https` URL. |
+
+Operators set the public theme and per-role colors in `/admin/site` (“Public site content”).
+The theme is one of three stored states: empty renders the code-owned public default, `console`
+follows `[dashboard].theme`, and a bundled theme name renders that theme; any other stored name
+normalises to the public default. `primary_color` and `accent_color` inherit their configured
+`[public_site]` baselines when those are set and the active public theme when they are not,
+which is what lets an instance with no configured brand colour render the designed palette;
+other roles inherit from the active public theme. A theme-projected neutral is capped at 12%
+saturation, and a stored colour is not.
+A stored color is a seed for the same readability derivation as theme colors: readable values
+are preserved and an unreadable value is adjusted rather than shipped. Appearance state is read
+per request, so a saved change takes effect on the next request without a restart. The public
+pages still use inline CSS, with no script or third-party asset.
 
 The console editor at `/admin/site` manages the stored branding overrides and the fixed page
 set. Stored values are bounded in characters and page bodies are plain text (not markup):
@@ -156,9 +167,9 @@ set. Stored values are bounded in characters and page bodies are plain text (not
 
 A stored value wins over the corresponding configured `[public_site]` leaf. If both are set,
 the console value is the one visitors see; when no stored override exists, the configured value
-is used before the embedded default. Every configured key remains restart-required because its
-branding belongs to the published runtime generation. Operator branding colors are emitted after
-the public stylesheet so the selected colors take effect.
+is used before the embedded default. Existing configuration leaves remain restart-required because their branding belongs to the
+published runtime generation; the separate stored appearance overrides are read per request
+and are live.
 
 Public stats cover the fixed trailing 24 hours and use a short-lived process-local cache. When
 `stats_enabled` is on, aggregate totals include request, success and error counts, input/output

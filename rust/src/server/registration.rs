@@ -139,10 +139,18 @@ async fn public_document(state: &AppState, title: &str, body: &str) -> String {
             tracing::warn!(
                 "public site branding unavailable for registration page; using the public fallback shell"
             );
+            // The fallback shell carries the theme's palette too, so the
+            // one page that renders without a branding snapshot is not the
+            // one page that keeps the old colours.
+            let palette = crate::theme::public_palette_css(&crate::theme::public_palette(
+                &state.server.dashboard_theme,
+                &crate::theme::PublicPaletteOverrides::default(),
+            ));
             format!(
-                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}</style></head><body><div class=\"site-shell\"><header class=\"site-header\"><a class=\"site-brand\" href=\"/site\">EggPool</a></header><nav class=\"site-nav site-back\" aria-label=\"Site navigation\"><a href=\"/site\">Back to site</a></nav><main class=\"site-main\">{}</main><footer class=\"site-footer\">EggPool</footer></div></body></html>",
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}{}</style></head><body><a class=\"site-skip\" href=\"#main\">Skip to content</a><div class=\"site-shell\"><header class=\"site-header\"><a class=\"site-brand\" href=\"/site\">EggPool</a></header><nav class=\"site-nav site-back\" aria-label=\"Site navigation\"><a href=\"/site\">Back to site</a></nav><main class=\"site-main\" id=\"main\">{}</main><footer class=\"site-footer\">EggPool</footer></div></body></html>",
                 html_escape(title),
                 crate::public_site::SITE_CSS,
+                palette,
                 body
             )
         }

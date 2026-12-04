@@ -386,7 +386,7 @@ is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
 Migrations (`rust/assets/db/migrations/`,
-currently v1–v79 with `checksums.json`) are embedded and immutable; commit or
+currently v1–v80 with `checksums.json`) are embedded and immutable; commit or
 ownership ambiguity fails closed; startup reconciliation repairs only covered
 states. Repositories accept no unbounded diagnostic content and never store
 credentials, prompts, raw bodies, or cache keys.
@@ -641,7 +641,7 @@ Deep dives: [Core](deep-dive-core.md), [Deployment](deep-dive-deployment.md).
 | Config, reload policy, reload | `rust/src/config.rs`, `rust/src/config_reload_policy.rs`, `rust/src/reload.rs`, `rust/build.rs`, `rust/build_support.rs` | [Core](deep-dive-core.md), [Control](deep-dive-control.md), [Runtime](deep-dive-runtime.md) |
 | HTTP adapters | `rust/src/server/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Dashboard](deep-dive-dashboard.md), [Runtime](deep-dive-runtime.md) |
 | On-prem user access | `rust/src/identity.rs`, `rust/src/web_session.rs`, `rust/src/model_policy.rs`, `rust/src/user_budget.rs`, `rust/src/instance_budget.rs`, `rust/src/personal_upstream.rs`, `rust/src/server/auth.rs`, `rust/src/server/dashboard/admin.rs` | [On-prem user access](deep-dive-on-prem-user-access.md) |
-| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot), `rust/src/server/public_site.rs` (the `/site` route group), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, tokens, throttles), `rust/src/server/registration.rs` (the five unauthenticated routes) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
+| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot and embedded `SITE_CSS` pixel design system), `rust/src/public_site_content.rs` (operator-stored content and appearance on `public_site_state`, migration v80), `rust/src/theme.rs` (shared console theme, the code-owned public default palette, and the derived public palette), `rust/src/server/public_site.rs` (the `/site` route group), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, tokens, throttles), `rust/src/server/registration.rs` (the five unauthenticated routes) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
 | Billing settlement and prepaid ledger | `rust/src/billing/` (tariff, settlement, delivery, contract, ledger, payments), `rust/src/coordinator/publication.rs` (the admission snapshot and the admission split), `rust/src/coordinator/finalization.rs` (the durable settlement insert and the ledger debit), `rust/src/server/payments.rs` (the operator credit route) | [Billing settlement](deep-dive-billing.md), [the payment boundary](../docs/payment-boundary.md) |
 | Admission | `rust/src/request/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Transcoder](deep-dive-transcoder.md) |
 | Coordinator finite/streaming | `rust/src/coordinator/`, `rust/src/coordinator/streaming/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Retry](deep-dive-retry.md) |

@@ -11,7 +11,8 @@ owns their pure HTML projections. Its `mod.rs` is a
 thin facade that preserves the route entry points consumed by
 `rust/src/server/mod.rs`. `routes.rs` owns page request parsing and bounded
 data gathering; `api.rs` owns dashboard JSON request parsing and projections;
-`assets.rs` and `theme.rs` own static/theme delivery; `response.rs` owns
+`assets.rs` owns static delivery and the shared `crate::theme` module owns theme
+delivery; `response.rs` owns
 response/degraded helpers; and `format.rs` owns shared escaping and scalar
 formatting. Pure page renderers live under `render/`: `mod.rs` (per-page
 dispatch), `layout.rs`,
@@ -132,6 +133,29 @@ the embedded `rust/assets/dashboard/themes/*.toml` set parsed into CSS
 variables. Static assets carry explicit cache headers; failures to read
 dashboard data never block inference.
 
+### Public site appearance editor
+
+The administrator's `/admin/site` (“Public site content”) form owns the public appearance
+controls alongside site copy. Its theme picker offers **Public default**, **Match the console
+theme**, and then `rust/src/theme.rs::THEME_NAMES`. The three stored states are deliberate: an
+empty value renders `theme.rs::PUBLIC_DEFAULT_PALETTE`, `console` renders
+`[dashboard].theme`, and a bundled name renders that theme; a name that is none of them
+normalises to the public default. The public default is code-owned because a theme tuned for a
+dense console is not a reading surface, and an instance that was never edited must still ship a
+composed public face. A theme-projected neutral is capped at 12% saturation before it seeds
+anything; an operator's own stored colour is never capped.
+The color fields are `primary_color`, `accent_color`, `page_color`, `surface_color`,
+`surface_alt_color`, `text_color`, `muted_color`, and `border_color`: they control the primary
+action, accent links/actions, page canvas, card and tinted surfaces, body and muted text, and
+surface borders. The primary and accent baselines are the configured `[public_site]` values when
+set and the active public theme when not, which is what lets an instance that configured no
+brand colour render the designed accent; the other roles inherit from the active public theme. Each “Inherited baseline” hint names the
+color actually rendered, after readability adjustment. Clearing a field removes its override.
+
+The public renderer reads the stored appearance per request, so a save is live without a
+restart. `rust/src/theme.rs` owns the public palette projection and readability derivation;
+stored colors enter that same derivation as seeds rather than bypassing it.
+
 Legacy auth posture: `[dashboard].public` defaults to `true`, so ordinary
 pages and non-sensitive stats data in `legacy_unmigrated` deployments render
 without an API key. After identity initialization, dashboard pages and every
@@ -169,7 +193,7 @@ page, not a fragment.
   `--color-success` / `--color-warning` / `--color-error` / `--color-info` /
   `--text-muted` tokens, moved to a lightness that clears WCAG AA (4.5:1)
   against `--card-bg`, and placed on a lightness ladder so two roles never
-  collapse onto one colour. The guard in `theme.rs` measures the values the
+  collapse onto one colour. The guard in `rust/src/theme.rs` measures the values the
   server serves, so a theme change cannot silently invalidate it, and it
   rejects a deliberately failing colour.
 - **Chart surface.** The chart loading path ends in a rendered chart or an

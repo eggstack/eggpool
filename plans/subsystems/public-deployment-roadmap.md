@@ -910,6 +910,166 @@ Deferred work: operator-editable documentation, a caller-selected statistics
 period and any historical chart, a public model catalogue, a public health
 indicator, a public status feed, and any restyling of the console.
 
+### Milestone 18 — The public surface adopts the console theme
+
+Class: capability
+
+Objective: a visitor to an operator-public instance sees a public site that
+looks like the console the operator themes, and every public page in every
+bundled theme is readable: the theme's tokens are the source, the public
+palette is derived from them against a readability floor per role, and the
+operating system's colour preference is no longer a palette source.
+
+Dependencies: M005 (hard) - the public site surface is what the theme
+projection lands on. M017 (hard) - the public stylesheet, the registration
+surface, and the statistics chart are the surfaces this milestone restyles,
+and M017 is closed. ADR-0020 is accepted, so the shared theme module, the
+derived palette, the branding-colour precedence, the unthemed series
+palette, and the no-configuration decision are settled. M015 and M016 are
+soft.
+
+Deliverable boundary: the theme system moves from a console-private module
+to a shared crate-level module; a derived public palette with one
+readability floor per role; the public stylesheet retires its
+`prefers-color-scheme` block and takes its palette from the theme; the
+operator's branding colour wins and is readability-checked the same way; the
+console's generic form controls are themed; the chart's axis text meets the
+12-pixel floor; and Rust unit and HTTP tests and tooling guards. No public
+theme picker, no visitor-facing light or dark toggle, no themed chart
+series, no second configuration leaf, no migration, and no stored state.
+
+Identifier: `plans/implementation/public-deployment/018-public-surface-adopts-the-console-theme.md`.
+
+User or operator value: one theme leaf gives the operator a single visual
+identity across the console and the public site, and every public page in
+every bundled theme is readable rather than merely decorated.
+
+Exit conditions: a public page served under an operator-public profile
+carries the selected theme's palette and the operating system's colour
+preference is no longer consulted; every bundled theme's public palette
+clears 4.5:1 for text, muted text, and the accent against the page, the
+card, and the tinted surface, and 3:1 for the control boundary against the
+page; an operator's configured branding colour is used in preference to the
+theme's and is moved only when it would otherwise ship unreadable; an unset
+branding colour inherits the theme's and the console editor names the
+colour the page renders; the console's generic form controls are themed and
+the site editor shows no native white input; no public page contains a
+script element or an external resource reference; and a `local` instance is
+behaviourally identical to the baseline.
+
+Deferred work: a public theme picker, a visitor-facing light or dark
+toggle, per-page theming, a themed chart series palette, and any restyling
+of the console's layout.
+
+### Milestone 19 — The operator-settable public appearance and the developer-grade public site
+
+Class: capability
+
+Objective: an operator controls the public site's appearance live from the
+console — a theme name and one colour per palette role, every one of them
+readability-checked the same way the theme's own colours are — and a visitor
+to an operator-public instance lands on a public site that reads as a product
+a developer would choose: a hero, a terminal, the request path, and a
+statement of what the instance publishes and what it never publishes.
+
+Dependencies: M005 (hard) - the public site surface is what the appearance
+lands on. M017 (hard) - the public stylesheet, the documentation section, and
+the statistics chart are the surfaces this milestone restyles, and M017 is
+closed. M018 (hard) - the shared theme module and the derived palette are the
+substrate the appearance is projected onto, and M018 is closed. ADR-0021 is
+accepted, so the stored appearance, the derivation order, the design system,
+and the motion guard are settled. M015 and M016 are soft.
+
+Deliverable boundary: one additive migration that gives the public site
+singleton a theme column and one colour column per palette role; the stored
+state, its validation, its read, and its write; a palette projection whose
+role seeds are the operator's stored overrides; the console site editor's
+theme picker and colour fields; a code-owned pixel design system with
+stepped, reduced-motion-safe CSS motion; and a landing page rebuilt as a
+hero, a terminal panel, a technical ticker, a request-path pipeline, a
+transparency section, and a documentation grid. No configuration leaf, no
+second appearance store, no public route, no stored page, no script, no
+third-party asset, and no change to the statistics window, the projection, or
+the read budget.
+
+Identifier: `plans/implementation/public-deployment/019-operator-settable-public-appearance-and-developer-grade-public-site.md`.
+
+User or operator value: the operator sets the public site's look from the
+console and sees it on the next request, and a developer visiting the site
+learns the endpoint, the request path, and the operator's disclosure
+boundary without reading anything else.
+
+Exit conditions: a stored theme name wins over the console's theme and an
+absent one inherits it; an unknown theme name is refused on write and
+normalised on read; a stored colour that would ship unreadable is moved and
+one that already clears its floor is rendered as chosen; the editor's
+inherited-baseline hint names the colour the page renders; every public page
+renders the design system in a dark theme and in a light theme; every
+animation is CSS-only and disabled under a reduced-motion preference; no
+public page contains a script element or a third-party asset; the landing
+page reads no statistics; and a `local` instance is behaviourally identical
+to the baseline.
+
+Deferred work: a visitor-facing theme toggle, per-page theming, live figures
+on the landing page, an operator-editable transparency statement, a public
+model catalogue, a public status feed, and any restyling of the console's
+layout.
+
+### Milestone 20 — The code-owned public palette, type system, and reading rhythm
+
+Class: capability
+
+Objective: the public site stops inheriting a palette that was designed for a
+dense console. An instance nobody edited renders a designed public face - a
+graphite canvas, one neutral ink, one rule, one accent - and a visitor reads a
+surface that states the wire contract, the request path, and the disclosure
+boundary in the order a developer looks for them.
+
+Dependencies: M019 (hard) - the stored appearance, the palette projection, and
+the pixel design system are the substrate this milestone corrects, and M019 is
+closed. ADR-0022 is accepted, so the three stored theme states, the neutral
+chroma cap, the type split, the three elevation tiers, and the accessibility
+floor are settled. M017 is soft, for the documentation and statistics surfaces
+this milestone restyles. M015 and M016 are soft.
+
+Deliverable boundary: a code-owned default palette in `rust/src/theme.rs`
+with its three-state theme resolution and the 12% neutral cap for
+theme-projected colours; the palette derivation seeding the control boundary
+from its own designed value instead of re-lifting the hairline; a stylesheet
+rebuilt around a type split by role, three elevation tiers, a band rhythm, one
+scrolling navigation row, a focus ring, a skip link, and 44px targets; a
+landing page rebuilt around a raised hero and a request example, a
+specification strip, and alternating section bands; a footer and navigation
+reorganised so the legal links leave the header; and the registration shell
+carrying the same skip link and main landmark. No migration, no configuration
+leaf, no second appearance store, no public route, no stored page, no script,
+no third-party asset, and no change to the statistics window, the projection,
+or the read budget.
+
+Identifier: `plans/implementation/public-deployment/020-public-surface-default-palette-type-system-and-reading-rhythm.md`.
+
+User or operator value: an operator who never opens the editor ships a public
+site that reads as composed rather than inherited, and a developer visiting it
+can find the endpoint, the credential form, the streaming contract, and the
+operator's disclosure boundary without hunting through the page.
+
+Exit conditions: an empty stored theme renders the code-owned default and
+`console` renders `[dashboard].theme`; an unknown stored name normalises to
+the public default; a theme-projected neutral is capped at 12% saturation and a
+stored colour is never capped; the designed surface and control boundary are
+served as written rather than replaced by the derivation; every heading renders
+in the UI sans stack and monospace appears only on code, labels, metrics, and
+navigation; at most four elements per page carry a raised shadow; the
+navigation occupies one row; every interactive element carries a focus ring and
+a 44px target; the shell carries a skip link with a reachable target; no page
+scrolls horizontally; no public page contains a script element or a third-party
+asset; the landing page reads no statistics; and a `local` instance is
+behaviourally identical to the baseline.
+
+Deferred work: a live public model catalogue, a public status feed, per-page
+theming, a visitor-facing theme toggle, an operator-editable transparency
+statement, and any restyling of the console's layout.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1060,3 +1220,6 @@ invariant in §2 regressed.
 | 15 | implemented | `plans/implementation/public-deployment/015-console-editable-public-site-and-public-stats.md` | `plans/closure/public-deployment/015-status.md` | None. Hard dependencies M003, M005, and M006 are closed and ADR-0017 is accepted; M011 and M013 are soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
 | 16 | closed | `plans/implementation/public-deployment/016-public-front-door-for-operator-public-instances.md` | `plans/closure/public-deployment/016-status.md` | None. Hard dependency M005 is closed and ADR-0018 is accepted; M015 is soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
 | 17 | closed | `plans/implementation/public-deployment/017-public-information-experience.md` | `plans/closure/public-deployment/017-status.md` | None. Hard dependency M005 is closed and ADR-0019 is accepted; M015 and M016 are soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
+| 18 | closed | `plans/implementation/public-deployment/018-public-surface-adopts-the-console-theme.md` | `plans/closure/public-deployment/018-status.md` | None. Hard dependencies M005 and M017 are closed and ADR-0020 is accepted; M015 and M016 are soft. Implemented and closed at baseline `abbc3966`; the closure is `closed`. |
+| 19 | closed | `plans/implementation/public-deployment/019-operator-settable-public-appearance-and-developer-grade-public-site.md` | `plans/closure/public-deployment/019-status.md` | None. Hard dependencies M005, M017, and M018 are closed and ADR-0021 is accepted; M015 and M016 are soft. Implemented and closed at baseline `abbc3966`; the closure is `closed`. |
+| 20 | closed | `plans/implementation/public-deployment/020-public-surface-default-palette-type-system-and-reading-rhythm.md` | `plans/closure/public-deployment/020-status.md` | None. Hard dependency M019 is closed and ADR-0022 is accepted; M017, M015, and M016 are soft. Implemented and closed at baseline `abbc3966`; the closure is `closed`. |

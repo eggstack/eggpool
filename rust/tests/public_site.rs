@@ -783,6 +783,13 @@ fn empty_state() -> StateUpdate {
         accent_color: None,
         terms_url: None,
         privacy_url: None,
+        theme: None,
+        page_color: None,
+        surface_color: None,
+        surface_alt_color: None,
+        text_color: None,
+        muted_color: None,
+        border_color: None,
     }
 }
 
@@ -1358,5 +1365,359 @@ async fn no_public_page_carries_a_script_or_an_external_resource() {
             "{path} links an external stylesheet: {body}"
         );
         assert!(!body.contains("<iframe"), "{path} frames: {body}");
+    }
+}
+
+/// WCAG AA for normal text on a public reading surface.
+const PUBLIC_TEXT_CONTRAST_FLOOR: f64 = 4.5;
+
+/// WCAG 1.4.11 for a boundary that carries meaning.
+const PUBLIC_CONTROL_CONTRAST_FLOOR: f64 = 3.0;
+
+/// The palette block the served page carries.
+///
+/// The page embeds the stylesheet's own defaults first and the theme's block
+/// second, so the theme's block is the last `:root` in the document.
+fn served_palette_block(body: &str) -> String {
+    let index = body
+        .rfind(":root{")
+        .expect("the served page carries a palette block");
+    body[index..].to_owned()
+}
+
+/// One declaration from the served palette block.
+fn palette_variable(block: &str, name: &str) -> String {
+    let prefix = format!("--{name}:");
+    let start = block
+        .find(&prefix)
+        .unwrap_or_else(|| panic!("the palette declares {prefix}"))
+        + prefix.len();
+    let rest = &block[start..];
+    let value_start = rest
+        .find(|character: char| !character.is_whitespace())
+        .unwrap_or(0);
+    let rest = &rest[value_start..];
+    let end = rest
+        .find(';')
+        .unwrap_or_else(|| panic!("the {name} declaration is terminated"));
+    rest[..end].trim().to_owned()
+}
+
+/// The relative luminance of a six-digit hex colour (WCAG 2.x).
+fn palette_luminance(color: &str) -> f64 {
+    let trimmed = color.strip_prefix('#').unwrap_or(color);
+    assert_eq!(trimmed.len(), 6, "{color} is not a six-digit hex colour");
+    let channel = |value: u8| {
+        let value = f64::from(value) / 255.0;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let red = channel(u8::from_str_radix(&trimmed[0..2], 16).expect("red channel"));
+    let green = channel(u8::from_str_radix(&trimmed[2..4], 16).expect("green channel"));
+    let blue = channel(u8::from_str_radix(&trimmed[4..6], 16).expect("blue channel"));
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
+/// The contrast ratio between two hex colours (WCAG 2.x).
+fn palette_contrast(first: &str, second: &str) -> f64 {
+    let first = palette_luminance(first);
+    let second = palette_luminance(second);
+    let (high, low) = if first > second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    (high + 0.05) / (low + 0.05)
+}
+
+#[tokio::test]
+async fn the_served_public_page_carries_a_readable_theme_palette() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    for path in ["/site", "/site/pricing", "/site/about"] {
+        let (status, _headers, body) = get(&app, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let block = served_palette_block(&body);
+        let page = palette_variable(&block, "site-page");
+        let surface = palette_variable(&block, "site-surface");
+        let surface_alt = palette_variable(&block, "site-surface-2");
+        let text = palette_variable(&block, "site-text");
+        let muted = palette_variable(&block, "site-muted");
+        let accent = palette_variable(&block, "site-accent");
+
+        // The theme is the palette source, so the page declares the colour
+        // scheme rather than deferring to the operating system.
+        assert!(
+            block.contains("color-scheme:"),
+            "{path} declares the theme's colour scheme: {block}"
+        );
+
+        for (role, colour) in [
+            ("text", text.as_str()),
+            ("muted", muted.as_str()),
+            ("accent", accent.as_str()),
+        ] {
+            for background in [&page, &surface, &surface_alt] {
+                let ratio = palette_contrast(colour, background);
+                assert!(
+                    ratio >= PUBLIC_TEXT_CONTRAST_FLOOR,
+                    "{path}: the {role} colour {colour} on {background} is {ratio:.2}:1"
+                );
+            }
+        }
+
+        // The text on a filled button reads against that button's fill.
+        let primary = palette_variable(&block, "site-primary");
+        let primary_text = palette_variable(&block, "site-primary-text");
+        let ratio = palette_contrast(&primary_text, &primary);
+        assert!(
+            ratio >= PUBLIC_TEXT_CONTRAST_FLOOR,
+            "{path}: the primary text {primary_text} on {primary} is {ratio:.2}:1"
+        );
+
+        // The control boundary carries meaning, so it clears the non-text
+        // floor against the page.
+        let control_border = palette_variable(&block, "site-border-strong");
+        let ratio = palette_contrast(&control_border, &page);
+        assert!(
+            ratio >= PUBLIC_CONTROL_CONTRAST_FLOOR,
+            "{path}: the control boundary {control_border} on {page} is {ratio:.2}:1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_readable_operator_branding_colour_wins_over_the_theme() {
+    let (_directory, database) = database().await;
+    let mut config = public_config();
+    config.public_site.primary_color = "#7cc4ff".to_owned();
+    config.public_site.accent_color = "#ffd166".to_owned();
+    let app = build_router(app_state(config, database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let block = served_palette_block(&body);
+    assert_eq!(
+        palette_variable(&block, "site-primary"),
+        "#7cc4ff",
+        "the operator's readable primary wins over the theme's: {block}"
+    );
+    assert_eq!(
+        palette_variable(&block, "site-accent"),
+        "#ffd166",
+        "the operator's readable accent wins over the theme's: {block}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_operator_branding_colour_is_moved_rather_than_shipped() {
+    let (_directory, database) = database().await;
+    let mut config = public_config();
+    config.public_site.accent_color = "#112233".to_owned();
+    let app = build_router(app_state(config, database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let block = served_palette_block(&body);
+    let accent = palette_variable(&block, "site-accent");
+    let page = palette_variable(&block, "site-page");
+    assert_ne!(
+        accent, "#112233",
+        "an accent that would ship unreadable must be moved: {block}"
+    );
+    let ratio = palette_contrast(&accent, &page);
+    assert!(
+        ratio >= PUBLIC_TEXT_CONTRAST_FLOOR,
+        "the moved accent {accent} on {page} is {ratio:.2}:1"
+    );
+}
+
+/// The public site's theme is the operator's own stored fact, and its three
+/// stored states are three different palettes.
+#[tokio::test]
+async fn the_three_stored_theme_states_render_three_palettes() {
+    let (_first, default_database) = database().await;
+    let app = build_router(app_state(public_config(), default_database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let default_page = palette_variable(&served_palette_block(&body), "site-page");
+
+    let (_second, stored_database) = database().await;
+    let mut update = empty_state();
+    update.theme = Some("Nord".to_owned());
+    write_state(&stored_database, "m020-admin", &update)
+        .await
+        .expect("the state writes");
+    let app = build_router(app_state(public_config(), stored_database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let nord_page = palette_variable(&served_palette_block(&body), "site-page");
+    assert_ne!(
+        nord_page, default_page,
+        "a bundled theme must not render the public default"
+    );
+
+    // The console match is a choice, and it renders the console's theme.
+    let (_third, console_database) = database().await;
+    let mut update = empty_state();
+    update.theme = Some("console".to_owned());
+    write_state(&console_database, "m020-admin", &update)
+        .await
+        .expect("the state writes");
+    let mut config = public_config();
+    config.dashboard.theme = "Nord".to_owned();
+    let app = build_router(app_state(config, console_database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        palette_variable(&served_palette_block(&body), "site-page"),
+        nord_page,
+        "the console match renders the console theme's palette"
+    );
+}
+
+/// A stored theme name that names nothing is normalised to the public
+/// default rather than breaking the page, because a hand-edited row cannot be
+/// allowed to take the public surface down or to serve a palette nobody
+/// designed.
+#[tokio::test]
+async fn an_unknown_stored_theme_falls_back_to_the_public_default() {
+    let (_clean_directory, clean_database) = database().await;
+    let app = build_router(app_state(public_config(), clean_database).await);
+    let (status, _headers, clean_body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{clean_body}");
+    let default_page = palette_variable(&served_palette_block(&clean_body), "site-page");
+
+    let (_directory, database) = database().await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE public_site_state SET theme = ?1 WHERE singleton = 1",
+                ["not-a-bundled-theme"],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the theme is written");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        palette_variable(&served_palette_block(&body), "site-page"),
+        default_page,
+        "an unknown name normalises to the public default"
+    );
+}
+
+/// The operator's stored colour roles win over the theme's projection.
+#[tokio::test]
+async fn a_stored_appearance_colour_wins_over_the_theme() {
+    let (_directory, database) = database().await;
+    let mut update = empty_state();
+    update.page_color = Some("#101820".to_owned());
+    update.text_color = Some("#f2f2f2".to_owned());
+    update.surface_color = Some("#1b2530".to_owned());
+    write_state(&database, "m019-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let block = served_palette_block(&body);
+    assert_eq!(
+        palette_variable(&block, "site-page"),
+        "#101820",
+        "the operator's canvas wins over the theme's: {block}"
+    );
+    assert_eq!(
+        palette_variable(&block, "site-text"),
+        "#f2f2f2",
+        "the operator's text wins over the theme's: {block}"
+    );
+    assert_eq!(
+        palette_variable(&block, "site-surface"),
+        "#1b2530",
+        "the operator's surface wins over the theme's: {block}"
+    );
+}
+
+/// A stored colour that would ship unreadable is moved rather than served.
+#[tokio::test]
+async fn an_unreadable_stored_appearance_colour_is_moved_rather_than_shipped() {
+    let (_directory, database) = database().await;
+    let mut update = empty_state();
+    update.page_color = Some("#ffffff".to_owned());
+    update.surface_color = Some("#ffffff".to_owned());
+    update.text_color = Some("#fffffe".to_owned());
+    write_state(&database, "m019-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let block = served_palette_block(&body);
+    let text = palette_variable(&block, "site-text");
+    assert_ne!(
+        text, "#fffffe",
+        "a text colour that cannot be read must be moved: {block}"
+    );
+    let page = palette_variable(&block, "site-page");
+    let ratio = palette_contrast(&text, &page);
+    assert!(
+        ratio >= PUBLIC_TEXT_CONTRAST_FLOOR,
+        "the moved text {text} on {page} is {ratio:.2}:1"
+    );
+}
+
+/// The registration surface renders its body directly inside the page's
+/// main element, not inside a card, so the themed control rules have to
+/// reach that element rather than the card the marketing pages use.
+#[tokio::test]
+async fn the_registration_surface_shares_the_themed_control_rules() {
+    let (_directory, database) = database().await;
+    let mut config = public_config();
+    config.registration.enabled = true;
+    config.registration.base_url = "https://acme.test".to_owned();
+    let app = build_router(app_state(config, database).await);
+    let (status, _headers, body) = get(&app, "/site/register").await;
+    assert_eq!(status, 200, "{body}");
+
+    // The form is present, so the rules below are not vacuous.
+    assert!(
+        body.contains("<form method=\"post\" action=\"/site/register\">"),
+        "the registration page serves its form: {body}"
+    );
+    assert!(
+        body.contains("<main class=\"site-main\" id=\"main\">"),
+        "the registration body renders inside the page's main element: {body}"
+    );
+
+    for selector in [
+        ".site-main form p{",
+        ".site-main label{",
+        ".site-main input{",
+        ".site-main button{",
+        ".site-main .status{",
+    ] {
+        assert!(
+            body.contains(selector),
+            "the served stylesheet themes {selector}: {body}"
+        );
+    }
+    for retired in [
+        ".site-card form p{",
+        ".site-card label{",
+        ".site-card input{",
+        ".site-card button{",
+        ".site-card .status{",
+    ] {
+        assert!(
+            !body.contains(retired),
+            "the card-scoped rule {retired} does not reach the registration surface"
+        );
     }
 }
