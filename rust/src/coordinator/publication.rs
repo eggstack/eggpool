@@ -222,6 +222,8 @@ pub enum PublicationError {
         /// The account's default top-up amount, when one is configured.
         topup_hint_microdollars: Option<i64>,
     },
+    #[error("model has no complete tariff")]
+    ModelNotPriced,
     #[error("replacement attempt cannot publish before the prior attempt converges")]
     PriorAttemptNotFinalized,
     #[error("claim transition failed: {0}")]
@@ -283,6 +285,7 @@ enum TransactionOutcome {
     InsufficientFunds {
         topup_hint_microdollars: Option<i64>,
     },
+    ModelNotPriced,
     PriorAttemptNotFinalized,
 }
 
@@ -320,6 +323,29 @@ fn note_spend_source_disagreement_if(
 ) {
     if spend_source_disagrees(predicted, actual) {
         note_spend_source_disagreement();
+    }
+}
+
+/// The rate source a request runs at, and whether it has a funding source at
+/// all.
+///
+/// The source follows the money the split actually moved. A zero hold - an
+/// explicitly free model - moves no money, so it has no funding source: it
+/// runs at the prepaid set, and a pre-body prediction cannot disagree with a
+/// source that was never chosen.
+fn rate_source_for_split(
+    split: Option<&crate::billing::ledger::AdmissionSplit>,
+    hold_microdollars: i64,
+) -> (crate::model_policy::RateFundingSource, bool) {
+    match split {
+        Some(split) if hold_microdollars > 0 && split.plan_microdollars > 0 => {
+            (crate::model_policy::RateFundingSource::Plan, true)
+        }
+        Some(split) if hold_microdollars > 0 && split.prepaid_microdollars > 0 => {
+            (crate::model_policy::RateFundingSource::Prepaid, true)
+        }
+        Some(_) => (crate::model_policy::RateFundingSource::Prepaid, false),
+        None => (crate::model_policy::RateFundingSource::Plan, false),
     }
 }
 
@@ -492,6 +518,9 @@ impl PublicationService {
                         topup_hint_microdollars,
                     },
                 ),
+                TransactionOutcome::ModelNotPriced => {
+                    self.rollback_after_error(claim, PublicationError::ModelNotPriced)
+                }
                 TransactionOutcome::Created { .. } => Err(PublicationError::InvalidInput(
                     "unexpected created outcome after duplicate-publication branch".to_owned(),
                 )),
@@ -919,7 +948,7 @@ impl PublicationService {
                     permit.map(|permit| (permit, hold))
                 };
 
-                let (tariff_revision, plan_id, plan_assignment_version) = if billing_enabled {
+                let (tariff_revision, tariff_free, plan_id, plan_assignment_version) = if billing_enabled {
                     let (revision, input_price, output_price, cache_read_price, cache_write_price, free) =
                         crate::db::hot_statements::query_row(
                             connection,
@@ -934,6 +963,8 @@ impl PublicationService {
                     if priced != 0 && priced != prices.len() {
                         return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
                     }
+                    let complete = priced == prices.len();
+                    let tariff_free = complete && free.is_some_and(|value| value != 0);
                     let assignment = if let Some(user_id) = attribution.user_id.as_deref() {
                         crate::db::hot_statements::query_row(
                             connection,
@@ -942,9 +973,12 @@ impl PublicationService {
                             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
                         ).optional()?
                     } else { None };
-                    ((priced == prices.len()).then_some(revision), assignment.as_ref().map(|value| value.0.clone()),
+                    (complete.then_some(revision), tariff_free, assignment.as_ref().map(|value| value.0.clone()),
                         assignment.map(|value| value.1))
-                } else { (None, None, None) };
+                } else { (None, false, None, None) };
+                if accounting_enabled && tariff_revision.is_none() {
+                    return Ok(TransactionOutcome::ModelNotPriced);
+                }
 
                 // The split is fixed against money that exists, inside this
                 // same transaction, before the request row is written. An
@@ -953,9 +987,16 @@ impl PublicationService {
                 let ledger_split = if accounting_enabled {
                     match attribution.user_id.as_deref() {
                         Some(user_id) => {
-                            let hold_microdollars = budget_hold
-                                .as_ref()
-                                .map_or(projected_cost, |(_, hold)| hold.microdollars);
+                            // A complete explicit free tariff bypasses only the
+                            // member ledger gate; operator budget holds above remain
+                            // based on projected upstream cost.
+                            let hold_microdollars = if tariff_free {
+                                0
+                            } else {
+                                budget_hold
+                                    .as_ref()
+                                    .map_or(projected_cost, |(_, hold)| hold.microdollars)
+                            };
                             let split = crate::billing::ledger::admission_split(
                                 connection,
                                 user_id,
@@ -987,18 +1028,14 @@ impl PublicationService {
                 // prepaid hold or a zero hold selects the prepaid set, and an
                 // unpriced or accounting-disabled admission keeps the
                 // assignment set.
-                let rate_source = match ledger_split.as_ref() {
-                    Some(split) if hold_microdollars > 0 => {
-                        if split.plan_microdollars > 0 {
-                            crate::model_policy::RateFundingSource::Plan
-                        } else {
-                            crate::model_policy::RateFundingSource::Prepaid
-                        }
-                    }
-                    Some(_) => crate::model_policy::RateFundingSource::Prepaid,
-                    None => crate::model_policy::RateFundingSource::Plan,
-                };
-                note_spend_source_disagreement_if(input.predicted_source, rate_source);
+                let (rate_source, has_funding_source) =
+                    rate_source_for_split(ledger_split.as_ref(), hold_microdollars);
+                // A request with no funding source performed no funding
+                // prediction, so there is nothing a prediction could disagree
+                // with and the counter stays silent.
+                if has_funding_source {
+                    note_spend_source_disagreement_if(input.predicted_source, rate_source);
+                }
                 let resolved_rate_tier = crate::model_policy::resolve_rate_tier(
                     input.plan_rate_tier,
                     input.prepaid_rate_tier,
@@ -1510,9 +1547,50 @@ fn insert_attempt_rows(
 #[cfg(test)]
 mod spend_source_tests {
     use super::{
-        note_spend_source_disagreement_if, spend_source_disagreements, spend_source_disagrees,
+        note_spend_source_disagreement_if, rate_source_for_split, spend_source_disagreements,
+        spend_source_disagrees,
     };
+    use crate::billing::ledger::{AdmissionSplit, SpendOrder};
     use crate::model_policy::RateFundingSource;
+
+    fn split(plan_microdollars: i64, prepaid_microdollars: i64) -> AdmissionSplit {
+        AdmissionSplit {
+            plan_microdollars,
+            prepaid_microdollars,
+            period_id: None,
+            overflow_enabled: false,
+            spend_order: SpendOrder::PlanFirst,
+            topup_hint_microdollars: None,
+            funded: true,
+        }
+    }
+
+    #[test]
+    fn a_zero_hold_has_no_funding_source_and_runs_at_the_prepaid_set() {
+        let (source, has_funding_source) = rate_source_for_split(Some(&split(0, 0)), 0);
+        assert_eq!(source, RateFundingSource::Prepaid);
+        assert!(
+            !has_funding_source,
+            "an explicitly free request moves no money, so no prediction can disagree with it"
+        );
+    }
+
+    #[test]
+    fn a_funded_split_selects_the_set_its_money_came_from() {
+        assert_eq!(
+            rate_source_for_split(Some(&split(10, 0)), 10),
+            (RateFundingSource::Plan, true)
+        );
+        assert_eq!(
+            rate_source_for_split(Some(&split(0, 10)), 10),
+            (RateFundingSource::Prepaid, true)
+        );
+        assert_eq!(
+            rate_source_for_split(None, 0),
+            (RateFundingSource::Plan, false),
+            "without a split there is no funding source"
+        );
+    }
 
     #[test]
     fn only_a_present_and_different_prediction_counts_as_a_disagreement() {

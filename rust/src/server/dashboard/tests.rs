@@ -931,6 +931,10 @@ const DASHBOARD_MARKUP_SOURCES: [&str; 11] = [
     include_str!("render/admin.rs"),
 ];
 
+/// The sign-in page is rendered by the server's auth module, outside the
+/// dashboard render modules, so its class names are producers as well.
+const SIGNIN_MARKUP_SOURCE: &str = include_str!("../auth.rs");
+
 /// Selectors that were retired because nothing in the renderers or the script
 /// produces them any more. Reintroducing one is a regression: it is a rule the
 /// browser applies to markup that never arrives.
@@ -1082,7 +1086,7 @@ fn every_script_export_has_a_caller() {
 
 #[test]
 fn every_stylesheet_class_has_a_producer() {
-    let markup = DASHBOARD_MARKUP_SOURCES.join("\n");
+    let markup = DASHBOARD_MARKUP_SOURCES.join("\n") + "\n" + SIGNIN_MARKUP_SOURCE;
     let rules = dashboard_css_rules();
     let mut classes: Vec<String> = Vec::new();
     for (index, character) in rules.char_indices() {
@@ -1253,6 +1257,12 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
                 "personal-go".to_owned(),
                 "active".to_owned(),
             )],
+            spend_preference: Some(crate::billing::ledger::SpendPreferenceState {
+                preference: crate::billing::ledger::SpendPreference::PrepaidFirst,
+                until: Some("2099-12-31 23:59:59".to_owned()),
+                acknowledged_at: Some("2026-12-05 09:00:00".to_owned()),
+                effective_order: crate::billing::ledger::SpendOrder::PrepaidFirst,
+            }),
         },
     );
     facts.insert(
@@ -1264,6 +1274,41 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
             credentials: Vec::new(),
             upstream_grant: "deny".to_owned(),
             upstreams: Vec::new(),
+            spend_preference: Some(crate::billing::ledger::SpendPreferenceState {
+                preference: crate::billing::ledger::SpendPreference::Auto,
+                until: None,
+                acknowledged_at: None,
+                effective_order: crate::billing::ledger::SpendOrder::PlanFirst,
+            }),
+        },
+    );
+    facts.insert(
+        "ended".to_owned(),
+        super::UserAdminFacts {
+            profile_id: None,
+            overrides: Vec::new(),
+            rules: Vec::new(),
+            credentials: Vec::new(),
+            upstream_grant: "deny".to_owned(),
+            upstreams: Vec::new(),
+            spend_preference: Some(crate::billing::ledger::SpendPreferenceState {
+                preference: crate::billing::ledger::SpendPreference::PrepaidFirst,
+                until: Some("2025-12-31 23:59:59".to_owned()),
+                acknowledged_at: Some("2025-12-01 12:34:56".to_owned()),
+                effective_order: crate::billing::ledger::SpendOrder::PlanFirst,
+            }),
+        },
+    );
+    facts.insert(
+        "administrator".to_owned(),
+        super::UserAdminFacts {
+            profile_id: None,
+            overrides: Vec::new(),
+            rules: Vec::new(),
+            credentials: Vec::new(),
+            upstream_grant: "deny".to_owned(),
+            upstreams: Vec::new(),
+            spend_preference: None,
         },
     );
     let users = vec![
@@ -1278,6 +1323,20 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
             id: "open".to_owned(),
             username: "open".to_owned(),
             role: "member".to_owned(),
+            state: "active".to_owned(),
+            must_change_password: false,
+        },
+        crate::identity::UserSummary {
+            id: "ended".to_owned(),
+            username: "ended".to_owned(),
+            role: "member".to_owned(),
+            state: "active".to_owned(),
+            must_change_password: false,
+        },
+        crate::identity::UserSummary {
+            id: "administrator".to_owned(),
+            username: "administrator".to_owned(),
+            role: "admin".to_owned(),
             state: "active".to_owned(),
             must_change_password: false,
         },
@@ -1310,6 +1369,53 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
     assert!(html.contains("action=\"/admin/users/upstream/default\""));
     assert!(html.contains("opencode-go personal-go active"));
     assert!(!html.contains("name=\"secret\""));
+
+    let member_row = html
+        .split("<tr><th scope=\"row\">member</th>")
+        .nth(1)
+        .expect("member row renders")
+        .split("</tr>")
+        .next()
+        .expect("member row closes");
+    assert!(member_row.contains(
+        "Preference: prepaid_first; effective order: prepaid_first; expiry: 2099-12-31 23:59:59; acknowledged: 2026-12-05 09:00:00."
+    ));
+
+    let open_row = html
+        .split("<tr><th scope=\"row\">open</th>")
+        .nth(1)
+        .expect("open member row renders")
+        .split("</tr>")
+        .next()
+        .expect("open member row closes");
+    assert!(open_row.contains(
+        "Preference: auto; effective order: plan_first; expiry: none; acknowledged: none."
+    ));
+    assert!(!open_row.contains("prepaid_first"));
+    assert!(!open_row.contains("2026-12-05 09:00:00"));
+
+    let ended_row = html
+        .split("<tr><th scope=\"row\">ended</th>")
+        .nth(1)
+        .expect("ended member row renders")
+        .split("</tr>")
+        .next()
+        .expect("ended member row closes");
+    assert!(ended_row.contains(
+        "Preference: prepaid_first (ended); effective order: plan_first; expiry: ended at 2025-12-31 23:59:59; acknowledged: 2025-12-01 12:34:56."
+    ));
+    assert!(!ended_row.contains("effective order: prepaid_first"));
+
+    let administrator_row = html
+        .split("<tr><th scope=\"row\">administrator</th>")
+        .nth(1)
+        .expect("administrator row renders")
+        .split("</tr>")
+        .next()
+        .expect("administrator row closes");
+    assert!(administrator_row.contains("<h3>Member spend preference</h3><p>Not applicable.</p>"));
+    assert!(!administrator_row.contains("auto"));
+    assert!(!administrator_row.contains("effective order:"));
 }
 
 #[test]

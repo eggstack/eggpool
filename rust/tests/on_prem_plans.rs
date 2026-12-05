@@ -750,6 +750,25 @@ async fn a_non_admin_cannot_manage_plans() {
 async fn a_plan_rate_tier_does_not_widen_a_tighter_member_rule_for_either_funding_source() {
     for (source, plan_funded) in [("plan", true), ("prepaid", false)] {
         let fixture = fixture().await;
+        // Accounting is enabled for this milestone, so the admitted model must
+        // carry a complete priced tariff. The price only selects the priced
+        // state: the hold and the funding split come from the budget rules and
+        // the ledger, never from the tariff.
+        eggpool::billing::tariff::set_path(
+            &fixture.database,
+            eggpool::billing::tariff::TariffPrice {
+                provider_id: "provider-a".to_owned(),
+                model_id: "model-a".to_owned(),
+                input_price: 1_000_000,
+                output_price: 1_000_000,
+                cache_read_price: 0,
+                cache_write_price: 0,
+                free: false,
+            },
+            "plan-admin",
+        )
+        .await
+        .expect("priced tariff installs");
         let budgets = UserBudgetService::new(fixture.database.clone());
         budgets
             .set_rule(

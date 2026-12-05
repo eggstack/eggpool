@@ -68,6 +68,25 @@ and never a prompt, a response, a credential, or the bearer secret. Stdout is
 never mixed with diagnostics. See [Deployment](deployment.md) for the receiver
 contract and the retry rules.
 
+## Tariff listing
+
+| Command | Description |
+|---------|-------------|
+| `eggpool tariff export` | Write the current operator tariff listing as JSON lines, one per priced or catalogued model/provider pair. `--out` writes to a path, or `-` for stdout (the default) |
+
+Each line states the tariff `revision` the listing was read at, the
+`provider_id` and `model_id` of the pair, its `input_price`,
+`output_price`, `cache_read_price`, and `cache_write_price` in integer
+microdollars, and a `status` of `priced`, `free`, or `unpriced`. The three
+states stay distinct: a `priced` row carries its prices, a `free` row carries
+zero prices, and an `unpriced` row carries `null` prices because no tariff
+row exists for that catalogued pair.
+
+An `unpriced` pair is refused at admission with `409 model_not_priced`; a
+`free` pair is admitted and costs nothing. A stored tariff row stays visible
+even when its model is not currently served. The export carries no prompt, no
+response, no credential, and no member identity.
+
 ## Config & keys
 
 | Command | Description |

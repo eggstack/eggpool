@@ -140,6 +140,8 @@ pub enum EndpointError {
         /// The account's default top-up amount, when one is configured.
         topup_hint_microdollars: Option<i64>,
     },
+    #[error("Model pricing is not configured")]
+    ModelNotPriced,
     #[error("Routing claim failed")]
     Claim,
     #[error("Provider attempt failed")]
@@ -225,7 +227,7 @@ impl EndpointError {
             Self::MissingProvider { .. } | Self::MissingWireProfile { .. } | Self::Internal => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
-            Self::PublicationConflict => StatusCode::CONFLICT,
+            Self::PublicationConflict | Self::ModelNotPriced => StatusCode::CONFLICT,
         }
     }
 }
@@ -307,6 +309,10 @@ pub fn endpoint_error_body_for(surface: ClientSurface, error: &EndpointError) ->
         EndpointError::InvalidEmbeddingRequest => Some((
             "invalid_embedding_request",
             "The embeddings request uses an unsupported encoding format",
+        )),
+        EndpointError::ModelNotPriced => Some((
+            "model_not_priced",
+            "This model is not priced by the operator",
         )),
         _ => None,
     };
@@ -795,6 +801,7 @@ fn map_publication_error(error: super::PublicationError) -> EndpointError {
         } => EndpointError::InsufficientFunds {
             topup_hint_microdollars,
         },
+        super::PublicationError::ModelNotPriced => EndpointError::ModelNotPriced,
         super::PublicationError::InvalidInput(_) => EndpointError::Admission,
         super::PublicationError::ClaimIdentity(_)
         | super::PublicationError::Claim(_)
@@ -2172,7 +2179,7 @@ mod routing_policy_projection_tests {
 
 #[cfg(test)]
 mod insufficient_funds_refusal_tests {
-    use super::{ClientSurface, EndpointError, endpoint_error_body_for};
+    use super::{ClientSurface, EndpointError, endpoint_error_body_for, map_publication_error};
     use axum::http::StatusCode;
     use serde_json::Value;
 
@@ -2213,5 +2220,25 @@ mod insufficient_funds_refusal_tests {
         assert_eq!(messages["type"], "error");
         assert_eq!(messages["error"]["code"], "insufficient_balance");
         assert_eq!(messages["error"]["topup_hint_microdollars"], 20_000_000);
+    }
+
+    #[test]
+    fn an_unpriced_model_is_a_secret_free_conflict_with_a_stable_code() {
+        let error = map_publication_error(crate::coordinator::PublicationError::ModelNotPriced);
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        for surface in [ClientSurface::ChatCompletions, ClientSurface::Messages] {
+            let encoded = endpoint_error_body_for(surface, &error);
+            let text = String::from_utf8(encoded.clone()).expect("JSON is UTF-8");
+            let body: Value = serde_json::from_slice(&encoded).expect("JSON error body");
+            let envelope = &body["error"];
+            assert_eq!(envelope["code"], "model_not_priced");
+            assert_eq!(
+                envelope["message"],
+                "This model is not priced by the operator"
+            );
+            assert!(!text.contains("model-a"));
+            assert!(!text.contains("credential"));
+            assert!(!text.contains("microdollars"));
+        }
     }
 }

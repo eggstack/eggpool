@@ -228,6 +228,39 @@ cooldown.
 
 An admission hold moves no money. Only settlement does.
 
+## The free row and the unpriced refusal
+
+The tariff snapshot read inside the publication transaction keeps the `free`
+marker beside the revision, because the marker is a fact about the price and
+not about the member. A complete row whose four components are all zero is an
+explicit free price: the operator has said that this provider/model pair
+costs nothing. Under allowance accounting the split hold for such a request
+is `0` instead of the budget hold, so a member with no plan allowance and no
+prepaid balance is admitted rather than refused with `402`. The split row is
+still written, with zero amounts, so release and settlement stay uniform and
+auditable.
+
+Free does not bypass operator cost accounting. The budget permit and the
+budget hold above the split are unchanged, so a free request still counts
+toward the per-user and the instance budget, because the operator still pays
+the upstream.
+
+A missing price is a different thing. When accounting is enabled and the
+snapshot is incomplete — no complete tariff row for the request's
+`(provider_id, model_id)` — the admission returns
+`PublicationError::ModelNotPriced` and the endpoint answers `409` with the
+stable code `model_not_priced`. That refusal is distinct from
+`InsufficientFunds`: a member cannot fix it, it carries no top-up hint, it
+does not enter account backoff, and it is not classified as a provider
+failure. It rolls the transaction back exactly as an unfunded split does, so
+no request row, no attempt row, and no routing decision row is written and the
+claim is released. With accounting off the tariff snapshot is not read, so the
+same request is unaffected.
+
+An absent price is never read as free. The operator surface keeps the three
+states apart: a stored complete zero row is free, a model with no complete row
+is unpriced, and a priced row is priced.
+
 ## The settlement debit and the shortfall
 
 Inside the existing finalization closure, after the terminal transition that

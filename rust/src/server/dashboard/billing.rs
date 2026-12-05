@@ -183,10 +183,21 @@ pub(in crate::server) async fn billing_page(
     let csrf = crate::web_session::csrf_cookie_value(&headers)
         .filter(|token| crate::web_session::verify_csrf(&session, token))
         .unwrap_or_default();
-    let (revision, tariffs) = match crate::billing::tariff::list(&state.database).await {
+    let (revision, stored_tariffs) = match crate::billing::tariff::list(&state.database).await {
         Ok(value) => value,
         Err(_) => return degraded("billing administration unavailable"),
     };
+    let lease = match state.runtime.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return degraded("runtime unavailable"),
+    };
+    let catalog_pairs = lease
+        .generation()
+        .inference()
+        .router_handle()
+        .catalog_snapshot()
+        .provider_model_keys;
+    let tariffs = crate::billing::tariff::listing_rows(&stored_tariffs, &catalog_pairs);
     let settlements = match crate::billing::delivery::list_settlements(&state.database, 200).await {
         Ok(value) => value,
         Err(_) => return degraded("billing administration unavailable"),

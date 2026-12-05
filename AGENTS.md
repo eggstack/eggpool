@@ -47,7 +47,7 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v80 immutable.
+  `rust/assets/db/migrations/` v1–v81 immutable.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
 - Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
@@ -185,8 +185,8 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   on exactly one branch and `server/middleware.rs::is_public_front_door` never
   enters `is_unconditionally_public`. A closed instance keeps the console at
   the apex.
-- Self-service registration is the only unauthenticated write surface, and it
-  is fenced four ways: the router mounts the five `/site/*` routes only when
+- Self-service registration is an unauthenticated write surface, fenced four
+  ways: the router mounts the five `/site/*` routes only when
   the profile is operator-public *and* `[registration].enabled`; each handler
   demands the sessionless `eggpool_public_csrf` double-submit cookie; each
   action passes `RegistrationThrottle` and answers `429` at capacity; and only
@@ -197,6 +197,14 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   `expires_at` on purpose. The reserved audit actor
   `REGISTRATION_ACTOR` (`registration`) is not a user id — never create a user
   with that name. Do not add these paths to `is_unconditionally_public`.
+- Invitation acceptance is the other unauthenticated write path: mount `/site/invite`
+  only under an operator-public profile with `[registration].invitations_enabled`;
+  its POST requires the sessionless `eggpool_public_csrf` double-submit cookie and
+  the separate `ThrottleAction::Invite` budget, and invitation credentials stay
+  selector+digest only. The inviter still depends on a usable SMTP mailer, and
+  `[registration].base_url` remains the single origin prerequisite for
+  `public-paid`. Do not change `identity.rs::create_member_with_fence` or add this
+  path to `is_unconditionally_public`.
 - `rust/src/error.rs` owns process exit codes only (`AppError`/`BootstrapError`).
   HTTP/status mappings live with their owners: `coordinator/endpoints.rs`
   (`EndpointError::status`), `coordinator/finite.rs` (provider-failure

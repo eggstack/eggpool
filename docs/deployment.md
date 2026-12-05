@@ -29,12 +29,34 @@ profile = "local"
 `local` stays the default and changes nothing: no public route is mounted and
 `/v1` keeps its existing authentication. The two operator-public values are
 opt-in, and each starts only when its own prerequisites hold. `public-invited`
-requires at least one enabled attested account, `[registration].enabled`, and a
-configured `[email]` section while verification is in effect. `public-paid`
-requires an attested account and a usable `[billing]` endpoint with a resolved
-secret. A missing item is refused, naming the configuration key, instead of
+requires at least one enabled attested account, one member-intake arm
+(`[registration].enabled` or `[registration].invitations_enabled`), the declared
+public origin (`[registration].base_url`), and a configured `[email]` section
+while verification is in effect or invitations are enabled. `public-paid`
+requires an attested account, a usable `[billing]` endpoint with a resolved
+secret, and the same declared public origin; it adds no intake requirement of
+its own. A missing item is refused, naming the configuration key, instead of
 starting a half-configured instance. A public profile can never widen exposure
 by being mistyped: an unrecognised value is refused and lists the accepted ones.
+
+**The declared public origin.** `[registration].base_url` is the one place an
+operator writes down the public host: the canonical link, the social tags, the
+sitemap, the robots document, the documentation examples, the verification and
+recovery links, and the invitation link are all built from it. A link is never
+built from the request's `Host` header, which the client controls. Every
+operator-public profile needs it, and a value carrying whitespace or a control
+character counts as undeclared rather than published.
+
+**Ingress and TLS are yours.** EggPool speaks plain HTTP to its own listener. On
+an operator-public instance that listener is reachable from outside the host,
+so the inference credentials every `/v1` request carries cross the network in
+clear text unless a proxy terminates TLS in front of it. Terminate TLS in your
+reverse proxy, forward to the listener over loopback or a private network, and
+declare that proxy's exact peer in `[security].trusted_proxies`. A non-loopback
+operator-public listener with no declared proxy keeps running but logs one
+secret-free warning per start, and `eggpool check-config` prints the bind scope
+(loopback, wildcard, or a specific host) beside whether a trusted proxy is
+declared. The warning names no peer and no credential. See `docs/firewall.md`.
 
 The profile is checked twice - by `Config::validate` at load and again when a
 runtime generation is built - so a caller that constructs a generation directly
@@ -72,9 +94,10 @@ configuration path:
 deployment profile "public-invited" requires at least one enabled upstream account with `redistribution_approved = true` under `[[providers.<id>.accounts]]`
 ```
 
-An attested account is still refused in this release, because no operator-public capability ships
-yet. The refusal never names an account, a key, or an environment value: it is a count-based
-statement about the configuration.
+An operator-public profile starts once its own prerequisites hold, and then it
+serves the public site and the member-intake arm it declared. The refusal never
+names an account, a key, or an environment value: it is a count-based statement
+about the configuration.
 
 When an operator-public profile does start, an account without the attestation is never offered as
 a routing candidate, and the exclusion is recorded as `redistribution_unattested`. That is an
@@ -93,8 +116,9 @@ serves code-owned documentation at `/site/docs`, `/site/docs/quickstart`, `/site
 operator-editable or stored with the public pages. They add no configuration leaf, migration, or
 stored state: for these documentation routes, the deployment profile remains the only switch,
 with no new restart/reload-sensitive setting. A `local` profile mounts none of these public pages
-or documentation routes. The public pages are unauthenticated and set no cookie. The stats page
-publishes figures only when its console switch is enabled.
+or documentation routes. The public pages are unauthenticated. Content pages set no cookie;
+registration pages set the sessionless double-submit CSRF cookie. The stats page publishes figures
+only when its console switch is enabled.
 
 Visitors reach the documentation through the landing-page hero buttons and its always-present
 Documentation and topic cards, and through the Documentation and Troubleshooting footer links on
@@ -227,12 +251,14 @@ is an edge concern: terminate TLS and route the apex to `/site` in the proxy you
 EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
 the edge.
 
-## Email and self-registration
+## Email, self-registration, and invitations
 
-Under an operator-public profile you can let people create their own account
-instead of issuing one at the admin console. Registration is off by default and
-is inert under the `local` profile: no route is mounted, no mail is attempted,
-and no file in this section is read.
+An operator-public instance has two member-intake arms, and it may offer either
+one or both. **Self-registration** lets a visitor create their own account at
+the public site. **Invitations** let an administrator issue a single-use link
+that creates exactly one member. Both are off by default and both are inert
+under the `local` profile: no route is mounted, no mail is attempted, and no
+file in this section is read.
 
 ```toml
 [registration]
@@ -253,8 +279,10 @@ timeout_s = 15
 ```
 
 Registration is mounted only when the profile is operator-public **and**
-`[registration].enabled` is true. Enabling it under `local` changes nothing;
-selecting an operator-public profile without it is refused at start-up with a
+`[registration].enabled` is true. Invitations are mounted only when the
+profile is operator-public **and** `[registration].invitations_enabled` is
+true. Enabling either arm under `local` changes nothing; selecting an
+operator-public profile with neither arm is refused at start-up with a
 diagnostic naming the missing key, because a public site whose only action is a
 sign-in nobody can be issued is a half-configured instance.
 
@@ -275,9 +303,9 @@ published.
 
 | Key | Bound |
 |---|---|
-| `registration.enabled` | Boolean. Off by default. |
+| `registration.enabled` | Boolean. Off by default. One of the two member-intake arms. |
 | `registration.verification_required` | Boolean. The configured baseline; the operator's stored choice on the admin page wins. Defaults to `true`. |
-| `registration.base_url` | Required when enabled. Absolute `http`/`https` URL, no credentials, no query, no fragment, at most 2048 bytes. |
+| `registration.base_url` | Required by every operator-public profile. Absolute `http`/`https` URL, no credentials, no query, no fragment, at most 2048 bytes. The instance's one declared public origin. |
 | `email.enabled` | Boolean. Off by default. |
 | `email.host` | Submission host or IP literal, at most 255 bytes. |
 | `email.port` | 1-65535. |
@@ -346,6 +374,75 @@ lifetime, the per-action limits, and the cooldown are fixed, not configurable.
 unmount and existing accounts keep working. Nothing is deleted, and no
 migration is reversed.
 
+### Invitations
+
+Invitations are the second member-intake arm. An administrator issues one
+single-use link to one address; the recipient sets a password and becomes a
+member. Nothing is created until the link is accepted, so an unaccepted
+invitation costs nothing and grants nothing.
+
+```toml
+[registration]
+enabled = false
+invitations_enabled = true
+base_url = "https://pool.example.com"
+
+[email]
+enabled = true
+host = "smtp.example.com"
+port = 587
+tls = "starttls"
+username = "eggpool"
+password_env = "EGGPOOL_SMTP_PASSWORD"
+from_address = "no-reply@example.com"
+from_name = "Acme Gateway"
+timeout_s = 15
+```
+
+Enabling invitations requires a usable `[email]` section and the public base
+URL, exactly as registration does; the operator-public profile refuses to start
+without them, naming the missing key. Invitations and registration are
+independent: you may run both, and a visitor who registers never passes through
+an invitation.
+
+**The lifecycle.** An administrator issues an invitation on the **Invitations**
+page, which mails one link. The link carries the credential in its query
+string. It is accepted once, expires, or is revoked; a revoked or expired
+invitation refuses immediately, without a restart. The page lists every
+invitation as outstanding, accepted, expired, or revoked. There is no CLI
+invitation command: the console is the only issuance surface.
+
+**What acceptance does.** The invited address is bound to the invitation and is
+shown read-only on the acceptance form. Acceptance creates exactly one
+ordinary member — never an administrator — who holds the profile the
+invitation selected, or the instance's default member profile when the
+invitation named none. Acceptance is one transaction: the invitation is
+consumed, the member row is created, the address link is retained, and the
+audit rows are written together, or none of them are.
+
+**The credential.** The invitation exists in storage only as a selector and a
+digest of the credential. The raw token is never stored, never audited, and
+never rendered on the operator page. A second acceptance of the same link
+refuses with the same page as an unknown token and creates nothing.
+
+**Ingress logs.** The invitation link carries the credential in its query
+string. EggPool does not log request URIs today, so the application log holds
+no credential — but your ingress must be equally careful: if a reverse proxy
+records the full request URI, the invitation credential is in your proxy's
+access log. Suppress or redact query strings at the ingress.
+
+**Abuse handling.** Acceptance is bounded per client address: five invitations
+per peer per 15 minutes, then `429` with `Retry-After: 900`. The budget is
+process-local, so it resets on restart, consistent with the other per-address
+limiters.
+
+**Delivery is not atomic.** The invitation row and its audit row are written
+before the mail is sent, because a link that was never stored could not be
+revoked. A process that dies in that window leaves an outstanding invitation
+whose link was never delivered; it expires inert, and the remedy is to revoke
+it and issue another. A send that fails outright deletes the row, so a failed
+delivery leaves no usable link behind.
+
 ## Billing settlement
 
 `public-paid` is the only profile that produces a charge. It starts when its
@@ -379,12 +476,36 @@ Every key is restart-required: the client is built with the published runtime
 generation.
 
 **The tariff.** An operator prices upstream model paths; a path with no price is
-unbillable and reported rather than charged at zero. `/admin/billing` shows the
+never treated as free. Under settlement recording it is unbillable and
+reported rather than charged at zero, and under ledger accounting it is
+refused before submission, as described below. `/admin/billing` shows the
 current table and its revision. Each edit writes a complete new revision, and a
 request settles at the revision captured when it was **admitted**, so an edit
 during a request never changes what that request costs. An explicit free marker
 is a different thing from a missing price: free is a stored zero, unbillable is
 a gap with no record.
+
+**Three tariff states.** The billing page and the machine-readable listing
+distinguish three states per provider/model path: **priced** (a complete
+non-zero row), **free** (a complete row whose four components are all zero),
+and **unpriced** (no complete row). Unpriced is never presented as free.
+
+**What free means for a member.** A free path is an explicit operator price of
+zero, so a member with no plan allowance and no prepaid balance is admitted to
+it: their balance is not consulted, and the request settles at zero without
+writing a posting. Free is not free for the operator — the request still
+counts toward the per-user and the instance budget, because the upstream is
+still paid.
+
+**What unpriced means for an operator.** With
+`[billing].allowance_accounting = true`, a request for a path with no complete
+tariff row is refused with `409` and the machine code `model_not_priced`,
+before any upstream submission. This is a configuration fault on your side,
+not a member problem: it carries no top-up hint, it does not enter account
+backoff, and it does not mark a provider unhealthy. Price the path or stop
+serving it. With accounting off the refusal does not fire: the request
+proceeds, and under settlement recording an unpriced path still settles
+nothing.
 
 **What a record is.** One completed logical request produces at most one
 immutable record: the opaque user id, the plan and its version when one applies,
@@ -543,6 +664,25 @@ on process restart; concurrency uses durable reservations. These are admission
 decisions, not provider-capacity tiers: refusals do not mark a provider
 unhealthy. There is no per-model downstream tier; upstream provider capacity is
 separate and remains unimplemented (`routing-policy-capacity M003`).
+
+### Operator-public member default rate tier
+
+On `public-invited` and `public-paid`, a non-administrator member whose selected
+source-specific rate tier is wholly empty receives code-owned ceilings of
+`max_concurrent = 2`, `max_requests_per_minute = 30`, and
+`max_tokens_per_second = 20000`. The default fills only a wholly empty tier.
+If any ceiling is configured in the selected tier, that tier is used exactly as
+configured; for example, a concurrency-only tier leaves request-rate and
+token-rate ceilings unset. `local` instances and administrators are unchanged.
+
+To replace the default, assign the member a profile with the intended rate
+tier; set the designated default member profile to use it for future members. A
+partial profile intentionally leaves its other dimensions unset. The default
+creates no profile assignment, budget rule, or spend cap. The Profiles page
+shows whether a designated default member profile and an instance budget rule
+exist; these are readiness indicators, not startup prerequisites. User and
+instance spend budgets remain separately configured on Users and visible on
+Usage.
 
 ### Funding-source rate tiers and member spend order
 

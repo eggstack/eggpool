@@ -362,8 +362,17 @@ pub(in crate::server) async fn users_page(
         Err(_) => return degraded("user administration unavailable"),
     };
     let budgets = crate::user_budget::UserBudgetService::new(state.database.clone());
+    let billing = crate::billing::ledger::BillingService::new(state.database.clone());
     let mut facts = std::collections::BTreeMap::new();
     for user in &users {
+        let spend_preference = if user.role == "member" {
+            match billing.spend_preference(&user.id).await {
+                Ok(preference) => Some(preference),
+                Err(_) => return degraded("user administration unavailable"),
+            }
+        } else {
+            None
+        };
         let rules = match budgets.rules(&user.id).await {
             Ok(rules) => rules,
             Err(_) => return degraded("user administration unavailable"),
@@ -402,6 +411,7 @@ pub(in crate::server) async fn users_page(
                 credentials,
                 upstream_grant,
                 upstreams,
+                spend_preference,
             },
         );
     }
@@ -666,7 +676,22 @@ pub(in crate::server) async fn profiles_page(
         Ok(profile_id) => profile_id,
         Err(_) => return degraded("profile administration unavailable"),
     };
-    let body = render_profiles_admin(&profiles, &rules, &csrf, prepaid_profile_id.as_deref());
+    let instance_budget_rules =
+        match crate::instance_budget::InstanceBudgetService::new(state.database.clone())
+            .rules()
+            .await
+        {
+            Ok(rules) => rules,
+            Err(_) => return degraded("profile administration unavailable"),
+        };
+    let body = render_profiles_admin(
+        &profiles,
+        &rules,
+        &csrf,
+        prepaid_profile_id.as_deref(),
+        state.server.deployment_profile,
+        &instance_budget_rules,
+    );
     dashboard_page_with_body(
         &state.server.dashboard_theme,
         "Profiles",

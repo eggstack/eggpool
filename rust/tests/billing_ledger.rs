@@ -402,6 +402,17 @@ struct AdmissionFixture {
 }
 
 async fn admission_fixture(prepaid_microdollars: i64) -> AdmissionFixture {
+    admission_fixture_with_plan(prepaid_microdollars, true).await
+}
+
+async fn admission_fixture_without_plan() -> AdmissionFixture {
+    admission_fixture_with_plan(0, false).await
+}
+
+async fn admission_fixture_with_plan(
+    prepaid_microdollars: i64,
+    open_plan: bool,
+) -> AdmissionFixture {
     let directory = tempdir().expect("admission directory");
     let path = directory.path().join("admission.sqlite3");
     let database = open_migrated_database(&path).await;
@@ -422,7 +433,9 @@ async fn admission_fixture(prepaid_microdollars: i64) -> AdmissionFixture {
         })
         .await
         .expect("routing fixture inserts");
-    open_period(&database, None).await;
+    if open_plan {
+        open_period(&database, None).await;
+    }
     if prepaid_microdollars > 0 {
         ledger::apply_adjustment(
             &database,
@@ -597,6 +610,87 @@ fn completed_usage(input_tokens: i64) -> FinalizationData {
         output_tokens_reported: Some(0),
         ..FinalizationData::default()
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_free_settlement_records_zero_without_a_ledger_posting() {
+    let fixture = admission_fixture_without_plan().await;
+    tariff::set_path(
+        &fixture.database,
+        tariff::TariffPrice {
+            provider_id: "provider-a".to_owned(),
+            model_id: "model-a".to_owned(),
+            input_price: 0,
+            output_price: 0,
+            cache_read_price: 0,
+            cache_write_price: 0,
+            free: true,
+        },
+        "admin-1",
+    )
+    .await
+    .expect("explicit free tariff installs");
+    let before = ledger::member_balance(&fixture.database, "user-1")
+        .await
+        .expect("empty balance reads");
+    assert_eq!(before.plan_microdollars, 0);
+    assert_eq!(before.prepaid_microdollars, 0);
+
+    let published = publish_member_request(&fixture, "ledger-explicit-free").await;
+    let (plan_hold, prepaid_hold, _, _) =
+        split_snapshot(&fixture.database, published.identity.db_request_id).await;
+    assert_eq!((plan_hold, prepaid_hold), (0, 0));
+    let _finalization = DurableFinalizer::new(fixture.database.clone())
+        .with_accounting(true, None)
+        .with_settlement_enabled(true)
+        .finalize_request(
+            &published.identity,
+            completed_usage(5),
+            Some(published.claim),
+        )
+        .await
+        .expect("free request finalizes");
+    let request_id = published.identity.proxy_request_id.clone();
+    let settlement = fixture
+        .database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT free, amount_microdollars FROM billing_settlements \
+                 WHERE request_id = ?1",
+                [request_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+        })
+        .await
+        .expect("free settlement reads");
+    assert_eq!(settlement, (1, 0));
+    let (plan_hold, prepaid_hold, _, shortfall) =
+        split_snapshot(&fixture.database, published.identity.db_request_id).await;
+    assert_eq!((plan_hold, prepaid_hold, shortfall), (0, 0, 0));
+    assert!(
+        usage_postings(&fixture.database, published.identity.db_request_id)
+            .await
+            .is_empty(),
+        "zero settlement writes no usage posting"
+    );
+    let after = ledger::member_balance(&fixture.database, "user-1")
+        .await
+        .expect("settled balance reads");
+    assert_eq!(after.plan_microdollars, 0);
+    assert_eq!(after.prepaid_microdollars, 0);
+    let split_state = fixture
+        .database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT state FROM billing_reservation_splits WHERE request_id = ?1",
+                [published.identity.db_request_id],
+                |row| row.get::<_, String>(0),
+            )
+        })
+        .await
+        .expect("settled split state reads");
+    assert_eq!(split_state, "settled");
+    let _ = fixture.database.close().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -841,4 +935,103 @@ async fn expiry_and_restart_keep_an_admitted_order_for_settlement_then_default_n
         .await
         .expect("the post-expiry admission settles");
     let _ = reopened.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_machine_readable_tariff_listing_keeps_priced_free_and_unpriced_distinct() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("ledger.sqlite3")).await;
+
+    tariff::set_path(
+        &database,
+        tariff::TariffPrice {
+            provider_id: "provider-a".to_owned(),
+            model_id: "model-paid".to_owned(),
+            input_price: 3_000_000,
+            output_price: 15_000_000,
+            cache_read_price: 300_000,
+            cache_write_price: 0,
+            free: false,
+        },
+        "admin-1",
+    )
+    .await
+    .expect("the priced path installs");
+    tariff::set_path(
+        &database,
+        tariff::TariffPrice {
+            provider_id: "provider-a".to_owned(),
+            model_id: "model-free".to_owned(),
+            input_price: 0,
+            output_price: 0,
+            cache_read_price: 0,
+            cache_write_price: 0,
+            free: true,
+        },
+        "admin-1",
+    )
+    .await
+    .expect("the free path installs");
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models(model_id, protocol, provider_id) \
+                 VALUES ('model-unpriced', 'openai', 'provider-b')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO provider_model_metadata(model_id, provider_id) \
+                 VALUES ('model-unpriced', 'provider-b')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the catalogued pair is recorded");
+
+    let export = tariff::export_listing_jsonl(&database)
+        .await
+        .expect("the tariff listing exports");
+    let rows: Vec<serde_json::Value> = export
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each row is one JSON object"))
+        .collect();
+    let status_of = |model_id: &str| {
+        rows.iter()
+            .find(|row| row["model_id"] == model_id)
+            .map(|row| {
+                row["status"]
+                    .as_str()
+                    .expect("the status is a string")
+                    .to_owned()
+            })
+            .unwrap_or_else(|| panic!("{model_id} is listed"))
+    };
+    assert_eq!(status_of("model-paid"), "priced");
+    assert_eq!(status_of("model-free"), "free");
+    assert_eq!(status_of("model-unpriced"), "unpriced");
+
+    let free = rows
+        .iter()
+        .find(|row| row["model_id"] == "model-free")
+        .expect("the free row is listed");
+    assert_eq!(free["provider_id"], "provider-a");
+    assert_eq!(free["input_price"], 0);
+    let unpriced = rows
+        .iter()
+        .find(|row| row["model_id"] == "model-unpriced")
+        .expect("the unpriced row is listed");
+    assert!(unpriced["input_price"].is_null());
+    assert!(unpriced["output_price"].is_null());
+
+    let revision = rows[0]["revision"]
+        .as_i64()
+        .expect("the revision is a number");
+    assert!(revision > 0);
+    assert!(
+        rows.iter()
+            .all(|row| row["revision"].as_i64() == Some(revision)),
+        "every row is read at the same revision"
+    );
+    let _ = database.close().await;
 }

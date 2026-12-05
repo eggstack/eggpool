@@ -29,7 +29,7 @@ pub enum DeploymentProfile {
     /// no self-registration, and no billing.
     #[default]
     Local,
-    /// Opt-in public deployment whose accounts the operator still creates.
+    /// Opt-in public deployment with operator-approved member intake.
     PublicInvited,
     /// Opt-in public deployment with plans and a settlement boundary.
     PublicPaid,
@@ -79,13 +79,12 @@ impl DeploymentProfile {
                         prerequisite: REDISTRIBUTION_APPROVAL_PREREQUISITE,
                     });
                 }
-                // Registration is the only way a stranger becomes a member, so
-                // an invited instance without it would serve a public site
-                // whose only action is a sign-in nobody can be issued.
-                if !config.registration.enabled {
+                // A public instance needs at least one configured member
+                // intake path; either registration or invitations is enough.
+                if !config.registration.enabled && !config.registration.invitations_enabled {
                     return Err(DeploymentProfileError::MissingPrerequisite {
                         profile: self.as_str(),
-                        prerequisite: REGISTRATION_ENABLED_PREREQUISITE,
+                        prerequisite: INTAKE_PREREQUISITE,
                     });
                 }
                 if config.registration.base_url.trim().is_empty() {
@@ -94,10 +93,12 @@ impl DeploymentProfile {
                         prerequisite: REGISTRATION_BASE_URL_PREREQUISITE,
                     });
                 }
-                // A verification link that cannot be sent leaves every
-                // registration unfinished, so the requirement is checked here
-                // rather than discovered by the first visitor.
-                if config.registration.verification_required
+                // Any enabled invitation path must be able to deliver mail;
+                // registration needs mail only when verification is required.
+                let invitation_mail_required = config.registration.invitations_enabled;
+                let verification_mail_required =
+                    config.registration.enabled && config.registration.verification_required;
+                if (invitation_mail_required || verification_mail_required)
                     && !matches!(
                         crate::email::EmailSettings::from_config(&config.email),
                         Ok(Some(_))
@@ -105,7 +106,11 @@ impl DeploymentProfile {
                 {
                     return Err(DeploymentProfileError::MissingPrerequisite {
                         profile: self.as_str(),
-                        prerequisite: EMAIL_PREREQUISITE,
+                        prerequisite: if invitation_mail_required {
+                            INVITATION_EMAIL_PREREQUISITE
+                        } else {
+                            EMAIL_PREREQUISITE
+                        },
                     });
                 }
                 Ok(())
@@ -129,6 +134,26 @@ impl DeploymentProfile {
                         prerequisite: BILLING_TOKEN_PREREQUISITE,
                     });
                 }
+                // Discovery metadata uses the same declared origin as
+                // registration links; a paid public site must not silently
+                // disappear from canonical metadata and the sitemap.
+                if config.registration.base_url.trim().is_empty() {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: REGISTRATION_BASE_URL_PREREQUISITE,
+                    });
+                }
+                if config.registration.invitations_enabled
+                    && !matches!(
+                        crate::email::EmailSettings::from_config(&config.email),
+                        Ok(Some(_))
+                    )
+                {
+                    return Err(DeploymentProfileError::MissingPrerequisite {
+                        profile: self.as_str(),
+                        prerequisite: INVITATION_EMAIL_PREREQUISITE,
+                    });
+                }
                 Ok(())
             }
         }
@@ -141,16 +166,19 @@ impl DeploymentProfile {
 const REDISTRIBUTION_APPROVAL_PREREQUISITE: &str = "at least one enabled upstream account with \
 `redistribution_approved = true` under `[[providers.<id>.accounts]]`";
 
-/// The registration declaration an invited instance needs.
-const REGISTRATION_ENABLED_PREREQUISITE: &str =
-    "`[registration].enabled = true` (self-service registration)";
+/// At least one member-intake arm must be declared by an invited instance.
+const INTAKE_PREREQUISITE: &str =
+    "either `[registration].enabled = true` or `[registration].invitations_enabled = true`";
 
-/// The link base an invited instance needs.
+/// The one declared public origin every operator-public instance needs.
 const REGISTRATION_BASE_URL_PREREQUISITE: &str = "a `[registration].base_url` absolute http(s) URL";
 
 /// The mail declaration a verifying instance needs.
 const EMAIL_PREREQUISITE: &str = "a usable `[email]` section (host, sender, and a resolved \
 `password` or `password_env`), because `[registration].verification_required` is true";
+
+const INVITATION_EMAIL_PREREQUISITE: &str = "a usable `[email]` section (host, sender, and a resolved \
+`password` or `password_env`), because `[registration].invitations_enabled` is true";
 
 const BILLING_ENDPOINT_PREREQUISITE: &str =
     "a valid `[billing].endpoint` HTTPS URL (or loopback HTTP)";
@@ -319,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn paid_profile_requires_billing_declarations_without_printing_the_secret() {
+    fn paid_profile_requires_billing_and_public_origin_without_printing_the_secret() {
         let mut config = config_with_attested_accounts(1);
         let endpoint_error = resolve("public-paid", &config).expect_err("endpoint is missing");
         assert_eq!(
@@ -344,6 +372,17 @@ mod tests {
         config.billing.token = Some(crate::config::SecretString::from(
             "billing-test-secret".to_owned(),
         ));
+        let origin_error = resolve("public-paid", &config).expect_err("origin is missing");
+        assert_eq!(
+            origin_error,
+            DeploymentProfileError::MissingPrerequisite {
+                profile: "public-paid",
+                prerequisite: REGISTRATION_BASE_URL_PREREQUISITE,
+            }
+        );
+        assert!(!origin_error.to_string().contains("billing-test-secret"));
+
+        config.registration.base_url = "https://pool.example.test".to_owned();
         assert_eq!(
             resolve("public-paid", &config),
             Ok(DeploymentProfile::PublicPaid)
@@ -358,7 +397,7 @@ mod tests {
             error,
             DeploymentProfileError::MissingPrerequisite {
                 profile: "public-invited",
-                prerequisite: REGISTRATION_ENABLED_PREREQUISITE,
+                prerequisite: INTAKE_PREREQUISITE,
             }
         );
 

@@ -33,6 +33,121 @@ async fn runtime_fixture_with_body_limit(
     (directory, database, runtime)
 }
 
+async fn runtime_fixture_with_metering_identity(
+    profile: eggpool::deployment::DeploymentProfile,
+) -> (
+    tempfile::TempDir,
+    Database,
+    ServerRuntime,
+    String,
+    String,
+    String,
+) {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let database = Database::open(DatabaseConfig {
+        path: directory
+            .path()
+            .join("eggpool.db")
+            .to_string_lossy()
+            .into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations run");
+    let (admin, admin_credential) =
+        eggpool::identity::bootstrap_admin(&database, "metering-admin", "temporary-admin-password")
+            .await
+            .expect("administrator bootstraps");
+    let member = eggpool::identity::create_member_without_profile(
+        &database,
+        &admin.id,
+        "metering-member",
+        "temporary-member-password",
+    )
+    .await
+    .expect("unprofiled member is created");
+    let member_credential = eggpool::identity::issue_personal_api_token(
+        &database,
+        &admin.id,
+        &member.id,
+        "metering member",
+    )
+    .await
+    .expect("member credential is issued");
+
+    let mut config = Config::default();
+    config.deployment.profile = profile.as_str().to_owned();
+    config.server.api_key = Some("test-key-transport".into());
+    config.models.startup_refresh = false;
+    config.admission_fairness.requests_per_minute_per_principal = None;
+    config.admission_fairness.global_requests_per_minute = None;
+    if profile.is_operator_public() {
+        config.registration.enabled = true;
+        config.registration.verification_required = false;
+        config.registration.base_url = "https://gateway.example.test".to_owned();
+    }
+    let provider_id = "m025-fixture";
+    let provider = ProviderConfig {
+        id: provider_id.to_owned(),
+        base_url: "https://upstream.example.invalid/v1".to_owned(),
+        accounts: vec![AccountConfig {
+            name: "m025-fixture-account".to_owned(),
+            api_key: Some("m025-fixture-key".into()),
+            redistribution_approved: profile.is_operator_public(),
+            ..AccountConfig::default()
+        }],
+        ..ProviderConfig::default()
+    };
+    config.providers.insert(provider_id.to_owned(), provider);
+    AccountRepository::new(&database)
+        .sync_from_config(vec![DbAccountConfig {
+            name: "m025-fixture-account".to_owned(),
+            api_key_env: String::new(),
+            enabled: true,
+            weight: 1.0,
+            provider_id: provider_id.to_owned(),
+        }])
+        .await
+        .expect("fixture account synchronizes");
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime builds");
+    let candidate = RuntimeGenerationFactory::prepare(
+        &process,
+        config.clone(),
+        "server-transport-metering".to_owned(),
+        1,
+    )
+    .await
+    .expect("initial generation prepares");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("generation transfers"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("initial tasks install");
+    let runtime = ServerRuntime::new(process, Arc::clone(&manager), config);
+    (
+        directory,
+        database,
+        runtime,
+        member.id,
+        member_credential.token,
+        admin_credential.token,
+    )
+}
+
+fn metering_inference_request(token: &str, include_body: bool) -> String {
+    let body = r#"{"model":"missing-model","messages":[]}"#;
+    format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        if include_body { body } else { "" },
+    )
+}
 async fn runtime_fixture_with_short_window_limit(
     requests_per_minute_per_principal: Option<u32>,
     global_requests_per_minute: Option<u32>,
@@ -250,6 +365,124 @@ async fn dashboard_timeseries_routes_preserve_auth_and_validate_periods() {
         .expect("database close is idempotent");
 }
 
+#[tokio::test]
+async fn operator_public_member_default_enforces_rate_while_local_and_admin_are_unchanged() {
+    let (_directory, database, runtime, member_id, member_token, admin_token) =
+        runtime_fixture_with_metering_identity(
+            eggpool::deployment::DeploymentProfile::PublicInvited,
+        )
+        .await;
+    let policy = eggpool::model_policy::ModelPolicyService::new(database.clone())
+        .snapshot(&member_id)
+        .await
+        .expect("member policy snapshot loads");
+    assert!(!policy.has_profile(), "fixture member has no profile");
+    assert!(policy.rate_tier().is_empty(), "member plan tier is empty");
+    assert!(
+        policy.prepaid_rate_tier().is_empty(),
+        "member prepaid tier is empty"
+    );
+    assert!(
+        eggpool::user_budget::UserBudgetService::new(database.clone())
+            .rules(&member_id)
+            .await
+            .expect("member budget rules load")
+            .is_empty(),
+        "fixture member has no user budget rules"
+    );
+    assert!(
+        eggpool::instance_budget::InstanceBudgetService::new(database.clone())
+            .rules()
+            .await
+            .expect("instance budget rules load")
+            .is_empty(),
+        "fixture has no instance budget rules"
+    );
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind listener");
+    let address = listener.local_addr().expect("listener address");
+    let task = tokio::spawn(async move { runtime.serve_listener(listener).await });
+
+    for request_number in 1..=30 {
+        let raw = metering_inference_request(&member_token, true);
+        let response = request(address, raw.as_bytes()).await;
+        assert!(
+            !response.starts_with("HTTP/1.1 429"),
+            "member request {request_number} is within the public default: {response}"
+        );
+    }
+    let limited_without_body = metering_inference_request(&member_token, false);
+    let limited = request(address, limited_without_body.as_bytes()).await;
+    assert!(limited.starts_with("HTTP/1.1 429"), "{limited}");
+    let retry_after = limited
+        .lines()
+        .find_map(|line| line.strip_prefix("retry-after:"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .expect("rate-limit response includes a valid Retry-After");
+    assert!(retry_after > 0, "Retry-After is positive: {limited}");
+    assert!(limited.contains("short_window_rate_limited"), "{limited}");
+    assert!(
+        limited.contains("x-eggpool-admission-scope: principal"),
+        "{limited}"
+    );
+
+    for request_number in 1..=31 {
+        let raw = metering_inference_request(&admin_token, true);
+        let response = request(address, raw.as_bytes()).await;
+        assert!(
+            !response.starts_with("HTTP/1.1 429"),
+            "public administrator request {request_number} is not subject to the member default: {response}"
+        );
+    }
+
+    let unchanged = eggpool::model_policy::ModelPolicyService::new(database.clone())
+        .snapshot(&member_id)
+        .await
+        .expect("member policy remains readable");
+    assert!(unchanged.rate_tier().is_empty());
+    assert!(unchanged.prepaid_rate_tier().is_empty());
+    assert!(
+        eggpool::user_budget::UserBudgetService::new(database.clone())
+            .rules(&member_id)
+            .await
+            .expect("member budget rules remain readable")
+            .is_empty(),
+        "requests do not provision member budget rules"
+    );
+    assert!(
+        eggpool::instance_budget::InstanceBudgetService::new(database.clone())
+            .rules()
+            .await
+            .expect("instance budget rules remain readable")
+            .is_empty(),
+        "requests do not provision instance budget rules"
+    );
+    assert!(handle.request_shutdown(ShutdownReason::Requested));
+    let _ = task.await;
+    database.close().await.expect("database closes");
+
+    let (_directory, database, runtime, _member_id, member_token, _admin_token) =
+        runtime_fixture_with_metering_identity(eggpool::deployment::DeploymentProfile::Local).await;
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind local listener");
+    let address = listener.local_addr().expect("local listener address");
+    let task = tokio::spawn(async move { runtime.serve_listener(listener).await });
+    for request_number in 1..=31 {
+        let raw = metering_inference_request(&member_token, true);
+        let response = request(address, raw.as_bytes()).await;
+        assert!(
+            !response.starts_with("HTTP/1.1 429"),
+            "local member request {request_number} retains existing behavior: {response}"
+        );
+    }
+    assert!(handle.request_shutdown(ShutdownReason::Requested));
+    let _ = task.await;
+    database.close().await.expect("local database closes");
+}
 #[tokio::test]
 async fn short_window_fairness_rejects_before_dispatch_and_reports_retry_scope() {
     let (_directory, database, runtime) =

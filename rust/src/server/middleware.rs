@@ -422,13 +422,15 @@ fn is_public_site_path(path: &str) -> bool {
         || path == "/site/sitemap.xml"
         || path.starts_with("/site/static/logo/")
         || path.starts_with("/site/static/favicon/")
-        // Self-service registration. The five paths are listed exactly: a
-        // prefix rule would make every future /site route public by accident.
+        // Self-service registration and invitation acceptance. The six paths
+        // are listed exactly: a prefix rule would make every future /site route
+        // public by accident.
         || path == "/site/register"
         || path == "/site/register/resend"
         || path == "/site/verify"
         || path == "/site/recover"
         || path == "/site/reset"
+        || path == "/site/invite"
 }
 
 /// Whether a request addresses the front door of an operator-public instance.
@@ -635,23 +637,43 @@ pub(super) async fn admit_inference_body(
         .extensions()
         .get::<crate::identity::AuthenticatedPrincipal>()
         .and_then(|principal| principal.user_id.clone());
-    // Resolve the member policy once, before the body is read, so the minute
-    // bucket applies the profile ceiling and the coordinator reuses the same
-    // snapshot for the publication facts.
+    // Resolve the member policy and deployment-specific defaults once, before
+    // the body is read. The minute bucket and the coordinator reuse the same
+    // immutable snapshot for all three rate-limit dimensions.
     let admission = match principal_id.as_deref() {
-        Some(user_id) => match lease.generation().inference().model_policy_service() {
-            Some(service) => match service.snapshot(user_id).await {
+        Some(user_id) => {
+            let Some(service) = lease.generation().inference().model_policy_service() else {
+                return policy_snapshot_error_response(
+                    surface,
+                    crate::coordinator::EndpointError::Internal,
+                );
+            };
+            match service.snapshot(user_id).await {
                 Ok(policy) => crate::coordinator::AdmissionContext {
-                    policy: Some(policy),
+                    policy: Some(std::sync::Arc::new(
+                        policy.with_operator_public_member_rate_defaults(
+                            lease.generation().config().deployment_profile(),
+                        ),
+                    )),
                     token_rate: Some(state.token_rate.clone()),
                     ..Default::default()
                 },
-                // The endpoint owns the typed refusal; an unavailable policy
-                // here must never widen the rate ceiling.
-                Err(_) => crate::coordinator::AdmissionContext::default(),
-            },
-            None => crate::coordinator::AdmissionContext::default(),
-        },
+                Err(error) => {
+                    let endpoint_error = match error {
+                        crate::model_policy::ModelPolicyError::UserUnavailable => {
+                            crate::coordinator::EndpointError::PrincipalChanged
+                        }
+                        crate::model_policy::ModelPolicyError::InvalidPolicyInput
+                        | crate::model_policy::ModelPolicyError::PreferredModelDenied
+                        | crate::model_policy::ModelPolicyError::DefaultProfileNotFound
+                        | crate::model_policy::ModelPolicyError::Database(_) => {
+                            crate::coordinator::EndpointError::Internal
+                        }
+                    };
+                    return policy_snapshot_error_response(surface, endpoint_error);
+                }
+            }
+        }
         None => crate::coordinator::AdmissionContext::default(),
     };
     // The rate buckets follow the source that will most likely fund the
@@ -806,6 +828,20 @@ pub(super) async fn admit_inference_body(
         );
     }
     response
+}
+
+/// A failed member-policy snapshot is terminal before the request body is read.
+/// The status comes from the endpoint's typed error mapping; the client-visible
+/// detail is fixed and contains no store or principal data.
+fn policy_snapshot_error_response(
+    surface: crate::wire::ir::ClientSurface,
+    error: crate::coordinator::EndpointError,
+) -> Response {
+    error_body_response(
+        error.status(),
+        surface,
+        endpoint_error_body(surface, "Member policy unavailable"),
+    )
 }
 
 pub(super) fn is_inference_path(path: &str) -> bool {
@@ -1184,6 +1220,8 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
             public_origin: None,
         };
         for path in [

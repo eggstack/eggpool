@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Administrator-issued invitations are a second operator-public member-intake
+  option.** An operator can issue a single-use invitation to one address from the
+  console, and the recipient becomes a member with the selected or default
+  profile through the public acceptance page. Invitations require a usable
+  `[email]` section and the declared public origin, are single-use, expiring,
+  revocable, and bound to the invited address, and the credential is stored only
+  as a selector and a digest. `public-invited` now accepts registration,
+  invitations, or both, and the deployment guide documents the invitation
+  lifecycle, the two intake arms, and the ingress caveat: an invitation link
+  carries its credential in the query string, so an operator's ingress must not
+  record query strings. No CLI invitation path was added.
+
+- **A model priced at zero is usable, and a model with no price is refused.** A stored
+  tariff revision marked free now admits a member who holds no plan allowance and no
+  prepaid balance: the ledger hold is zero, the request settles at zero, and no posting
+  is written. The operator's per-user and instance budget holds still record the
+  projected cost, because the operator still pays the upstream. Free is an explicit
+  zero price for one provider and model, never the absence of a price: under allowance
+  accounting a model with no complete tariff row is refused with `409` and the stable
+  code `model_not_priced`, before any request or attempt row is written and without the
+  routing claim being consumed. That refusal is distinct from an insufficient balance —
+  a member cannot fix it, it carries no top-up hint, and it is not a provider failure.
+  The billing page now shows three states per provider and model — priced, free, and
+  unpriced — so an unpriced model is never presented as a free one. No migration and no
+  configuration leaf: the free marker already existed on the tariff revision.
+
+- **Public-site mobile legibility.** Documentation facts keep API paths intact inside a
+  bounded horizontal scroller, statistics chart labels retain their drawn size in a
+  scrollable inline SVG, and the one-row navigation signals continuation while keyboard
+  focus reveals clipped links. At phone widths the skip link, the brand wordmark, the
+  footer links, the documentation chips, and the sign-in inputs and button grow to the
+  44px touch floor the public surface already documents. Deployment documentation now
+  distinguishes cookie-free content pages from registration pages, which set the
+  sessionless double-submit CSRF cookie.
+
 - **Discovery metadata, two discovery documents, and one declared origin.** A public page now
   states a meta description and, when the operator declared `[registration].base_url`, a
   canonical link plus the Open Graph and Twitter tags that accompany it — never from the
@@ -272,6 +307,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **An operator-public instance states its ingress truth at startup.** A `public-paid`
+  instance now refuses to start without a declared public origin and names the
+  configuration leaf that is missing; that origin is the registration base URL which
+  already exists, not a new server leaf, and the listen socket is unchanged. The
+  startup report states the operator-public listener posture without naming a proxy, a
+  credential, or a model. The canonical link, the social tags, the robots document, and
+  the sitemap continue to use the declared origin rather than the request's `Host`
+  header.
+- **A member on an operator-public instance is metered even when their tier is empty.**
+  A public non-administrator whose selected plan or prepaid rate tier is wholly empty
+  now receives the code-owned defaults of two concurrent requests, thirty requests per
+  minute, and twenty thousand tokens per second, resolved in the admission snapshot
+  before the body is read. An explicit tier, an administrator, and a local instance are
+  unchanged, and the funding-source selection a member's preference controls is
+  untouched.
+
 - **Agent model IDs follow the routing-policy exposure mode.** Consolidated
   mode gives Codex and OpenCode canonical model IDs; separate mode gives one
   `model/provider` ID per enabled pair. Existing client files may converge to
@@ -283,6 +334,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model-wire hints are unchanged.
 
 ### Fixed
+
+- **A replayed plan grant could report success for a different amount.** The plan-grant
+  handler dropped the confirmation's amount before the idempotency lookup, so a replay
+  carrying the same payment reference with a different amount was answered as a replay
+  rather than refused. The replayed grant is now compared with the persisted plan-period
+  price, and a mismatch is refused as a conflict. A genuine replay of the same grant is
+  still reported as a replay.
+- **An empty day window made the public statistics page unreadable.** The totals query
+  read the day window's median and 99th-percentile time to first token through
+  non-nullable columns, so a 24-hour window with no request rows returned NULL instead
+  of a number and the page failed to render. An empty window now renders zeroed day
+  totals beside the rollup-backed week and is not presented as an unavailable
+  projection; a genuine database failure still renders the unavailable note.
 
 - **A weekly budget period could not advance.** The statement that computes the
   next seven-day boundary built its SQLite modifier without parenthesizing the

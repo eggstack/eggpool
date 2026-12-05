@@ -94,6 +94,27 @@ Loopback HTTP sign-in is supported for local administration. The optional
 for isolated development and logs a warning because passwords and session
 cookies then travel without TLS.
 
+## Inference credentials over TLS
+
+The inference route `/v1` carries a personal API token or a server key on every
+request. EggPool does not terminate TLS: it speaks plain HTTP to its own
+listener. On an operator-public instance that listener is reachable from
+outside the host, so those credentials cross the network in clear text unless a
+proxy terminates TLS in front of it.
+
+Terminate TLS in your reverse proxy and forward to the EggPool listener over
+loopback or a private network. Add the proxy's exact peer IP to
+`[security].trusted_proxies`, so only that peer's single
+`X-Forwarded-Proto: https` header is trusted, and let the firewall allow the
+listener port only from that proxy. Do not expose the backend port directly to
+clients.
+
+A wildcard bind with no declared proxy keeps running, but EggPool logs one
+secret-free warning per start that inference credentials traverse that
+listener in clear text, and `eggpool check-config` prints the bind scope
+(loopback, wildcard, or a specific host) beside whether a trusted proxy is
+declared. The warning names no peer and no credential.
+
 ## Verify
 
 ```bash

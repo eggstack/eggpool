@@ -479,7 +479,9 @@ pub struct RegistrationConfig {
     pub enabled: bool,
     /// The configured verification baseline; the stored override wins.
     pub verification_required: bool,
-    /// Absolute base URL used to build links. Required when enabled.
+    /// Whether administrator-issued invitations may be accepted.
+    pub invitations_enabled: bool,
+    /// Absolute base URL used to build links. Required for either intake.
     pub base_url: String,
 }
 
@@ -488,6 +490,7 @@ impl Default for RegistrationConfig {
         Self {
             enabled: false,
             verification_required: true,
+            invitations_enabled: false,
             base_url: String::new(),
         }
     }
@@ -498,6 +501,18 @@ impl RegistrationConfig {
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.enabled && !self.base_url.trim().is_empty()
+    }
+
+    /// Whether administrator-issued invitations are a usable intake path.
+    #[must_use]
+    pub fn is_inviting(&self) -> bool {
+        self.invitations_enabled && !self.base_url.trim().is_empty()
+    }
+
+    /// Whether either public member-intake path is usable.
+    #[must_use]
+    pub fn has_intake(&self) -> bool {
+        self.is_enabled() || self.is_inviting()
     }
 }
 
@@ -1102,9 +1117,11 @@ fn validate_registration(registration: &RegistrationConfig) -> Result<(), Config
             ));
         }
     }
-    if registration.enabled && registration.base_url.trim().is_empty() {
+    if (registration.enabled || registration.invitations_enabled)
+        && registration.base_url.trim().is_empty()
+    {
         return Err(ConfigError::validation(
-            "registration.base_url must be set when registration.enabled is true",
+            "registration.base_url must be set when registration.enabled or registration.invitations_enabled is true",
         ));
     }
     Ok(())

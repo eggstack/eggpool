@@ -319,6 +319,17 @@ font-variant-numeric:tabular-nums}
 @media(max-width:40rem){
  .site-cards{grid-template-columns:1fr}
  .site-footer{grid-template-columns:1fr}
+ .site-footer-links a,.site-docs-nav a{display:flex;align-items:center;min-height:44px}
+ .site-skip{display:flex;align-items:center;min-height:44px}
+ .site-brand{display:flex;align-items:center;min-height:44px}
+ .site-doc-facts{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
+ .site-doc-facts table{min-width:min-content}
+ .site-doc-facts th,.site-doc-facts td{overflow-wrap:normal;word-break:normal}
+ .site-chart-wrap{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
+ .site-chart{min-width:960px}
+ .site-nav:after{content:"";position:sticky;right:0;z-index:1;flex:0 0 2.5rem;margin-left:-2.5rem;
+ background:linear-gradient(90deg,transparent,var(--site-surface));pointer-events:none}
+ .site-nav a:focus-visible{scroll-margin-inline-end:2.5rem}
  .site-band{padding:1.5rem 1rem}
  .site-hero{padding:1.25rem 1rem}
 }

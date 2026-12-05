@@ -1,6 +1,6 @@
 # Public Deployment Milestone 11 — Free-Model Admission and Explicit Zero Pricing
 
-Status: ready
+Status: implemented
 
 Repository baseline: `941b5403504701fa3b8b6fefe12fbd184d3d92cb` on `feat/routing-exposure-provider-family-correction`
 

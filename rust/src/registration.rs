@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use getrandom::fill as fill_random;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio_rusqlite::rusqlite::OptionalExtension;
+use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
 use crate::db::{Database, DatabaseError};
 use crate::email::{Mailer, OutboundMessage};
@@ -53,6 +53,7 @@ pub const RESEND_COOLDOWN_SECONDS: i64 = 60;
 
 /// Shortest interval between two recovery mails for one member.
 pub const RECOVERY_COOLDOWN_SECONDS: i64 = 60;
+const MAX_INVITATION_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 /// Longest subject and body this module will build.
 const VERIFICATION_SUBJECT: &str = "Confirm your EggPool account";
@@ -82,6 +83,16 @@ pub enum RegistrationError {
     Unavailable,
     #[error("email delivery is unavailable")]
     VerificationUnavailable,
+    #[error("invitation lifetime is invalid")]
+    InvalidInvitationTtl,
+    #[error("a live invitation already exists")]
+    InvitationAlreadyActive,
+    #[error("the invitation profile is unavailable")]
+    InvitationProfileUnavailable,
+    #[error("invitation mail delivery is unavailable")]
+    InvitationDeliveryUnavailable,
+    #[error("invitation mail delivery failed")]
+    InvitationDeliveryFailed,
 }
 
 impl From<DatabaseError> for RegistrationError {
@@ -103,6 +114,22 @@ impl From<IdentityError> for RegistrationError {
 }
 
 /// What a registration request produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitationSummary {
+    pub id: String,
+    pub address: String,
+    pub invited_by: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitationPreview {
+    pub address: String,
+    pub profile_name: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum RegisterOutcome {
     /// Verification is required: a pending row and a token exist, and no user
@@ -183,6 +210,7 @@ pub enum ThrottleAction {
     Resend,
     Recover,
     Reset,
+    Invite,
 }
 
 impl ThrottleAction {
@@ -193,6 +221,7 @@ impl ThrottleAction {
             Self::Resend => 10,
             Self::Recover => 5,
             Self::Reset => 10,
+            Self::Invite => 5,
         }
     }
 
@@ -202,6 +231,7 @@ impl ThrottleAction {
             Self::Resend => "resend",
             Self::Recover => "recover",
             Self::Reset => "reset",
+            Self::Invite => "invite",
         }
     }
 }
@@ -442,6 +472,397 @@ impl RegistrationService {
             .await?)
     }
 
+    /// Issue an address-bound invitation and synchronously deliver its link.
+    ///
+    /// The row and issue audit commit before SMTP. A failed send is counted,
+    /// logged only by a fixed error category, and compensated by deleting the
+    /// undelivered row in a second transaction.
+    pub async fn issue(
+        &self,
+        actor: &str,
+        address: &str,
+        profile_id: Option<&str>,
+        ttl: Duration,
+    ) -> Result<String, RegistrationError> {
+        if ttl.as_secs() == 0 || ttl.as_secs() > MAX_INVITATION_TTL_SECONDS {
+            return Err(RegistrationError::InvalidInvitationTtl);
+        }
+        let mailer = self
+            .mailer
+            .clone()
+            .ok_or(RegistrationError::InvitationDeliveryUnavailable)?;
+        let address = address.trim().to_owned();
+        let normalized_address = normalize_email(&address)?;
+        let token = IssuedToken::generate()?;
+        let id = random_hex(16)?;
+        let (selector, digest) = split_token(token.raw());
+        let link = format!("{}/site/invite?token={}", self.base_url, token.raw());
+        let body = format!(
+            "You have been invited to join EggPool.\n\nOpen this link to accept your invitation:\n\n{link}\n\nThe link expires automatically and can be used once.\n"
+        );
+        let message = OutboundMessage::new(&address, "Your EggPool invitation", body)
+            .map_err(|_| RegistrationError::Unavailable)?;
+        let profile_id = profile_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let ttl_modifier = format!("+{} seconds", ttl.as_secs());
+        let actor = actor.to_owned();
+        let insert_id = id.clone();
+        let outcome = self
+            .database
+            .with_transaction(move |connection| {
+                let address_taken: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
+                    [&normalized_address],
+                    |row| row.get(0),
+                )?;
+                if address_taken {
+                    return Ok(InvitationIssueOutcome::AddressTaken);
+                }
+                let live_invitation: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM member_invitations \
+                     WHERE normalized_address = ?1 AND consumed_at IS NULL AND revoked_at IS NULL \
+                       AND expires_at > datetime('now'))",
+                    [&normalized_address],
+                    |row| row.get(0),
+                )?;
+                if live_invitation {
+                    return Ok(InvitationIssueOutcome::AlreadyActive);
+                }
+                if let Some(profile_id) = profile_id.as_deref() {
+                    let exists: bool = connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
+                        [profile_id],
+                        |row| row.get(0),
+                    )?;
+                    if !exists {
+                        return Ok(InvitationIssueOutcome::ProfileUnavailable);
+                    }
+                }
+                connection.execute(
+                    "INSERT INTO member_invitations(\
+                         id, selector, digest, address, normalized_address, profile_id, invited_by, \
+                         created_at, expires_at\
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'), datetime('now', ?8))",
+                    params![
+                        &insert_id,
+                        &selector,
+                        &digest,
+                        &address,
+                        &normalized_address,
+                        &profile_id,
+                        &actor,
+                        &ttl_modifier,
+                    ],
+                )?;
+                connection.execute(
+                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                     VALUES (?1, 'issue_invitation', 'invitation', ?2)",
+                    params![&actor, &insert_id],
+                )?;
+                Ok(InvitationIssueOutcome::Issued)
+            })
+            .await?;
+        match outcome {
+            InvitationIssueOutcome::AddressTaken => return Err(RegistrationError::EmailTaken),
+            InvitationIssueOutcome::AlreadyActive => {
+                return Err(RegistrationError::InvitationAlreadyActive);
+            }
+            InvitationIssueOutcome::ProfileUnavailable => {
+                return Err(RegistrationError::InvitationProfileUnavailable);
+            }
+            InvitationIssueOutcome::Issued => {}
+        }
+        let _permit = self
+            .mail_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| RegistrationError::InvitationDeliveryUnavailable)?;
+        if let Err(error) = mailer.send(&message).await {
+            self.delivery_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(category = %error, "invitation email delivery failed");
+            let delete_id = id.clone();
+            let deleted = self
+                .database
+                .with_transaction(move |connection| {
+                    connection.execute(
+                        "DELETE FROM member_invitations WHERE id = ?1 \
+                         AND consumed_at IS NULL AND revoked_at IS NULL",
+                        [&delete_id],
+                    )
+                })
+                .await?;
+            if deleted != 1 {
+                return Err(RegistrationError::Database);
+            }
+            return Err(RegistrationError::InvitationDeliveryFailed);
+        }
+        Ok(id)
+    }
+
+    /// List the recent invitation records for the operator page.
+    pub async fn list_invitations(&self) -> Result<Vec<InvitationSummary>, RegistrationError> {
+        Ok(self
+            .database
+            .call(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT i.id, i.address, COALESCE(u.username, i.invited_by), i.created_at, \
+                     i.expires_at, CASE \
+                       WHEN i.consumed_at IS NOT NULL THEN 'accepted' \
+                       WHEN i.revoked_at IS NOT NULL THEN 'revoked' \
+                       WHEN i.expires_at <= datetime('now') THEN 'expired' \
+                       ELSE 'outstanding' END \
+                     FROM member_invitations i LEFT JOIN users u ON u.id = i.invited_by \
+                     WHERE i.expires_at > datetime('now') OR i.created_at >= datetime('now', '-30 days') \
+                     ORDER BY i.created_at DESC LIMIT 100",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok(InvitationSummary {
+                        id: row.get(0)?,
+                        address: row.get(1)?,
+                        invited_by: row.get(2)?,
+                        created_at: row.get(3)?,
+                        expires_at: row.get(4)?,
+                        state: row.get(5)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()
+            })
+            .await?)
+    }
+
+    /// Resolve a currently usable token for the acceptance form. No credential
+    /// material is returned to the caller; only the read-only address and the
+    /// selected profile label are projected.
+    pub async fn invitation_preview(
+        &self,
+        raw_token: &str,
+    ) -> Result<InvitationPreview, RegistrationError> {
+        if !well_formed_invitation_token(raw_token) {
+            return Err(RegistrationError::TokenInvalid);
+        }
+        let (selector, digest) = split_token(raw_token);
+        self.database
+            .call(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT i.address, COALESCE(selected.name, default_profile.name) \
+                         FROM member_invitations i \
+                         LEFT JOIN policy_profiles selected ON selected.id = i.profile_id \
+                         LEFT JOIN policy_state ps ON ps.singleton = 1 \
+                         LEFT JOIN policy_profiles default_profile \
+                           ON default_profile.id = ps.default_member_profile_id \
+                         WHERE i.selector = ?1 AND i.digest = ?2 \
+                           AND i.consumed_at IS NULL AND i.revoked_at IS NULL \
+                           AND i.expires_at > datetime('now')",
+                        params![selector, digest],
+                        |row| {
+                            Ok(InvitationPreview {
+                                address: row.get(0)?,
+                                profile_name: row.get(1)?,
+                            })
+                        },
+                    )
+                    .optional()
+            })
+            .await?
+            .ok_or(RegistrationError::TokenInvalid)
+    }
+
+    /// Revoke one still-live invitation and audit the administrator action.
+    pub async fn revoke(&self, actor: &str, invitation_id: &str) -> Result<(), RegistrationError> {
+        let actor = actor.to_owned();
+        let invitation_id = invitation_id.to_owned();
+        let revoked = self
+            .database
+            .with_transaction(move |connection| {
+                let changed = connection.execute(
+                    "UPDATE member_invitations SET revoked_at = datetime('now'), revoked_by = ?1 \
+                     WHERE id = ?2 AND consumed_at IS NULL AND revoked_at IS NULL \
+                       AND expires_at > datetime('now')",
+                    params![&actor, &invitation_id],
+                )?;
+                if changed == 1 {
+                    connection.execute(
+                        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                         VALUES (?1, 'revoke_invitation', 'invitation', ?2)",
+                        params![&actor, &invitation_id],
+                    )?;
+                }
+                Ok(changed == 1)
+            })
+            .await?;
+        if revoked {
+            Ok(())
+        } else {
+            Err(RegistrationError::TokenInvalid)
+        }
+    }
+
+    /// Accept an invitation without allowing the caller to choose its address.
+    pub async fn accept(
+        &self,
+        raw_token: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<UserSummary, RegistrationError> {
+        self.accept_inner(raw_token, username, password, None).await
+    }
+
+    /// Accept while checking the read-only address echoed by the form.
+    /// A tampered address is indistinguishable from any other invalid token.
+    pub async fn accept_with_address(
+        &self,
+        raw_token: &str,
+        username: &str,
+        password: &str,
+        submitted_address: &str,
+    ) -> Result<UserSummary, RegistrationError> {
+        let submitted = normalize_email(submitted_address)?;
+        self.accept_inner(raw_token, username, password, Some(submitted))
+            .await
+    }
+
+    async fn accept_inner(
+        &self,
+        raw_token: &str,
+        username: &str,
+        password: &str,
+        submitted_address: Option<String>,
+    ) -> Result<UserSummary, RegistrationError> {
+        if !well_formed_invitation_token(raw_token) {
+            return Err(RegistrationError::TokenInvalid);
+        }
+        let username = crate::identity::validate_username(username)?;
+        let normalized_username = username.to_ascii_lowercase();
+        let password_hash = crate::identity::hash_password(password).await?;
+        let (selector, digest) = split_token(raw_token);
+        let pending_id = random_hex(16)?;
+        let user_id = random_hex(16)?;
+        let outcome = self
+            .database
+            .with_transaction(move |connection| {
+                let invitation = connection
+                    .query_row(
+                        "SELECT id, address, normalized_address, profile_id \
+                         FROM member_invitations WHERE selector = ?1 AND digest = ?2 \
+                           AND consumed_at IS NULL AND revoked_at IS NULL \
+                           AND expires_at > datetime('now')",
+                        params![selector, digest],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((stored_invitation_id, address, normalized_address, profile_id)) = invitation
+                else {
+                    return Ok(InvitationAcceptOutcome::Invalid);
+                };
+                if submitted_address
+                    .as_deref()
+                    .is_some_and(|submitted| submitted != normalized_address)
+                {
+                    return Ok(InvitationAcceptOutcome::Invalid);
+                }
+                let address_taken: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
+                    [&normalized_address],
+                    |row| row.get(0),
+                )?;
+                if address_taken {
+                    return Ok(InvitationAcceptOutcome::AddressTaken);
+                }
+                let username_taken: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1) \
+                     OR EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_username = ?1)",
+                    [&normalized_username],
+                    |row| row.get(0),
+                )?;
+                if username_taken {
+                    return Ok(InvitationAcceptOutcome::UsernameTaken);
+                }
+                if let Some(profile_id) = profile_id.as_deref() {
+                    let exists: bool = connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
+                        [profile_id],
+                        |row| row.get(0),
+                    )?;
+                    if !exists {
+                        return Ok(InvitationAcceptOutcome::Invalid);
+                    }
+                }
+                // Claim the credential before any writes. If a later insert
+                // fails, the surrounding transaction rolls this update back.
+                let consumed = connection.execute(
+                    "UPDATE member_invitations SET consumed_at = datetime('now'), consumed_user_id = ?1 \
+                     WHERE id = ?2 AND consumed_at IS NULL AND revoked_at IS NULL \
+                       AND expires_at > datetime('now')",
+                    params![&user_id, &stored_invitation_id],
+                )?;
+                if consumed != 1 {
+                    return Ok(InvitationAcceptOutcome::Invalid);
+                }
+                connection.execute(
+                    "INSERT INTO pending_registrations(\
+                         id, username, normalized_username, email, normalized_email, password_hash, \
+                         created_at, expires_at\
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), datetime('now', ?7))",
+                    params![
+                        &pending_id,
+                        &username,
+                        &normalized_username,
+                        &address,
+                        &normalized_address,
+                        &password_hash,
+                        format!("+{PENDING_TTL_HOURS} hours"),
+                    ],
+                )?;
+                create_member_row(
+                    connection,
+                    &user_id,
+                    &username,
+                    &normalized_username,
+                    &password_hash,
+                    profile_id.as_deref(),
+                )?;
+                let consumed_pending = connection.execute(
+                    "UPDATE pending_registrations SET consumed_at = datetime('now'), \
+                     consumed_user_id = ?1 WHERE id = ?2 AND consumed_at IS NULL",
+                    params![&user_id, &pending_id],
+                )?;
+                if consumed_pending != 1 {
+                    return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
+                }
+                connection.execute(
+                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                     VALUES (?1, 'accept_invitation', 'invitation', ?2)",
+                    params![REGISTRATION_ACTOR, &stored_invitation_id],
+                )?;
+                Ok(InvitationAcceptOutcome::Accepted(UserSummary {
+                    id: user_id,
+                    username,
+                    role: "member".to_owned(),
+                    state: "active".to_owned(),
+                    must_change_password: false,
+                }))
+            })
+            .await?;
+        match outcome {
+            InvitationAcceptOutcome::Accepted(user) => Ok(user),
+            InvitationAcceptOutcome::UsernameTaken => Err(RegistrationError::UsernameTaken),
+            InvitationAcceptOutcome::AddressTaken | InvitationAcceptOutcome::Invalid => {
+                Err(RegistrationError::TokenInvalid)
+            }
+        }
+    }
+
     /// Create a registration.
     ///
     /// With verification on this writes a pending row and a token and sends the
@@ -562,6 +983,7 @@ impl RegistrationService {
                     &created_username,
                     &created_normalized,
                     &created_hash,
+                    None,
                 )?;
                 connection.execute(
                     "UPDATE pending_registrations \
@@ -695,6 +1117,7 @@ impl RegistrationService {
                     &username,
                     &normalized_username,
                     &password_hash,
+                    None,
                 )?;
                 connection.execute(
                     "UPDATE pending_registrations SET consumed_at = datetime('now'), \
@@ -1006,6 +1429,20 @@ enum LocalOutcome {
     TokenInvalid,
 }
 
+enum InvitationIssueOutcome {
+    AddressTaken,
+    AlreadyActive,
+    ProfileUnavailable,
+    Issued,
+}
+
+enum InvitationAcceptOutcome {
+    Invalid,
+    AddressTaken,
+    UsernameTaken,
+    Accepted(UserSummary),
+}
+
 /// Create one active member with the default profile.
 ///
 /// This is the non-administrator creation path. It is not the administrator
@@ -1018,6 +1455,7 @@ fn create_member_row(
     username: &str,
     normalized_username: &str,
     password_hash: &str,
+    selected_profile_id: Option<&str>,
 ) -> Result<String, tokio_rusqlite::rusqlite::Error> {
     let transition = crate::identity::transition_to_managed(connection)?;
     if transition == crate::identity::ManagedTransition::Changed {
@@ -1037,13 +1475,16 @@ fn create_member_row(
          VALUES (?1, 'create_user', 'user', ?2)",
         (REGISTRATION_ACTOR, user_id),
     )?;
-    let profile_id: Option<String> = connection
-        .query_row(
-            "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(None);
+    let profile_id: Option<String> = match selected_profile_id {
+        Some(profile_id) => Some(profile_id.to_owned()),
+        None => connection
+            .query_row(
+                "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(None),
+    };
     if let Some(profile_id) = profile_id {
         connection.execute(
             "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by) \
@@ -1063,6 +1504,14 @@ fn random_hex(length: usize) -> Result<String, RegistrationError> {
     let mut bytes = vec![0; length];
     fill_random(&mut bytes).map_err(|_| RegistrationError::Unavailable)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Check the fixed token shape before hashing an attacker-controlled value.
+fn well_formed_invitation_token(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Split a presented token into the lookup selector and the comparison digest.
@@ -1218,6 +1667,7 @@ mod tests {
             ThrottleAction::Resend,
             ThrottleAction::Recover,
             ThrottleAction::Reset,
+            ThrottleAction::Invite,
         ] {
             assert!(action.limit() > 0);
             assert!(!action.as_str().is_empty());
@@ -1226,5 +1676,6 @@ mod tests {
         assert_eq!(ThrottleAction::Resend.limit(), 10);
         assert_eq!(ThrottleAction::Recover.limit(), 5);
         assert_eq!(ThrottleAction::Reset.limit(), 10);
+        assert_eq!(ThrottleAction::Invite.limit(), 5);
     }
 }

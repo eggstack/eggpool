@@ -879,6 +879,37 @@ fn unauthenticated_throttle_fails_closed_when_its_bucket_table_is_full() {
     assert_eq!(throttle.retained(), REGISTRATION_BUCKET_LIMIT);
 }
 
+#[test]
+fn invitation_throttle_has_a_separate_budget_from_registration() {
+    let throttle = RegistrationThrottle::new();
+    let peer = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 19)));
+
+    for _ in 0..ThrottleAction::Register.limit() {
+        assert_eq!(
+            throttle.check(ThrottleAction::Register, peer),
+            ThrottleVerdict::Admitted
+        );
+    }
+    assert_eq!(
+        throttle.check(ThrottleAction::Register, peer),
+        ThrottleVerdict::Exceeded
+    );
+    for _ in 0..ThrottleAction::Invite.limit() {
+        assert_eq!(
+            throttle.check(ThrottleAction::Invite, peer),
+            ThrottleVerdict::Admitted
+        );
+    }
+    assert_eq!(
+        throttle.check(ThrottleAction::Invite, peer),
+        ThrottleVerdict::Exceeded
+    );
+    assert_eq!(
+        throttle.check(ThrottleAction::Register, peer),
+        ThrottleVerdict::Exceeded
+    );
+}
+
 #[tokio::test]
 async fn public_server_checks_csrf_throttle_enumeration_and_admin_registration_settings() {
     let (_directory, database) = database().await;
@@ -1136,7 +1167,7 @@ async fn public_server_checks_csrf_throttle_enumeration_and_admin_registration_s
 }
 
 #[tokio::test]
-async fn local_profile_returns_not_found_for_every_registration_route_without_writes_or_mail() {
+async fn local_profile_returns_not_found_for_every_intake_route_without_writes_or_mail() {
     let (_directory, database) = database().await;
     let _admin = bootstrap_admin(&database).await;
     seed_runtime_account(&database).await;
@@ -1179,6 +1210,12 @@ async fn local_profile_returns_not_found_for_every_registration_route_without_wr
             "/site/reset",
             "token=x&password=M006+local+reset+password&csrf=x",
         ),
+        ("GET", "/site/invite?token=not-a-token", ""),
+        (
+            "POST",
+            "/site/invite?token=not-a-token",
+            "address=local%40example.test&username=local-invite&password=M006+local+invite+password&csrf=x",
+        ),
     ];
     for (method, path, body) in requests {
         let response = http_request(
@@ -1201,6 +1238,10 @@ async fn local_profile_returns_not_found_for_every_registration_route_without_wr
     );
     assert_eq!(
         scalar_i64(&database, "SELECT COUNT(*) FROM email_tokens").await,
+        0
+    );
+    assert_eq!(
+        scalar_i64(&database, "SELECT COUNT(*) FROM member_invitations").await,
         0
     );
     database.close().await.expect("database closes");

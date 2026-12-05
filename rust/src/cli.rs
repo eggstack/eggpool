@@ -57,6 +57,9 @@ pub enum Command {
     /// Export durable billing settlement facts as bounded JSON Lines.
     #[command(subcommand)]
     Settlements(SettlementsCommand),
+    /// Export the current operator tariff listing as bounded JSON Lines.
+    #[command(subcommand)]
+    Tariff(TariffCommand),
     Onboard(OnboardArgs),
     Croncheck,
     EnsureRunning,
@@ -145,6 +148,19 @@ pub struct SettlementsExportArgs {
     /// Maximum rows to export (clamped to 1..=2000).
     #[arg(long, default_value_t = 500)]
     pub limit: u32,
+    /// Output path, or `-` for stdout.
+    #[arg(long, default_value = "-", value_name = "PATH|->")]
+    pub out: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TariffCommand {
+    /// Write the priced, free, and unpriced tariff states to stdout.
+    Export(TariffExportArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TariffExportArgs {
     /// Output path, or `-` for stdout.
     #[arg(long, default_value = "-", value_name = "PATH|->")]
     pub out: String,
@@ -898,6 +914,7 @@ impl Command {
             Self::Users(_) => "users",
             Self::Audit(_) => "audit",
             Self::Settlements(_) => "settlements",
+            Self::Tariff(_) => "tariff",
             Self::Onboard(_) => "onboard",
             Self::Croncheck => "croncheck",
             Self::EnsureRunning => "ensure-running",

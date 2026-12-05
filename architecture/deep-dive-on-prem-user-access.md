@@ -225,6 +225,16 @@ The resulting limits remain additional to per-member rules and instance
 ceilings; they cannot widen either, and the shared concurrency pool remains per
 member rather than per funding source.
 
+On an operator-public profile, each source-specific tier is resolved for a
+non-administrator before request-body reading. If the selected plan or prepaid
+tier is wholly empty, the effective tier is the code-owned default: 2 concurrent
+requests, 30 requests per minute, and 20,000 tokens per second. A partial tier
+is used exactly as stored; unset dimensions do not inherit the default.
+Administrators and `local` instances are unchanged. The request-rate check and
+the token/concurrency consumers share the same admission snapshot, while
+ADR-0016 still selects the funding source. This default is not a spend cap and
+does not create profile or budget state.
+
 ## Budget intersection
 
 `user_budget.rs` and `instance_budget.rs` share one contract. A rule names a

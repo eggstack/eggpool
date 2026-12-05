@@ -592,7 +592,7 @@ fn login_html(message: Option<&str>) -> String {
         "Sign in",
         &format!(
             "{message}\
-             <form method=\"post\" action=\"/login\">\
+             <form class=\"signin-form\" method=\"post\" action=\"/login\">\
              <label>Username <input name=\"username\" autocomplete=\"username\" required></label>\
              <label>Password <input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label>\
              <button type=\"submit\">Sign in</button></form>"
@@ -697,6 +697,8 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
             public_origin: None,
         }
     }
@@ -1095,6 +1097,8 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
             public_origin: None,
         };
         let mut headers = HeaderMap::new();
@@ -1143,6 +1147,8 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
             public_origin: None,
         };
         let connection = |remote_addr| {
@@ -1186,6 +1192,8 @@ mod tests {
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
             self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
             public_origin: None,
         };
         let trusted_peer = eggserve_primitives::connection_info::ConnectionInfo::new(
@@ -1211,5 +1219,16 @@ mod tests {
             throttle_peer_ip(Some(&trusted_peer), &headers, &server),
             Some("192.0.2.10".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn the_sign_in_form_carries_its_own_touch_target_hook() {
+        // The console stylesheet grows the sign-in inputs and button to the
+        // 44px touch floor at phone widths. The rule is scoped to this
+        // class, so the form has to carry it: a bare <form> reaches no
+        // narrow-width target rule and its controls stay under the floor.
+        let document = login_html(None);
+        assert!(document.contains("class=\"signin-form\""), "{document}");
+        assert!(document.contains("action=\"/login\""), "{document}");
     }
 }

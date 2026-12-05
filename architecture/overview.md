@@ -75,9 +75,9 @@ fail closed on validation, commit, or ownership ambiguity.
 `AppError` to `ExitCode` (`Command` code, `Interrupted` → 130, else 1).
 `rust/src/lib.rs` declares the module tree (with `forbid(unsafe_code)`) and
 re-exports the CLI/config/error boundary. `rust/src/cli.rs` owns the Clap
-command tree (37 commands: `serve`, `connect`, `logout`, `check-config`, `edit`, `getkey`,
+command tree (38 commands: `serve`, `connect`, `logout`, `check-config`, `edit`, `getkey`,
 `newkey`, `configsetup`, `configremote`, `deploy`, `accounts`, `dashboard`, `db`, `models`,
-`modelinfo`, `stats`, `settlements`, `audit`, `users`, `onboard`, `croncheck`, `ensure-running`, `migrate`,
+`modelinfo`, `stats`, `settlements`, `audit`, `users`, `tariff`, `onboard`, `croncheck`, `ensure-running`, `migrate`,
 `stop`, `restart`, `init-config`, `help`, `recover`, `uninstall`, `update`,
 `install-provenance`, `set`, `rehash`, `runtime-status`, `status`, `backup`, `version`).
 `rust/src/runtime.rs` adapts each command to `operations/*`, `config`, and
@@ -176,21 +176,23 @@ documentation section at `/site/docs`, `/site/docs/quickstart`, `/site/docs/api`
 registration routes
 `/site/register`, `/site/register/resend`, `/site/verify`, `/site/recover`,
 `/site/reset` (mounted only under an operator-public deployment profile with
-`[registration].enabled`); dashboard pages at
+`[registration].enabled`), and `/site/invite` (mounted only when
+`[registration].invitations_enabled` is true); dashboard pages at
 `/` (the front door: under an operator-public profile it answers with the public
 site for a visitor who is not a signed-in operator and with the console for one
 who is; a closed profile keeps the console there), `/accounts`,
 `/models`, `/models/{*model_id}`, `/latency`, `/events`,
 `/timeseries`, `/bandwidth`, `/pings`, `/reliability`, `/routing`,
 `/routing/policy`, `/traces`, `/runtime`, `/cache`, `/users`, `/profiles`,
-`/admin/plans`, `/admin/audit`, `/admin/registration`, `/admin/billing`,
-`/admin/site`, `/api/admin/audit/export`;
+`/admin/plans`, `/admin/audit`, `/admin/registration`, `/admin/invitations`,
+`/admin/billing`, `/admin/site`, `/api/admin/audit/export`;
 admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/users/password`, `/admin/users/token`, `/admin/users/revoke-tokens`,
 `/admin/users/profile`, `/admin/users/override`, `/admin/users/plan`,
 `/admin/users/plan/remove`,
 `/admin/users/override/remove`, `/admin/users/budget`,
-`/admin/site/state`, `/admin/site/page`, `/admin/plans/listing`,
+`/admin/site/state`, `/admin/site/page`, `/admin/invitations/create`,
+`/admin/invitations/revoke`, `/admin/plans/listing`,
 `/admin/plans/create`, `/admin/plans/update`,
 `/admin/users/upstream/default`, `/admin/users/upstream/grant`,
 `/admin/users/upstream/remove`,
@@ -388,7 +390,7 @@ is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
 Migrations (`rust/assets/db/migrations/`,
-currently v1–v80 with `checksums.json`) are embedded and immutable; commit or
+currently v1–v81 with `checksums.json`) are embedded and immutable; commit or
 ownership ambiguity fails closed; startup reconciliation repairs only covered
 states. Repositories accept no unbounded diagnostic content and never store
 credentials, prompts, raw bodies, or cache keys.
@@ -521,6 +523,7 @@ bounded cache and an immutable snapshot per admitted request. Profiles also
 carry optional member ceilings for concurrency, requests per minute, and
 requested tokens per second; plan assignments inherit the referenced profile's
 tier. See [Routing and quota](deep-dive-routing.md) for enforcement.
+These ceilings constrain admission, not route ranking: concurrency is intersected with existing member rules and the instance ceiling at publication; requests-per-minute and requested-tokens-per-second use bounded process-local buckets that reset on restart. Rate refusals happen before provider submission and do not alter candidate scores, provider health, or backoff.
 `rust/src/user_budget.rs` and `rust/src/instance_budget.rs` own the per-user
 and instance-global budget
 scopes: daily and monthly rules with explicit `estimated`/`hard` enforcement,
@@ -643,7 +646,7 @@ Deep dives: [Core](deep-dive-core.md), [Deployment](deep-dive-deployment.md).
 | Config, reload policy, reload | `rust/src/config.rs`, `rust/src/config_reload_policy.rs`, `rust/src/reload.rs`, `rust/build.rs`, `rust/build_support.rs` | [Core](deep-dive-core.md), [Control](deep-dive-control.md), [Runtime](deep-dive-runtime.md) |
 | HTTP adapters | `rust/src/server/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Dashboard](deep-dive-dashboard.md), [Runtime](deep-dive-runtime.md) |
 | On-prem user access | `rust/src/identity.rs`, `rust/src/web_session.rs`, `rust/src/model_policy.rs`, `rust/src/user_budget.rs`, `rust/src/instance_budget.rs`, `rust/src/personal_upstream.rs`, `rust/src/server/auth.rs`, `rust/src/server/dashboard/admin.rs` | [On-prem user access](deep-dive-on-prem-user-access.md) |
-| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot and embedded `SITE_CSS` pixel design system), `rust/src/public_site_content.rs` (operator-stored content and appearance on `public_site_state`, migration v80, plus the provider-free plan-offer and tariff-rate projections), `rust/src/theme.rs` (shared console theme, the code-owned public default palette, and the derived public palette), `rust/src/server/public_site.rs` (the `/site` route group, including the two code-owned discovery documents and the fallback icon), `rust/src/public_site_docs.rs` (the six code-owned documentation topics and the origin token their examples carry), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, tokens, throttles), `rust/src/server/registration.rs` (the five unauthenticated routes) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
+| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot and embedded `SITE_CSS` pixel design system), `rust/src/public_site_content.rs` (operator-stored content and appearance on `public_site_state`, migration v80, plus the provider-free plan-offer and tariff-rate projections), `rust/src/theme.rs` (shared console theme, the code-owned public default palette, and the derived public palette), `rust/src/server/public_site.rs` (the `/site` route group, including the two code-owned discovery documents and the fallback icon), `rust/src/public_site_docs.rs` (the six code-owned documentation topics and the origin token their examples carry), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, invitations via migration v81, tokens, throttles), `rust/src/server/registration.rs` (registration and invitation routes), `rust/src/server/dashboard/invitations.rs` (operator invitation actions) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
 | Billing settlement and prepaid ledger | `rust/src/billing/` (tariff, settlement, delivery, contract, ledger, payments), `rust/src/coordinator/publication.rs` (the admission snapshot and the admission split), `rust/src/coordinator/finalization.rs` (the durable settlement insert and the ledger debit), `rust/src/server/payments.rs` (the operator credit route) | [Billing settlement](deep-dive-billing.md), [the payment boundary](../docs/payment-boundary.md) |
 | Admission | `rust/src/request/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Transcoder](deep-dive-transcoder.md) |
 | Coordinator finite/streaming | `rust/src/coordinator/`, `rust/src/coordinator/streaming/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Retry](deep-dive-retry.md) |

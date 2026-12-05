@@ -650,7 +650,11 @@ fn every_public_site_leaf_is_restart_required() {
             "{leaf}"
         );
     }
-    assert_eq!(field_dispositions().len(), 197);
+    assert_eq!(
+        disposition_for("registration.invitations_enabled"),
+        ReloadDisposition::RestartRequired
+    );
+    assert_eq!(field_dispositions().len(), 198);
     assert_eq!(
         disposition_for("dashboard.themes_dir"),
         ReloadDisposition::Live
@@ -747,13 +751,13 @@ async fn insert_probe_request(database: &Database) {
                     streamed, first_byte_ms, error_message, upstream_request_id,
                     proxy_request_id)
                  VALUES (?1, 'm015-probe-model', 'error', 13571113, 24680246, 987654321,
-                    42.5, 'm015-secret-provider', datetime('now', '-1 hour'), 1, 17,
+                    42.5, 'm015-secret-provider', datetime('now', '-26 hours'), 1, 17,
                     'm015-secret-error-text', 'm015-secret-upstream-request',
                     'm015-secret-proxy-request')",
                 params![account_id],
             )?;
-            // The rollup week is written from the same probe, so the two
-            // published windows describe one instance.
+            // The week rollup tracks this probe while its request row is
+            // intentionally outside the fixed 24-hour day window.
             connection.execute(
                 "INSERT INTO usage_rollups(
                     bucket_start, bucket_size_s, provider_id, model_id, account_id,
@@ -770,6 +774,110 @@ async fn insert_probe_request(database: &Database) {
         })
         .await
         .expect("the probe request is inserted");
+}
+
+#[tokio::test]
+async fn a_database_failure_still_renders_the_unavailable_note() {
+    let (_directory, database) = database().await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m024-admin", &update)
+        .await
+        .expect("the stats switch is enabled");
+    database
+        .call(|connection| {
+            connection.execute_batch("DROP TABLE requests")?;
+            Ok(())
+        })
+        .await
+        .expect("the request table is removed to inject a database failure");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("Statistics are temporarily unavailable; figures are not shown."),
+        "a genuine database failure still produces the unavailable note: {body}"
+    );
+    assert!(
+        !body.contains("<h2>Last 7 days</h2>"),
+        "the database failure does not render statistics: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_outside_the_day_window_populates_the_week_and_leaves_day_totals_zero() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m024-admin", &update)
+        .await
+        .expect("the stats switch is enabled");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("By model, last 7 days"),
+        "the week renders: {body}"
+    );
+    assert!(
+        body.contains("m015-probe-model"),
+        "the week series is populated: {body}"
+    );
+    assert!(
+        body.contains("Traffic by day"),
+        "the week series chart renders: {body}"
+    );
+    assert!(
+        body.contains(r#"<rect class="site-chart-seg-"#),
+        "the week chart carries the rollup data: {body}"
+    );
+    let day_metrics = body
+        .split("<h2>Last 24 hours</h2>")
+        .nth(1)
+        .and_then(|after_heading| after_heading.split("</section>").next())
+        .expect("the day totals section renders");
+    assert!(
+        day_metrics.contains("<dt>Requests</dt><dd>0</dd>")
+            && day_metrics.contains("<dt>Input tokens</dt><dd>0</dd>")
+            && day_metrics.contains("<dt>p50 time to first token (ms)</dt><dd>0</dd>")
+            && day_metrics.contains("<dt>p99 time to first token (ms)</dt><dd>0</dd>"),
+        "the request outside the 24-hour window leaves day totals and percentiles at zero: {day_metrics}"
+    );
+    assert!(
+        !body.contains("Statistics are temporarily unavailable"),
+        "empty day totals are not a database failure: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_stats_page_renders_the_week_when_the_day_window_is_empty() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m024-admin", &update)
+        .await
+        .expect("the stats switch is enabled");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(r#"<p class="site-summary">Over the trailing 7 days this instance served "#),
+        "the week summary renders: {body}"
+    );
+    assert!(body.contains("Last 7 days"), "the week is labeled: {body}");
+    assert!(
+        body.contains("By model, last 7 days"),
+        "the week rows render: {body}"
+    );
+    assert!(
+        !body.contains("Statistics are temporarily unavailable"),
+        "an empty day is not presented as an unavailable projection: {body}"
+    );
 }
 
 async fn insert_probe_plan(database: &Database, id: &str, name: &str) {
@@ -974,16 +1082,16 @@ async fn the_stats_page_publishes_the_model_and_no_operator_identifying_fact() {
     let app = build_router(app_state(public_config(), database).await);
     let (status, _headers, body) = get(&app, "/site/stats").await;
     assert_eq!(status, 200, "{body}");
-    // The approved disclosure is aggregate totals plus per-model names and
-    // latency, so the probe's token totals and its model id are public
-    // information and must appear.
+    // The week publishes the model and its aggregate counters, while the
+    // older request is outside the day window and contributes no day totals.
     assert!(
         body.contains("m015-probe-model"),
-        "the model is public information: {body}"
+        "the weekly model is public information: {body}"
     );
     assert!(
-        body.contains("13571113") && body.contains("24680246"),
-        "the aggregate token totals are published: {body}"
+        body.contains("<dt>Input tokens</dt><dd>100</dd>")
+            && body.contains("<dt>Output tokens</dt><dd>200</dd>"),
+        "the rollup token totals are published: {body}"
     );
     // Everything else the probe row carries is operator-identifying or
     // private, and none of it may reach an anonymous reader.
@@ -994,6 +1102,8 @@ async fn the_stats_page_publishes_the_model_and_no_operator_identifying_fact() {
         "m015-secret-upstream-request",
         "m015-secret-proxy-request",
         "987654321",
+        "13571113",
+        "24680246",
         "M015_PROBE_KEY",
     ] {
         assert!(
@@ -1104,8 +1214,8 @@ async fn the_pricing_page_publishes_the_plan_offer_and_the_active_rates() {
 // The public stats cache and the public read budget are both process-wide, so
 // every test in this binary that reads the public statistics uses the same
 // probe fixture. Whichever test populates the cache first, the cached
-// snapshot carries the same model, and no test can observe another test's
-// request rows.
+// snapshot carries the same week model and empty day window, and no test can
+// observe another test's request rows. Failed refreshes are not cached.
 // ---------------------------------------------------------------------------
 
 /// A second model and request, written after the first public read.
@@ -1285,6 +1395,30 @@ async fn the_documentation_index_and_every_topic_render_unauthenticated() {
         assert!(body.contains("site-docs-body"), "{path}: {body}");
         assert!(body.contains("site-doc-section"), "{path}: {body}");
     }
+}
+
+#[tokio::test]
+async fn documentation_facts_are_variant_scoped_to_documentation_pages() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, _headers, docs) = get(&app, "/site/docs/api").await;
+    assert_eq!(status, 200, "{docs}");
+    assert!(
+        docs.contains(r#"<div class="site-table-wrap site-facts site-doc-facts"><table>"#),
+        "documentation facts use the narrow-width variant: {docs}"
+    );
+
+    let (status, _headers, landing) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{landing}");
+    assert!(
+        landing.contains(r#"<div class="site-table-wrap site-facts"><table>"#),
+        "the transparency table keeps its original facts class: {landing}"
+    );
+    assert!(
+        !landing.contains(r#"class=\"site-table-wrap site-facts site-doc-facts\""#),
+        "the landing transparency table does not receive the documentation variant"
+    );
 }
 
 #[tokio::test]

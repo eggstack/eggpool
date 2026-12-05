@@ -62,6 +62,19 @@ selection failure. This distinguishes a missing capability from a missing
 account. See
 [Stateless Responses](stateless-responses.md).
 
+**Money refusals.** Two inference-path refusals are about money, and they are
+different from each other. A request that neither the member's plan allowance
+nor their prepaid balance can fund is refused with `402` and the code
+`insufficient_balance`, and the body may carry a `topup_hint_microdollars`
+figure. A request for a model the operator has not priced is refused with
+`409` and the code `model_not_priced` under
+`[billing].allowance_accounting = true`; that body carries no amount, no
+model id, and no top-up hint, because a member cannot fix it. A model priced
+explicitly at zero is free rather than unpriced: it is admitted to a member
+with no balance and settles at zero. Both refusals are answered before any
+upstream submission, write no request or attempt row, and do not mark a
+provider unhealthy.
+
 `/v1/models` remains the standard OpenAI-compatible model-list contract. It is
 not a Codex-private remote catalog and does not claim Codex reasoning,
 context, shell, or tool metadata.

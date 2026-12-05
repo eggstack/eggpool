@@ -1,6 +1,6 @@
 # Public Deployment Milestone 13 — Invitation Provisioning
 
-Status: ready
+Status: implemented
 
 Repository baseline: `941b5403504701fa3b8b6fefe12fbd184d3d92cb` on `feat/routing-exposure-provider-family-correction`
 

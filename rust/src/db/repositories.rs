@@ -2254,8 +2254,8 @@ SELECT datetime('now'),
   COALESCE(SUM(input_tokens), 0),
   COALESCE(SUM(output_tokens), 0),
   COALESCE(AVG(upstream_latency_ms), 0.0),
-  ttft_summary.p50_ttft_ms,
-  ttft_summary.p99_ttft_ms,
+  COALESCE(ttft_summary.p50_ttft_ms, 0.0),
+  COALESCE(ttft_summary.p99_ttft_ms, 0.0),
   CASE
     WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0
     THEN CAST(SUM(CASE WHEN status != 'pending' THEN COALESCE(output_tokens, 0) ELSE 0 END) AS REAL) * 1000.0
@@ -2983,4 +2983,78 @@ fn ping_from_row(
 
 fn params_from_names<'a>(names: &'a [&'a str]) -> impl tokio_rusqlite::rusqlite::Params + 'a {
     tokio_rusqlite::rusqlite::params_from_iter(names.iter().copied())
+}
+
+#[cfg(test)]
+mod public_stats_repository_tests {
+    use super::{PUBLIC_STATS_TOTALS_SQL, UsageRollupRepository};
+    use crate::db::{Database, DatabaseConfig, MigrationRunner};
+
+    #[tokio::test]
+    async fn public_stats_returns_zero_totals_and_percentiles_when_requests_are_empty() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("eggpool.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+
+        let stats = UsageRollupRepository::new(&database)
+            .public_stats()
+            .await
+            .expect("an empty request window is a valid public stats snapshot");
+        assert_eq!(stats.totals.requests, 0);
+        assert_eq!(stats.totals.successes, 0);
+        assert_eq!(stats.totals.errors, 0);
+        assert_eq!(stats.totals.input_tokens, 0);
+        assert_eq!(stats.totals.output_tokens, 0);
+        assert_eq!(stats.totals.avg_latency_ms, 0.0);
+        assert_eq!(stats.totals.p50_ttft_ms, 0.0);
+        assert_eq!(stats.totals.p99_ttft_ms, 0.0);
+        assert_eq!(stats.totals.tokens_per_second, 0.0);
+        assert_eq!(stats.totals.distinct_models, 0);
+        assert!(stats.models.is_empty());
+        assert!(stats.series.is_empty());
+        assert_eq!(stats.week.totals.requests, 0);
+        assert_eq!(stats.week.totals.errors, 0);
+        assert_eq!(stats.week.totals.input_tokens, 0);
+        assert_eq!(stats.week.totals.output_tokens, 0);
+        assert_eq!(stats.week.totals.cache_read_tokens, 0);
+        assert_eq!(stats.week.totals.cache_write_tokens, 0);
+        assert_eq!(stats.week.totals.tokens_per_second, 0.0);
+        assert_eq!(stats.week.totals.distinct_models, 0);
+        assert!(stats.week.models.is_empty());
+        assert!(stats.week.series.is_empty());
+
+        let totals = database
+            .call(|connection| {
+                connection.query_row(PUBLIC_STATS_TOTALS_SQL, [], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, f64>(6)?,
+                        row.get::<_, f64>(7)?,
+                        row.get::<_, f64>(8)?,
+                        row.get::<_, f64>(9)?,
+                        row.get::<_, i64>(10)?,
+                    ))
+                })
+            })
+            .await
+            .expect("the empty totals query returns a numeric row");
+        println!("empty PUBLIC_STATS_TOTALS_SQL row: {totals:?}");
+    }
 }

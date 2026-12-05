@@ -58,6 +58,14 @@ pub(in crate::server) struct ResetForm {
 }
 
 #[derive(Deserialize)]
+pub(in crate::server) struct InvitationForm {
+    username: String,
+    address: String,
+    password: String,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
 pub(in crate::server) struct TokenQuery {
     token: Option<String>,
 }
@@ -634,6 +642,113 @@ pub(in crate::server) async fn site_reset_submit(
     }
 }
 
+/// GET /site/invite: inspect a link without exposing token state in the response.
+pub(in crate::server) async fn site_invite_page(
+    State(state): State<AppState>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
+) -> Response {
+    let Some(registration) = state.server.registration() else {
+        return not_found();
+    };
+    let Some(token) = query.token.as_deref() else {
+        return invitation_refusal(&state).await;
+    };
+    let preview = match registration.invitation_preview(token).await {
+        Ok(preview) => preview,
+        Err(_) => return invitation_refusal(&state).await,
+    };
+    let connection = peer.as_ref().map(|extension| &extension.0.0);
+    let secure = super::auth::request_is_secure(connection, &headers, &state.server);
+    let csrf = page_csrf();
+    let grant = preview
+        .profile_name
+        .as_deref()
+        .map(|name| {
+            format!(
+                "<p>This invitation grants the <strong>{}</strong> profile.</p>",
+                html_escape(name)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>Accept your invitation</h1><p>Choose a username and password to create your member account.</p>{grant}<form method=\"post\" action=\"/site/invite?token={}\"><p><label>Email address<br><input type=\"email\" name=\"address\" value=\"{}\" readonly required></label></p><p><label>Username<br><input name=\"username\" autocomplete=\"username\" required maxlength=\"64\"></label></p><p><label>Password<br><input name=\"password\" type=\"password\" autocomplete=\"new-password\" required minlength=\"12\"></label></p>{}<p><button type=\"submit\">Create account</button></p></form>",
+        html_escape(token),
+        html_escape(&preview.address),
+        hidden_csrf(&csrf)
+    );
+    with_csrf_cookie(
+        page(&state, StatusCode::OK, "Accept your invitation", &body).await,
+        &csrf,
+        secure,
+    )
+}
+
+/// POST /site/invite: spend one per-peer budget only after sessionless CSRF.
+pub(in crate::server) async fn site_invite_submit(
+    State(state): State<AppState>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
+    Form(form): Form<InvitationForm>,
+) -> Response {
+    let Some(registration) = state.server.registration() else {
+        return not_found();
+    };
+    if !public_csrf_valid(&headers, &form.csrf) {
+        state.record_security_event(
+            SecurityEventCode::CsrfRejected,
+            SecurityEventOutcome::Denied,
+            SecurityPrincipalKind::Anonymous,
+            None,
+        );
+        return page(&state, StatusCode::FORBIDDEN, "Request refused", "<p class=\"status\" role=\"alert\">The form token did not match. Reload the invitation and try again.</p>").await;
+    }
+    if form.username.len() > 64
+        || form.address.len() > MAX_FIELD_BYTES
+        || form.password.len() > MAX_PASSWORD_BYTES
+    {
+        return page(
+            &state,
+            StatusCode::BAD_REQUEST,
+            "Invitation not accepted",
+            "<p class=\"status\" role=\"alert\">One of the values is not acceptable.</p>",
+        )
+        .await;
+    }
+    let connection = peer.as_ref().map(|extension| &extension.0.0);
+    let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
+    match registration
+        .throttle()
+        .check(ThrottleAction::Invite, peer_ip)
+    {
+        ThrottleVerdict::Admitted => {}
+        ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
+            return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled).await;
+        }
+    }
+    match registration.accept_with_address(
+        query.token.as_deref().unwrap_or_default(),
+        &form.username,
+        &form.password,
+        &form.address,
+    ).await {
+        Ok(_) => page(&state, StatusCode::OK, "Invitation accepted", "<p>Your member account is ready. You can now sign in.</p><p><a href=\"/login\">Sign in</a></p>").await,
+        Err(RegistrationError::TokenInvalid | RegistrationError::InvalidEmail) => invitation_refusal(&state).await,
+        Err(error) => page(&state, StatusCode::BAD_REQUEST, "Invitation not accepted", &format!("<p class=\"status\" role=\"alert\">{}</p>", html_escape(describe(&error)))).await,
+    }
+}
+
+async fn invitation_refusal(state: &AppState) -> Response {
+    page(
+        state,
+        StatusCode::BAD_REQUEST,
+        "Invitation unavailable",
+        "<p class=\"status\" role=\"alert\">This invitation is not available. Ask the operator for a current invitation.</p>",
+    ).await
+}
+
 /// A caller-facing message for a typed refusal.
 ///
 /// The variants are fixed and carry no value, so a public response can never
@@ -654,6 +769,13 @@ fn describe(error: &RegistrationError) -> String {
         | RegistrationError::Unavailable
         | RegistrationError::VerificationUnavailable => {
             "Registration is temporarily unavailable. Try again later."
+        }
+        RegistrationError::InvalidInvitationTtl
+        | RegistrationError::InvitationAlreadyActive
+        | RegistrationError::InvitationProfileUnavailable
+        | RegistrationError::InvitationDeliveryUnavailable
+        | RegistrationError::InvitationDeliveryFailed => {
+            "Invitation processing is temporarily unavailable. Try again later."
         }
     }
     .to_owned()

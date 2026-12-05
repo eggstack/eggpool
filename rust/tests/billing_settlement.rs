@@ -1070,6 +1070,9 @@ async fn a_paid_profile_settles_one_completed_request_while_delivery_is_unreacha
 
     let mut config = Config::default();
     config.deployment.profile = "public-paid".to_owned();
+    // A paid public instance declares one origin; the settlement path itself
+    // is unaffected by which host that is.
+    config.registration.base_url = "http://127.0.0.1".to_owned();
     config.server.host = "127.0.0.1".to_owned();
     config.server.api_key = None;
     config.dashboard.public = false;

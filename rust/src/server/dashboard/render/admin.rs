@@ -10,6 +10,8 @@ pub(in crate::server::dashboard) struct UserAdminFacts {
     pub upstream_grant: String,
     /// Provider, account name, and binding state. No secret and no env var.
     pub upstreams: Vec<(String, String, String)>,
+    /// Member-only read-only spend preference; administrators have no such fact.
+    pub spend_preference: Option<crate::billing::ledger::SpendPreferenceState>,
 }
 
 pub(in crate::server::dashboard) fn render_users_admin(
@@ -87,6 +89,57 @@ pub(in crate::server::dashboard) fn render_users_admin(
                     "Unassigned. Models are denied until a profile is assigned.".to_owned()
                 }
                 None => "No profile assignment.".to_owned(),
+            };
+            let spend_preference = match facts.spend_preference.as_ref() {
+                None => {
+                    "<h3>Member spend preference</h3><p>Not applicable.</p>".to_owned()
+                }
+                Some(preference) => {
+                    let expired = preference.preference
+                        == crate::billing::ledger::SpendPreference::PrepaidFirst
+                        && preference.effective_order
+                            != crate::billing::ledger::SpendOrder::PrepaidFirst;
+                    let preference_label = if expired {
+                        format!(
+                            "{} (ended)",
+                            html_escape(preference.preference.as_str())
+                        )
+                    } else {
+                        html_escape(preference.preference.as_str())
+                    };
+                    let expiry = match preference.preference {
+                        crate::billing::ledger::SpendPreference::Auto
+                        | crate::billing::ledger::SpendPreference::PlanOnly => {
+                            "none".to_owned()
+                        }
+                        crate::billing::ledger::SpendPreference::PrepaidFirst if expired => {
+                            preference.until.as_deref().map_or_else(
+                                || "ended".to_owned(),
+                                |until| format!("ended at {}", html_escape(until)),
+                            )
+                        }
+                        crate::billing::ledger::SpendPreference::PrepaidFirst => preference
+                            .until
+                            .as_deref()
+                            .map(html_escape)
+                            .unwrap_or_else(|| "none".to_owned()),
+                    };
+                    let acknowledged = match preference.preference {
+                        crate::billing::ledger::SpendPreference::Auto
+                        | crate::billing::ledger::SpendPreference::PlanOnly => {
+                            "none".to_owned()
+                        }
+                        crate::billing::ledger::SpendPreference::PrepaidFirst => preference
+                            .acknowledged_at
+                            .as_deref()
+                            .map(html_escape)
+                            .unwrap_or_else(|| "none".to_owned()),
+                    };
+                    format!(
+                        "<h3>Member spend preference</h3><p>Preference: {preference_label}; effective order: {}; expiry: {expiry}; acknowledged: {acknowledged}.</p>",
+                        html_escape(preference.effective_order.as_str())
+                    )
+                }
             };
             let state_form = format!(
                 "<form method=\"post\" action=\"/admin/users/state\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><input type=\"hidden\" name=\"enabled\" value=\"{}\"><button type=\"submit\">{}</button></form>",
@@ -199,7 +252,7 @@ pub(in crate::server::dashboard) fn render_users_admin(
                 html_escape(&user.id)
             );
             let actions = format!(
-                "<section><h3>Profile</h3><p>{profile_status}</p>{profile_form}<h3>Overrides</h3>{override_list}{override_form}{remove_override_form}<h3>Budget rules</h3>{budget_list}{budget_form}<h3>Credentials</h3>{credential_list}{token_form}<h3>Personal upstream</h3><ul>{upstream_rows}</ul>{grant_form}<p>Changing the grant does not remove an account. Adding an account for this user stays a command-line action.</p><h3>Account</h3>{state_form}{password_form}</section>"
+                "<section><h3>Profile</h3><p>{profile_status}</p>{profile_form}{spend_preference}<h3>Overrides</h3>{override_list}{override_form}{remove_override_form}<h3>Budget rules</h3>{budget_list}{budget_form}<h3>Credentials</h3>{credential_list}{token_form}<h3>Personal upstream</h3><ul>{upstream_rows}</ul>{grant_form}<p>Changing the grant does not remove an account. Adding an account for this user stays a command-line action.</p><h3>Account</h3>{state_form}{password_form}</section>"
             );
             format!(
                 "<tr><th scope=\"row\">{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -545,6 +598,8 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
     rules: &[crate::model_policy::PolicyProfileRuleSummary],
     csrf: &str,
     prepaid_profile_id: Option<&str>,
+    deployment_profile: crate::deployment::DeploymentProfile,
+    instance_budget_rules: &[crate::instance_budget::InstanceBudgetRule],
 ) -> String {
     let default_profile_id = profiles
         .iter()
@@ -598,6 +653,30 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
             ""
         },
     );
+    let public_default = if deployment_profile.is_operator_public() {
+        let defaults = crate::model_policy::OPERATOR_PUBLIC_MEMBER_DEFAULT_RATE_TIER;
+        let default_profile = if profiles
+            .iter()
+            .any(|profile| profile.is_default_member_profile)
+        {
+            "configured"
+        } else {
+            "missing"
+        };
+        let instance_budget = if instance_budget_rules.is_empty() {
+            "missing"
+        } else {
+            "configured"
+        };
+        format!(
+            "<section class=\"panel\"><h2>Operator-public member rate default</h2><p>When the selected rate tier is wholly empty, non-administrator members on this instance are limited to {} concurrent requests, {} requests per minute, and {} tokens per second. Any configured ceiling in the selected tier wins unchanged; for example, configuring only concurrency leaves request-rate and token-rate ceilings unset.</p><p>Readiness (does not block startup): designated default member profile: {default_profile}; instance budget rule: {instance_budget}.</p><p>No spend cap is implied or provisioned. User and instance spend budgets remain separately operator-configured on Users and are visible on Usage.</p></section>",
+            defaults.max_concurrent.unwrap_or_default(),
+            defaults.max_requests_per_minute.unwrap_or_default(),
+            defaults.max_tokens_per_second.unwrap_or_default(),
+        )
+    } else {
+        String::new()
+    };
     let rows = profiles
         .iter()
         .map(|profile| {
@@ -644,7 +723,7 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
         })
         .collect::<String>();
     format!(
-        "<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. The prepaid tier applies to prepaid-funded and free requests; clearing it uses each member's own profile, then the default member profile. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><div class=\"profile-designations\">{default_control}{prepaid_control}</div></section><section class=\"panel\"><h2>Create profile</h2><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' placeholder='inherit'></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
+        "{public_default}<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. The prepaid tier applies to prepaid-funded and free requests; clearing it uses each member's own profile, then the default member profile. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><div class=\"profile-designations\">{default_control}{prepaid_control}</div></section><section class=\"panel\"><h2>Create profile</h2><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' placeholder='inherit'></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
         html_escape(csrf)
     )
 }
@@ -884,4 +963,26 @@ pub(in crate::server::dashboard) fn render_my_usage(
             html_escape(user)
         ),
     )
+}
+
+#[cfg(test)]
+mod operator_public_rate_default_tests {
+    use super::render_profiles_admin;
+    use crate::deployment::DeploymentProfile;
+
+    #[test]
+    fn public_profiles_show_default_and_readiness_but_local_does_not() {
+        let public =
+            render_profiles_admin(&[], &[], "", None, DeploymentProfile::PublicInvited, &[]);
+        assert!(public.contains(
+            "2 concurrent requests, 30 requests per minute, and 20000 tokens per second"
+        ));
+        assert!(public.contains(
+            "designated default member profile: missing; instance budget rule: missing."
+        ));
+        assert!(public.contains("No spend cap is implied or provisioned"));
+
+        let local = render_profiles_admin(&[], &[], "", None, DeploymentProfile::Local, &[]);
+        assert!(!local.contains("Operator-public member rate default"));
+    }
 }

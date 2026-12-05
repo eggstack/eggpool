@@ -116,6 +116,7 @@ mod api;
 mod assets;
 mod billing;
 mod format;
+mod invitations;
 mod render;
 mod response;
 mod routes;
@@ -135,9 +136,10 @@ pub(in crate::server) use format::html_escape;
 use render::{
     DASHBOARD_TABLE_OPEN, USAGE_ROW_CAP, UserAdminFacts, dashboard_page_with_body,
     dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
-    render_dashboard_page_body, render_member_upstream, render_model_detail, render_my_usage,
-    render_overview, render_plans_admin, render_profiles_admin, render_routing_policy,
-    render_site_admin, render_usage_admin, render_users_admin, summary_json,
+    render_dashboard_page_body, render_invitations_admin, render_member_upstream,
+    render_model_detail, render_my_usage, render_overview, render_plans_admin,
+    render_profiles_admin, render_routing_policy, render_site_admin, render_usage_admin,
+    render_users_admin, summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
@@ -173,6 +175,7 @@ pub(super) use billing::{
     member_consent_submit, member_plan_checkout, member_topup_checkout, reenable_account_topup,
     retry_billing_settlement, set_billing_tariff, set_member_overflow, set_member_spend_preference,
 };
+pub(super) use invitations::{create_invitation, invitations_page, revoke_invitation};
 pub(super) use response::{apply_html_security_headers, degraded, json_response};
 pub(super) use routes::{
     accounts_page, bandwidth_page, cache_page, events_page, latency_page, model_detail_page,

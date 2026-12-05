@@ -33,7 +33,7 @@ pub(in crate::server::dashboard) struct PaymentsAdminFacts {
 
 pub(in crate::server::dashboard) struct BillingAdminInputs<'a> {
     pub(in crate::server::dashboard) revision: i64,
-    pub(in crate::server::dashboard) tariffs: &'a [crate::billing::tariff::TariffPrice],
+    pub(in crate::server::dashboard) tariffs: &'a [crate::billing::tariff::TariffListingEntry],
     pub(in crate::server::dashboard) settlements:
         &'a [crate::billing::delivery::SettlementAdminRow],
     pub(in crate::server::dashboard) counts: (i64, i64, i64),
@@ -45,6 +45,28 @@ pub(in crate::server::dashboard) struct BillingAdminInputs<'a> {
     pub(in crate::server::dashboard) accounting_enabled: bool,
     pub(in crate::server::dashboard) payments: &'a PaymentsAdminFacts,
     pub(in crate::server::dashboard) csrf: &'a str,
+}
+
+fn render_tariff_rows(tariffs: &[crate::billing::tariff::TariffListingEntry]) -> String {
+    tariffs
+        .iter()
+        .map(|price| {
+            let status = match price.status {
+                crate::billing::tariff::TariffPriceStatus::Priced => "priced",
+                crate::billing::tariff::TariffPriceStatus::Free => "free",
+                crate::billing::tariff::TariffPriceStatus::Unpriced => "unpriced",
+            };
+            let amount = |value: Option<i64>| {
+                value.map_or_else(|| "—".to_owned(), |value| value.to_string())
+            };
+            format!(
+                r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+                html_escape(&price.provider_id), html_escape(&price.model_id),
+                amount(price.input_price), amount(price.output_price),
+                amount(price.cache_read_price), amount(price.cache_write_price), status,
+            )
+        })
+        .collect()
 }
 
 pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInputs<'_>) -> String {
@@ -61,17 +83,7 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
         payments,
         csrf,
     } = inputs;
-    let tariff_rows = tariffs
-        .iter()
-        .map(|price| {
-            format!(
-                r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
-                html_escape(&price.provider_id), html_escape(&price.model_id),
-                price.input_price, price.output_price, price.cache_read_price,
-                price.cache_write_price, if price.free { "yes" } else { "no" },
-            )
-        })
-        .collect::<String>();
+    let tariff_rows = render_tariff_rows(tariffs);
     let settlement_rows = settlements
         .iter()
         .map(|row| {
@@ -186,8 +198,8 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
         <h2>Adjust a bucket</h2><form method="post" action="/admin/billing/adjustment"><input type="hidden" name="csrf" value="{}"><p><label>Account ID <input name="account_id" required maxlength="128"></label> <label>Bucket <select name="bucket"><option value="prepaid">Prepaid</option><option value="plan_allowance">Plan allowance</option></select></label> <label>Amount (dollars, negative to debit) <input name="amount_dollars" type="number" step="1" required></label> <label>Reason <input name="reason" maxlength="128"></label></p><button type="submit">Post adjustment</button></form>
         <h2>Payment boundary</h2>{payments_summary}
         <h2>Pending and failed top-ups</h2><div class="table-scroll"><table class="data"><thead><tr><th>Request</th><th>Account</th><th>Amount</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{topup_rows}</tbody></table></div>
-        <h2>Current tariff</h2><div class="table-scroll"><table class="data"><thead><tr><th>Provider</th><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Free</th></tr></thead><tbody>{tariff_rows}</tbody></table></div>
-        <h2>Set tariff path</h2><form method="post" action="/admin/billing/tariff"><input type="hidden" name="csrf" value="{}">
+        <h2>Current tariff</h2><div class="table-scroll"><table class="data"><thead><tr><th>Provider</th><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Status</th></tr></thead><tbody>{tariff_rows}</tbody></table></div>
+        <h2>Set tariff path</h2><p>A catalogued path without a complete tariff is unpriced, not free. Mark a path free only with a complete zero-price row.</p><form method="post" action="/admin/billing/tariff"><input type="hidden" name="csrf" value="{}">
         <p><label>Provider <input name="provider_id" required maxlength="2048"></label> <label>Model <input name="model_id" required maxlength="2048"></label></p>
         <p><label>Input price <input type="number" min="0" name="input_price" required></label> <label>Output price <input type="number" min="0" name="output_price" required></label> <label>Cache-read price <input type="number" min="0" name="cache_read_price" required></label> <label>Cache-write price <input type="number" min="0" name="cache_write_price" required></label> <label><input type="checkbox" name="free"> Free</label></p><button type="submit">Create tariff revision</button></form>
         <h2>Recent settlements</h2><div class="table-scroll"><table class="data"><thead><tr><th>Settlement</th><th>Request</th><th>User</th><th>Microdollars</th><th>Free</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{settlement_rows}</tbody></table></div></section>"#,
@@ -454,5 +466,44 @@ mod tests {
         assert!(html.contains("Plan allowance first (burst ended)"));
         assert!(html.contains("The prepaid-first burst ended at 2025-12-31 23:59:59"));
         assert!(!html.contains("Prepaid-first is active until"));
+    }
+
+    #[test]
+    fn tariff_rows_render_free_and_unpriced_as_distinct_states() {
+        let rows = [
+            crate::billing::tariff::TariffListingEntry {
+                provider_id: "provider-a".to_owned(),
+                model_id: "paid".to_owned(),
+                input_price: Some(10),
+                output_price: Some(20),
+                cache_read_price: Some(0),
+                cache_write_price: Some(0),
+                status: crate::billing::tariff::TariffPriceStatus::Priced,
+            },
+            crate::billing::tariff::TariffListingEntry {
+                provider_id: "provider-a".to_owned(),
+                model_id: "free".to_owned(),
+                input_price: Some(0),
+                output_price: Some(0),
+                cache_read_price: Some(0),
+                cache_write_price: Some(0),
+                status: crate::billing::tariff::TariffPriceStatus::Free,
+            },
+            crate::billing::tariff::TariffListingEntry {
+                provider_id: "provider-b".to_owned(),
+                model_id: "unpriced".to_owned(),
+                input_price: None,
+                output_price: None,
+                cache_read_price: None,
+                cache_write_price: None,
+                status: crate::billing::tariff::TariffPriceStatus::Unpriced,
+            },
+        ];
+        let rendered = super::render_tariff_rows(&rows);
+        for state in ["priced", "free", "unpriced"] {
+            assert!(rendered.contains(&format!("<td>{state}</td>")));
+        }
+        assert!(rendered.contains("<td>unpriced</td>"));
+        assert!(rendered.contains("<td>—</td>"));
     }
 }

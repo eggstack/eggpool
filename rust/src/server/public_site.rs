@@ -1098,8 +1098,9 @@ fn render_doc_block(block: &DocBlock, origin: Option<&str>) -> String {
             html_escape(with_origin(code, origin))
         ),
         DocBlock::Facts(facts) => {
-            let mut html =
-                String::from(r#"<div class="site-table-wrap site-facts"><table><tbody>"#);
+            let mut html = String::from(
+                r#"<div class="site-table-wrap site-facts site-doc-facts"><table><tbody>"#,
+            );
             for &(label, value) in facts.iter() {
                 html.push_str(&format!(
                     r#"<tr><th scope="row">{}</th><td>{}</td></tr>"#,
@@ -1529,7 +1530,7 @@ fn build_stats_chart(
 
     let mut svg = String::new();
     svg.push_str(&format!(
-        r#"<svg class="site-chart" viewBox="0 0 {} {}" role="img" aria-label="{}"><g class="site-chart-grid">"#,
+        r#"<div class="site-chart-wrap"><svg class="site-chart" viewBox="0 0 {} {}" role="img" aria-label="{}"><g class="site-chart-grid">"#,
         CHART_WIDTH as i64,
         CHART_HEIGHT as i64,
         html_escape(aria_label)
@@ -1604,7 +1605,7 @@ fn build_stats_chart(
             ));
         }
     }
-    svg.push_str("</g></svg>");
+    svg.push_str("</g></svg></div>");
     svg.push_str(&render_chart_legend(&named, other_requests));
     Some(svg)
 }

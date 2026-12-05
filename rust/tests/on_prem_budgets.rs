@@ -2703,6 +2703,25 @@ async fn profile_concurrency_ceiling_bounds_member_reservations_without_a_rule()
 async fn a_rate_tier_does_not_widen_the_instance_concurrency_ceiling_for_either_funding_source() {
     for (source, plan_funded) in [("plan", true), ("prepaid", false)] {
         let fixture = fixture().await;
+        // Accounting is enabled for this milestone, so the admitted model must
+        // carry a complete priced tariff. The price only selects the priced
+        // state: the hold and the funding split come from the budget rules and
+        // the ledger, never from the tariff.
+        eggpool::billing::tariff::set_path(
+            &fixture.database,
+            eggpool::billing::tariff::TariffPrice {
+                provider_id: "provider-a".to_owned(),
+                model_id: "model-a".to_owned(),
+                input_price: 1_000_000,
+                output_price: 1_000_000,
+                cache_read_price: 0,
+                cache_write_price: 0,
+                free: false,
+            },
+            "budget-admin",
+        )
+        .await
+        .expect("priced tariff installs");
         eggpool::instance_budget::InstanceBudgetService::new(fixture.database.clone())
             .set_rule(
                 "budget-admin",

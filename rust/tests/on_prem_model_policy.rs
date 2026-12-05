@@ -2,7 +2,9 @@ use eggpool::{
     db::{Database, DatabaseConfig, MigrationRunner},
     identity,
     model_policy::{
-        ModelPolicyError, ModelPolicyService, ProfileRateTier, RateFundingSource, resolve_rate_tier,
+        ModelPolicyError, ModelPolicyService, OPERATOR_PUBLIC_MEMBER_DEFAULT_RATE_TIER,
+        ProfileRateTier, RateFundingSource, resolve_operator_public_member_rate_tier,
+        resolve_rate_tier,
     },
     web_session,
 };
@@ -731,6 +733,91 @@ fn funding_source_resolver_selects_one_complete_rate_tier() {
     for (case, source, expected) in cases {
         assert_eq!(resolve_rate_tier(plan, prepaid, source), expected, "{case}");
     }
+}
+
+#[test]
+fn operator_public_member_default_only_fills_a_wholly_empty_non_admin_tier() {
+    let empty = ProfileRateTier::default();
+    // The documented ceilings are spelled out here instead of referenced
+    // through the production constant, so a change to that constant fails
+    // this test rather than silently redefining the expectation.
+    let expected_default = ProfileRateTier {
+        max_concurrent: Some(2),
+        max_requests_per_minute: Some(30),
+        max_tokens_per_second: Some(20_000),
+    };
+    let partial = ProfileRateTier {
+        max_concurrent: Some(7),
+        ..ProfileRateTier::default()
+    };
+    let full = ProfileRateTier {
+        max_concurrent: Some(8),
+        max_requests_per_minute: Some(90),
+        max_tokens_per_second: Some(40_000),
+    };
+    let cases = [
+        (
+            "invited member empty",
+            eggpool::deployment::DeploymentProfile::PublicInvited,
+            "member",
+            empty,
+            expected_default,
+        ),
+        (
+            "paid member empty",
+            eggpool::deployment::DeploymentProfile::PublicPaid,
+            "member",
+            empty,
+            expected_default,
+        ),
+        (
+            "member partial",
+            eggpool::deployment::DeploymentProfile::PublicInvited,
+            "member",
+            partial,
+            partial,
+        ),
+        (
+            "member full",
+            eggpool::deployment::DeploymentProfile::PublicPaid,
+            "member",
+            full,
+            full,
+        ),
+        (
+            "public admin",
+            eggpool::deployment::DeploymentProfile::PublicInvited,
+            "admin",
+            empty,
+            empty,
+        ),
+        (
+            "local member",
+            eggpool::deployment::DeploymentProfile::Local,
+            "member",
+            empty,
+            empty,
+        ),
+    ];
+    for (case, profile, role, configured, expected) in cases {
+        assert_eq!(
+            resolve_operator_public_member_rate_tier(profile, role, configured),
+            expected,
+            "{case}",
+        );
+    }
+}
+
+#[test]
+fn the_operator_public_member_default_constant_is_the_documented_ceiling() {
+    assert_eq!(
+        OPERATOR_PUBLIC_MEMBER_DEFAULT_RATE_TIER,
+        ProfileRateTier {
+            max_concurrent: Some(2),
+            max_requests_per_minute: Some(30),
+            max_tokens_per_second: Some(20_000),
+        }
+    );
 }
 
 #[tokio::test]

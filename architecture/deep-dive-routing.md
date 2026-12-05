@@ -42,6 +42,8 @@ hit and selector repair use the same request snapshot. A policy denial returns
 403 before the concrete provider attempt, while provider eligibility,
 health, quota, and fairness remain owned by this routing module.
 
+Profile rate ceilings are downstream admission controls, not inputs to RoutingRouter. Publication intersects the profile concurrency ceiling with the matching member rule and instance ceiling; the requests-per-minute bucket also intersects the configured per-principal rate, while the requested-tokens-per-second bucket charges the conservative worst-case proof. The rate buckets are process-local and reset on restart. Refusals do not change routing score, provider health, or account backoff.
+
 ## Operator routing policy
 
 An operator policy overlay sits beside configuration, not inside it.

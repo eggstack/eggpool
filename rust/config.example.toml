@@ -1,11 +1,12 @@
 [deployment]
 # Deployment profile. `local` is canonical and the default: an
-# operator-hosted instance with no public surface, no self-registration, and
-# no billing. The operator-public values (`public-invited`, `public-paid`)
-# are opt-in, and each starts only when its own prerequisites hold:
-# `public-invited` needs registration (and `[email]` while verification is in
-# effect), and `public-paid` needs an attested account plus a usable `[billing]`
-# endpoint and secret. A missing item is refused at load time and by
+# operator-hosted instance with no public surface, no member intake, and no
+# billing. The operator-public values (`public-invited`, `public-paid`) are
+# opt-in and require an attested account plus `[registration].base_url`
+# as the declared public origin. `public-invited` also needs registration or
+# invitations and `[email]` while verification or invitations are enabled;
+# `public-paid` additionally needs a usable `[billing]` endpoint and secret.
+# A missing item is refused at load time and by
 # `eggpool check-config` with the name of the missing key rather than starting
 # a half-configured instance. Changing this value requires a restart.
 profile = "local"
@@ -36,9 +37,9 @@ profile = "local"
 # privacy_url = "https://example.com/privacy"
 
 [email]
-# Outbound SMTP submission for verification and recovery links. Inert unless
-# [registration].enabled and the deployment profile is operator-public, and
-# required only while verification is in effect. Uses plain SMTP; there is no
+# Outbound SMTP submission for verification, recovery, and invitation links.
+# Inert unless the profile is operator-public and registration verification or
+# invitations are enabled. Uses plain SMTP; there is no
 # provider SDK anywhere in the tree.
 # enabled = true
 # Submission host. At most 255 characters.
@@ -66,15 +67,18 @@ profile = "local"
 # Self-service registration. Off by default and inert unless the deployment
 # profile is operator-public, so a local instance serves no public routes.
 # enabled = false
+# Administrator-issued invitations. Acceptance is a separate member-intake
+# path and requires a usable [email] section.
+# invitations_enabled = false
 # Whether a new address must confirm control of it before the account
 # becomes usable. This is the configured baseline; the operator's stored
 # choice on the admin page wins. True is the fail-safe default: enabling
 # registration without a working [email] section then fails closed at
 # check-config and startup instead of admitting unverified accounts.
 # verification_required = true
-# Absolute http(s) base URL for links in those messages. Required when
-# enabled, because a link is never built from the request Host header. At
-# most 2048 characters.
+# Absolute http(s) base URL for all public links. Required when registration
+# or invitations are enabled, because links never use the request Host header.
+# At most 2048 characters.
 # base_url = "https://pool.example.com"
 
 [billing]

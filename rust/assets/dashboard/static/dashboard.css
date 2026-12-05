@@ -1224,6 +1224,16 @@ table.data.compact td {
     min-height: 44px;
   }
 
+  /* The sign-in form is a bare <form>: it carries none of the .filter-form
+     hooks, so the narrow-width target rules above never reached its inputs
+     or its submit button. At 320-430px a 36px input and a 21px button are
+     below the 44px a fingertip needs, so the sign-in surface grows its own
+     rule rather than widening every bare form in the console. */
+  .signin-form input,
+  .signin-form button {
+    min-height: 44px;
+  }
+
   /* The theme selector sits inside the .topnav-menu flex column on
      narrow viewports; pushing it to the bottom keeps the page links
      grouped together at the top of the dropdown.  On wide viewports

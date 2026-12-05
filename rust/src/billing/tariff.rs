@@ -1,5 +1,8 @@
 //! Append-only operator tariff revisions and admission snapshot reads.
 
+use std::collections::BTreeMap;
+
+use serde::Serialize;
 use tokio_rusqlite::rusqlite::params;
 
 use super::BillingError;
@@ -16,6 +19,114 @@ pub struct TariffPrice {
     pub cache_read_price: i64,
     pub cache_write_price: i64,
     pub free: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TariffPriceStatus {
+    Priced,
+    Free,
+    Unpriced,
+}
+
+/// Machine-readable current tariff projection for stored and catalogued paths.
+/// Missing price components identify an unpriced catalog path; they never mean free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TariffListingEntry {
+    pub provider_id: String,
+    pub model_id: String,
+    pub input_price: Option<i64>,
+    pub output_price: Option<i64>,
+    pub cache_read_price: Option<i64>,
+    pub cache_write_price: Option<i64>,
+    pub status: TariffPriceStatus,
+}
+
+/// Join the complete stored tariff revision to currently catalogued paths.
+/// Stored rows remain visible even when their model is not currently served.
+pub fn listing_rows(
+    tariffs: &[TariffPrice],
+    catalog_pairs: &[(String, String)],
+) -> Vec<TariffListingEntry> {
+    let mut rows = BTreeMap::new();
+    for tariff in tariffs {
+        rows.insert(
+            (tariff.provider_id.clone(), tariff.model_id.clone()),
+            TariffListingEntry {
+                provider_id: tariff.provider_id.clone(),
+                model_id: tariff.model_id.clone(),
+                input_price: Some(tariff.input_price),
+                output_price: Some(tariff.output_price),
+                cache_read_price: Some(tariff.cache_read_price),
+                cache_write_price: Some(tariff.cache_write_price),
+                status: if tariff.free {
+                    TariffPriceStatus::Free
+                } else {
+                    TariffPriceStatus::Priced
+                },
+            },
+        );
+    }
+    for (model_id, provider_id) in catalog_pairs {
+        rows.entry((provider_id.clone(), model_id.clone()))
+            .or_insert_with(|| TariffListingEntry {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                input_price: None,
+                output_price: None,
+                cache_read_price: None,
+                cache_write_price: None,
+                status: TariffPriceStatus::Unpriced,
+            });
+    }
+    rows.into_values().collect()
+}
+
+/// One machine-readable listing row: the three-state entry together with the
+/// tariff revision it was read at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TariffListingRecord {
+    /// The tariff revision the row was read at.
+    pub revision: i64,
+    #[serde(flatten)]
+    pub entry: TariffListingEntry,
+}
+
+/// Read the catalogued provider/model pairs the durable catalog knows.
+///
+/// The live catalog snapshot is hydrated from the same table, so the
+/// machine-readable listing names the same paths the operator's catalog does.
+pub async fn catalog_pairs(database: &Database) -> Result<Vec<(String, String)>, BillingError> {
+    Ok(database
+        .call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT model_id, provider_id FROM provider_model_metadata
+             ORDER BY model_id, provider_id",
+            )?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?)
+}
+
+/// Render the current tariff listing as JSON lines, one row per provider and
+/// model, with the priced, free, and unpriced states kept distinct.
+pub async fn export_listing_jsonl(database: &Database) -> Result<String, BillingError> {
+    let (revision, tariffs) = list(database).await?;
+    let catalog = catalog_pairs(database).await?;
+    let mut output = String::new();
+    for row in listing_rows(&tariffs, &catalog) {
+        let record = TariffListingRecord {
+            revision,
+            entry: row,
+        };
+        let line = serde_json::to_string(&record).map_err(|_| BillingError::InvalidTariff)?;
+        output.push_str(&line);
+        output.push('\n');
+    }
+    Ok(output)
 }
 
 fn validate_price(price: &TariffPrice) -> Result<(), BillingError> {
@@ -205,5 +316,36 @@ mod tests {
         price.cache_read_price = 0;
         price.cache_write_price = 0;
         assert!(validate_price(&price).is_ok());
+    }
+
+    #[test]
+    fn listing_projection_serializes_priced_free_and_unpriced_separately() {
+        let mut free = priced("provider-a", "model-free");
+        free.input_price = 0;
+        free.output_price = 0;
+        free.cache_read_price = 0;
+        free.cache_write_price = 0;
+        free.free = true;
+        let tariffs = vec![priced("provider-a", "model-paid"), free];
+        let catalog = vec![
+            ("model-paid".to_owned(), "provider-a".to_owned()),
+            ("model-free".to_owned(), "provider-a".to_owned()),
+            ("model-unpriced".to_owned(), "provider-b".to_owned()),
+        ];
+        let rows = listing_rows(&tariffs, &catalog);
+        let find = |model_id: &str| rows.iter().find(|row| row.model_id == model_id).unwrap();
+        assert_eq!(find("model-paid").status, TariffPriceStatus::Priced);
+        assert_eq!(find("model-free").status, TariffPriceStatus::Free);
+        let unpriced = find("model-unpriced");
+        assert_eq!(unpriced.status, TariffPriceStatus::Unpriced);
+        assert_eq!(unpriced.input_price, None);
+        let encoded = serde_json::to_value(&rows).expect("listing serializes");
+        assert!(
+            encoded
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["model_id"] == "model-unpriced" && row["status"] == "unpriced" })
+        );
     }
 }

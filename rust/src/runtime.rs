@@ -102,6 +102,9 @@ pub async fn run(cli: Cli) -> Result<(), BootstrapError> {
         Some(Command::Settlements(crate::cli::SettlementsCommand::Export(args))) => {
             settlements_export(&config_path, args).await?
         }
+        Some(Command::Tariff(crate::cli::TariffCommand::Export(args))) => {
+            tariff_export(&config_path, args).await?
+        }
         Some(Command::Deploy(args)) => deploy(&config_path, args).await?,
         Some(Command::Uninstall(args)) => uninstall(&config_path, args).await?,
         None => {
@@ -148,6 +151,24 @@ async fn settlements_export(
         args.until.as_deref(),
     )
     .await;
+    let _ = database.close().await;
+    let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    if args.out == "-" {
+        print!("{export}");
+    } else {
+        fs::write(&args.out, export)
+            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn tariff_export(
+    path: &Path,
+    args: crate::cli::TariffExportArgs,
+) -> Result<(), BootstrapError> {
+    let config = config::Config::from_toml(path)?;
+    let database = open_operational_database(&config, true).await?;
+    let export = crate::billing::tariff::export_listing_jsonl(&database).await;
     let _ = database.close().await;
     let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
     if args.out == "-" {
@@ -2712,6 +2733,49 @@ fn payments_config_line(config: &config::Config) -> String {
     format!("configured ({})", surfaces.join(", "))
 }
 
+const PUBLIC_LISTENER_WARNING: &str = "Warning: inference credentials traverse this operator-public listener in clear text; terminate TLS in front of the instance and declare the proxy peer in [security].trusted_proxies.";
+
+/// Classify the configured listener without echoing a specific bind address.
+fn listener_bind_scope(host: &str) -> &'static str {
+    let normalized = host.trim().trim_matches(['[', ']']);
+    if config::is_loopback_host(normalized) {
+        "loopback"
+    } else if matches!(normalized, "0.0.0.0" | "::") {
+        "wildcard"
+    } else {
+        "specific host"
+    }
+}
+
+fn listener_summary(host: &str, trusted_proxy_declared: bool) -> String {
+    let proxy = if trusted_proxy_declared {
+        "declared"
+    } else {
+        "not declared"
+    };
+    format!("{} bind; trusted proxy: {proxy}", listener_bind_scope(host))
+}
+
+fn should_warn_public_listener(
+    profile: crate::deployment::DeploymentProfile,
+    bind_host: &str,
+    trusted_proxies: &[String],
+) -> bool {
+    profile.is_operator_public()
+        && listener_bind_scope(bind_host) != "loopback"
+        && trusted_proxies.is_empty()
+}
+
+fn warn_public_listener_posture(config: &config::Config) {
+    if should_warn_public_listener(
+        config.deployment_profile(),
+        &config.server.host,
+        &config.security.trusted_proxies,
+    ) {
+        eprintln!("{PUBLIC_LISTENER_WARNING}");
+    }
+}
+
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
@@ -2737,6 +2801,10 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     // can see what would qualify before switching profiles. It is a count:
     // no account name, key, or environment value is echoed.
     let attested_accounts = crate::deployment::attested_account_count(&config);
+    let listener_mode = listener_summary(
+        &config.server.host,
+        !config.security.trusted_proxies.is_empty(),
+    );
     // The public-site line reports the resolved mode. The deployment profile
     // is the switch, so a closed profile reports no public surface even when
     // the section is fully configured.
@@ -2776,7 +2844,7 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let accounting_mode = accounting_config_line(&config);
     let payments_mode = payments_config_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
         config.server.host,
@@ -3277,6 +3345,9 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     warn_without_accounts(&config);
     if args.verbose {
         let digest = config::content_digest(path)?;
+        // Detached startup launches this same foreground server path with
+        // `--verbose`, so the warning is written once to the server log.
+        warn_public_listener_posture(&config);
         crate::server::run_with_digest(config, digest, Some(path.to_path_buf()))
             .await
             .map_err(server_error)
@@ -4410,13 +4481,64 @@ fn format_bytes(value: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        EXIT_VALIDATION, OnboardingKeyAction, apply_onboarding_server_key, format_compact_duration,
-        format_duration, lifecycle_timeout, mutation_error, onboarding_credential_guidance,
-        should_generate_legacy_server_key, whole_seconds,
+        EXIT_VALIDATION, OnboardingKeyAction, PUBLIC_LISTENER_WARNING, apply_onboarding_server_key,
+        format_compact_duration, format_duration, lifecycle_timeout, listener_bind_scope,
+        listener_summary, mutation_error, onboarding_credential_guidance,
+        should_generate_legacy_server_key, should_warn_public_listener, whole_seconds,
     };
-    use crate::operations::config_mutation::{self, MutationError};
+    use crate::{
+        deployment::DeploymentProfile,
+        operations::config_mutation::{self, MutationError},
+    };
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn listener_posture_classifies_bind_scopes_and_warning_eligibility() {
+        let hosts = [
+            ("127.0.0.1", "loopback", true),
+            ("127.255.255.255", "loopback", true),
+            ("::1", "loopback", true),
+            ("::ffff:127.0.0.5", "loopback", true),
+            ("0.0.0.0", "wildcard", false),
+            ("::", "wildcard", false),
+            ("[::]", "wildcard", false),
+            ("192.0.2.25", "specific host", false),
+        ];
+        let profiles = [
+            DeploymentProfile::Local,
+            DeploymentProfile::PublicInvited,
+            DeploymentProfile::PublicPaid,
+        ];
+        let no_proxies: &[String] = &[];
+        let proxies = vec!["203.0.113.7".to_owned()];
+
+        for (host, expected_scope, loopback) in hosts {
+            assert_eq!(listener_bind_scope(host), expected_scope, "{host}");
+            for profile in profiles {
+                assert_eq!(
+                    should_warn_public_listener(profile, host, no_proxies),
+                    profile.is_operator_public() && !loopback,
+                    "profile={}, host={host}",
+                    profile.as_str()
+                );
+                assert!(
+                    !should_warn_public_listener(profile, host, &proxies),
+                    "a declared proxy suppresses the warning: profile={}, host={host}",
+                    profile.as_str()
+                );
+            }
+        }
+        assert_eq!(
+            listener_summary("0.0.0.0", true),
+            "wildcard bind; trusted proxy: declared"
+        );
+        assert!(!listener_summary("0.0.0.0", true).contains("203.0.113.7"));
+        assert_eq!(
+            PUBLIC_LISTENER_WARNING,
+            "Warning: inference credentials traverse this operator-public listener in clear text; terminate TLS in front of the instance and declare the proxy peer in [security].trusted_proxies."
+        );
+    }
 
     #[test]
     fn interruption_bypasses_validation_exit_code() {

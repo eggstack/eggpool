@@ -288,6 +288,25 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
         personal_admin_token_to_users.starts_with("HTTP/1.1 401"),
         "{personal_admin_token_to_users}"
     );
+    let admin_only_users = http_request(
+        address,
+        "GET",
+        "/users",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        admin_only_users.starts_with("HTTP/1.1 200"),
+        "{admin_only_users}"
+    );
+    assert!(
+        admin_only_users.contains("<h3>Member spend preference</h3><p>Not applicable.</p>"),
+        "an administrator-only roster loads without a member spend-order claim: {admin_only_users}"
+    );
+    assert!(!admin_only_users.contains("Preference: auto;"));
 
     let profile_form = format!("profile_id=team&name=Team&default_effect=deny&csrf={csrf}");
     let profile_created = http_request(
@@ -461,6 +480,28 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
         !explicitly_unassigned,
         "explicit no-profile choice bypasses default"
     );
+    let preference_member = identity::list_users(&database)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|user| user.username == "member")
+        .expect("member exists for the preference fixture");
+    let preference_state = eggpool::billing::ledger::BillingService::new(database.clone())
+        .set_spend_preference(
+            &preference_member.id,
+            &preference_member.id,
+            eggpool::billing::ledger::SpendPreference::PrepaidFirst,
+            Some(15),
+            true,
+        )
+        .await
+        .expect("member preference is stored");
+    let preference_expiry = preference_state
+        .until
+        .expect("prepaid-first preference has an expiry");
+    let preference_acknowledged_at = preference_state
+        .acknowledged_at
+        .expect("prepaid-first preference has an acknowledgement");
     let user_page = http_request(
         address,
         "GET",
@@ -473,6 +514,44 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
     .await;
     assert!(user_page.starts_with("HTTP/1.1 200"), "{user_page}");
     assert!(user_page.contains("member"), "{user_page}");
+    assert!(
+        user_page.contains("Preference: prepaid_first; effective order: prepaid_first;"),
+        "the administrator sees the member's effective spend order: {user_page}"
+    );
+    assert!(
+        user_page.contains(&format!("expiry: {preference_expiry};")),
+        "the administrator sees the preference expiry: {user_page}"
+    );
+    assert!(
+        user_page.contains(&preference_acknowledged_at),
+        "the administrator sees the acknowledgement instant: {user_page}"
+    );
+    assert!(
+        user_page.contains(
+            "Preference: auto; effective order: plan_first; expiry: none; acknowledged: none."
+        ),
+        "a member with no stored preference sees the auto default: {user_page}"
+    );
+    assert!(
+        user_page.contains("<h3>Member spend preference</h3><p>Not applicable.</p>"),
+        "an administrator row has no member spend-order claim: {user_page}"
+    );
+    let preference_write_affordance = user_page.split("<form").skip(1).any(|form| {
+        let opening_tag = form.split('>').next().unwrap_or_default();
+        opening_tag.contains("method=\"post\"")
+            && [
+                "/admin/users/spend-preference",
+                "/admin/users/prepaid",
+                "/admin/users/spend-order",
+                "/account/billing/spend-order",
+            ]
+            .iter()
+            .any(|route| opening_tag.contains(route))
+    });
+    assert!(
+        !preference_write_affordance,
+        "the read-only member preference has no POST form: {user_page}"
+    );
     assert!(
         user_page.contains("<option value=\"team\" selected>Team</option>"),
         "{user_page}"

@@ -16,6 +16,9 @@ SERVER_MOD = SERVER / "mod.rs"
 MIDDLEWARE = SERVER / "middleware.rs"
 REGISTRATION_MODULE = RUST_SRC / "registration.rs"
 MIGRATION = ROOT / "rust" / "assets" / "db" / "migrations" / "0072_registration.sql"
+INVITATION_MIGRATION = (
+    ROOT / "rust" / "assets" / "db" / "migrations" / "0081_member_invitations.sql"
+)
 OVERVIEW = ROOT / "architecture" / "overview.md"
 
 REGISTRATION_PATHS = (
@@ -24,6 +27,7 @@ REGISTRATION_PATHS = (
     "/site/verify",
     "/site/recover",
     "/site/reset",
+    "/site/invite",
 )
 NON_REGISTRATION_SITE_PATHS = {
     "/site",
@@ -287,6 +291,31 @@ def test_email_token_migration_stores_only_selector_and_digest() -> None:
         f"{MIGRATION.relative_to(ROOT)} must not INSERT a raw email token; "
         "only the selector/digest pair belongs in the token store"
     )
+
+
+def test_invitation_migration_stores_only_selector_and_digest() -> None:
+    migration = _read(INVITATION_MIGRATION)
+    table = re.search(
+        r"CREATE TABLE\s+member_invitations\s*\((?P<body>.*?)\n\);",
+        migration,
+        re.IGNORECASE | re.DOTALL,
+    )
+    assert table is not None, (
+        f"{INVITATION_MIGRATION.relative_to(ROOT)} must define member_invitations"
+    )
+    columns = {
+        column.group(1).lower()
+        for line in table.group("body").splitlines()
+        if (column := re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s+", line))
+        and column.group(1).upper() not in {"CHECK", "FOREIGN", "PRIMARY", "UNIQUE"}
+    }
+    assert {"selector", "digest"} <= columns
+    raw_token_columns = sorted(
+        column
+        for column in columns
+        if re.search(r"token|secret|value", column, re.IGNORECASE)
+    )
+    assert not raw_token_columns, f"raw invitation token columns: {raw_token_columns}"
 
 
 def test_registration_audit_actor_is_owned_by_registration_module() -> None:

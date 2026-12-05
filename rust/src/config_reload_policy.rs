@@ -935,6 +935,10 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("registration.base_url", ReloadDisposition::RestartRequired),
     ("registration.enabled", ReloadDisposition::RestartRequired),
     (
+        "registration.invitations_enabled",
+        ReloadDisposition::RestartRequired,
+    ),
+    (
         "registration.verification_required",
         ReloadDisposition::RestartRequired,
     ),

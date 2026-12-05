@@ -40,6 +40,29 @@ impl ProfileRateTier {
     }
 }
 
+/// Code-owned default ceilings for a member on an operator-public instance.
+pub const OPERATOR_PUBLIC_MEMBER_DEFAULT_RATE_TIER: ProfileRateTier = ProfileRateTier {
+    max_concurrent: Some(2),
+    max_requests_per_minute: Some(30),
+    max_tokens_per_second: Some(20_000),
+};
+
+/// Resolve the one source-specific tier used by an attributed request.
+/// Explicit or partial tiers are preserved exactly; the default only fills a
+/// wholly empty tier for a non-administrator on an operator-public profile.
+#[must_use]
+pub fn resolve_operator_public_member_rate_tier(
+    deployment_profile: crate::deployment::DeploymentProfile,
+    role: &str,
+    configured: ProfileRateTier,
+) -> ProfileRateTier {
+    if deployment_profile.is_operator_public() && role != "admin" && configured.is_empty() {
+        OPERATOR_PUBLIC_MEMBER_DEFAULT_RATE_TIER
+    } else {
+        configured
+    }
+}
+
 /// Funding source used to select a request's rate ceilings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateFundingSource {
@@ -151,6 +174,27 @@ impl ModelPolicySnapshot {
     /// The member-own or operator-designated prepaid rate ceilings.
     pub fn prepaid_rate_tier(&self) -> ProfileRateTier {
         self.prepaid_rate_tier
+    }
+
+    /// Clone this immutable policy with the deployment-specific default
+    /// resolved for both funding-source tiers. Admission and publication then
+    /// select from the same effective snapshot.
+    pub(crate) fn with_operator_public_member_rate_defaults(
+        &self,
+        deployment_profile: crate::deployment::DeploymentProfile,
+    ) -> Self {
+        let mut resolved = self.clone();
+        resolved.rate_tier = resolve_operator_public_member_rate_tier(
+            deployment_profile,
+            &self.role,
+            self.rate_tier,
+        );
+        resolved.prepaid_rate_tier = resolve_operator_public_member_rate_tier(
+            deployment_profile,
+            &self.role,
+            self.prepaid_rate_tier,
+        );
+        resolved
     }
 
     /// Select the complete rate tier for a request's funding source.
