@@ -1205,6 +1205,167 @@ the unchanged policy; and the full matrix is green.
 Deferred work: per-page stored descriptions, operator-editable social images,
 structured data, hreflang, and crawler verification tokens.
 
+### Milestone 24 — Public statistics when the window is empty
+
+Class: capability
+
+Objective: `/site/stats` serves both published windows on an instance whose
+trailing 24-hour request window holds no rows. The day query joins an empty
+aggregate, so the two percentile columns arrive NULL while the totals row
+requires a number, and the handler turns that into "temporarily unavailable". The
+page must instead distinguish an idle window from an unavailable figure, without
+changing the window, the sources, or the definitions.
+
+Dependencies: M015 (hard) - the public statistics page, its disclosure columns,
+and its read budget, closed. M022 (hard) - the two-window projection and its
+source split, closed. ADR-0017 and ADR-0024 are accepted and unchanged, and no
+decision is open: the defect is confined to one query and one row contract.
+
+Deliverable boundary: the day-totals query, the totals row contract, and the
+regression tests that pin an empty window and an empty database. No migration, no
+change to a published window or percentile definition, no new route or parameter,
+no new copy beyond the existing summary sentence, and no change to the cache or
+the read budget.
+
+Identifier: `plans/implementation/public-deployment/024-public-statistics-when-the-window-is-empty.md`.
+
+User or operator value: a freshly installed or quiet instance shows a real, if
+empty, page instead of an apology, and an operator can tell an idle instance from
+a broken page.
+
+Exit conditions: an instance with no request in the trailing 24 hours serves
+`/site/stats` with both windows rendered, no unavailable note, and no
+`public statistics read failed` warning; every numeric column is non-null on an
+empty window; a genuine database failure still renders the unavailable note; and
+the full matrix is green.
+
+Deferred work: the mobile chart geometry and documentation tables (M026), a
+dedicated zero-traffic presentation beyond the existing summary, and any redesign
+of the page's loading or error handling.
+
+### Milestone 25 — Metering a member on an operator-public instance
+
+Class: invariant
+
+Objective: on an operator-public profile no non-administrator member is
+unmetered. Self-service registration creates a member with no profile and no
+budget rule, an empty rate tier inherits no ceiling, and a hard budget needs an
+explicit `enforcement = hard`, so a member's request, token, and concurrency
+ceilings are all absent. One code-owned conservative tier must apply when the
+whole resolved tier is empty, be stated to the operator, and leave every explicit
+operator ceiling exactly as configured.
+
+Dependencies: M001, M005, M006, and M015 (hard), closed - the profile
+prerequisites, the public site, registration, and the console surface. M012
+(member rate tiers) and M014 (funding-source tiers) are also hard and are
+implemented with their closures pending. ADR-0016 is accepted and its ceiling
+sets and funding-source spend order are unchanged.
+
+Deliverable boundary: one effective-tier resolution for operator-public,
+non-administrator requests, the three limiter consumers fed from that single
+resolution, an operator-visible statement of the default, and the documentation
+and tests. No migration, no configuration leaf, no new durable state, no change
+to `resolve_rate_tier`'s signature, and no automatic plan or budget provisioning
+at registration.
+
+Identifier: `plans/implementation/public-deployment/025-metering-a-member-on-an-operator-public-instance.md`.
+
+User or operator value: a public operator can open registration without
+publishing an unmetered inference endpoint, and a member still receives a usable
+ceiling instead of a refusal.
+
+Exit conditions: a fresh operator-public instance with zero profiles and zero
+budget rules cannot serve a member request with no request, token, or concurrency
+ceiling; the default is exactly two concurrent requests, thirty requests per
+minute, and twenty thousand tokens per second, stated in the console and at
+startup; an explicitly configured tier is enforced exactly as configured;
+`local` profiles and administrators are unchanged; and no migration,
+configuration leaf, or new durable state exists.
+
+Deferred work: a default spend ceiling, since a hard cap without an operator
+tariff and a client-declared output bound would refuse ordinary clients with
+`hard_budget_not_enforceable`; automatic plan or budget provisioning at
+registration; and a startup refusal when no durable budget row exists.
+
+### Milestone 26 — Mobile legibility of the public surface
+
+Class: polish
+
+Objective: at 320-430px every public page keeps its content readable. A
+documentation facts table crushes a two-column API path into `GET /v1/mod els`,
+the statistics chart renders its labels near four and a half CSS pixels because a
+960-unit canvas is scaled to the viewport, the one-row navigation scrolls past
+its last link with no cue that it continues, and several block-level targets sit
+under the 44px rule. Desktop composition does not change.
+
+Dependencies: M017, M019, M020, and M023 (hard) - the documentation vocabulary,
+the operator-settable appearance, the code-owned palette and type system, and the
+discovery metadata, all closed. M020's one-row scrolling navigation, its 44px
+rule, and its skip link are kept; this milestone makes them true at phone widths
+rather than replacing them.
+
+Deliverable boundary: the documentation facts table at narrow widths, the chart's
+rendered label size, the navigation's continuation cue, block-level target
+heights, the falsified cookie sentence in the deployment documentation, and the
+static guards that pin them. No responsive menu, no sticky header, no chart
+redesign, no new chart data, no stored or generated image, and no change to the
+pricing or statistics projections.
+
+Identifier: `plans/implementation/public-deployment/026-mobile-legibility-of-the-public-surface.md`.
+
+User or operator value: a visitor who opens a shared link on a phone can read an
+endpoint path, read a chart label, reach the last navigation link, and tap a
+target without missing it.
+
+Exit conditions: at 320, 360, and 390 zero document-level horizontal overflow on
+the twelve public routes, `GET /v1/models` and `GET /v1/healthz` render
+unbroken, chart labels render at least 9px, no block-level target is under 44px,
+and the navigation shows a continuation cue with its last link reachable by
+focus; at 1440 no visual change to the hero, bands, cards, tables, chart, or
+footer; and no script, third-party asset, content security policy, route, or
+vocabulary change.
+
+Deferred work: a responsive navigation menu or a second control, a sticky header,
+a chart redesign, and any stored social image.
+
+### Milestone 27 — Operator-public startup truth for ingress and origin
+
+Class: polish
+
+Objective: an operator who selects an operator-public profile is told at startup
+and in `check-config` the two things they must own and may have missed: a
+listener on a non-loopback address that terminates plaintext while no proxy is
+declared, and a `public-paid` profile that declared no origin, which silently
+removes the canonical link, the social tags, and the sitemap.
+
+Dependencies: M001, M005, M017, and M023 (hard) - the profile prerequisites and
+the public surface with its discovery artefacts and one declared origin, all
+closed. ADR-0013 keeps TLS termination and ingress operator-owned, and ADR-0025
+keeps one declared origin as the only source of an absolute public URL.
+
+Deliverable boundary: one startup diagnostic, one `check-config` line, the origin
+prerequisite that `public-paid` lacks, and the documentation and tests. No
+listener, no certificate handling, no proxy, no host allowlist, no CORS, and no
+access log - the inert access-log leaves belong to Security Hardening M002.
+
+Identifier: `plans/implementation/public-deployment/027-operator-public-startup-truth-for-ingress-and-origin.md`.
+
+User or operator value: an operator learns about a missing reverse proxy and a
+missing origin from the process they just started instead of from a visitor
+report or an empty sitemap.
+
+Exit conditions: a `public-paid` configuration with no declared origin refuses
+with the configuration key named, and with the leaf set the sitemap and the
+canonical link are present; a non-loopback operator-public listener with no
+declared proxy logs one secret-free warning per start and prints the listener
+line in `check-config`; a loopback listener, a declared proxy, and a `local`
+profile emit neither; and no TLS, ACME, proxy, route, or configuration leaf is
+added.
+
+Deferred work: TLS termination and certificate management, a host allowlist,
+CORS, and access logging, which belong to Security Hardening M002 and to the
+operator's own edge.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1345,13 +1506,13 @@ invariant in §2 regressed.
 | 5 | closed | `plans/implementation/public-deployment/005-public-site-surface-and-operator-customization.md` | `plans/closure/public-deployment/005-status.md` | — |
 | 6 | closed | `plans/implementation/public-deployment/006-self-service-registration-with-verification.md` | `plans/closure/public-deployment/006-status.md` | — |
 | 7 | closed | `plans/implementation/public-deployment/007-billing-metering-and-settlement-boundary.md` | `plans/closure/public-deployment/007-status.md` | — |
-| 8 | blocked | `plans/implementation/public-deployment/008-public-profile-scale-qualification.md` | — | Operational: representative hardware. The measured envelope covers at most 16 concurrent streams. |
+| 8 | blocked | `plans/implementation/public-deployment/008-public-profile-scale-qualification.md` | `plans/closure/public-deployment/008-status.md` | Operational: representative hardware. The measured envelope covers at most 16 concurrent streams; package D was not run on this macOS host. |
 | 9 | closed | `plans/implementation/public-deployment/009-prepaid-allowance-ledger-and-admission-debit.md` | `plans/closure/public-deployment/009-status.md` | — |
-| 10 | blocked | `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md` | — | Interface: the operator's billing service. M009 is closed; the implementation is in place and no closure can be claimed until a real operator-side run verifies checkout, the credit confirmation, and a top-up delivery. |
-| 11 | ready | `plans/implementation/public-deployment/011-free-model-admission.md` | — | None. Hard dependencies M007 and M009 are closed. |
-| 12 | implemented | `plans/implementation/public-deployment/012-member-rate-tiers.md` | — | None. Hard dependency M003 is closed; M011 is soft. Implemented on the working tree at baseline `941b5403`; closure pending. |
-| 13 | ready | `plans/implementation/public-deployment/013-invitation-provisioning.md` | — | None. Hard dependencies M001, M005, and M006 are closed. |
-| 14 | implemented | `plans/implementation/public-deployment/014-funding-source-rate-tiers.md` | — | M012 is implemented and ADR-0016 is accepted, so no dependency or decision blocks it. Implemented on the working tree at baseline `941b5403`; closure pending. |
+| 10 | conditionally closed | `plans/implementation/public-deployment/010-operator-payment-boundary-and-auto-top-up.md` | `plans/closure/public-deployment/010-status.md` | Interface: the operator's billing service. The implementation is in place and the closure is conditional: a real operator-side run must verify checkout acceptance and expiry, the authenticated credit confirmation with its replay and conflict legs, and a consented top-up delivery. |
+| 11 | closed | `plans/implementation/public-deployment/011-free-model-admission.md` | `plans/closure/public-deployment/011-status.md` | None. Hard dependencies M007 and M009 are closed. Implemented and closed at baseline `4d7c41dc`; the closure is `closed`. |
+| 12 | closed | `plans/implementation/public-deployment/012-member-rate-tiers.md` | `plans/closure/public-deployment/012-status.md` | None. Hard dependency M003 is closed; M011 is soft. Implemented and closed at baseline `4d7c41dc`; the closure is `closed`. |
+| 13 | closed | `plans/implementation/public-deployment/013-invitation-provisioning.md` | `plans/closure/public-deployment/013-status.md` | None. Hard dependencies M001, M005, and M006 are closed. Implemented and closed at baseline `4d7c41dc`; the closure is `closed`. |
+| 14 | closed | `plans/implementation/public-deployment/014-funding-source-rate-tiers.md` | `plans/closure/public-deployment/014-status.md` | None. M012 is closed and ADR-0016 is accepted, so no dependency or decision blocks it. Implemented and closed at baseline `4d7c41dc`; the closure is `closed`. |
 | 15 | implemented | `plans/implementation/public-deployment/015-console-editable-public-site-and-public-stats.md` | `plans/closure/public-deployment/015-status.md` | None. Hard dependencies M003, M005, and M006 are closed and ADR-0017 is accepted; M011 and M013 are soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
 | 16 | closed | `plans/implementation/public-deployment/016-public-front-door-for-operator-public-instances.md` | `plans/closure/public-deployment/016-status.md` | None. Hard dependency M005 is closed and ADR-0018 is accepted; M015 is soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
 | 17 | closed | `plans/implementation/public-deployment/017-public-information-experience.md` | `plans/closure/public-deployment/017-status.md` | None. Hard dependency M005 is closed and ADR-0019 is accepted; M015 and M016 are soft. Implemented and closed at baseline `941b5403`; the closure is `closed`. |
@@ -1361,3 +1522,7 @@ invariant in §2 regressed.
 | 21 | closed | `plans/implementation/public-deployment/021-console-plan-authoring-and-public-pricing.md` | `plans/closure/public-deployment/021-status.md` | None. Hard dependencies M003, M005, and M015 are closed and ADR-0023 is accepted; M007 and M009 are soft. Implemented and closed at baseline `d2559775`; the closure is `closed`. |
 | 22 | closed | `plans/implementation/public-deployment/022-rollup-week-and-request-day-on-the-public-statistics-page.md` | `plans/closure/public-deployment/022-status.md` | None. Hard dependencies M015 and M017 are closed and ADR-0024 is accepted; M020 is soft. Implemented and closed at baseline `d2559775`; the closure is `closed`. |
 | 23 | closed | `plans/implementation/public-deployment/023-discovery-metadata-and-instance-aware-surface.md` | `plans/closure/public-deployment/023-status.md` | None. Hard dependencies M005 and M017 are closed and ADR-0025 is accepted; M019 and M020 are soft. Implemented and closed at baseline `d2559775`; the closure is `closed`. |
+| 24 | closed | `plans/implementation/public-deployment/024-public-statistics-when-the-window-is-empty.md` | `plans/closure/public-deployment/024-status.md` | None. Hard dependencies M015 and M022 are closed; ADR-0017 and ADR-0024 are accepted and unchanged. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the live empty-window body and the before/after warning counts were captured. |
+| 25 | closed | `plans/implementation/public-deployment/025-metering-a-member-on-an-operator-public-instance.md` | `plans/closure/public-deployment/025-status.md` | None. Hard dependencies M001, M005, M006, and M015 are closed and M012 and M014 are closed; ADR-0016 is accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after a live operator-public startup capture showed the secret-free default-tier notice with its three numeric fields. |
+| 26 | closed | `plans/implementation/public-deployment/026-mobile-legibility-of-the-public-surface.md` | `plans/closure/public-deployment/026-status.md` | None. Hard dependencies M017, M019, M020, and M023 are closed; ADR-0019, ADR-0021, and ADR-0022 are accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the 320/360/390 re-measurement reported zero block-level targets under 44px and zero document overflow on all twelve routes, with the desktop composition unchanged. |
+| 27 | closed | `plans/implementation/public-deployment/027-operator-public-startup-truth-for-ingress-and-origin.md` | `plans/closure/public-deployment/027-status.md` | None. Hard dependencies M001, M005, M017, and M023 are closed; ADR-0013 and ADR-0025 are accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the deployment, firewall, upgrading, and changelog deltas were applied and the full matrix was run. |
