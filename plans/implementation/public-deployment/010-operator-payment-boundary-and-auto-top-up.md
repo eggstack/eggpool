@@ -1,6 +1,6 @@
 # Public Deployment Milestone 010 — Operator Payment Boundary and Auto Top-Up
 
-Status: blocked
+Status: implemented
 
 Blocker: the operator's billing service (interface). Milestone 9 is closed, so
 the ledger this boundary credits exists and the implementation of these three

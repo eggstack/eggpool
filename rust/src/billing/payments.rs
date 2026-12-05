@@ -385,14 +385,30 @@ pub async fn apply_credit_grant(
                 },
             )
             .await?;
-            Ok(if outcome.replayed {
-                GrantOutcome::Replayed
+            if outcome.replayed {
+                let reference = reference.clone();
+                let credited_amount: Option<i64> = database
+                    .call(move |connection| {
+                        connection
+                            .query_row(
+                                "SELECT price_microdollars FROM billing_plan_periods
+                                 WHERE rail_reference = ?1",
+                                [&reference],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                    })
+                    .await?;
+                if credited_amount != Some(amount_microdollars) {
+                    return Err(BillingError::GrantConflict);
+                }
+                Ok(GrantOutcome::Replayed)
             } else {
-                GrantOutcome::Applied {
+                Ok(GrantOutcome::Applied {
                     period_id: Some(outcome.period_id),
                     credited_microdollars: outcome.grant_microdollars,
-                }
-            })
+                })
+            }
         }
     }
 }

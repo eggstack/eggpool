@@ -249,13 +249,13 @@ async fn a_plan_grant_opens_the_rail_period_and_posts_the_frozen_quota() {
     )
     .await
     .expect("the plan confirmation applies");
-    assert!(matches!(
-        outcome,
+    let period_id = match outcome {
         payments::GrantOutcome::Applied {
             credited_microdollars: 40_000_000,
-            period_id: Some(_),
-        }
-    ));
+            period_id: Some(period_id),
+        } => period_id,
+        other => panic!("the plan confirmation applies the frozen quota: {other:?}"),
+    };
     let balance = ledger::member_balance(&database, "user-1")
         .await
         .expect("balance reads");
@@ -264,6 +264,109 @@ async fn a_plan_grant_opens_the_rail_period_and_posts_the_frozen_quota() {
         "the plan quota is credited, not the rail amount",
     );
     assert_eq!(balance.period_end.as_deref(), Some("2026-02-01 00:00:00"));
+
+    let before_replay = database
+        .call({
+            let period_id = period_id.clone();
+            move |connection| {
+                let posting_state = connection.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0)
+                     FROM billing_ledger_postings
+                     WHERE source_kind = 'payment' AND source_id = 'rail-plan-1'
+                       AND bucket = 'plan_allowance' AND kind = 'grant'",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?;
+                let period_count = connection.query_row(
+                    "SELECT COUNT(*) FROM billing_plan_periods WHERE rail_reference = 'rail-plan-1'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let audit_count = connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit
+                     WHERE actor_id = 'operator-billing' AND action = 'billing_plan_grant'
+                       AND target_kind = 'billing_plan_period' AND target_id = ?1",
+                    [&period_id],
+                    |row| row.get(0),
+                )?;
+                Ok((posting_state, period_count, audit_count))
+            }
+        })
+        .await
+        .expect("plan grant posting, period, and audit snapshot");
+    assert_eq!(before_replay, ((1, 40_000_000), 1, 1));
+
+    let replay = payments::apply_credit_grant(
+        &database,
+        payments::CreditGrantPayload {
+            reference: "rail-plan-1".to_owned(),
+            account_id: "user-1".to_owned(),
+            amount_microdollars: 20_000_000,
+            purpose: "plan".to_owned(),
+            plan_id: Some("plan-1".to_owned()),
+            period_start: Some("2026-01-01 00:00:00".to_owned()),
+            period_end: Some("2026-02-01 00:00:00".to_owned()),
+        },
+        ceiling,
+    )
+    .await
+    .expect("same-reference, same-amount plan replay succeeds");
+    assert_eq!(replay, payments::GrantOutcome::Replayed);
+
+    let conflict = payments::apply_credit_grant(
+        &database,
+        payments::CreditGrantPayload {
+            reference: "rail-plan-1".to_owned(),
+            account_id: "user-1".to_owned(),
+            amount_microdollars: 30_000_000,
+            purpose: "plan".to_owned(),
+            plan_id: Some("plan-1".to_owned()),
+            period_start: Some("2026-01-01 00:00:00".to_owned()),
+            period_end: Some("2026-02-01 00:00:00".to_owned()),
+        },
+        ceiling,
+    )
+    .await;
+    assert!(
+        matches!(conflict, Err(BillingError::GrantConflict)),
+        "a changed rail amount must map to HTTP 409, not successful replay",
+    );
+
+    let after_conflict = database
+        .call({
+            let period_id = period_id.clone();
+            move |connection| {
+                let posting_state = connection.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0)
+                     FROM billing_ledger_postings
+                     WHERE source_kind = 'payment' AND source_id = 'rail-plan-1'
+                       AND bucket = 'plan_allowance' AND kind = 'grant'",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?;
+                let period_count = connection.query_row(
+                    "SELECT COUNT(*) FROM billing_plan_periods WHERE rail_reference = 'rail-plan-1'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let audit_count = connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit
+                     WHERE actor_id = 'operator-billing' AND action = 'billing_plan_grant'
+                       AND target_kind = 'billing_plan_period' AND target_id = ?1",
+                    [&period_id],
+                    |row| row.get(0),
+                )?;
+                Ok((posting_state, period_count, audit_count))
+            }
+        })
+        .await
+        .expect("post-conflict plan grant posting, period, and audit snapshot");
+    assert_eq!(after_conflict, before_replay, "409 refusal writes nothing");
+    let after_conflict_balance = ledger::member_balance(&database, "user-1")
+        .await
+        .expect("balance reads after conflicting plan confirmation");
+    assert_eq!(after_conflict_balance.plan_microdollars, 40_000_000);
+    assert_eq!(after_conflict_balance.prepaid_microdollars, 0);
     let _ = database.close().await;
 }
 
