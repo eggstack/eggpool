@@ -132,7 +132,7 @@ Rate values are bounded at both SQL and Rust validation layers. The operator UI 
 
 `docs/deployment.md` documents v77, all three ceilings and bounds, the default-profile fallback, rule/instance intersection, RPM/TPS behavior, HTTP 429, process-local reset, and absence of per-model tiers. `docs/api-reference.md` records the refusal codes. `CHANGELOG.md` has the M012 v77 entry, and `AGENTS.md` already records immutable migrations through v80. The named tooling guards pass. The parent added the plan-required ceiling-enforcement explanation to architecture/overview.md §13 and architecture/deep-dive-routing.md §Ownership using the text recorded in §9a.
 
-## 9a. Documentation deltas
+### 9a. Documentation deltas
 
 The parent session applied the exact documentation additions below to architecture/overview.md §13 and architecture/deep-dive-routing.md §Ownership. This worker did not edit those architecture files. The applied explanation is a documentation correction, not a change to admission behavior:
 

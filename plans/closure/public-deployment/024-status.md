@@ -110,7 +110,7 @@ The query projection and disclosure boundary are unchanged apart from empty-wind
 
 The three documentation candidates named in the implementation plan were reviewed. No statement requiring correction was found. A live body/log check was performed against a disposable instance in `/tmp` using synthetic request/rollup data: the captured `/site/stats` response was HTTP 200 and the warning count was 0 before and 0 after. This was not a production deployment; the fixture instance was stopped and its runtime directory removed.
 
-## 9a. Documentation deltas
+### 9a. Documentation deltas
 
 No required documentation deltas. docs/api-reference.md describes the fixed windows and their sources without promising successful rendering for an empty request window; architecture/deep-dive-dashboard.md covers the authenticated dashboard rather than this public-page outcome; and the M022 closure (plans/closure/public-deployment/022-status.md) describes an empty rollup-backed week with the request-backed day unchanged, not an empty day request window.
 

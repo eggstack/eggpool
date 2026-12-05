@@ -42,7 +42,7 @@ The one accepted residual is ADR-0016 §6: the pre-body minute/second rate bucke
 | Read-only admin member preference, expiry and acknowledgement visibility | admin.rs:365-372; render/admin.rs:14, 93-140; on_prem_admin_ui (22 passed) | pass | Preference is queried only for role=member; administrator renders Not applicable. |
 | Operator prepaid-tier designation and authorization guard | on_prem_model_policy (11 passed) | pass | Designation override/clear and unchanged model authorization are covered. |
 | No new config surface and plan-status consistency | named config-surface guard (2 passed); plan-status guard (3 passed) | pass | Focused tooling files only. |
-| Full serial workspace tests and full tooling suite | Not run in the original M014-focused command list; parent full-matrix results are recorded in §4. | not run | The original focused verification omitted these suites; the parent’s later full matrix passed. |
+| Full serial workspace tests and full tooling suite | Not run in the original M014-focused command list; parent full-matrix results are recorded in §4. | pass | The original focused verification omitted these suites; the parent’s later full serial workspace and tooling run recorded in §4 passed. |
 | Required admin UI target | on_prem_admin_ui (22 passed) | pass | Earlier environmental failure from a concurrent EggPool control-socket reload was isolated; current focused target is green. |
 | Required documentation deltas | docs and architecture references in §9; no new public response reason | pass | Existing M014 docs and migration inventory remain in place; this corrective required no new public response vocabulary. |
 
@@ -91,7 +91,7 @@ cargo check --manifest-path rust/Cargo.toml --workspace --all-targets --no-defau
 
 ### Parent-verified full matrix
 
-### Commands run
+#### Commands run
 
 ~~~bash
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
@@ -106,7 +106,7 @@ uv run pyright scripts/
 uv run python scripts/validate_release_docs.py
 ~~~
 
-### Results
+#### Results
 
 - `cargo fmt --all -- --check`: exit 0.
 - Strict workspace Clippy, default features: exit 0.
@@ -148,7 +148,7 @@ The planned documentation changes remain present in docs/payment-boundary.md, do
 
 The parent-supplied SQLite measurement for the additional prediction read is 0.687 µs/iteration baseline versus 1.095 µs with prediction across five 50,000-iteration runs (about 0.41 µs marginal); it is a query microbenchmark, not end-to-end request latency. The accepted prediction/split boundary remains process-local and secret-free.
 
-## 9a. Corrective documentation note
+### 9a. Corrective documentation note
 
 No documentation file was changed in this corrective pass. ADR-0016 remains accepted and immutable; its section 6 already states the predicted-source limit and the bounded rate-budget consequence. The source plan's zero-hold no-prediction statement is not established end-to-end by the direct publication test: middleware still predicts before body collection. This distinction is recorded in §2 and §10; reconciling the plan wording with the accepted ADR is a plan/ADR-owner action, not a documentation edit made here.
 

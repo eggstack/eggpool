@@ -161,7 +161,7 @@ The grant route is state-gated, absent from the unconditional-public path list, 
 
 Operator instructions cover config, secret ownership, checkout signature, the inbound grant schema/answers, consent, the top-up-as-ask distinction, retry bounds, failure behavior, and reverting. The billing architecture deep dive, config example, and changelog carry the matching boundary summary. Documentation validation passed. The live operator run and the operator's regulatory assessment remain outstanding.
 
-## 9a. Documentation deltas
+### 9a. Documentation deltas
 
 No additional documentation change is required for this corrective pass: `docs/payment-boundary.md:125-137` already states that the same reference and same amount is a successful no-op and a different amount returns 409. No `FILE — ANCHOR` delta remains.
 

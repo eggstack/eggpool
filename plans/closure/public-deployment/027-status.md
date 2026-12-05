@@ -121,7 +121,7 @@ The warning and listener summary disclose only transport posture and scope. The 
 
 The local end-to-end subprocess test exercised a paid-profile site and sitemap. No external production ingress or deployed instance was available or observed. The required documentation and changelog changes are applied in `docs/deployment.md`, `docs/firewall.md`, `docs/upgrading.md`, and `CHANGELOG.md`.
 
-## 9a. Documentation deltas
+### 9a. Documentation deltas
 
 The required documentation deltas are applied:
 
