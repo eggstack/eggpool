@@ -29,6 +29,7 @@ pub mod providers;
 pub mod public_site;
 pub mod public_site_content;
 pub mod public_site_docs;
+pub mod public_site_markdown;
 pub mod public_stats;
 pub mod quota;
 pub mod registration;

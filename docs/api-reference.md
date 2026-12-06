@@ -127,6 +127,7 @@ profile does not mount them.
 | `GET` | `/site/terms` | Public terms page |
 | `GET` | `/site/privacy` | Public privacy page |
 | `GET` | `/site/quickstart` | Public quickstart page |
+| `GET` | `/site/pages/{slug}` | An operator-authored Markdown page; `404` when the slug names no published page |
 | `GET` | `/site/docs` | Code-owned documentation index |
 | `GET` | `/site/docs/quickstart` | Code-owned `quickstart` documentation topic, titled *Endpoint quickstart* |
 | `GET` | `/site/docs/api` | Code-owned `api` documentation topic |
@@ -143,6 +144,8 @@ and the code-owned topic is titled *Endpoint quickstart*. A visitor never meets 
 entries with one name on the same page.
 
 Documentation paths are exact routes, not a `/site/docs/*` prefix. An unknown topic slug gets the same generic response as any other nonexistent path: `401` with `{"detail":"Sign in required"}` on a managed instance, or `404` with an empty body on a legacy-unmigrated instance. Neither case serves the public shell or a styled 404 page.
+
+An operator's own pages live in one bounded namespace: `/site/pages/{slug}`, where the slug is a single lower-case kebab-case token of at most 64 characters. The path carries exactly one segment, so `/site/pages/` and `/site/pages/a/b` are not public paths, and a slug outside that grammar is refused by the same gate as any other unauthenticated path. A withdrawn page and a slug no page names both answer `404`. The documentation section stays code-owned: an operator page never appears in the documentation index and never joins the eight fixed pages.
 
 ### Discovery metadata and the declared origin
 

@@ -28,8 +28,8 @@ use crate::{
     public_site::{PublicSiteBranding, SITE_CSS},
     public_site_content::{
         EffectiveBranding, EffectivePage, PublicSitePage, PublicSiteState, appearance_overrides,
-        body_paragraphs, default_page, effective_branding, effective_page, listed_plans, read_page,
-        read_pages, read_state,
+        body_paragraphs, default_page, effective_branding, effective_page, listed_plans,
+        read_markdown_page, read_markdown_page_summaries, read_page, read_pages, read_state,
     },
     public_site_docs::{
         DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic, with_origin,
@@ -82,7 +82,7 @@ pub(in crate::server) async fn site_landing(State(state): State<AppState>) -> Re
     let Some(page) = page_copy(&state.database, "home").await else {
         return not_found();
     };
-    let navigation = navigation_markup(&site);
+    let navigation = navigation_markup(&site, "/site");
     let content = render_home(
         &page,
         &site.branding,
@@ -112,7 +112,7 @@ pub(in crate::server) async fn site_stats(
     let Some(page) = page_copy(&state.database, "stats").await else {
         return not_found();
     };
-    let navigation = navigation_markup(&site);
+    let navigation = navigation_markup(&site, "/site/stats");
     let registration_available = state.server.registration().is_some();
     let page_copy = render_paragraphs(&page.body);
 
@@ -190,7 +190,7 @@ pub(in crate::server) async fn site_pricing(State(state): State<AppState>) -> Re
     let Some((page, copy)) = pricing_page(&state.database, &site.branding).await else {
         return not_found();
     };
-    let navigation = navigation_markup(&site);
+    let navigation = navigation_markup(&site, "/site/pricing");
     let registration_available = state.server.registration().is_some();
     let mut content = render_paragraphs(&copy);
     let plan_copy = match listed_plans(&state.database).await {
@@ -253,7 +253,7 @@ pub(in crate::server) async fn site_docs_index(State(state): State<AppState>) ->
     let Some(site) = site_content(&state).await else {
         return public_site_unavailable();
     };
-    let navigation = navigation_markup(&site);
+    let navigation = navigation_markup(&site, "/site/docs");
     public_html_response(render_shell(
         &PageIdentity::page(DOC_INDEX_TITLE, DOC_INDEX_SUMMARY, "/site/docs"),
         &render_docs_index(site.origin.as_deref()),
@@ -308,7 +308,10 @@ async fn documentation_page(state: &AppState, slug: &str) -> Response {
     let Some(topic) = crate::public_site_docs::topic(slug) else {
         return not_found();
     };
-    let navigation = navigation_markup(&site);
+    let navigation = navigation_markup(
+        &site,
+        crate::public_site_docs::topic_path(topic.slug).unwrap_or("/site/docs"),
+    );
     public_html_response(render_shell(
         &PageIdentity::page(
             topic.title,
@@ -385,15 +388,19 @@ fn render_sitemap(site: &SiteContent, origin: &str) -> String {
 }
 
 /// The paths the sitemap lists, in navigation order.
-fn sitemap_paths(site: &SiteContent) -> Vec<&'static str> {
-    let mut paths: Vec<&'static str> = Vec::new();
+///
+/// The set is the mounted page set: every enabled stored page at its own
+/// route, the documentation index, the six code-owned topics, and the
+/// operator's own enabled pages.
+fn sitemap_paths(site: &SiteContent) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
     for slug in crate::public_site_content::PAGE_SLUGS {
         if !page_enabled(site.pages.as_deref(), slug) {
             continue;
         }
         let path = local_page_path(slug);
-        if !paths.contains(&path) {
-            paths.push(path);
+        if !paths.iter().any(|existing| existing == path) {
+            paths.push(path.to_owned());
         }
     }
     let documentation = std::iter::once("/site/docs").chain(
@@ -402,7 +409,19 @@ fn sitemap_paths(site: &SiteContent) -> Vec<&'static str> {
             .filter_map(|topic| crate::public_site_docs::topic_path(topic.slug)),
     );
     for path in documentation {
-        if !paths.contains(&path) {
+        if !paths.iter().any(|existing| existing == path) {
+            paths.push(path.to_owned());
+        }
+    }
+    // The operator's own pages come from the stored rows rather than from a
+    // second list, so the sitemap cannot advertise a page this instance does
+    // not serve, and it cannot miss one it does.
+    for page in site.operator_pages.as_deref().unwrap_or_default() {
+        if !page.enabled {
+            continue;
+        }
+        let path = operator_page_path(&page.slug);
+        if !paths.iter().any(|existing| existing == &path) {
             paths.push(path);
         }
     }
@@ -521,6 +540,13 @@ struct SiteContent {
     branding: EffectiveBranding,
     state: Option<PublicSiteState>,
     pages: Option<Vec<PublicSitePage>>,
+    /// The operator's own Markdown pages, as rows without their bodies.
+    ///
+    /// One bounded read serves the navigation, the footer, and the sitemap,
+    /// and a page's body is read only for the page a visitor asked for. The
+    /// rows are absent when the store cannot be read, and an absent store
+    /// renders the site without operator pages rather than failing the page.
+    operator_pages: Option<Vec<crate::public_site_content::MarkdownPageSummary>>,
     /// The palette the console's theme projects onto the public surface.
     palette: PublicPalette,
     /// The origin this instance declared for absolute public URLs.
@@ -573,11 +599,21 @@ async fn site_content(state: &AppState) -> Option<SiteContent> {
         &state.server.dashboard_theme,
     );
     let palette = public_palette(theme, &appearance_overrides(stored.as_ref(), &effective));
+    let operator_pages = match read_markdown_page_summaries(&state.database).await {
+        Ok(pages) => Some(pages),
+        Err(_) => {
+            tracing::warn!(
+                "public site markdown page list read failed; the site serves no operator pages"
+            );
+            None
+        }
+    };
     Some(SiteContent {
         snapshot,
         branding: effective,
         state: stored,
         pages,
+        operator_pages,
         palette,
         origin: state.server.public_origin().map(str::to_owned),
     })
@@ -643,19 +679,52 @@ fn pricing_fallback(branding: &EffectiveBranding) -> String {
         .unwrap_or_default()
 }
 
-fn navigation_markup(site: &SiteContent) -> String {
+fn navigation_markup(site: &SiteContent, active: &str) -> String {
+    let operator = operator_nav_pages(site);
     match site.pages.as_deref() {
-        Some(pages) => render_navigation(pages, &site.branding),
-        None => snapshot_navigation(&site.branding),
+        Some(pages) => render_navigation(pages, &operator, &site.branding, active),
+        None => snapshot_navigation(&operator, &site.branding, active),
     }
 }
 
-fn render_navigation(pages: &[PublicSitePage], branding: &EffectiveBranding) -> String {
+/// The operator's own pages the navigation shows.
+///
+/// A page appears in the navigation only when the operator asked for it, and
+/// at most eight of them appear, so a large set of operator pages cannot
+/// crowd out the fixed links. The rows come back in navigation order, so the
+/// eight are the operator's first eight by their own positions.
+fn operator_nav_pages(site: &SiteContent) -> Vec<&crate::public_site_content::MarkdownPageSummary> {
+    site.operator_pages
+        .as_deref()
+        .map(|pages| {
+            pages
+                .iter()
+                .filter(|page| page.enabled && page.in_nav)
+                .take(crate::public_site_content::MARKDOWN_PAGE_NAV_LIMIT)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The route one operator page lives at.
+///
+/// A slug is validated against the page grammar before a row can be written,
+/// so the path is built from a known shape and needs no escaping of its own.
+fn operator_page_path(slug: &str) -> String {
+    format!("/site/pages/{slug}")
+}
+
+fn render_navigation(
+    pages: &[PublicSitePage],
+    operator: &[&crate::public_site_content::MarkdownPageSummary],
+    branding: &EffectiveBranding,
+    active: &str,
+) -> String {
     // The labels are code-owned and short. A stored page title is a sentence,
     // and a sentence in a navigation row is what wrapped the old one onto two
     // lines. The legal pages are not navigation: they live in the footer.
     let mut links = String::new();
-    links.push_str(&navigation_link("/site/docs", "Documentation"));
+    links.push_str(&navigation_link("/site/docs", "Documentation", active));
     for (slug, label) in [
         ("quickstart", "Quickstart"),
         ("pricing", "Pricing"),
@@ -664,25 +733,60 @@ fn render_navigation(pages: &[PublicSitePage], branding: &EffectiveBranding) -> 
         ("faq", "FAQ"),
     ] {
         if page_enabled(Some(pages), slug) {
-            links.push_str(&navigation_link(page_route(slug, branding), label));
+            links.push_str(&navigation_link(page_route(slug, branding), label, active));
         }
     }
-    format!(r#"<nav class="site-nav" aria-label="Public site">{links}</nav>"#)
-}
-
-fn snapshot_navigation(branding: &EffectiveBranding) -> String {
-    let mut links = String::new();
-    links.push_str(&navigation_link("/site/docs", "Documentation"));
-    if default_page("pricing").is_some() {
-        links.push_str(&navigation_link(page_route("pricing", branding), "Pricing"));
+    // The operator's own pages come last, so the fixed links stay where a
+    // reader expects them.
+    for page in operator {
+        links.push_str(&navigation_link(
+            &operator_page_path(&page.slug),
+            &page.title,
+            active,
+        ));
     }
     format!(r#"<nav class="site-nav" aria-label="Public site">{links}</nav>"#)
 }
 
-fn navigation_link(href: &str, label: &str) -> String {
+fn snapshot_navigation(
+    operator: &[&crate::public_site_content::MarkdownPageSummary],
+    branding: &EffectiveBranding,
+    active: &str,
+) -> String {
+    let mut links = String::new();
+    links.push_str(&navigation_link("/site/docs", "Documentation", active));
+    if default_page("pricing").is_some() {
+        links.push_str(&navigation_link(
+            page_route("pricing", branding),
+            "Pricing",
+            active,
+        ));
+    }
+    for page in operator {
+        links.push_str(&navigation_link(
+            &operator_page_path(&page.slug),
+            &page.title,
+            active,
+        ));
+    }
+    format!(r#"<nav class="site-nav" aria-label="Public site">{links}</nav>"#)
+}
+
+/// One navigation link, marked when it names the page the reader is on.
+///
+/// The mark is an attribute rather than a class because it is the signal the
+/// accessibility tree already reads: a reader who moves by landmark hears
+/// which link is the current page rather than having to infer it.
+fn navigation_link(href: &str, label: &str, active: &str) -> String {
+    let current = if href == active {
+        r#" aria-current="page""#
+    } else {
+        ""
+    };
     format!(
-        r#"<a href="{}">{}</a>"#,
+        r#"<a href="{}"{}>{}</a>"#,
         html_escape(href),
+        current,
         html_escape(label)
     )
 }
@@ -723,7 +827,7 @@ async fn informational_page(state: &AppState, slug: &str) -> Response {
     let Some(page) = page_copy(&state.database, slug).await else {
         return not_found();
     };
-    let navigation = navigation_markup(&site);
+    let navigation = navigation_markup(&site, local_page_path(slug));
     let content = match slug {
         "terms" if !site.branding.terms_url.is_empty() => format!(
             r#"<p><a class="site-legal-link" href="{}">Read the canonical terms document</a></p>"#,
@@ -739,6 +843,99 @@ async fn informational_page(state: &AppState, slug: &str) -> Response {
     public_html_response(render_shell(
         &PageIdentity::stored(&page, &site.branding),
         &body,
+        &site,
+        &navigation,
+        state.server.registration().is_some(),
+        false,
+    ))
+}
+
+/// One operator-authored Markdown page.
+///
+/// The namespace is bounded on purpose. A slug that does not match the page
+/// grammar names no page, a reserved slug names no page, and a page the
+/// operator has withdrawn is not served. An unknown slug answers the same
+/// not-found page as any other unknown path, so the namespace never leaks
+/// whether a page exists.
+pub(in crate::server) async fn site_markdown_page(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Response {
+    if !crate::public_site_content::is_valid_markdown_slug(&slug)
+        || crate::public_site_content::is_reserved_markdown_slug(&slug)
+    {
+        return not_found();
+    }
+    let Some(site) = site_content(&state).await else {
+        return public_site_unavailable();
+    };
+    let page = match read_markdown_page(&state.database, &slug).await {
+        Ok(Some(page)) if page.enabled => page,
+        Ok(_) => return not_found(),
+        Err(_) => {
+            tracing::warn!("public site markdown page read failed");
+            return public_site_unavailable();
+        }
+    };
+    let path = operator_page_path(&page.slug);
+    let navigation = navigation_markup(&site, &path);
+    let body = render_markdown_page(&page);
+    public_html_response(render_shell(
+        &PageIdentity::page(&page.title, &page.summary, &path),
+        &body,
+        &site,
+        &navigation,
+        state.server.registration().is_some(),
+        false,
+    ))
+}
+
+/// One operator page, rendered.
+///
+/// The page's own title is the page's one first-level heading, so a heading
+/// in the body renders one level below the level the operator wrote. The
+/// body is parsed by the closed subset and rendered through the closed tag
+/// set, so a stored body cannot carry markup the operator did not write.
+fn render_markdown_page(page: &crate::public_site_content::MarkdownPage) -> String {
+    render_operator_body(&page.title, &page.summary, &page.body)
+}
+
+/// One operator page body, rendered from its own fields.
+///
+/// The title and the summary are the page's own, and the body is parsed by
+/// the closed subset and rendered through the closed tag set.
+fn render_operator_body(title: &str, summary: &str, body: &str) -> String {
+    let subtitle = if summary.trim().is_empty() {
+        String::new()
+    } else {
+        format!(r#"<p class="site-subtitle">{}</p>"#, html_escape(summary))
+    };
+    format!(
+        r#"<article class="site-card"><h1>{}</h1>{subtitle}<div class="site-page-body">{}</div></article>"#,
+        html_escape(title),
+        crate::public_site_markdown::render_markdown_body(body)
+    )
+}
+
+/// The page a visitor would get for a body that is not published yet.
+///
+/// The preview is the public page itself: the same shell, the same
+/// navigation, the same stylesheet, and the same palette. Only the body
+/// differs, because the body is a draft rather than a stored one. The
+/// preview publishes no canonical URL, because it is not a page anybody can
+/// open.
+pub(in crate::server) async fn markdown_preview_document(
+    state: &AppState,
+    title: &str,
+    summary: &str,
+    body: &str,
+) -> Option<String> {
+    let site = site_content(state).await?;
+    let navigation = navigation_markup(&site, "");
+    let content = render_operator_body(title, summary, body);
+    Some(render_shell(
+        &PageIdentity::without_canonical(title, summary),
+        &content,
         &site,
         &navigation,
         state.server.registration().is_some(),
@@ -781,10 +978,10 @@ fn render_home(
         )
     };
     format!(
-        r#"<section class="site-hero site-hero-landing"><div class="site-hero-grid"><div class="site-hero-lead"><p class="site-eyebrow"><span class="site-pip" aria-hidden="true"></span>OpenAI-compatible inference gateway</p><h1 class="site-display">{}</h1>{subtitle}<div class="site-hero-copy site-intro">{intro}</div><div class="site-actions">{primary}{secondary}</div></div><div class="site-terminal" aria-label="An example request and its response"><div class="site-terminal-bar"><span class="site-terminal-dot" aria-hidden="true"></span><span class="site-terminal-dot" aria-hidden="true"></span><span class="site-terminal-dot" aria-hidden="true"></span><span class="site-terminal-title">POST /v1/chat/completions</span></div><div class="site-terminal-block"><span class="site-terminal-label">Request</span><pre class="site-terminal-body"><code><span class="site-terminal-key">curl</span> {command}<span class="site-terminal-caret" aria-hidden="true"></span></code></pre></div><div class="site-terminal-block"><span class="site-terminal-label">Response</span><pre class="site-terminal-body"><code><span class="site-terminal-key">200 OK</span>
-<span class="site-terminal-response">{response}</span></code></pre></div></div></div></section>{ticker}<section class="site-band site-band-grid"><div class="site-band-head"><h2>What you actually call</h2><p>Four facts about the wire surface. Everything past them is documentation.</p></div>{spec}</section>{pipeline}{transparency}<section class="site-section"><div class="site-section-head"><h2>Where to start</h2><p>The endpoints, the credential form, the client setup, and the limits that apply.</p></div><div class="site-cards">{cards}</div></section><section class="site-section site-prose">{body}</section>"#,
+        r#"<section class="site-hero site-hero-landing"><div class="site-hero-grid"><div class="site-hero-lead"><p class="site-eyebrow"><span class="site-pip" aria-hidden="true"></span>OpenAI-compatible inference gateway</p><h1 class="site-display">{}</h1>{subtitle}<div class="site-hero-copy site-intro">{intro}</div><div class="site-actions">{primary}{secondary}</div></div><div class="site-terminal" aria-label="An example request and its response"><div class="site-terminal-bar"><span class="site-terminal-method">POST</span><span class="site-terminal-title">/v1/chat/completions</span><span class="site-terminal-tag">curl</span></div><div class="site-terminal-block"><span class="site-terminal-label">Request</span><pre class="site-terminal-body"><code><span class="site-terminal-key">curl</span> {command}<span class="site-terminal-caret" aria-hidden="true"></span></code></pre></div><div class="site-terminal-block"><span class="site-terminal-label">Response</span><pre class="site-terminal-body"><code><span class="site-terminal-key">200 OK</span>
+<span class="site-terminal-response">{response}</span></code></pre></div></div></div></section>{capabilities}<section class="site-band"><div class="site-band-head"><h2>What you actually call</h2><p>Four facts about the wire surface. Everything past them is documentation.</p></div>{spec}</section>{pipeline}{transparency}<section class="site-section"><div class="site-section-head"><h2>Where to start</h2><p>The endpoints, the credential form, the client setup, and the limits that apply.</p></div><div class="site-cards">{cards}</div></section><section class="site-section site-prose">{body}</section>"#,
         html_escape(&page.title),
-        ticker = render_ticker(),
+        capabilities = render_capabilities(),
         spec = render_spec_strip(),
         pipeline = render_pipeline(),
         transparency = render_transparency(),
@@ -878,40 +1075,37 @@ fn fallback_favicon() -> String {
     svg
 }
 
-/// The dart the request path uses between its steps.
-fn arrow_sprite() -> String {
-    // A dart, not a diamond: two chevrons read as movement at 24px, and a
-    // filled lozenge reads as a bullet.
-    pixel_sprite(&[
-        "........", ".##.....", ".###....", ".####...", ".#####..", ".####...", ".###....",
-        ".##.....",
-    ])
+/// The chevron the request path uses between its steps.
+///
+/// It is an ordinary stroked vector rather than a pixel dart: the precision
+/// design system draws its arrows as strokes, so the mark reads as movement
+/// without borrowing the retired pixel register.
+fn chevron_sprite() -> String {
+    r#"<svg class="site-chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"></path></svg>"#
+        .to_owned()
 }
 
-/// The technical ticker.
+/// The capabilities the public contract states in one line each.
 ///
-/// The strip states the properties of the public contract. It carries two
-/// identical halves so the loop is seamless, and the second copy is hidden
-/// from assistive technology so the strip is not read twice.
-fn render_ticker() -> String {
+/// The row states the properties of the public contract. It is a quiet list
+/// of pills rather than a moving marquee: a marquee cuts its content at the
+/// viewport edge, which reads as a broken label rather than as a
+/// continuation, and it moves under a reader who is trying to read it.
+fn render_capabilities() -> String {
     let items = [
-        "OPENAI-COMPATIBLE /V1",
-        "SSE STREAMING",
-        "PER-ACCOUNT ROUTING",
-        "QUOTA WINDOWS",
-        "AUDITED USAGE HISTORY",
-        "FIXED 24-HOUR PUBLIC STATISTICS",
+        "OpenAI-compatible",
+        "SSE streaming",
+        "Per-account routing",
+        "Quota windows",
+        "Audited usage history",
+        "Fixed 24-hour statistics",
     ];
-    let mut half = String::new();
+    let mut html = String::from("<ul class=\"site-capabilities\">");
     for item in items {
-        half.push_str(&format!(
-            "<span class=\"site-ticker-item\">{}</span>",
-            html_escape(item)
-        ));
+        html.push_str(&format!("<li>{}</li>", html_escape(item)));
     }
-    format!(
-        "<div class=\"site-ticker\"><div class=\"site-ticker-track\"><div class=\"site-ticker-half\">{half}</div><div class=\"site-ticker-half\" aria-hidden=\"true\">{half}</div></div></div>"
-    )
+    html.push_str("</ul>");
+    html
 }
 
 /// The four facts a developer checks before writing any code.
@@ -938,7 +1132,7 @@ fn render_spec_strip() -> String {
 
 /// The request path, from the caller's client to the upstream that serves it.
 fn render_pipeline() -> String {
-    let arrow = arrow_sprite();
+    let arrow = chevron_sprite();
     format!(
         r#"<section class="site-pipeline" aria-label="The request path"><div class="site-pipeline-node"><span class="site-pipeline-index">01</span><h3>Your client</h3><p>Any OpenAI-compatible SDK, or a plain HTTP call carrying your personal token.</p></div><div class="site-pipeline-arrow" aria-hidden="true">{arrow}</div><div class="site-pipeline-node"><span class="site-pipeline-index">02</span><h3>This gateway</h3><p>Admission, quota windows, model selection, per-account routing, and an audited usage record.</p></div><div class="site-pipeline-arrow" aria-hidden="true">{arrow}</div><div class="site-pipeline-node"><span class="site-pipeline-index">03</span><h3>The upstream</h3><p>The eligible account that serves the model, chosen by load and health rather than by price.</p></div></section>"#
     )
@@ -2071,6 +2265,19 @@ fn render_footer(
                 label
             ));
         }
+    }
+    // The operator's own pages, when they are enabled. The column is the one
+    // that lists the pages this instance publishes, so a page the operator
+    // wrote belongs beside the pages the operator edited.
+    for page in site.operator_pages.as_deref().unwrap_or_default() {
+        if !page.enabled {
+            continue;
+        }
+        service.push_str(&format!(
+            r#"<a href="{}">{}</a>"#,
+            html_escape(operator_page_path(&page.slug)),
+            html_escape(&page.title)
+        ));
     }
     let legal = format!(
         r#"<a href="{}">Terms of use</a><a href="{}">Privacy</a>"#,

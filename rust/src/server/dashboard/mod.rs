@@ -138,8 +138,8 @@ use render::{
     dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
     render_dashboard_page_body, render_invitations_admin, render_member_upstream,
     render_model_detail, render_my_usage, render_overview, render_plans_admin,
-    render_profiles_admin, render_routing_policy, render_site_admin, render_usage_admin,
-    render_users_admin, summary_json,
+    render_profiles_admin, render_routing_policy, render_site_admin, render_site_page_editor,
+    render_site_pages_admin, render_usage_admin, render_users_admin, summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
@@ -183,6 +183,7 @@ pub(super) use routes::{
     sync_accounts, timeseries_page, traces_page,
 };
 pub(super) use site::{
-    create_plan, set_plan_public_listing, set_public_site_page, set_public_site_state,
-    site_editor_page, update_plan,
+    create_plan, preview_markdown_page, remove_markdown_page, save_markdown_page,
+    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
+    site_page_editor, site_pages_page, update_plan,
 };

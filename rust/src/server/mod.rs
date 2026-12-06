@@ -18,8 +18,8 @@ mod registration;
 use crate::server::public_site::{
     site_about, site_docs_api, site_docs_clients, site_docs_index, site_docs_limits,
     site_docs_models, site_docs_quickstart, site_docs_troubleshooting, site_faq, site_favicon,
-    site_front_door, site_landing, site_logo, site_pricing, site_privacy, site_quickstart,
-    site_robots, site_sitemap, site_stats, site_terms,
+    site_front_door, site_landing, site_logo, site_markdown_page, site_pricing, site_privacy,
+    site_quickstart, site_robots, site_sitemap, site_stats, site_terms,
 };
 use crate::server::registration::{
     site_invite_page, site_invite_submit, site_recover_page, site_recover_submit,
@@ -49,8 +49,9 @@ use dashboard::{
     timeseries_page, traces_page, unassign_user_plan, update_profile, usage_page, users_page,
 };
 use dashboard::{
-    create_plan, set_plan_public_listing, set_public_site_page, set_public_site_state,
-    site_editor_page, update_plan,
+    create_plan, preview_markdown_page, remove_markdown_page, save_markdown_page,
+    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
+    site_page_editor, site_pages_page, update_plan,
 };
 use dashboard::{
     grant_account_allowance, member_auto_topup, member_consent_submit, member_plan_checkout,
@@ -1599,6 +1600,11 @@ pub fn build_router(state: AppState) -> Router {
             .route("/site/docs/models", get(site_docs_models))
             .route("/site/docs/limits", get(site_docs_limits))
             .route("/site/docs/troubleshooting", get(site_docs_troubleshooting))
+            // The operator's own Markdown pages. The namespace is bounded to
+            // exactly one slug-shaped segment, so a path under it that names
+            // no page answers the same not-found page as any other unknown
+            // path.
+            .route("/site/pages/{slug}", get(site_markdown_page))
             .route("/site/static/logo/{digest}", get(site_logo))
             .route("/site/static/favicon/{digest}", get(site_favicon))
             // The two discovery documents are code-owned and describe what
@@ -1674,6 +1680,13 @@ pub fn build_router(state: AppState) -> Router {
             .route("/admin/site", get(site_editor_page))
             .route("/admin/site/state", post(set_public_site_state))
             .route("/admin/site/page", post(set_public_site_page))
+            // The operator's own Markdown pages: a list, one editor, and the
+            // three writes that create, change, and withdraw a page.
+            .route("/admin/site/pages", get(site_pages_page))
+            .route("/admin/site/pages/edit", get(site_page_editor))
+            .route("/admin/site/pages/save", post(save_markdown_page))
+            .route("/admin/site/pages/delete", post(remove_markdown_page))
+            .route("/admin/site/pages/preview", post(preview_markdown_page))
             .route("/admin/plans/create", post(create_plan))
             .route("/admin/plans/update", post(update_plan))
             .route("/admin/plans/listing", post(set_plan_public_listing))

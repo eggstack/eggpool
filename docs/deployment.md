@@ -195,6 +195,46 @@ is used before the embedded default. Existing configuration leaves remain restar
 published runtime generation; the separate stored appearance overrides are read per request
 and are live.
 
+### Operator-authored public pages
+
+An operator can publish their own pages on the public surface from the console at
+`/admin/site/pages` (“Public pages”). The list shows every page the operator owns, whether it
+is published or withdrawn, whether it is in the navigation, its position, and the path it is
+served at. One form creates a page and one form edits it; they share the same fields, and the
+editor offers a preview that opens the page as a visitor would see it, in a new tab, without any
+script.
+
+| Stored field | Bound |
+|---|---|
+| Slug | Lower-case kebab-case, at most 64 characters. It is the page's identity, so a rename is a different page. |
+| Title | At most 120 characters. |
+| Summary | At most 300 characters. |
+| Body | At most 20 000 characters of Markdown. |
+| Navigation position | 0 to 1000. A new page goes last, so it never displaces a page an operator already placed. |
+
+The body is a closed Markdown subset: headings, paragraphs, fenced code blocks, lists, block
+quotes, horizontal rules, and pipe tables, with bold, italic, inline code, links, and images.
+Raw HTML is escaped rather than rendered. A link destination must be an absolute `http`,
+`https`, or `mailto` address, a fragment, or a relative path, and a refused destination renders
+as its own text with no anchor at all. An image keeps a same-origin path only, because the
+public policy is `img-src 'self'`. The page title is the page's only first-level heading: a
+body heading written at the first level is rendered one level down, and a deeper heading is
+rendered as the author wrote it.
+
+A slug is reserved when the fixed vocabulary already owns it (`home`, `stats`, `pricing`,
+`about`, `faq`, `terms`, `privacy`, `quickstart`) or when the application route owns it
+(`docs`, `pages`, `register`, `verify`, `recover`, `reset`, `invite`, `static`,
+`robots.txt`, `sitemap.xml`), so an operator page never shadows a built-in page. The
+instance keeps at most 64 pages, and the navigation shows at most 8 of them.
+
+A published page is served at `/site/pages/{slug}` under the same deployment-profile gate as
+the rest of the public surface, appears in the footer, and is listed in
+`/site/sitemap.xml`. It never appears in the documentation index, which stays code-owned, and
+it never joins the eight fixed pages. A write and a withdrawal are audited as
+`public_site_markdown_page_update` and `public_site_markdown_page_delete`. The pages are
+stored in their own table, so the eight fixed pages and the `CHECK` constraint over their
+slugs are exactly as they were.
+
 Public stats publish two fixed windows and use a short-lived process-local cache.
 
 - **Last 7 days** is read from `usage_rollups`: request and error counts, input, output,

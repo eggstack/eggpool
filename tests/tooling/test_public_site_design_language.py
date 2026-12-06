@@ -1,9 +1,11 @@
 """Guard the public surface's palette source, type system, and elevation.
 
-ADR-0022 gives the public surface a code-owned default palette, a type system
-split by role, and three elevation tiers. These checks keep the default from
-drifting back to a console theme, keep monospace in the labels and code where
-it belongs, and keep the raised tier scarce enough to mean something.
+ADR-0022 gives the public surface a code-owned default palette and a type
+system split by role. ADR-0026 replaces the pixel geometry with a precision
+design system: quiet surfaces, hairline rules, and a scarce raised tier.
+These checks keep the default from drifting back to a console theme, keep
+monospace in the labels and code where it belongs, and keep the raised tier
+scarce enough to mean something.
 """
 
 import re
@@ -19,9 +21,18 @@ THEME = RUST_SRC / "theme.rs"
 # A target has to be large enough to hit without aiming.
 MINIMUM_TARGET_PIXELS = 44
 
-# The raised tier: a hero, a terminal, and a filled action. When every panel
-# is raised, nothing outranks anything.
+# The raised tier: a hero, a filled action, and a floating sidebar. When
+# every panel is raised, nothing outranks anything.
 MAXIMUM_RAISED_RULES = 4
+
+# The elements that may name the raised tier. The count above is a ceiling;
+# this list is the rule, because a new raised element has to be named here
+# before it is allowed to float.
+RAISED_SELECTORS = (
+    ".site-hero",
+    ".site-button.alt",
+    ".site-docs-nav",
+)
 
 # The rules that may name the monospace stack. Monospace means code, a
 # protocol label, a metric, or navigation; it does not mean a headline. A
@@ -44,9 +55,9 @@ MONO_SELECTORS = (
     ".site-skip",
     ".site-spec-term",
     ".site-spec-value",
+    ".site-capabilities",
     ".site-table-wrap th",
     ".site-terminal",
-    ".site-ticker",
 )
 
 
@@ -139,13 +150,32 @@ def test_the_type_system_is_split_by_role() -> None:
 
 
 def test_the_raised_tier_is_scarce() -> None:
-    """Three elevation tiers, and the top one is rare by construction."""
+    """Two elevation tiers, and the top one is rare by construction."""
     css = BRANDING.read_text(encoding="utf-8")
     raised = css.count("box-shadow:var(--site-raise)") + css.count(
         "box-shadow:var(--site-shadow)"
     )
     assert raised <= MAXIMUM_RAISED_RULES, (
         f"{raised} raised rules; the top tier is capped at {MAXIMUM_RAISED_RULES}"
+    )
+    # The ceiling alone would let a new raised element in without anyone
+    # noticing it, so the raised rules are also a named set.
+    named: set[str] = set()
+    for declaration in (
+        "box-shadow:var(--site-raise)",
+        "box-shadow:var(--site-shadow)",
+    ):
+        # A rule inside a media block is preceded by the block's own brace,
+        # so the selector is the text after the last brace.
+        named.update(
+            selector.split("{")[-1].strip()
+            for selector in _selectors_using(css, declaration)
+        )
+    unlisted = sorted(
+        selector for selector in named if selector not in RAISED_SELECTORS
+    )
+    assert not unlisted, (
+        f"only the named elements may be raised; unlisted raised rules: {unlisted}"
     )
     for selector in (
         ".site-card-link",
@@ -198,9 +228,11 @@ def test_the_landing_page_carries_the_specification_strip_and_bands() -> None:
     css = BRANDING.read_text(encoding="utf-8")
     assert _rule_body(css, ".site-band"), "the design system must carry a band ground"
     # A marquee cuts its content at the viewport edge, which reads as a broken
-    # label rather than as a continuation. The fades make the crop deliberate.
-    assert ".site-ticker::before" in css and ".site-ticker::after" in css, (
-        "the ticker needs an edge fade so a cut label reads as a continuation"
+    # label rather than as a continuation. The capability row replaces it:
+    # every item is readable at rest, so nothing is cropped.
+    assert ".site-ticker" not in css, "the marquee is retired by ADR-0026"
+    assert _rule_body(css, ".site-capabilities"), (
+        "the capability row must carry the contract's properties"
     )
     assert 'class="site-band' in surface, "the landing page must use a band"
     home = surface.split("fn render_home(", 1)[-1].split("\n}\n", 1)[0]

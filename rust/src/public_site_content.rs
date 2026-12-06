@@ -7,12 +7,11 @@
 //!
 //! Two boundaries are deliberate and must not be blurred.
 //!
-//! * The page vocabulary is fixed. An operator edits the fields of a page that
-//!   already exists; an operator cannot create, rename, or delete a page. That
-//!   is what keeps the public site a bounded content surface rather than a CMS.
-//! * Every field is bounded and plain text. No markup is stored, so the public
-//!   renderer never has content-driven HTML to get wrong: it escapes what it
-//!   reads and splits a body into paragraphs on blank lines.
+//! * The fixed-page vocabulary is fixed. An operator edits the fields of a
+//!   page that already exists; operator-authored Markdown pages live in their
+//!   own table and do not change that vocabulary.
+//! * Fixed-page fields are bounded plain text. Operator pages store bounded
+//!   source Markdown separately; rendered HTML is never persisted.
 //!
 //! Every mutation writes an admin audit row in the same transaction as the
 //! change, so a stored override can always be traced to the administrator who
@@ -55,6 +54,22 @@ pub const MAX_CURRENCY_LABEL_CHARS: usize = 8;
 pub const MAX_URL_CHARS: usize = 2_048;
 /// Longest stored theme name, in characters.
 pub const MAX_THEME_NAME_CHARS: usize = 128;
+/// Longest operator Markdown page slug, in characters.
+pub const MARKDOWN_PAGE_SLUG_MAX: usize = 64;
+/// Longest operator Markdown page title, in characters.
+pub const MARKDOWN_PAGE_TITLE_MAX: usize = 120;
+/// Longest operator Markdown page summary, in characters.
+pub const MARKDOWN_PAGE_SUMMARY_MAX: usize = 300;
+/// Longest operator Markdown page body, in characters.
+pub const MARKDOWN_PAGE_BODY_MAX: usize = 20_000;
+/// Maximum number of operator pages shown in public navigation.
+pub const MARKDOWN_PAGE_NAV_LIMIT: usize = 8;
+/// Maximum number of operator pages one instance keeps.
+///
+/// The page-row read is bounded so a large set cannot make every public page
+/// render an unbounded list of links. The navigation renders at most eight of
+/// them whatever the bound is.
+pub const MARKDOWN_PAGE_LIMIT: usize = 64;
 
 /// Why a public site content operation was refused.
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +103,18 @@ pub enum PublicSiteContentError {
     /// The plan does not exist.
     #[error("unknown plan: {0}")]
     UnknownPlan(String),
+    /// The Markdown page slug does not match the required grammar.
+    #[error("invalid markdown page slug: {0}")]
+    InvalidMarkdownSlug(String),
+    /// The Markdown page slug belongs to a route reserved by the application.
+    #[error("reserved markdown page slug: {0}")]
+    ReservedMarkdownSlug(String),
+    /// No operator Markdown page has this slug.
+    #[error("unknown markdown page: {0}")]
+    UnknownMarkdownPage(String),
+    /// The navigation position is outside the supported range.
+    #[error("nav_position must be between 0 and 1000")]
+    InvalidNavPosition(i64),
     /// The store could not be read or written.
     #[error("public site content is unavailable")]
     Database(#[from] DatabaseError),
@@ -282,6 +309,69 @@ pub struct PageUpdate {
     pub enabled: bool,
 }
 
+/// One stored operator-authored Markdown page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownPage {
+    /// The lower-case kebab-case page slug.
+    pub slug: String,
+    /// The page title.
+    pub title: String,
+    /// The page summary.
+    pub summary: String,
+    /// The page body in source Markdown.
+    pub body: String,
+    /// Whether the page is publicly served.
+    pub enabled: bool,
+    /// Whether the page appears in public navigation.
+    pub in_nav: bool,
+    /// The page position in public navigation.
+    pub nav_position: i64,
+    /// When the row was last changed.
+    pub updated_at: String,
+    /// Which administrator last changed the row.
+    pub updated_by: Option<String>,
+}
+
+/// One operator page's row, without its body.
+///
+/// The navigation, the footer, and the sitemap all need the same handful of
+/// facts about a page rather than the page itself, so they read the row set
+/// and the body is only read for the one page a visitor asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownPageSummary {
+    /// The lower-case kebab-case page slug.
+    pub slug: String,
+    /// The page title.
+    pub title: String,
+    /// The page summary.
+    pub summary: String,
+    /// Whether the page is publicly served.
+    pub enabled: bool,
+    /// Whether the page appears in public navigation.
+    pub in_nav: bool,
+    /// The page position in public navigation.
+    pub nav_position: i64,
+}
+
+/// A validated write for an operator-authored Markdown page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownPageUpdate {
+    /// The lower-case kebab-case page slug.
+    pub slug: String,
+    /// The page title.
+    pub title: String,
+    /// The page summary.
+    pub summary: String,
+    /// The page body in source Markdown.
+    pub body: String,
+    /// Whether the page is publicly served.
+    pub enabled: bool,
+    /// Whether the page appears in public navigation.
+    pub in_nav: bool,
+    /// The page position in public navigation.
+    pub nav_position: i64,
+}
+
 /// The branding a public page actually renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveBranding {
@@ -348,6 +438,41 @@ pub struct EffectivePage {
 /// Whether a slug names one of the fixed pages.
 pub fn is_known_slug(slug: &str) -> bool {
     PAGE_SLUGS.contains(&slug)
+}
+
+/// Whether a string matches the lower-case kebab-case Markdown page grammar.
+pub fn is_valid_markdown_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > MARKDOWN_PAGE_SLUG_MAX {
+        return false;
+    }
+    let mut previous_hyphen = false;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' => previous_hyphen = false,
+            b'-' if index > 0 && !previous_hyphen => previous_hyphen = true,
+            _ => return false,
+        }
+    }
+    !previous_hyphen
+}
+
+/// Whether a slug is reserved for a fixed page or application route.
+pub fn is_reserved_markdown_slug(slug: &str) -> bool {
+    PAGE_SLUGS.contains(&slug)
+        || matches!(
+            slug,
+            "docs"
+                | "pages"
+                | "register"
+                | "verify"
+                | "recover"
+                | "reset"
+                | "invite"
+                | "static"
+                | "robots.txt"
+                | "sitemap.xml"
+        )
 }
 
 /// The embedded default copy for one page, or `None` for an unknown slug.
@@ -602,6 +727,29 @@ pub fn validate_page(update: &PageUpdate) -> Result<(), PublicSiteContentError> 
     Ok(())
 }
 
+/// Validate an operator Markdown page write without normalising its fields.
+pub fn validate_markdown_page(update: &MarkdownPageUpdate) -> Result<(), PublicSiteContentError> {
+    if !is_valid_markdown_slug(&update.slug) {
+        return Err(PublicSiteContentError::InvalidMarkdownSlug(
+            update.slug.clone(),
+        ));
+    }
+    if is_reserved_markdown_slug(&update.slug) {
+        return Err(PublicSiteContentError::ReservedMarkdownSlug(
+            update.slug.clone(),
+        ));
+    }
+    bound("title", &update.title, MARKDOWN_PAGE_TITLE_MAX)?;
+    bound("summary", &update.summary, MARKDOWN_PAGE_SUMMARY_MAX)?;
+    bound("body", &update.body, MARKDOWN_PAGE_BODY_MAX)?;
+    if !(0..=1000).contains(&update.nav_position) {
+        return Err(PublicSiteContentError::InvalidNavPosition(
+            update.nav_position,
+        ));
+    }
+    Ok(())
+}
+
 /// Read the stored instance state.
 pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSiteContentError> {
     let state = database
@@ -713,6 +861,75 @@ pub async fn read_page(
     Ok(page)
 }
 
+fn markdown_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MarkdownPage> {
+    Ok(MarkdownPage {
+        slug: row.get(0)?,
+        title: row.get(1)?,
+        summary: row.get(2)?,
+        body: row.get(3)?,
+        enabled: row.get::<_, i64>(4)? != 0,
+        in_nav: row.get::<_, i64>(5)? != 0,
+        nav_position: row.get(6)?,
+        updated_at: row.get(7)?,
+        updated_by: row.get(8)?,
+    })
+}
+
+/// Read one operator Markdown page, or None when the slug names no page.
+pub async fn read_markdown_page(
+    database: &Database,
+    slug: &str,
+) -> Result<Option<MarkdownPage>, PublicSiteContentError> {
+    let slug = slug.to_owned();
+    let page = database
+        .call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT slug, title, summary, body, enabled, in_nav, nav_position, \
+                     updated_at, updated_by FROM public_site_markdown_pages WHERE slug = ?1",
+                    [&slug],
+                    markdown_page_from_row,
+                )
+                .optional()
+        })
+        .await?;
+    Ok(page)
+}
+
+/// Read every operator Markdown page's row, without its body.
+///
+/// The read is bounded so a large set cannot make the public surface render
+/// an unbounded list of links, and it omits the body so the navigation, the
+/// footer, and the sitemap never carry a page's whole prose. The rows come
+/// back in navigation order, which is the order the three of them render in.
+pub async fn read_markdown_page_summaries(
+    database: &Database,
+) -> Result<Vec<MarkdownPageSummary>, PublicSiteContentError> {
+    let limit = MARKDOWN_PAGE_LIMIT as i64;
+    let pages = database
+        .call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT slug, title, summary, enabled, in_nav, nav_position \
+                 FROM public_site_markdown_pages ORDER BY nav_position, slug LIMIT ?1",
+            )?;
+            let rows = statement
+                .query_map([limit], |row| {
+                    Ok(MarkdownPageSummary {
+                        slug: row.get(0)?,
+                        title: row.get(1)?,
+                        summary: row.get(2)?,
+                        enabled: row.get::<_, i64>(3)? != 0,
+                        in_nav: row.get::<_, i64>(4)? != 0,
+                        nav_position: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(pages)
+}
+
 /// Write the instance state and audit the change.
 pub async fn write_state(
     database: &Database,
@@ -802,6 +1019,74 @@ pub async fn write_page(
         })
         .await?;
     Ok(())
+}
+
+/// Upsert one operator Markdown page and audit the change.
+pub async fn write_markdown_page(
+    database: &Database,
+    actor_id: &str,
+    update: &MarkdownPageUpdate,
+) -> Result<(), PublicSiteContentError> {
+    validate_markdown_page(update)?;
+    let actor_id = actor_id.to_owned();
+    let update = update.clone();
+    database
+        .with_transaction(move |connection| {
+            connection.execute(
+                "INSERT INTO public_site_markdown_pages \
+                 (slug, title, summary, body, enabled, in_nav, nav_position, updated_at, updated_by) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, ?8) \
+                 ON CONFLICT(slug) DO UPDATE SET title = excluded.title, \
+                 summary = excluded.summary, body = excluded.body, enabled = excluded.enabled, \
+                 in_nav = excluded.in_nav, nav_position = excluded.nav_position, \
+                 updated_at = CURRENT_TIMESTAMP, updated_by = excluded.updated_by",
+                rusqlite::params![
+                    update.slug,
+                    update.title,
+                    update.summary,
+                    update.body,
+                    i64::from(update.enabled),
+                    i64::from(update.in_nav),
+                    update.nav_position,
+                    actor_id,
+                ],
+            )?;
+            connection.execute(
+                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                 VALUES (?1, 'public_site_markdown_page_update', 'public_site_markdown_page', ?2)",
+                rusqlite::params![actor_id, update.slug],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Delete one operator Markdown page and audit it only when a row was removed.
+pub async fn delete_markdown_page(
+    database: &Database,
+    actor_id: &str,
+    slug: &str,
+) -> Result<bool, PublicSiteContentError> {
+    let actor_id = actor_id.to_owned();
+    let slug = slug.to_owned();
+    let deleted = database
+        .with_transaction(move |connection| {
+            let changed = connection.execute(
+                "DELETE FROM public_site_markdown_pages WHERE slug = ?1",
+                [slug.as_str()],
+            )?;
+            if changed > 0 {
+                connection.execute(
+                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                     VALUES (?1, 'public_site_markdown_page_delete', 'public_site_markdown_page', ?2)",
+                    rusqlite::params![actor_id, slug],
+                )?;
+            }
+            Ok(changed > 0)
+        })
+        .await?;
+    Ok(deleted)
 }
 
 /// Publish or unpublish one plan, and audit the change.

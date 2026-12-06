@@ -1251,23 +1251,14 @@ pub(crate) fn public_palette(
 pub(crate) fn public_palette_css(palette: &PublicPalette) -> String {
     let dark = theme_relative_luminance(&palette.page).is_some_and(|luminance| luminance < 0.175);
     let scheme = if dark { "dark" } else { "light" };
-    // The pixel design system uses a hard offset instead of a blurred
-    // shadow, so the shadow is a colour the canvas carries rather than a
-    // blur laid over it.
-    let shadow = mix_theme_colors(&palette.control_border, &palette.page, 0.55)
-        .unwrap_or_else(|| palette.control_border.clone());
-    // The canvas grid is one step from the page towards the text, so it
-    // reads as texture rather than as a rule.
-    let grid = mix_theme_colors(&palette.page, &palette.text, 0.12)
-        .unwrap_or_else(|| palette.page.clone());
-    // The bevel is the pixel-art edge: a light line above a panel and a dark
-    // line below it.
-    let bevel_light = mix_theme_colors(&palette.surface, "#ffffff", 0.16)
-        .unwrap_or_else(|| palette.surface.clone());
-    let bevel_dark = mix_theme_colors(&palette.surface, "#000000", 0.30)
-        .unwrap_or_else(|| palette.surface.clone());
+    // The precision design system raises a surface with a soft shadow rather
+    // than a hard offset, so the shadow colour is the canvas carried one
+    // step towards black: the shadow reads as depth on a light palette and
+    // as a soft vignette on a dark one.
+    let shadow =
+        mix_theme_colors(&palette.page, "#000000", 0.55).unwrap_or_else(|| palette.page.clone());
     format!(
-        ":root{{\n--site-page:{};\n--site-surface:{};\n--site-surface-2:{};\n--site-text:{};\n--site-muted:{};\n--site-border:{};\n--site-border-strong:{};\n--site-primary:{};\n--site-primary-text:{};\n--site-accent:{};\n--site-accent-text:{};\n--site-shadow:4px 4px 0 {};\n--site-grid:{};\n--site-bevel-light:{};\n--site-bevel-dark:{};\n--site-pixel:2px;\n--site-step:4px;\ncolor-scheme:{};\n}}",
+        ":root{{\n--site-page:{};\n--site-surface:{};\n--site-surface-2:{};\n--site-text:{};\n--site-muted:{};\n--site-border:{};\n--site-border-strong:{};\n--site-primary:{};\n--site-primary-text:{};\n--site-accent:{};\n--site-accent-text:{};\n--site-shadow:0 18px 44px -28px {};\n--site-raise:0 1px 2px {},0 12px 28px -14px {};\n--site-step:3px;\ncolor-scheme:{};\n}}",
         palette.page,
         palette.surface,
         palette.surface_alt,
@@ -1280,9 +1271,8 @@ pub(crate) fn public_palette_css(palette: &PublicPalette) -> String {
         palette.accent,
         palette.accent_text,
         shadow,
-        grid,
-        bevel_light,
-        bevel_dark,
+        shadow,
+        shadow,
         scheme,
     )
 }

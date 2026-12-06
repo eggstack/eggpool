@@ -112,6 +112,98 @@ fn switch_select(label: &str, name: &str, enabled: bool) -> String {
     )
 }
 
+/// The editor's own fields for one operator page.
+///
+/// The body is a Markdown textarea, so an operator writes the page the way
+/// they would write a document rather than the way they would fill in a
+/// marketing field. Every field carries the bound the store enforces, so
+/// the browser refuses an over-long value before the write does.
+fn markdown_page_fields(
+    title: &str,
+    summary: &str,
+    body: &str,
+    enabled: bool,
+    in_nav: bool,
+    nav_position: i64,
+) -> String {
+    format!(
+        r#"<label>Title <input name="title" maxlength="120" value="{title}"></label><label>Summary <input name="summary" maxlength="300" value="{summary}"></label><label>Body (Markdown, at most 20000 characters) <textarea name="body" maxlength="20000" rows="14">{body}</textarea></label><label>Navigation position <input type="number" name="nav_position" min="0" max="1000" value="{nav_position}"></label><p>{enabled}{in_nav}</p>"#,
+        title = html_escape(title),
+        summary = html_escape(summary),
+        body = html_escape(body),
+        nav_position = nav_position,
+        enabled = switch_select("Published", "enabled", enabled),
+        in_nav = switch_select("In the navigation", "in_nav", in_nav),
+    )
+}
+
+/// The console's editor for the operator's own public pages.
+///
+/// The list carries each page's flags and the path it is served at, and the
+/// create form is the same shape as the editor, so an operator learns one
+/// form rather than two.
+pub(in crate::server::dashboard) fn render_site_pages_admin(
+    pages: &[crate::public_site_content::MarkdownPageSummary],
+    csrf: &str,
+) -> String {
+    let mut rows = String::new();
+    for page in pages {
+        rows.push_str(&format!(
+            r#"<tr><td><code>{slug}</code></td><td>{title}</td><td>{state}</td><td>{navigation}</td><td>{position}</td><td><code>/site/pages/{slug}</code></td><td><a href="/admin/site/pages/edit?slug={slug}">Edit</a><form method="post" action="/admin/site/pages/delete"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="slug" value="{slug}"><button type="submit">Delete</button></form></td></tr>"#,
+            slug = html_escape(&page.slug),
+            title = html_escape(&page.title),
+            state = if page.enabled { "Published" } else { "Withdrawn" },
+            navigation = if page.in_nav {
+                "In the navigation"
+            } else {
+                "Not in the navigation"
+            },
+            position = page.nav_position,
+            csrf = html_escape(csrf),
+        ));
+    }
+    let list = if pages.is_empty() {
+        "<p>No pages yet.</p>".to_owned()
+    } else {
+        format!(
+            r#"<div class="table-scroll" tabindex="0" role="region" aria-label="Public pages"><table class="data"><thead><tr><th>Slug</th><th>Title</th><th>State</th><th>Navigation</th><th>Position</th><th>Public path</th><th>Actions</th></tr></thead><tbody>{rows}</tbody></table></div>"#
+        )
+    };
+    let create = format!(
+        r#"<section class="panel"><h2>New page</h2><p>A page is served at <code>/site/pages/&lt;slug&gt;</code>. The body is Markdown: headings, paragraphs, fenced code blocks, lists, quotes, rules, and pipe tables, with bold, italic, code, links, and images. Raw HTML is escaped rather than rendered, and a link to another site must be an absolute <code>http</code>, <code>https</code>, or <code>mailto</code> address. The preview opens the page as a visitor would see it.</p><form method="post" action="/admin/site/pages/save"><input type="hidden" name="csrf" value="{csrf}"><label>Slug <input name="slug" maxlength="64" required placeholder="migration-guide"></label><label>Title <input name="title" maxlength="120"></label><label>Summary <input name="summary" maxlength="300"></label><label>Body (Markdown, at most 20000 characters) <textarea name="body" maxlength="20000" rows="14"></textarea></label><label>Navigation position <input type="number" name="nav_position" min="0" max="1000" value="1000"></label><p>{enabled}{in_nav}</p><p><button type="submit">Create page</button> <button type="submit" formaction="/admin/site/pages/preview" target="_blank" rel="noopener">Preview draft</button></p></form></section>"#,
+        csrf = html_escape(csrf),
+        enabled = switch_select("Published", "enabled", true),
+        in_nav = switch_select("In the navigation", "in_nav", false),
+    );
+    format!(
+        r#"<section class="panel"><h1>Public pages</h1><p>These pages are yours. They are served on the public surface under the same rules as the rest of it, and a published page appears in the footer and in the sitemap.</p></section><section class="panel"><h2>Pages</h2>{list}</section>{create}"#
+    )
+}
+
+/// The console's editor for one operator page.
+///
+/// The slug is fixed here: a page's path is its identity, and renaming a
+/// page would be a different page rather than a renamed one.
+pub(in crate::server::dashboard) fn render_site_page_editor(
+    page: &crate::public_site_content::MarkdownPage,
+    csrf: &str,
+) -> String {
+    let fields = markdown_page_fields(
+        &page.title,
+        &page.summary,
+        &page.body,
+        page.enabled,
+        page.in_nav,
+        page.nav_position,
+    );
+    format!(
+        r#"<section class="panel"><h1>Edit page</h1><p>Slug: <code>{slug}</code>. Public path: <code>/site/pages/{slug}</code>.</p><form method="post" action="/admin/site/pages/save"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="slug" value="{slug}">{fields}<p><button type="submit">Save page</button> <button type="submit" formaction="/admin/site/pages/preview" target="_blank" rel="noopener">Preview draft</button></p></form><form method="post" action="/admin/site/pages/delete"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="slug" value="{slug}"><button type="submit">Delete page</button></form><p><a href="/admin/site/pages">Back to public pages</a></p></section>"#,
+        slug = html_escape(&page.slug),
+        csrf = html_escape(csrf),
+        fields = fields,
+    )
+}
+
 pub(in crate::server::dashboard) fn render_site_admin(
     state: &crate::public_site_content::PublicSiteState,
     pages: &[crate::public_site_content::PublicSitePage],

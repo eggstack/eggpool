@@ -431,6 +431,28 @@ fn is_public_site_path(path: &str) -> bool {
         || path == "/site/recover"
         || path == "/site/reset"
         || path == "/site/invite"
+        // The operator's own Markdown pages. This is the one bounded rule
+        // the predicate carries: the path begins with /site/pages/, the
+        // remainder is exactly one segment with no slash in it, and that
+        // segment matches the slug grammar. A prefix rule would make every
+        // future /site route public by accident, which is what ADR-0019
+        // decision 8 refused.
+        || is_public_markdown_page_path(path)
+}
+
+/// Whether a path names one operator-authored Markdown page.
+///
+/// The namespace is bounded on purpose: the remainder after the prefix is
+/// exactly one segment, so /site/pages/ and /site/pages/a/b are not public
+/// paths, and the segment must match the slug grammar, so a malformed slug
+/// is refused by the same gate as any other unauthenticated path.
+fn is_public_markdown_page_path(path: &str) -> bool {
+    let Some(slug) = path.strip_prefix("/site/pages/") else {
+        return false;
+    };
+    !slug.is_empty()
+        && !slug.contains('/')
+        && crate::public_site_content::is_valid_markdown_slug(slug)
 }
 
 /// Whether a request addresses the front door of an operator-public instance.

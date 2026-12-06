@@ -5,7 +5,7 @@ use eggpool::{
     db::{Database, DatabaseConfig, MigrationRunner},
     identity,
     model_policy::{ModelPolicyService, ProfileRateTier},
-    public_site_content::{listed_plans, read_page, read_state},
+    public_site_content::{listed_plans, read_markdown_page, read_page, read_state},
     runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
     server::{ServerRuntime, ServerRuntimeHandle, ShutdownReason},
 };
@@ -2637,6 +2637,267 @@ async fn an_administrator_writes_a_public_site_page_and_the_slug_vocabulary_is_f
     );
     let audit = identity::admin_audit(&database, 20).await.unwrap();
     assert_eq!(audit.len(), before, "a refused write writes no audit row");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_public_page_editor_is_refused_without_a_session_and_to_a_member() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+
+    // No session at all: the middleware hands an anonymous browser to the
+    // sign-in page before the handler runs, so the editor form is never
+    // rendered and the page holds no request token.
+    let anonymous = http_request(address, "GET", "/admin/site/pages", "", None, None, None).await;
+    assert!(anonymous.starts_with("HTTP/1.1 303"), "{anonymous}");
+    assert!(anonymous.contains("/login"), "{anonymous}");
+    assert!(!anonymous.contains("name=\"csrf\""), "{anonymous}");
+
+    // An anonymous write is refused outright, and it writes nothing.
+    let origin = format!("http://{address}");
+    let anonymous_write = browser_form_post(
+        address,
+        "/admin/site/pages/save",
+        "slug=forged&title=Forged+page&csrf=",
+        None,
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(
+        anonymous_write.starts_with("HTTP/1.1 401"),
+        "{anonymous_write}"
+    );
+
+    // A member session: the administrative fence answers with the actionable
+    // refusal rather than the editor.
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        "username=member&password=M024+member+password+passphrase",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (_session, csrf, member_cookies) = session_pair(&signed_in);
+
+    let refused = http_request(
+        address,
+        "GET",
+        "/admin/site/pages",
+        "",
+        Some(&member_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(
+        refused.contains("Administrator access required."),
+        "{refused}"
+    );
+    assert!(!refused.contains("name=\"csrf\""), "{refused}");
+
+    // Every write path refuses a member too, and none of them stores a row.
+    for (path, body) in [
+        (
+            "/admin/site/pages/save",
+            "slug=forged&title=Forged+page&csrf=".to_owned(),
+        ),
+        ("/admin/site/pages/delete", "slug=forged&csrf=".to_owned()),
+        (
+            "/admin/site/pages/preview",
+            "slug=forged&title=Forged+page&body=Forged&csrf=".to_owned(),
+        ),
+    ] {
+        let refused = browser_form_post(
+            address,
+            path,
+            &format!("{body}{csrf}"),
+            Some(&member_cookies),
+            &origin,
+            &format!("{origin}/admin/site/pages"),
+        )
+        .await;
+        assert!(!refused.starts_with("HTTP/1.1 303"), "{path}: {refused}");
+        assert!(refused.starts_with("HTTP/1.1 403"), "{path}: {refused}");
+    }
+
+    // The store is untouched and no audit row was written.
+    assert!(
+        read_markdown_page(&database, "forged")
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused write stores no page"
+    );
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    for action in [
+        "public_site_markdown_page_update",
+        "public_site_markdown_page_delete",
+    ] {
+        assert!(
+            !audit.iter().any(|entry| entry.action == action),
+            "{action} was written by a refused request"
+        );
+    }
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_authors_a_public_page_and_the_preview_is_the_public_page() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    let origin = format!("http://{address}");
+    let (_session, _csrf, admin_cookies) = administrator_session(address).await;
+
+    // The list page carries the create form and the draft preview button.
+    let pages = http_request(
+        address,
+        "GET",
+        "/admin/site/pages",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(pages.starts_with("HTTP/1.1 200"), "{pages}");
+    assert!(pages.contains("/admin/site/pages/save"), "{pages}");
+    assert!(pages.contains("/admin/site/pages/preview"), "{pages}");
+    let field = hidden_csrf(&pages);
+    assert_eq!(field, _csrf);
+
+    // A write is an upsert by slug, and it is audited.
+    let body = "The+first+paragraph+of+the+guide.%0A%0A%23+Install%0A%0A1.+Add+the+base+URL.";
+    let written = browser_form_post(
+        address,
+        "/admin/site/pages/save",
+        &format!(
+            "slug=migration-guide&title=The+migration+guide&summary=How+to+move+across.&body={body}&enabled=1&in_nav=1&nav_position=20&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(written.starts_with("HTTP/1.1 303"), "{written}");
+    assert_eq!(
+        response_header(&written, "location").as_deref(),
+        Some("/admin/site/pages"),
+        "{written}"
+    );
+
+    let stored = read_markdown_page(&database, "migration-guide")
+        .await
+        .unwrap()
+        .expect("the page is stored");
+    assert_eq!(stored.title, "The migration guide");
+    assert_eq!(stored.summary, "How to move across.");
+    assert!(stored.enabled);
+    assert!(stored.in_nav);
+    assert_eq!(stored.nav_position, 20);
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "public_site_markdown_page_update"
+                && entry.target_id == "migration-guide")
+    );
+
+    // The preview is the public page itself: the public policy, the public
+    // stylesheet, and the body rendered from the Markdown.
+    let preview = browser_form_post(
+        address,
+        "/admin/site/pages/preview",
+        &format!(
+            "slug=migration-guide&title=The+migration+guide&summary=How+to+move+across.&body={body}&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(preview.starts_with("HTTP/1.1 200"), "{preview}");
+    assert!(
+        response_header(&preview, "content-security-policy")
+            .is_some_and(|value| value.contains("default-src 'none'")),
+        "the preview leaves under the public policy: {preview}"
+    );
+    assert!(
+        preview.contains("<h1>The migration guide</h1>"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("The first paragraph of the guide."),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("<h2 id=\"install\">Install</h2>"),
+        "{preview}"
+    );
+    assert!(preview.contains("<li>Add the base URL.</li>"), "{preview}");
+    // The preview is a draft, not a page anybody can open, so it publishes no
+    // canonical of its own.
+    assert!(!preview.contains("rel=\"canonical\""), "{preview}");
+
+    // The editor shows the stored page again.
+    let editor = http_request(
+        address,
+        "GET",
+        "/admin/site/pages/edit?slug=migration-guide",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(editor.starts_with("HTTP/1.1 200"), "{editor}");
+    assert!(editor.contains("The migration guide"), "{editor}");
+    assert!(editor.contains("/site/pages/migration-guide"), "{editor}");
+
+    // A slug the fixed vocabulary already owns is refused, and it stores
+    // nothing: an operator page never shadows a built-in page.
+    let refused = browser_form_post(
+        address,
+        "/admin/site/pages/save",
+        &format!("slug=about&title=Forged&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+
+    // The delete removes the page and audits it.
+    let deleted = browser_form_post(
+        address,
+        "/admin/site/pages/delete",
+        &format!("slug=migration-guide&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(deleted.starts_with("HTTP/1.1 303"), "{deleted}");
+    assert!(
+        read_markdown_page(&database, "migration-guide")
+            .await
+            .unwrap()
+            .is_none(),
+        "the withdrawn page is gone"
+    );
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "public_site_markdown_page_delete"
+                && entry.target_id == "migration-guide")
+    );
 
     shutdown(handle, task).await;
     database.close().await.unwrap();

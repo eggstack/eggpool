@@ -73,6 +73,9 @@ def _registration_site_paths(paths: list[str]) -> list[str]:
         for path in paths
         if path not in NON_REGISTRATION_SITE_PATHS
         and not path.startswith("/site/static/")
+        # The operator's own Markdown pages are a public-site namespace, not
+        # a registration route: they issue no credential.
+        and not path.startswith("/site/pages/")
     ]
 
 

@@ -2,7 +2,7 @@ use super::*;
 
 use axum::{
     Extension, Form,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -45,6 +45,55 @@ pub(in crate::server) struct PlanPublicListingForm {
     plan_id: String,
     listed: Option<String>,
     csrf: String,
+}
+
+/// The console's form for one operator-authored Markdown page.
+///
+/// The create form and the edit form share one shape, so the browser sends
+/// the same fields either way. The slug is the page's identity: a create
+/// names a new one and an edit names the one it changes.
+#[derive(Deserialize)]
+pub(in crate::server) struct MarkdownPageForm {
+    slug: String,
+    title: Option<String>,
+    summary: Option<String>,
+    body: Option<String>,
+    enabled: Option<String>,
+    in_nav: Option<String>,
+    nav_position: Option<String>,
+    csrf: String,
+}
+
+/// The console's query for the page it edits.
+#[derive(Deserialize)]
+pub(in crate::server) struct MarkdownPageQuery {
+    slug: String,
+}
+
+/// The console's form that withdraws one page.
+#[derive(Deserialize)]
+pub(in crate::server) struct MarkdownPageDeleteForm {
+    slug: String,
+    csrf: String,
+}
+
+/// The navigation position a form names.
+///
+/// An empty field leaves the stored position unchanged, and a new page goes
+/// last so it never displaces a page an operator already placed. The
+/// position is bounded by the store, so the browser cannot name one the
+/// store would refuse.
+fn nav_position_value(value: Option<&str>, stored: Option<i64>) -> Result<i64, &'static str> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(stored.unwrap_or(1000));
+    };
+    let parsed = value
+        .parse::<i64>()
+        .map_err(|_| "The navigation position must be a whole number.")?;
+    if !(0..=1000).contains(&parsed) {
+        return Err("The navigation position must be between 0 and 1000.");
+    }
+    Ok(parsed)
 }
 
 fn state_override(value: Option<String>, stored: Option<String>) -> Option<String> {
@@ -242,6 +291,226 @@ pub(in crate::server) async fn set_public_site_page(
         Ok(()) => super::admin::mutation_redirect("/admin/site"),
         Err(error) => super::admin::mutation_error(error, "Could not save the public site page."),
     }
+}
+
+/// GET /admin/site/pages
+///
+/// The list of the operator's own pages, and the form that creates one.
+pub(in crate::server) async fn site_pages_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    if !super::admin::admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let pages =
+        match crate::public_site_content::read_markdown_page_summaries(&state.database).await {
+            Ok(value) => value,
+            Err(_) => return degraded("public site administration unavailable"),
+        };
+    let body = render_site_pages_admin(&pages, &csrf);
+    dashboard_page_with_body(
+        &state.server.dashboard_theme,
+        "Public pages",
+        "site-pages",
+        Some("24h".to_owned()),
+        None,
+        state.server.dashboard_refresh_interval_s,
+        body,
+        "",
+    )
+}
+
+/// GET /admin/site/pages/edit
+///
+/// The editor for one page. The page is named in the query rather than in
+/// the path so the console's routes stay one shape each.
+pub(in crate::server) async fn site_page_editor(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Query(query): Query<MarkdownPageQuery>,
+) -> Response {
+    if !super::admin::admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let page =
+        match crate::public_site_content::read_markdown_page(&state.database, &query.slug).await {
+            Ok(Some(page)) => page,
+            Ok(None) => return (StatusCode::NOT_FOUND, "No such public page.").into_response(),
+            Err(error) => {
+                return super::admin::mutation_error(error, "Could not read the public page.");
+            }
+        };
+    let body = render_site_page_editor(&page, &csrf);
+    dashboard_page_with_body(
+        &state.server.dashboard_theme,
+        "Public page",
+        "site-pages",
+        Some("24h".to_owned()),
+        None,
+        state.server.dashboard_refresh_interval_s,
+        body,
+        "",
+    )
+}
+
+/// POST /admin/site/pages/save
+///
+/// A write is an upsert by slug, so the create form and the edit form share
+/// one endpoint.
+pub(in crate::server) async fn save_markdown_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<MarkdownPageForm>,
+) -> Response {
+    if !super::admin::csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !super::admin::admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let slug = form.slug.trim().to_owned();
+    if !crate::public_site_content::is_valid_markdown_slug(&slug) {
+        return super::admin::bad_request("The page slug must be a lower-case token.");
+    }
+    if crate::public_site_content::is_reserved_markdown_slug(&slug) {
+        return super::admin::bad_request("That page slug is reserved.");
+    }
+    let existing =
+        match crate::public_site_content::read_markdown_page(&state.database, &slug).await {
+            Ok(page) => page,
+            Err(error) => {
+                return super::admin::mutation_error(error, "Could not read the public page.");
+            }
+        };
+    // The instance keeps a bounded number of pages, so a new one is refused
+    // at the bound rather than written and then silently missing from the
+    // public surface.
+    if existing.is_none() {
+        let rows =
+            match crate::public_site_content::read_markdown_page_summaries(&state.database).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return super::admin::mutation_error(error, "Could not read the public pages.");
+                }
+            };
+        if rows.len() >= crate::public_site_content::MARKDOWN_PAGE_LIMIT {
+            return super::admin::bad_request(
+                "This instance already keeps the maximum number of public pages.",
+            );
+        }
+    }
+    let nav_position = match nav_position_value(
+        form.nav_position.as_deref(),
+        existing.as_ref().map(|page| page.nav_position),
+    ) {
+        Ok(position) => position,
+        Err(message) => return super::admin::bad_request(message),
+    };
+    let update = crate::public_site_content::MarkdownPageUpdate {
+        slug: slug.clone(),
+        title: page_value(
+            form.title,
+            existing
+                .as_ref()
+                .map(|page| page.title.clone())
+                .unwrap_or_default(),
+        ),
+        summary: page_value(
+            form.summary,
+            existing
+                .as_ref()
+                .map(|page| page.summary.clone())
+                .unwrap_or_default(),
+        ),
+        body: page_value(
+            form.body,
+            existing
+                .as_ref()
+                .map(|page| page.body.clone())
+                .unwrap_or_default(),
+        ),
+        enabled: switch_is_enabled(form.enabled.as_deref())
+            .unwrap_or(existing.as_ref().map(|page| page.enabled).unwrap_or(true)),
+        in_nav: switch_is_enabled(form.in_nav.as_deref())
+            .unwrap_or(existing.as_ref().map(|page| page.in_nav).unwrap_or(false)),
+        nav_position,
+    };
+    match crate::public_site_content::write_markdown_page(
+        &state.database,
+        &session.user_id,
+        &update,
+    )
+    .await
+    {
+        Ok(()) => super::admin::mutation_redirect("/admin/site/pages"),
+        Err(error) => super::admin::mutation_error(error, "Could not save the public page."),
+    }
+}
+
+/// POST /admin/site/pages/delete
+///
+/// A delete of an unknown slug is a no-op that writes no audit row.
+pub(in crate::server) async fn remove_markdown_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<MarkdownPageDeleteForm>,
+) -> Response {
+    if !super::admin::csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !super::admin::admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let slug = form.slug.trim();
+    if !crate::public_site_content::is_valid_markdown_slug(slug) {
+        return super::admin::bad_request("The page slug must be a lower-case token.");
+    }
+    match crate::public_site_content::delete_markdown_page(&state.database, &session.user_id, slug)
+        .await
+    {
+        Ok(_) => super::admin::mutation_redirect("/admin/site/pages"),
+        Err(error) => super::admin::mutation_error(error, "Could not delete the public page."),
+    }
+}
+
+/// POST /admin/site/pages/preview
+///
+/// The preview is the public page itself, rendered from the body in the form
+/// rather than from a stored one, and it leaves under the public content
+/// security policy because it is the public page.
+pub(in crate::server) async fn preview_markdown_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<MarkdownPageForm>,
+) -> Response {
+    if !super::admin::csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !super::admin::admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let title = form.title.unwrap_or_default();
+    let summary = form.summary.unwrap_or_default();
+    let body = form.body.unwrap_or_default();
+    let Some(document) =
+        crate::server::public_site::markdown_preview_document(&state, &title, &summary, &body)
+            .await
+    else {
+        return degraded("public site administration unavailable");
+    };
+    public_html_response(document)
 }
 
 /// The console's plan authoring form.

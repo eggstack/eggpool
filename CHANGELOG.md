@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An operator can publish their own pages in Markdown.** The console at
+  `/admin/site/pages` creates and edits pages whose body is Markdown, previews a
+  draft as the public page it will become, and withdraws a page. A published page
+  is served at `/site/pages/{slug}`, appears in the footer, and is listed in
+  `/site/sitemap.xml`. The Markdown subset is closed and code-owned: raw HTML is
+  escaped, a link destination must be an absolute `http`, `https`, or `mailto`
+  address, a fragment, or a relative path, and an image keeps a same-origin path
+  only. An operator page never shadows a fixed page and never joins the
+  code-owned documentation index. A new table, `public_site_markdown_pages`, holds
+  the pages, so the eight fixed pages and their `CHECK` constraint are untouched.
+  A slug is the page's identity, so renaming a page is a different page.
+
+- **A precision public surface, rebuilt for developers and for phones.** The public
+  site now renders on quiet surfaces with hairline panels, rounded corners, and two
+  raised elements, replacing the marquee ticker, the scanline texture, the bevels,
+  the hard offset shadows, and the pixel-grid wallpaper. The brand mark is the only
+  pixel accent left. The capabilities row, the request/response panel, the
+  documentation layout, the pricing table, and the statistics chart were rebuilt to
+  match, and every bundled theme projects into the same geometry. At phone widths
+  the navigation, the hero, the tables, and the code blocks keep a 44px touch floor
+  and the prose measure stays readable. The public surface is still server-rendered
+  under `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'`: no script,
+  no third-party asset, no font request.
+
 - **Administrator-issued invitations are a second operator-public member-intake
   option.** An operator can issue a single-use invitation to one address from the
   console, and the recipient becomes a member with the selected or default

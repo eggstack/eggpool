@@ -1366,6 +1366,65 @@ Deferred work: TLS termination and certificate management, a host allowlist,
 CORS, and access logging, which belong to Security Hardening M002 and to the
 operator's own edge.
 
+### Milestone 28 — The precision public surface and operator-authored Markdown pages
+
+Class: capability
+
+Objective: the public face of an operator-public instance reads as a product a
+developer judges on protocol and figures rather than as a novelty, and the
+operator can publish pages of their own in Markdown without a release. The
+surface drops the ornamental pixel register - the marquee ticker, the scanline
+overlay, the grid wallpaper, the per-panel offset shadow, and the pixel icon
+sprites - and keeps the brand mark as its one pixel accent; a quiet,
+token-driven design system takes its place and the composition is authored for a
+phone first. The operator gains a Markdown page store, a bounded public
+namespace, and a console editor with a server-rendered preview.
+
+Dependencies: M005, M015, M017, M019, M020, M023, and M026 (hard) - the public
+site surface and its gate, the stored page vocabulary and its console editor,
+the code-owned documentation section, the operator-settable appearance, the
+code-owned palette and type system, the discovery metadata and the one declared
+origin, and the mobile legibility work, all closed. ADR-0026 and ADR-0027 are
+accepted, so the design system and the operator-page boundary are settled.
+
+Deliverable boundary: the public stylesheet and its tokens, the public markup
+for the landing, documentation, pricing, statistics, and about surfaces, the
+operator Markdown page store and its one additive migration, the
+`/site/pages/{slug}` namespace and its bounded public-path rule, the
+navigation, footer, and sitemap entries for an operator page, the console
+editor with its preview, the revised tooling guards, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/028-precision-public-surface-and-operator-markdown-pages.md`.
+
+User or operator value: a visitor sees a calm, legible, developer-facing
+product surface that reads correctly on a phone; an operator publishes a
+migration guide, an integration note, or a status explainer from the console,
+in Markdown, and sees exactly what a visitor will see before they publish it.
+
+Exit conditions: the stylesheet declares no marquee, no scanline overlay, no
+grid wallpaper, no pixel arrow sprite, and no pixel beacon, while the brand
+mark remains a server-drawn pixel sprite; the raised tier is still capped at
+four rules and a panel is a hairline rather than a shadow; every animation
+still sits inside the reduced-motion guard; no public page carries a script, a
+font download, or a third-party asset; the 44px target floor, the one-row
+scrolling navigation, the skip link, the focus ring, and the bounded table and
+chart scrollers survive at 320, 360, and 390 with zero document overflow; the
+operator pages live in their own table and the eight fixed slugs and their
+`CHECK` constraint are unchanged; a disabled page is not served, a closed
+profile serves none, and an unknown slug answers not found; `/site/pages/`,
+`/site/pages/a/b`, and `/site/pages/Bad` are not public paths; a stored body
+renders through a closed tag set, so raw HTML is escaped, a `javascript:` link
+renders with no `href`, a protocol-relative or `data:` URL is refused, and an
+image URL must be same-origin; the console write is administrator-fenced,
+session-CSRF-checked, and audited, and the preview renders through the same
+parser and renderer as the public page; the sitemap lists an enabled operator
+page and is built from the stored rows rather than from a second list; and no
+configuration leaf is added, `local` mounts no public route, and reads no
+operator page.
+
+Deferred work: per-page theming, custom templates, custom routes, embeds, a
+file-upload surface, a visitor-facing theme toggle, a web font, a script, and a
+third-party asset.
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1526,3 +1585,4 @@ invariant in §2 regressed.
 | 25 | closed | `plans/implementation/public-deployment/025-metering-a-member-on-an-operator-public-instance.md` | `plans/closure/public-deployment/025-status.md` | None. Hard dependencies M001, M005, M006, and M015 are closed and M012 and M014 are closed; ADR-0016 is accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after a live operator-public startup capture showed the secret-free default-tier notice with its three numeric fields. |
 | 26 | closed | `plans/implementation/public-deployment/026-mobile-legibility-of-the-public-surface.md` | `plans/closure/public-deployment/026-status.md` | None. Hard dependencies M017, M019, M020, and M023 are closed; ADR-0019, ADR-0021, and ADR-0022 are accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the 320/360/390 re-measurement reported zero block-level targets under 44px and zero document overflow on all twelve routes, with the desktop composition unchanged. |
 | 27 | closed | `plans/implementation/public-deployment/027-operator-public-startup-truth-for-ingress-and-origin.md` | `plans/closure/public-deployment/027-status.md` | None. Hard dependencies M001, M005, M017, and M023 are closed; ADR-0013 and ADR-0025 are accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the deployment, firewall, upgrading, and changelog deltas were applied and the full matrix was run. |
+| 28 | closed | `plans/implementation/public-deployment/028-precision-public-surface-and-operator-markdown-pages.md` | `plans/closure/public-deployment/028-status.md` | None. Hard dependencies M005, M015, M017, M019, M020, M023, and M026 are closed; ADR-0026 and ADR-0027 are accepted. Implemented and closed at baseline `6198e55c`; the closure is `closed` after the precision design system, the operator Markdown page store, the bounded `/site/pages/{slug}` namespace, and the console editor with its server-rendered preview landed with the guards revised against ADR-0026 and ADR-0027. |

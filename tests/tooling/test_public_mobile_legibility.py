@@ -67,8 +67,8 @@ def test_navigation_signals_continuation_and_scrolls_focus_into_view() -> None:
     """The one-row scroller gets a surface-colour cue, not another control."""
     css = _narrow_rules(BRANDING.read_text(encoding="utf-8"))
     assert ".site-nav:after" in css, "the row needs a trailing cue"
-    assert "linear-gradient(90deg,transparent,var(--site-surface))" in css, (
-        "the cue must fade into the surface colour"
+    assert "linear-gradient(90deg,transparent,var(--site-page))" in css, (
+        "the cue must fade into the canvas colour the navigation sits on"
     )
     assert "position:sticky;right:0" in css, "the cue stays at the scrollport edge"
     assert ".site-nav a:focus-visible{scroll-margin-inline-end:2.5rem}" in css, (

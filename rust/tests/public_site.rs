@@ -28,7 +28,10 @@ use eggpool::{
     identity,
     providers::ProviderClientPool,
     public_site::{self, AssetRefusal},
-    public_site_content::{PageUpdate, StateUpdate, set_plan_listed, write_page, write_state},
+    public_site_content::{
+        MarkdownPageUpdate, PageUpdate, StateUpdate, set_plan_listed, write_markdown_page,
+        write_page, write_state,
+    },
     public_stats::PUBLIC_STATS_READ_LIMIT,
     quota::QuotaEstimator,
     routing::{EligibilityPolicy, RoutingRouter},
@@ -2183,6 +2186,184 @@ async fn a_withdrawn_page_leaves_the_sitemap() {
     assert!(!sitemap.contains("/site/faq"), "{sitemap}");
     // The rest of the vocabulary is untouched.
     assert!(sitemap.contains("/site/docs/models"), "{sitemap}");
+}
+
+/// An operator-authored Markdown page, as the console writes it.
+fn markdown_page(slug: &str) -> MarkdownPageUpdate {
+    MarkdownPageUpdate {
+        slug: slug.to_owned(),
+        title: "A migration guide".to_owned(),
+        summary: "How to move to the new endpoint".to_owned(),
+        body: "## Before you start\n\nRead the [quickstart](/site/docs/quickstart) first."
+            .to_owned(),
+        enabled: true,
+        in_nav: true,
+        nav_position: 5,
+    }
+}
+
+#[tokio::test]
+async fn an_enabled_operator_page_is_served_unauthenticated() {
+    let (_directory, database) = database().await;
+    write_markdown_page(&database, "m028-admin", &markdown_page("migration-guide"))
+        .await
+        .expect("the page writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, headers, body) = get(&app, "/site/pages/migration-guide").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("A migration guide"), "{body}");
+    assert!(body.contains("How to move to the new endpoint"), "{body}");
+    // The body is parsed by the closed subset: a heading renders one level
+    // below the page's own title, and a link renders as an anchor.
+    assert!(
+        body.contains("<h2 id=\"before-you-start\">Before you start</h2>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<a href=\"/site/docs/quickstart\">quickstart</a>"),
+        "{body}"
+    );
+    // The operator asked for the page in the navigation, so the navigation
+    // carries it and marks it as the page the reader is on.
+    assert!(body.contains("aria-current=\"page\""), "{body}");
+    assert_eq!(
+        header(&headers, "content-security-policy"),
+        Some(PUBLIC_CSP),
+        "{headers:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawn_operator_page_is_not_served() {
+    let (_directory, database) = database().await;
+    let mut page = markdown_page("internal-note");
+    page.enabled = false;
+    write_markdown_page(&database, "m028-admin", &page)
+        .await
+        .expect("the page writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/pages/internal-note").await;
+    assert_eq!(status, 404, "{body}");
+    assert!(!body.contains("A migration guide"), "{body}");
+}
+
+#[tokio::test]
+async fn an_unknown_operator_page_answers_not_found() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/pages/no-such-page").await;
+    assert_eq!(status, 404, "{body}");
+    assert!(!body.contains("site-shell"), "{body}");
+}
+
+#[tokio::test]
+async fn a_malformed_operator_page_path_is_not_a_public_path() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    // The namespace is bounded to one slug-shaped segment, so a path that
+    // names no page is refused rather than answered.
+    for path in [
+        "/site/pages/",
+        "/site/pages/a/b",
+        "/site/pages/Bad",
+        "/site/pages/under_score",
+        "/site/pages/-lead",
+    ] {
+        let (status, _headers, body) = get(&app, path).await;
+        assert_ne!(status, 200, "{path} is never served");
+        assert!(!body.contains("site-shell"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_profile_serves_no_operator_page() {
+    let (_directory, database) = database().await;
+    write_markdown_page(&database, "m028-admin", &markdown_page("migration-guide"))
+        .await
+        .expect("the page writes");
+    let mut config = public_config();
+    config.deployment.profile = "local".to_owned();
+    let app = build_router(app_state(config, database).await);
+    let (status, _headers, body) = get(&app, "/site/pages/migration-guide").await;
+    assert_eq!(status, 404, "{body}");
+}
+
+#[tokio::test]
+async fn an_operator_page_body_carries_no_markup() {
+    let (_directory, database) = database().await;
+    let mut page = markdown_page("unsafe-page");
+    page.body =
+        "<script>alert(1)</script>\n\n[click](javascript:alert(1))\n\n![x](/site/static/logo/00000000)"
+            .to_owned();
+    write_markdown_page(&database, "m028-admin", &page)
+        .await
+        .expect("the page writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/pages/unsafe-page").await;
+    assert_eq!(status, 200, "{body}");
+    // Raw HTML is escaped rather than rendered, a refused URL renders as
+    // text with no anchor, and the page carries no script at all.
+    assert!(!body.contains("<script"), "{body}");
+    assert!(!body.contains("javascript:"), "{body}");
+    assert!(body.contains("&lt;script&gt;"), "{body}");
+    assert!(body.contains("click"), "{body}");
+}
+
+#[tokio::test]
+async fn an_enabled_operator_page_appears_in_the_footer_and_the_sitemap() {
+    let (_directory, database) = database().await;
+    write_markdown_page(&database, "m028-admin", &markdown_page("migration-guide"))
+        .await
+        .expect("the page writes");
+    let app = build_router(app_state(public_config_with_origin(), database).await);
+
+    let (status, _headers, sitemap) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 200, "{sitemap}");
+    assert!(
+        sitemap.contains("https://gateway.example.test/site/pages/migration-guide"),
+        "{sitemap}"
+    );
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("/site/pages/migration-guide"), "{body}");
+}
+
+#[tokio::test]
+async fn a_withdrawn_operator_page_leaves_the_footer_and_the_sitemap() {
+    let (_directory, database) = database().await;
+    let mut page = markdown_page("internal-note");
+    page.enabled = false;
+    write_markdown_page(&database, "m028-admin", &page)
+        .await
+        .expect("the page writes");
+    let app = build_router(app_state(public_config_with_origin(), database).await);
+
+    let (status, _headers, sitemap) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 200, "{sitemap}");
+    assert!(!sitemap.contains("/site/pages/internal-note"), "{sitemap}");
+    let (status, _headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("/site/pages/internal-note"), "{body}");
+}
+
+#[tokio::test]
+async fn an_operator_page_never_appears_in_the_documentation_index() {
+    let (_directory, database) = database().await;
+    write_markdown_page(&database, "m028-admin", &markdown_page("migration-guide"))
+        .await
+        .expect("the page writes");
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/docs").await;
+    assert_eq!(status, 200, "{body}");
+    // The documentation index lists the code-owned topics. An operator page
+    // is the operator's own content, so it is never one of them.
+    assert!(
+        !body.contains("<li><a href=\"/site/pages/migration-guide\">"),
+        "{body}"
+    );
 }
 
 #[tokio::test]

@@ -1,11 +1,12 @@
-"""Guard the operator-settable public appearance and the pixel design system.
+"""Guard the operator-settable public appearance and the design system.
 
 ADR-0021 makes the public appearance operator-stored state on the public
-site singleton and gives the public surface a code-owned pixel design
-system. These checks keep the appearance on the one store it belongs to,
-keep every stored colour inside the same readability derivation the theme's
-own colours go through, and keep the motion stepped and out of the way of a
-visitor who asked for reduced motion.
+site singleton and gives the public surface a code-owned design system.
+ADR-0026 replaces that system's pixel geometry with a precision one: quiet
+surfaces, hairline rules, and one scarce raised tier. These checks keep the
+appearance on the one store it belongs to, keep every stored colour inside
+the same readability derivation the theme's own colours go through, and keep
+the motion out of the way of a visitor who asked for reduced motion.
 """
 
 import re
@@ -233,27 +234,41 @@ def test_the_console_editor_offers_the_theme_and_the_colours() -> None:
         assert f'"{column}"' in render, f"the editor must render a field for {column}"
 
 
-def test_the_public_stylesheet_is_a_palette_driven_pixel_design_system() -> None:
+def test_the_public_stylesheet_is_a_palette_driven_precision_design_system() -> None:
     """The aesthetic is carried by geometry, so it works in every theme."""
     css = BRANDING.read_text(encoding="utf-8")
     assert "prefers-color-scheme" not in css, (
         "the operating-system colour preference is not a palette source"
     )
-    assert "--site-pixel:2px" in css, "the design system must declare its border unit"
-    assert "border-radius" not in css, "the pixel design system has square corners"
-    assert "background-size:16px 16px" in css, (
-        "the canvas must carry the stepped pixel grid"
+    # ADR-0026 retires the pixel register: the canvas carries no wallpaper,
+    # the corners are rounded, and the border unit is gone.
+    assert "--site-pixel" not in css, "the pixel border unit is retired"
+    assert "background-size:16px 16px" not in css, "the stepped canvas grid is retired"
+    assert "linear-gradient(var(--site-grid)" not in css, (
+        "the grid wallpaper is retired"
     )
-    assert "linear-gradient(var(--site-grid)" in css, (
-        "the pixel grid must be drawn from the theme's own grid colour"
-    )
+    assert "--site-grid" not in css, "the grid colour is retired"
+    assert "--site-bevel" not in css, "the pixel bevel is retired"
+    for token in (
+        "--site-radius-sm:",
+        "--site-radius:",
+        "--site-radius-lg:",
+        "--site-step:",
+        "--site-rhythm:",
+    ):
+        assert token in css, f"the precision design system must declare {token}"
     theme = THEME.read_text(encoding="utf-8")
-    assert "--site-shadow:4px 4px 0" in theme, (
-        "the shadow must be a hard offset rather than a blur"
+    assert "--site-shadow:0 18px 44px -28px" in theme, (
+        "the ambient shadow must be a soft blur rather than a hard offset"
     )
+    assert "--site-raise:0 1px 2px" in theme, (
+        "the raised tier must be a soft blur rather than a hard offset"
+    )
+    assert "--site-pixel" not in theme, "the pixel border unit is retired"
     surface = SURFACE.read_text(encoding="utf-8")
     # The Rust source spells these attributes with escaped quotes, because
-    # they sit inside a string literal.
+    # they sit inside a string literal. The brand mark stays a pixel sprite:
+    # it is the one piece of the retired register the surface keeps.
     assert r"shape-rendering=\"crispEdges\"" in surface, (
         "the sprites must be drawn with crisp edges"
     )
@@ -262,7 +277,7 @@ def test_the_public_stylesheet_is_a_palette_driven_pixel_design_system() -> None
     )
 
 
-def test_the_public_motion_is_stepped_and_reduced_motion_safe() -> None:
+def test_the_public_motion_is_confined_and_reduced_motion_safe() -> None:
     """No animation runs for a visitor who asked for reduced motion."""
     css = BRANDING.read_text(encoding="utf-8")
     block = _media_block(css, "@media (prefers-reduced-motion: no-preference)")
@@ -276,15 +291,17 @@ def test_the_public_motion_is_stepped_and_reduced_motion_safe() -> None:
         "every animation declaration must live inside the reduced-motion "
         "guard, so the static rendering is the default"
     )
-    assert "steps(" in block, (
-        "the motion must be stepped, so it reads as pixel movement"
+    # ADR-0026 keeps one quiet entrance and no loop: a surface that keeps
+    # moving is a distraction under a reader who is trying to read it.
+    declarations = re.findall(r"animation:[^;}]+", block)
+    assert len(declarations) == 1, (
+        f"the surface carries one motion; found {declarations}"
     )
-    # Every motion is stepped, not just one of them: a smoothly interpolated
-    # slide would read as a smooth slide rather than as pixel movement.
-    for declaration in re.findall(r"animation:[^;}]+", block):
-        assert "steps(" in declaration, (
-            f"the motion must be stepped, so it reads as pixel movement: {declaration}"
-        )
+    assert "infinite" not in block, "the surface motion must not loop"
+    reduced = _media_block(css, "@media (prefers-reduced-motion: reduce)")
+    assert "transition:none!important" in reduced, (
+        "a visitor who asked for reduced motion must not see transitions"
+    )
 
 
 def test_the_landing_page_carries_the_developer_sections() -> None:
@@ -293,7 +310,7 @@ def test_the_landing_page_carries_the_developer_sections() -> None:
     for marker in (
         "site-hero-landing",
         "site-terminal",
-        "site-ticker",
+        "site-capabilities",
         "site-pipeline",
         "site-transparency",
     ):
