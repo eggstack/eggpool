@@ -14,12 +14,15 @@ Repository baseline reviewed: `6198e55c2e8ab444516759378ecbd44be4376b83` on bran
 
 Implementation commits or pull requests:
 
-- No commit. The change set is uncommitted on branch
-  `feat/routing-exposure-provider-family-correction`, created from `6198e55c`.
-  It shares a worktree with the Routing Policy and Request Admission change
-  sets, which are separate and untouched by this record. The untracked
-  `artifacts/` tree and `mock.pid` are development artefacts and
-  are not part of this change set.
+- `983b327a` — the M028 precision public surface and the operator-authored
+  Markdown pages: the design system and its markup, the operator page store and
+  its additive migration, the bounded public namespace, the console editor with
+  its preview, the revised guards, and the documentation. The change set was
+  created from `6198e55c` on branch
+  `feat/routing-exposure-provider-family-correction` and it shares a worktree with the
+  Routing Policy and Request Admission change sets, which are separate and
+  untouched by this record. The untracked `artifacts/` tree and `mock.pid` are
+  development artefacts and are not part of this change set.
 
 ## 1. Executive finding
 
