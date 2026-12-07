@@ -2436,6 +2436,83 @@ WHERE u.bucket_start >= datetime('now', '-7 days')
 GROUP BY date(u.bucket_start), u.model_id
 ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
 "#;
+/// The public month's totals, read from the aggregate store.
+///
+/// The month is the published week over a longer fixed span, so the same
+/// counters are summed over thirty days. The window is fixed: no request
+/// can move it, and it accepts no parameter.
+pub(crate) const PUBLIC_MONTH_TOTALS_SQL: &str = r#"
+SELECT datetime('now'),
+  COALESCE(SUM(request_count), 0),
+  COALESCE(SUM(error_count), 0),
+  COALESCE(SUM(input_tokens), 0),
+  COALESCE(SUM(output_tokens), 0),
+  COALESCE(SUM(cache_read_tokens), 0),
+  COALESCE(SUM(cache_write_tokens), 0),
+  CASE
+    WHEN COALESCE(SUM(latency_ms_sum), 0) > 0
+    THEN CAST(SUM(output_tokens) AS REAL) * 1000.0 / SUM(latency_ms_sum)
+    ELSE 0.0
+  END,
+  COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', '-30 days')
+  AND bucket_start < datetime('now')
+"#;
+
+/// The public per-model month query. It groups by model ID alone, so no
+/// provider or account dimension can reach the page.
+///
+/// The counters it selects are the ones the week projection already
+/// selects, over a longer fixed span, so the month publishes each model's
+/// own figures without widening the projection's allowlist.
+pub(crate) const PUBLIC_MONTH_MODELS_SQL: &str = r#"
+SELECT model_id,
+  COALESCE(SUM(request_count), 0),
+  COALESCE(SUM(error_count), 0),
+  COALESCE(SUM(input_tokens), 0),
+  COALESCE(SUM(output_tokens), 0),
+  COALESCE(SUM(cache_read_tokens), 0),
+  COALESCE(SUM(cache_write_tokens), 0),
+  COALESCE(SUM(latency_ms_sum), 0)
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', '-30 days')
+  AND bucket_start < datetime('now')
+  AND model_id != '__deprecated__'
+GROUP BY model_id
+ORDER BY SUM(request_count) DESC
+LIMIT 25
+"#;
+
+/// The public daily series over the month.
+///
+/// A daily bucket is derived from `bucket_start` with `date()`, so the
+/// writer's bucket size is never assumed. The series is bounded by the same
+/// busiest-model set the per-model rows publish.
+pub(crate) const PUBLIC_MONTH_SERIES_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id
+  FROM usage_rollups
+  WHERE bucket_start >= datetime('now', '-30 days')
+    AND bucket_start < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id
+  ORDER BY SUM(request_count) DESC
+  LIMIT 25
+)
+SELECT date(u.bucket_start), u.model_id,
+  COALESCE(SUM(u.request_count), 0),
+  COALESCE(SUM(u.error_count), 0),
+  COALESCE(SUM(u.input_tokens), 0),
+  COALESCE(SUM(u.output_tokens), 0)
+FROM usage_rollups AS u
+JOIN top_models ON top_models.model_id = u.model_id
+WHERE u.bucket_start >= datetime('now', '-30 days')
+  AND u.bucket_start < datetime('now')
+GROUP BY date(u.bucket_start), u.model_id
+ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
+"#;
+
 #[derive(Debug)]
 struct PublicStatsTotalsRow {
     generated_at: String,
@@ -2494,6 +2571,40 @@ struct PublicWeekPreviousModelRow {
 
 #[derive(Debug)]
 struct PublicWeekDayRow {
+    day: String,
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+}
+
+#[derive(Debug)]
+struct PublicMonthTotalsRow {
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    tokens_per_second: f64,
+    distinct_models: i64,
+}
+
+#[derive(Debug)]
+struct PublicMonthModelRow {
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    latency_ms_sum: i64,
+}
+
+#[derive(Debug)]
+struct PublicMonthDayRow {
     day: String,
     model_id: String,
     requests: i64,
@@ -2623,6 +2734,46 @@ impl UsageRollupRepository {
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                let month_totals = connection.query_row(PUBLIC_MONTH_TOTALS_SQL, [], |row| {
+                    Ok(PublicMonthTotalsRow {
+                        requests: row.get(1)?,
+                        errors: row.get(2)?,
+                        input_tokens: row.get(3)?,
+                        output_tokens: row.get(4)?,
+                        cache_read_tokens: row.get(5)?,
+                        cache_write_tokens: row.get(6)?,
+                        tokens_per_second: row.get(7)?,
+                        distinct_models: row.get(8)?,
+                    })
+                })?;
+                let mut month_model_statement = connection.prepare(PUBLIC_MONTH_MODELS_SQL)?;
+                let month_models = month_model_statement
+                    .query_map([], |row| {
+                        Ok(PublicMonthModelRow {
+                            model_id: row.get(0)?,
+                            requests: row.get(1)?,
+                            errors: row.get(2)?,
+                            input_tokens: row.get(3)?,
+                            output_tokens: row.get(4)?,
+                            cache_read_tokens: row.get(5)?,
+                            cache_write_tokens: row.get(6)?,
+                            latency_ms_sum: row.get(7)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut month_series_statement = connection.prepare(PUBLIC_MONTH_SERIES_SQL)?;
+                let month_series = month_series_statement
+                    .query_map([], |row| {
+                        Ok(PublicMonthDayRow {
+                            day: row.get(0)?,
+                            model_id: row.get(1)?,
+                            requests: row.get(2)?,
+                            errors: row.get(3)?,
+                            input_tokens: row.get(4)?,
+                            output_tokens: row.get(5)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(crate::public_stats::PublicStats {
                     window_seconds: crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS,
                     generated_at: totals.generated_at,
@@ -2736,6 +2887,74 @@ impl UsageRollupRepository {
                         series: week_series
                             .into_iter()
                             .map(|day| crate::public_stats::PublicWeekDay {
+                                day: day.day,
+                                model_id: day.model_id,
+                                requests: day.requests,
+                                errors: day.errors,
+                                input_tokens: day.input_tokens,
+                                output_tokens: day.output_tokens,
+                            })
+                            .collect(),
+                    },
+                    month: crate::public_stats::PublicMonth {
+                        window_seconds: crate::public_stats::PUBLIC_MONTH_WINDOW_SECONDS,
+                        totals: crate::public_stats::PublicMonthTotals {
+                            requests: month_totals.requests,
+                            errors: month_totals.errors,
+                            input_tokens: month_totals.input_tokens,
+                            output_tokens: month_totals.output_tokens,
+                            cache_read_tokens: month_totals.cache_read_tokens,
+                            cache_write_tokens: month_totals.cache_write_tokens,
+                            tokens_per_second: month_totals.tokens_per_second,
+                            distinct_models: month_totals.distinct_models,
+                            cache_read_share_pct: crate::public_stats::cache_read_share_pct(
+                                month_totals.cache_read_tokens,
+                                month_totals.input_tokens,
+                            ),
+                        },
+                        models: month_models
+                            .into_iter()
+                            .map(|model| {
+                                // A model's tokens are its input plus its
+                                // output tokens, and the cache counters
+                                // stay beside them rather than inside
+                                // them, for the reason the week gives.
+                                let tokens = model.input_tokens.saturating_add(model.output_tokens);
+                                let window_tokens = month_totals
+                                    .input_tokens
+                                    .saturating_add(month_totals.output_tokens);
+                                crate::public_stats::PublicMonthModel {
+                                    model_id: model.model_id,
+                                    requests: model.requests,
+                                    errors: model.errors,
+                                    input_tokens: model.input_tokens,
+                                    output_tokens: model.output_tokens,
+                                    cache_read_tokens: model.cache_read_tokens,
+                                    cache_write_tokens: model.cache_write_tokens,
+                                    tokens,
+                                    share_pct: crate::public_stats::share_pct(
+                                        model.requests,
+                                        month_totals.requests,
+                                    ),
+                                    token_share_pct: crate::public_stats::share_pct(
+                                        tokens,
+                                        window_tokens,
+                                    ),
+                                    cache_read_share_pct: crate::public_stats::cache_read_share_pct(
+                                        model.cache_read_tokens,
+                                        model.input_tokens,
+                                    ),
+                                    avg_latency_ms: if model.requests > 0 {
+                                        model.latency_ms_sum as f64 / model.requests as f64
+                                    } else {
+                                        0.0
+                                    },
+                                }
+                            })
+                            .collect(),
+                        series: month_series
+                            .into_iter()
+                            .map(|day| crate::public_stats::PublicMonthDay {
                                 day: day.day,
                                 model_id: day.model_id,
                                 requests: day.requests,

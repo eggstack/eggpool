@@ -39,7 +39,9 @@ RAISED_SELECTORS = (
 # published price is a metric and an upper-bound marker is a label, so the
 # pricing page names the same stack for its aligned figures. The
 # leaderboard's token count and its change are metrics and its rank is an
-# index label, so the model leaderboard names the same stack for them.
+# index label, so the model leaderboard names the same stack for them. The
+# window control's title names the same stack as the metric control's title,
+# because both label a control rather than headline it.
 MONO_SELECTORS = (
     ".site-brand",
     ".site-button",
@@ -63,6 +65,7 @@ MONO_SELECTORS = (
     ".site-capabilities",
     ".site-table-wrap th",
     ".site-terminal",
+    ".site-window-control-title",
 )
 
 

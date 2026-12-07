@@ -15,6 +15,14 @@ pub const PUBLIC_STATS_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 /// Length of the fixed trailing week the rollup projection covers, in seconds.
 pub const PUBLIC_WEEK_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
 
+/// Length of the fixed trailing month the rollup projection covers, in
+/// seconds.
+///
+/// The month is the third window ADR-0029 decision 6 deferred and ADR-0030
+/// took. It is a fixed span beside the week, never a period a caller
+/// chooses, and it is read from the same aggregate store.
+pub const PUBLIC_MONTH_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
+
 /// The number of models the published week series covers.
 ///
 /// The week series query bounds its model set, so the figures the public
@@ -84,6 +92,8 @@ pub struct PublicStats {
     pub series: Vec<PublicSeriesPoint>,
     /// The rollup-backed week published beside the request-backed day.
     pub week: PublicWeek,
+    /// The rollup-backed month published beside the other two windows.
+    pub month: PublicMonth,
 }
 
 /// Public aggregate for one model, with no provider or account dimensions.
@@ -224,6 +234,100 @@ pub struct PublicWeek {
     pub models: Vec<PublicWeekModel>,
     /// The daily series, bounded by the same busiest models.
     pub series: Vec<PublicWeekDay>,
+}
+
+/// Aggregate totals of the rollup-backed month.
+///
+/// The month carries no latency distribution, because the aggregate store
+/// keeps sums and counts rather than per-request rows, and the day beside
+/// it keeps the percentiles.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicMonthTotals {
+    /// Total requests in the month.
+    pub requests: i64,
+    /// Error requests in the month.
+    pub errors: i64,
+    /// Total input tokens in the month.
+    pub input_tokens: i64,
+    /// Total output tokens in the month.
+    pub output_tokens: i64,
+    /// Tokens served from a provider cache.
+    pub cache_read_tokens: i64,
+    /// Tokens written to a provider cache.
+    pub cache_write_tokens: i64,
+    /// Output tokens per second of summed upstream latency.
+    pub tokens_per_second: f64,
+    /// Distinct model count in the month.
+    pub distinct_models: i64,
+    /// Cache reads as a share of input plus cache reads, in percent.
+    pub cache_read_share_pct: f64,
+}
+
+/// One model over the month, with its share of the month's requests.
+///
+/// The row carries the model's own figures and nothing else: no provider,
+/// no account, and no member. The month publishes no change against a
+/// preceding period, because the change belongs to the published week.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicMonthModel {
+    /// Model identifier.
+    pub model_id: String,
+    /// Requests for this model in the month.
+    pub requests: i64,
+    /// Error requests for this model in the month.
+    pub errors: i64,
+    /// Input tokens for this model in the month.
+    pub input_tokens: i64,
+    /// Output tokens for this model in the month.
+    pub output_tokens: i64,
+    /// Tokens served from a provider cache.
+    pub cache_read_tokens: i64,
+    /// Tokens written to a provider cache.
+    pub cache_write_tokens: i64,
+    /// The model's tokens in the month: input plus output.
+    pub tokens: i64,
+    /// This model's share of the month's requests, in percent.
+    pub share_pct: f64,
+    /// This model's share of the month's tokens, in percent.
+    pub token_share_pct: f64,
+    /// Cache reads as a share of this model's input plus cache reads, in
+    /// percent.
+    pub cache_read_share_pct: f64,
+    /// The model's mean upstream latency per request, in milliseconds.
+    pub avg_latency_ms: f64,
+}
+
+/// One model's traffic on one day of the published month.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicMonthDay {
+    /// The UTC day, as YYYY-MM-DD.
+    pub day: String,
+    /// The model the traffic belongs to.
+    pub model_id: String,
+    /// Requests on this day.
+    pub requests: i64,
+    /// Error requests on this day.
+    pub errors: i64,
+    /// Input tokens on this day.
+    pub input_tokens: i64,
+    /// Output tokens on this day.
+    pub output_tokens: i64,
+}
+
+/// The public month read from the aggregate store.
+///
+/// It is the published week read over a longer fixed span, so it carries the
+/// same figures over thirty days instead of seven.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicMonth {
+    /// Length of the reported month in seconds.
+    pub window_seconds: u64,
+    /// Aggregate totals for the month.
+    pub totals: PublicMonthTotals,
+    /// At most 25 per-model rows, ordered by request count descending.
+    pub models: Vec<PublicMonthModel>,
+    /// The daily series, bounded by the same busiest models.
+    pub series: Vec<PublicMonthDay>,
 }
 
 /// A part as a percentage of a whole, rounded to one decimal place.
@@ -404,10 +508,11 @@ mod tests {
     use super::PUBLIC_WEEK_SERIES_MODEL_LIMIT;
     use super::{
         CACHE_TTL, PUBLIC_STATS_BUCKET_LIMIT, PUBLIC_STATS_READ_LIMIT, PublicModelStat,
-        PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals, PublicWeek,
-        SingleFlightCache, cache_read_share_pct, change_pct, share_pct,
+        PublicMonth, PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals,
+        PublicWeek, SingleFlightCache, cache_read_share_pct, change_pct, share_pct,
     };
     use crate::db::repositories::{
+        PUBLIC_MONTH_MODELS_SQL, PUBLIC_MONTH_SERIES_SQL, PUBLIC_MONTH_TOTALS_SQL,
         PUBLIC_STATS_MODELS_SQL, PUBLIC_STATS_SERIES_SQL, PUBLIC_STATS_TOTALS_SQL,
         PUBLIC_WEEK_MODELS_SQL, PUBLIC_WEEK_PREVIOUS_MODELS_SQL, PUBLIC_WEEK_SERIES_SQL,
         PUBLIC_WEEK_TOTALS_SQL,
@@ -445,6 +550,7 @@ mod tests {
             }],
             series: Vec::new(),
             week: PublicWeek::default(),
+            month: PublicMonth::default(),
         }
     }
 
@@ -580,6 +686,56 @@ mod tests {
             query_model_limit(PUBLIC_WEEK_PREVIOUS_MODELS_SQL),
             PUBLIC_WEEK_SERIES_MODEL_LIMIT,
             "the preceding period must cover the same models the rows publish"
+        );
+    }
+
+    #[test]
+    fn the_month_window_is_the_span_it_names() {
+        assert_eq!(super::PUBLIC_MONTH_WINDOW_SECONDS, 30 * 24 * 60 * 60);
+        assert_eq!(super::PUBLIC_MONTH_WINDOW_SECONDS / 86_400, 30);
+    }
+
+    #[test]
+    fn the_month_projection_reads_the_aggregate_store_and_omits_every_forbidden_column() {
+        let forbidden = [
+            "provider_id",
+            "account_id",
+            "account_name",
+            "cost_microdollars",
+            "error_message",
+            "request_id",
+            "bucket_size_s",
+            "protocol",
+            "streamed",
+            "account",
+        ];
+        for sql in [
+            PUBLIC_MONTH_TOTALS_SQL,
+            PUBLIC_MONTH_MODELS_SQL,
+            PUBLIC_MONTH_SERIES_SQL,
+        ] {
+            let sql = sql.to_ascii_lowercase();
+            for column in forbidden {
+                assert!(
+                    !sql.contains(column),
+                    "public month SQL must not contain forbidden column {column}"
+                );
+            }
+            assert!(sql.contains("from usage_rollups") || sql.contains("join usage_rollups"));
+            assert!(sql.contains("datetime('now', '-30 days')"));
+            assert!(
+                !sql.contains('?'),
+                "the public month accepts no caller-supplied parameter"
+            );
+        }
+        assert!(PUBLIC_MONTH_MODELS_SQL.contains("GROUP BY model_id"));
+        assert!(PUBLIC_MONTH_SERIES_SQL.contains("date(u.bucket_start)"));
+        // The month covers the same models the published series covers, so
+        // the stated coverage and the query's own bound stay one number.
+        assert_eq!(
+            query_model_limit(PUBLIC_MONTH_MODELS_SQL),
+            PUBLIC_WEEK_SERIES_MODEL_LIMIT,
+            "the per-model rows and the series must cover the same models"
         );
     }
 

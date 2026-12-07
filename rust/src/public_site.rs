@@ -330,6 +330,28 @@ transition:border-color .16s ease,background-color .16s ease,color .16s ease}
 .site-metric-choice:checked+.site-metric-label{background:var(--site-accent);border-color:var(--site-accent);
 color:var(--site-accent-text)}
 .site-metric-choice:focus-visible+.site-metric-label{outline:2px solid var(--site-accent);outline-offset:3px}
+.site-window{min-width:0}
+.site-window-control{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:0 0 1.25rem;min-width:0}
+.site-window-control-title{color:var(--site-muted);font-family:var(--site-mono);font-size:.72rem;
+font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.site-window-control-options{display:flex;flex-wrap:wrap;gap:.5rem;min-width:0}
+.site-main input.site-window-choice{position:absolute;width:1px;height:1px;min-height:0;margin:-1px;padding:0;
+border:0;background:transparent;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;
+pointer-events:none}
+.site-window-label{display:inline-flex;align-items:center;justify-content:center;min-height:44px;
+padding:.5rem 1rem;border:1px solid var(--site-border-strong);border-radius:999px;
+background:var(--site-surface-2);color:var(--site-muted);font-size:.88rem;font-weight:600;cursor:pointer;
+user-select:none;white-space:nowrap;
+transition:border-color .16s ease,background-color .16s ease,color .16s ease}
+.site-window-label:hover{border-color:var(--site-accent);color:var(--site-text)}
+.site-window-choice:checked+.site-window-label{background:var(--site-accent);border-color:var(--site-accent);
+color:var(--site-accent-text)}
+.site-window-choice:focus-visible+.site-window-label{outline:2px solid var(--site-accent);outline-offset:3px}
+.site-window-panels{min-width:0}
+.site-window-panel{display:none;min-width:0}
+.site-window:has(#site-stats-window-day:checked) .site-window-panel-day{display:block}
+.site-window:has(#site-stats-window-week:checked) .site-window-panel-week{display:block}
+.site-window:has(#site-stats-window-month:checked) .site-window-panel-month{display:block}
 .site-panels{min-width:0}
 .site-panel{display:none;min-width:0}
 .site-traffic:has(#site-stats-metric-requests:checked) .site-panel-requests{display:block}
@@ -375,6 +397,42 @@ overflow:hidden;vertical-align:middle}
 .site-panel:has(.site-chart-col-5:hover) .site-aligned-row-5,
 .site-panel:has(.site-chart-col-6:hover) .site-aligned-row-6,
 .site-panel:has(.site-chart-col-7:hover) .site-aligned-row-7{background:var(--site-surface-2)}
+.site-window-panel-month:has(.site-aligned-col-0:hover) .site-chart-seg:not(.site-chart-seg-0),
+.site-window-panel-month:has(.site-aligned-col-1:hover) .site-chart-seg:not(.site-chart-seg-1),
+.site-window-panel-month:has(.site-aligned-col-2:hover) .site-chart-seg:not(.site-chart-seg-2),
+.site-window-panel-month:has(.site-aligned-col-3:hover) .site-chart-seg:not(.site-chart-seg-3),
+.site-window-panel-month:has(.site-aligned-col-4:hover) .site-chart-seg:not(.site-chart-seg-4){opacity:.3}
+.site-window-panel-month:has(.site-chart-col-0:hover) .site-aligned-row-0,
+.site-window-panel-month:has(.site-chart-col-1:hover) .site-aligned-row-1,
+.site-window-panel-month:has(.site-chart-col-2:hover) .site-aligned-row-2,
+.site-window-panel-month:has(.site-chart-col-3:hover) .site-aligned-row-3,
+.site-window-panel-month:has(.site-chart-col-4:hover) .site-aligned-row-4,
+.site-window-panel-month:has(.site-chart-col-5:hover) .site-aligned-row-5,
+.site-window-panel-month:has(.site-chart-col-6:hover) .site-aligned-row-6,
+.site-window-panel-month:has(.site-chart-col-7:hover) .site-aligned-row-7,
+.site-window-panel-month:has(.site-chart-col-8:hover) .site-aligned-row-8,
+.site-window-panel-month:has(.site-chart-col-9:hover) .site-aligned-row-9,
+.site-window-panel-month:has(.site-chart-col-10:hover) .site-aligned-row-10,
+.site-window-panel-month:has(.site-chart-col-11:hover) .site-aligned-row-11,
+.site-window-panel-month:has(.site-chart-col-12:hover) .site-aligned-row-12,
+.site-window-panel-month:has(.site-chart-col-13:hover) .site-aligned-row-13,
+.site-window-panel-month:has(.site-chart-col-14:hover) .site-aligned-row-14,
+.site-window-panel-month:has(.site-chart-col-15:hover) .site-aligned-row-15,
+.site-window-panel-month:has(.site-chart-col-16:hover) .site-aligned-row-16,
+.site-window-panel-month:has(.site-chart-col-17:hover) .site-aligned-row-17,
+.site-window-panel-month:has(.site-chart-col-18:hover) .site-aligned-row-18,
+.site-window-panel-month:has(.site-chart-col-19:hover) .site-aligned-row-19,
+.site-window-panel-month:has(.site-chart-col-20:hover) .site-aligned-row-20,
+.site-window-panel-month:has(.site-chart-col-21:hover) .site-aligned-row-21,
+.site-window-panel-month:has(.site-chart-col-22:hover) .site-aligned-row-22,
+.site-window-panel-month:has(.site-chart-col-23:hover) .site-aligned-row-23,
+.site-window-panel-month:has(.site-chart-col-24:hover) .site-aligned-row-24,
+.site-window-panel-month:has(.site-chart-col-25:hover) .site-aligned-row-25,
+.site-window-panel-month:has(.site-chart-col-26:hover) .site-aligned-row-26,
+.site-window-panel-month:has(.site-chart-col-27:hover) .site-aligned-row-27,
+.site-window-panel-month:has(.site-chart-col-28:hover) .site-aligned-row-28,
+.site-window-panel-month:has(.site-chart-col-29:hover) .site-aligned-row-29,
+.site-window-panel-month:has(.site-chart-col-30:hover) .site-aligned-row-30{background:var(--site-surface-2)}
 .site-leaderboard-section .site-leaderboard{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.75rem;margin:0;padding:0;list-style:none}
 .site-leaderboard-item{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.2rem .65rem;align-items:baseline;
 min-width:0;padding:.9rem 1rem;background:var(--site-surface-2);border:1px solid var(--site-border);
@@ -423,6 +481,10 @@ letter-spacing:.02em}
  .site-metric-control-options{flex-wrap:nowrap;max-width:100%;overflow-x:auto;
  overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;padding-bottom:.15rem}
  .site-metric-label{flex:0 0 auto}
+ .site-window-control{flex-direction:column;align-items:flex-start;gap:.5rem}
+ .site-window-control-options{flex-wrap:nowrap;max-width:100%;overflow-x:auto;
+ overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;padding-bottom:.15rem}
+ .site-window-label{flex:0 0 auto}
  .site-nav:after{content:"";position:sticky;right:0;z-index:1;flex:0 0 2.5rem;margin-left:-2.5rem;
  background:linear-gradient(90deg,transparent,var(--site-page));pointer-events:none}
  .site-nav a:focus-visible{scroll-margin-inline-end:2.5rem}

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The public statistics page publishes a third window.** The trailing thirty days
+  joins the trailing week and the trailing day as a fixed, labelled window of its
+  own, read from the same aggregate store over a parameter-free span and grouped by
+  model alone. One native radio group chooses which of the three windows is on
+  screen — the stylesheet shows exactly the checked panel, and the page still runs
+  nothing. The week keeps the metric control over its four figures, the month
+  publishes its totals, its own daily chart with the aligned table beside it, and
+  its per-model rows, and the two published windows keep their figures, their
+  labels, and their sources. No migration, configuration leaf, stored state, route,
+  or query parameter is added.
 - **The public statistics page publishes what each model carried.** Every model
   in the published week now carries its own token total and its share of the
   window's tokens, its cache-read and cache-write counters, its cache read

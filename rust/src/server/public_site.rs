@@ -1604,18 +1604,84 @@ const TOOLTIP_LINE: f64 = 15.0;
 const TOOLTIP_NAME_MAX: usize = 20;
 
 fn render_stats(stats: &crate::public_stats::PublicStats) -> String {
-    let week = &stats.week;
     let mut html = String::new();
-    html.push_str(&render_week_summary(week));
     html.push_str(&render_stats_freshness(stats));
+    html.push_str(r#"<div class="site-window">"#);
+    html.push_str(&render_window_control());
+    html.push_str(r#"<div class="site-window-panels">"#);
+    html.push_str(&render_week_window(&stats.week));
+    html.push_str(&render_day_window(stats));
+    html.push_str(&render_month_window(&stats.month));
+    html.push_str("</div></div>");
+    html.push_str(&render_stats_methodology());
+    html
+}
+
+/// The control that chooses which published window is on screen.
+///
+/// It is a native radio group, so it is announced, operable by keyboard, and
+/// operable by touch. It carries no parameter, and the windows it chooses
+/// between are fixed: the visitor chooses what is on screen, never what was
+/// measured, and no request can move a window's span.
+fn render_window_control() -> String {
+    let mut html = String::from(
+        r#"<div class="site-window-control"><span class="site-window-control-title" id="site-window-control-title">Window</span><div class="site-window-control-options" role="group" aria-labelledby="site-window-control-title">"#,
+    );
+    for (id, label, is_default) in [
+        ("day", "Last 24 hours", false),
+        ("week", "Last 7 days", true),
+        ("month", "Last 30 days", false),
+    ] {
+        html.push_str(&format!(
+            r#"<input type="radio" name="site-stats-window" id="site-stats-window-{id}" class="site-window-choice"{checked_attr}><label class="site-window-label" for="site-stats-window-{id}">{label}</label>"#,
+            id = id,
+            checked_attr = if is_default { " checked" } else { "" },
+            label = html_escape(label),
+        ));
+    }
+    html.push_str("</div></div>");
+    html
+}
+
+/// The rollup-backed week: the volume window on screen by default.
+///
+/// Its blocks keep the order and the figures they published before the
+/// window control existed.
+fn render_week_window(week: &crate::public_stats::PublicWeek) -> String {
+    let mut html = String::from(r#"<div class="site-window-panel site-window-panel-week">"#);
+    html.push_str(&render_week_summary(week));
     html.push_str(&render_week_metrics(week));
     html.push_str(&render_week_leaderboard(week));
     html.push_str(&render_week_traffic(week));
     html.push_str(&render_week_models(week));
+    html.push_str("</div>");
+    html
+}
+
+/// The request-backed day: the quality window beside the volume windows.
+///
+/// It keeps its percentiles and its own hourly chart, and it gains no
+/// second control.
+fn render_day_window(stats: &crate::public_stats::PublicStats) -> String {
+    let mut html = String::from(r#"<div class="site-window-panel site-window-panel-day">"#);
     html.push_str(&render_stats_metrics(stats));
     html.push_str(&render_stats_chart(stats));
     html.push_str(&render_stats_models(stats));
-    html.push_str(&render_stats_methodology());
+    html.push_str("</div>");
+    html
+}
+
+/// The rollup-backed month: the third fixed window.
+///
+/// It is the published week read over a longer fixed span, so it carries
+/// the same figures over thirty days instead of seven.
+fn render_month_window(month: &crate::public_stats::PublicMonth) -> String {
+    let mut html = String::from(r#"<div class="site-window-panel site-window-panel-month">"#);
+    html.push_str(&render_month_summary(month));
+    html.push_str(&render_month_metrics(month));
+    html.push_str(&render_month_traffic(month));
+    html.push_str(&render_month_models(month));
+    html.push_str("</div>");
     html
 }
 
@@ -1871,6 +1937,124 @@ fn render_week_models(week: &crate::public_stats::PublicWeek) -> String {
     html
 }
 
+/// The one-sentence summary of the published month.
+fn render_month_summary(month: &crate::public_stats::PublicMonth) -> String {
+    let totals = &month.totals;
+    format!(
+        r#"<p class="site-summary">Over the trailing {} days this instance served {} requests across {} models, with {} errors.</p>"#,
+        month.window_seconds / 86_400,
+        group_digits(totals.requests),
+        totals.distinct_models,
+        group_digits(totals.errors)
+    )
+}
+
+/// The published month's aggregate metrics.
+fn render_month_metrics(month: &crate::public_stats::PublicMonth) -> String {
+    let totals = &month.totals;
+    let metrics = [
+        ("Requests", group_digits(totals.requests)),
+        ("Errors", group_digits(totals.errors)),
+        ("Input tokens", group_digits(totals.input_tokens)),
+        ("Output tokens", group_digits(totals.output_tokens)),
+        ("Cache reads", group_digits(totals.cache_read_tokens)),
+        ("Cache writes", group_digits(totals.cache_write_tokens)),
+        (
+            "Cache read share",
+            format!("{:.1}%", totals.cache_read_share_pct),
+        ),
+        ("Tokens per second", rounded_rate(totals.tokens_per_second)),
+        ("Distinct models", totals.distinct_models.to_string()),
+    ];
+    let mut html = format!(
+        r#"<section class="site-card"><h2>Last {} days</h2><dl class="site-metrics">"#,
+        month.window_seconds / 86_400
+    );
+    for (label, value) in metrics {
+        html.push_str(&format!(
+            r#"<div class="site-metric"><dt>{}</dt><dd>{}</dd></div>"#,
+            html_escape(label),
+            html_escape(&value)
+        ));
+    }
+    html.push_str("</dl></section>");
+    html
+}
+
+/// The month's traffic: its own requests chart and the table beside it.
+///
+/// The month carries no metric control of its own, so it charts the request
+/// count and states every figure of that chart as text in the table beside
+/// it, which is the figure the control would have chosen.
+fn render_month_traffic(month: &crate::public_stats::PublicMonth) -> String {
+    let series = month_series(month);
+    if series.is_empty() {
+        return String::new();
+    }
+    let days = month.window_seconds / 86_400;
+    let aria_label = format!("Requests per day over the trailing {days} days");
+    let Some(chart) = build_stats_chart(
+        &series,
+        TrafficMetric::Requests,
+        &aria_label,
+        day_label,
+        true,
+    ) else {
+        return String::new();
+    };
+    let mut html =
+        format!(r#"<section class="site-card"><h2>Traffic by day, last {days} days</h2>{chart}"#);
+    html.push_str(&render_aligned_table(
+        &series,
+        TrafficMetric::Requests,
+        "Day",
+        "day",
+        day_label,
+    ));
+    html.push_str("</section>");
+    html
+}
+
+/// The month's per-model rows.
+///
+/// The rows carry the model's own figures over the month and no change
+/// against a preceding period, because the change belongs to the published
+/// week.
+fn render_month_models(month: &crate::public_stats::PublicMonth) -> String {
+    let mut html = format!(
+        r#"<section class="site-card"><h2>By model, last {} days</h2>"#,
+        month.window_seconds / 86_400
+    );
+    if month.models.is_empty() {
+        html.push_str("<p>No per-model statistics are available for this window.</p>");
+    } else {
+        html.push_str(
+            r#"<div class="site-table-wrap site-model-table"><table><thead><tr><th>Rank</th><th>Model</th><th>Requests</th><th>Request share</th><th>Tokens</th><th>Token share</th><th>Errors</th><th>Input tokens</th><th>Output tokens</th><th>Cache reads</th><th>Cache writes</th><th>Cache read share</th><th>Average latency (ms)</th></tr></thead><tbody>"#,
+        );
+        for (index, model) in month.models.iter().enumerate() {
+            html.push_str(&format!(
+                r#"<tr><td>{:02}</td><td>{}</td><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td></tr>"#,
+                index + 1,
+                html_escape(&model.model_id),
+                group_digits(model.requests),
+                render_share_bar(model.share_pct),
+                group_digits(model.tokens),
+                render_share_bar(model.token_share_pct),
+                group_digits(model.errors),
+                group_digits(model.input_tokens),
+                group_digits(model.output_tokens),
+                group_digits(model.cache_read_tokens),
+                group_digits(model.cache_write_tokens),
+                model.cache_read_share_pct,
+                rounded_milliseconds(model.avg_latency_ms)
+            ));
+        }
+        html.push_str("</tbody></table></div>");
+    }
+    html.push_str("</section>");
+    html
+}
+
 /// The change of a model's traffic against the preceding period.
 ///
 /// The sign is part of the figure, so a reader does not have to infer a
@@ -1905,7 +2089,7 @@ fn render_stats_freshness(stats: &crate::public_stats::PublicStats) -> String {
     let generated = stats.generated_at.trim();
     let machine = format!("{}Z", generated.replace(' ', "T"));
     format!(
-        r#"<p class="site-freshness">Figures generated at <time datetime="{}">{}</time> UTC. The week is built from aggregates that are flushed periodically, so its most recent minutes can lag behind the day. Both windows are fixed and no visitor can change them.</p>"#,
+        r#"<p class="site-freshness">Figures generated at <time datetime="{}">{}</time> UTC. The week and the month are built from aggregates that are flushed periodically, so their most recent minutes can lag behind the day. All three windows are fixed: the control chooses which of them is on screen, and no request can change what a window covers.</p>"#,
         html_escape(&machine),
         html_escape(generated)
     )
@@ -2270,6 +2454,24 @@ fn week_series(
         .collect()
 }
 
+/// The month's daily series, projected onto the shared series shape.
+fn month_series(
+    month: &crate::public_stats::PublicMonth,
+) -> Vec<crate::public_stats::PublicSeriesPoint> {
+    month
+        .series
+        .iter()
+        .map(|day| crate::public_stats::PublicSeriesPoint {
+            hour: day.day.clone(),
+            model_id: day.model_id.clone(),
+            requests: day.requests,
+            errors: day.errors,
+            input_tokens: day.input_tokens,
+            output_tokens: day.output_tokens,
+        })
+        .collect()
+}
+
 /// The requests of one bucket of the series, under one metric.
 fn bucket_total(
     series: &[crate::public_stats::PublicSeriesPoint],
@@ -2409,7 +2611,7 @@ fn render_stats_methodology() -> String {
     let rows = [
         (
             "Windows",
-            "Two fixed windows: the trailing seven days, read from periodically flushed aggregates, and the trailing twenty-four hours, read from the request log. No visitor can change either, and no figure appears without the window it belongs to.",
+            "Three fixed windows: the trailing thirty days and the trailing seven days, read from periodically flushed aggregates, and the trailing twenty-four hours, read from the request log. A control chooses which of them is on screen; no visitor can change what a window covers, and no figure appears without the window it belongs to.",
         ),
         (
             "Updates",

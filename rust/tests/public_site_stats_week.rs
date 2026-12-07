@@ -273,9 +273,19 @@ async fn the_cross_highlight_covers_the_newest_day_of_an_eight_day_week() {
             "the chart carries the column for bucket {index}: {body}"
         );
     }
+    // The month's own table carries rows of its own, so the week is
+    // checked inside its own panel.
+    let week_panel = body
+        .split(r#"class="site-window-panel site-window-panel-week""#)
+        .nth(1)
+        .and_then(|rest| {
+            rest.split(r#"class="site-window-panel site-window-panel-day""#)
+                .next()
+        })
+        .expect("the week panel is on the page");
     assert!(
-        !body.contains(r#"site-aligned-row-8""#),
-        "a 168-hour week cannot produce a ninth daily bucket: {body}"
+        !week_panel.contains(r#"site-aligned-row-8"#),
+        "a 168-hour week cannot produce a ninth daily bucket: {week_panel}"
     );
 
     // The newest column is the one a visitor reaches first, and the

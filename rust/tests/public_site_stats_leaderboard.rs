@@ -398,7 +398,7 @@ async fn the_page_states_how_its_figures_are_collected() {
         "Input tokens plus output tokens, as the provider reported them.",
         "Cache reads divided by input tokens plus cache reads.",
         "A model&#x27;s tokens divided by the tokens of its window.",
-        "Two fixed windows: the trailing seven days",
+        "Three fixed windows: the trailing thirty days and the trailing seven days",
     ] {
         assert!(
             body.contains(definition),

@@ -298,10 +298,18 @@ async fn the_metric_control_is_a_native_radio_group_over_the_published_metrics()
             "every option carries a bound label: {body}"
         );
     }
+    // The page carries two control groups: the window control over the
+    // three fixed windows, and this control over the four published
+    // metrics.
+    assert_eq!(
+        body.matches(r#"name="site-stats-window""#).count(),
+        3,
+        "the window control carries its three options: {body}"
+    );
     assert_eq!(
         body.matches(r#"type="radio""#).count(),
-        4,
-        "the page carries exactly the four options of the one control: {body}"
+        7,
+        "the page carries the window control's three options and the metric control's four: {body}"
     );
     assert!(
         body.contains(r#"id="site-stats-metric-requests" class="site-metric-choice" checked"#),
@@ -430,6 +438,9 @@ async fn the_day_window_keeps_its_own_chart_and_gains_no_control() {
     let (week, day) = body
         .split_once("Traffic by hour")
         .expect("the day traffic section renders");
+    // The day is measured alone: the section that carries its chart ends
+    // with the section, and the month's panel follows it.
+    let day = day.split("</section>").next().unwrap_or(day);
     assert_eq!(
         week.matches(r#"tabindex="0""#).count(),
         4,

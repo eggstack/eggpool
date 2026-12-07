@@ -250,19 +250,23 @@ it never joins the eight fixed pages. A write and a withdrawal are audited as
 stored in their own table, so the eight fixed pages and the `CHECK` constraint over their
 slugs are exactly as they were.
 
-Public stats publish two fixed windows and use a short-lived process-local cache.
+Public stats publish three fixed windows and use a short-lived process-local cache.
 
 - **Last 7 days** is read from `usage_rollups`: request and error counts, input, output,
   cache-read, and cache-write tokens, a cache read share, output tokens per second, the
   distinct-model count, a daily series, and at most 25 per-model rows each carrying its share
   of the week. An instance whose rollups are empty publishes an empty week; the aggregate is
   flushed periodically, so the most recent minutes of the week can lag.
+- **Last 30 days** is the same read over a longer fixed span: the same counters, summed away the
+  same way, bounded by the same busiest-model set, with a daily series of its own. It carries no
+  percentile, because the aggregate store keeps a sum rather than a distribution.
 - **Last 24 hours** stays request-backed: success and error counts, average latency, and the
   median and 99th-percentile time to first token, which the aggregate store cannot supply
   because it keeps sums rather than a distribution.
 
 Neither projection selects a provider, an account, a cost column, a request identity, or a
-geography, and neither window is caller-controlled. The cache read share is cache-read tokens
+geography, and no window is caller-controlled. A native control chooses which of the three
+windows is on screen; it carries no parameter, so no request can move a window's span. The cache read share is cache-read tokens
 divided by input tokens plus cache-read tokens; it is not called a hit rate, because providers
 disagree about whether an input count already includes a cache read. The page adds a one-sentence
 summary, a freshness line naming when figures were generated and stating that visitors cannot

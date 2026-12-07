@@ -201,8 +201,8 @@ colors: readable choices are emitted unchanged, while a seed that would ship unr
 adjusted against the surfaces where its role is used. The appearance is read from stored
 state per public-page request, so a save takes effect on the next request without a restart
 or a new configuration leaf. The landing page does not publish statistics; the existing `/site/stats` page
-publishes two fixed windows — a rollup-backed week and a request-backed day, described
-below — behind the unchanged per-peer read budget.
+publishes three fixed windows — a rollup-backed month, a rollup-backed week, and a
+request-backed day, described below — behind the unchanged per-peer read budget.
 
 ### Public pricing
 
@@ -225,7 +225,7 @@ restart. There is no configuration leaf for a price and no second store.
 
 ### Public statistics
 
-`/site/stats` publishes two fixed windows and never blends them.
+`/site/stats` publishes three fixed windows and never blends them.
 
 **Last 7 days** is aggregated from `usage_rollups`, summing away every key dimension except the
 model: request and error counts, input, output, cache-read, and cache-write tokens, a cache read
@@ -233,12 +233,16 @@ share, output tokens per second, the distinct-model count, a daily series, and a
 per-model rows each with its share of the week. The aggregate store keeps sums and counts, so it
 carries no distribution; it is flushed periodically, which the freshness line states.
 
+**Last 30 days** is the same projection over a longer fixed span: the same counters, summed
+away the same way, bounded by the same busiest-model set, with a daily series of its own. It
+carries no percentile, because the aggregate store keeps a sum rather than a distribution.
+
 **Last 24 hours** stays request-backed and keeps the facts the aggregate store cannot supply:
 success and error counts, average latency, and the median and 99th-percentile time to first
 token, plus per-model rows carrying those percentiles.
 
-Neither window is caller-controlled — there is no period, granularity, or share parameter — and
-neither projection selects a provider, an account, a cost, a request identity, or a geography.
+No window is caller-controlled — there is no period, granularity, or share parameter — and
+no projection selects a provider, an account, a cost, a request identity, or a geography.
 The cache read share is cache-read tokens divided by input tokens plus cache-read tokens, and it
 is never called a hit rate, because providers disagree about whether an input count already
 includes a cache read.
@@ -247,12 +251,20 @@ includes a cache read.
 measures - requests, errors, input tokens, or output tokens - and it is a native radio group:
 the four options carry a real name, an id, and a bound label, and the stylesheet shows exactly
 the checked panel. The control carries no parameter, no fragment, and no server-side state, so
-the page reads no query string and the two windows stay fixed. Each bucket of the chart reveals
+the page reads no query string and the three windows stay fixed. Each bucket of the chart reveals
 its own figures on a pointer hover or on a keyboard focus, a table beside the chart carries
 every published figure as text with the chart's buckets as rows and the chart's series as
 columns, the per-model leaderboard carries a share bar beside each published percentage, and
 hovering a table column or a legend entry emphasises that series in the chart. The page still
 loads nothing and runs nothing: no script, no third-party asset, and no client-side request.
+
+**The three windows are chosen without a program.** A window control chooses which of the three
+published windows is on screen — the trailing day, the trailing week, or the trailing month — and
+it is a native radio group like the metric control: the options carry a real name, an id, and a
+bound label, the stylesheet shows exactly the checked panel, and the week is the view on screen
+by default. The control carries no parameter, no fragment, and no server-side state, so it
+chooses between three published windows rather than choosing a period, and no request can move
+a window's span.
 
 **Each model publishes its own figures.** Every model of the published week carries its own
 tokens - input plus output - and its share of the window's tokens, its cache-read and
@@ -267,8 +279,8 @@ already contains a cache read.
 **The change against the preceding week.** Each model also carries the change in its token
 volume against the same seven-day window one period earlier, read from the same aggregate store
 over a fixed window that no request can move. A model with no traffic in the preceding period
-carries no change rather than a percentage of zero. The two published windows stay in force:
-the comparison is a figure of the published week rather than a third window, and no visitor can
+carries no change rather than a percentage of zero. The three published windows stay in force:
+the comparison is a figure of the published week rather than a fourth window, and no visitor can
 choose a period, a granularity, or a bound.
 
 ## Stats & Diagnostics

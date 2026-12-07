@@ -21,6 +21,9 @@ REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
 # The metrics the control offers, in the order it offers them.
 METRICS = ("requests", "errors", "input", "output")
 
+# The windows the window control offers, in the order it offers them.
+WINDOWS = ("day", "week", "month")
+
 # The section the control and its panels live in.
 TRAFFIC_CLASS = "site-traffic"
 
@@ -83,6 +86,48 @@ def _media_block(css: str, marker: str) -> str:
 def _names_a_class(css: str, token: str) -> bool:
     """Whether the stylesheet names this class in a selector."""
     return re.search(r"\." + re.escape(token) + r"(?![-\w])", css) is not None
+
+
+def test_the_window_control_is_a_native_radio_group_over_three_windows() -> None:
+    """The control is markup the browser already understands."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    assert 'type="radio" name="site-stats-window"' in surface, (
+        "the window control must be one radio group with a real name"
+    )
+    assert 'class="site-window-choice"' in surface, (
+        "the window control's options must carry the class the stylesheet binds"
+    )
+    assert '<label class="site-window-label" for="site-stats-window-' in surface, (
+        "every window option must carry a label bound to it"
+    )
+    # The options are listed as (id, label, checked) triples, so each
+    # window id is a literal the renderer binds into the radio's id and its
+    # label.
+    for window in WINDOWS:
+        assert re.search(rf'\("{window}",\s*"Last ', surface), (
+            f"the control must offer the {window} window"
+        )
+    assert 'id="site-stats-window-{id}"' in surface, (
+        "every window option must carry an id the stylesheet can bind to"
+    )
+    # The control carries no parameter, so no request can move a window.
+    assert "site-stats-window=" not in surface, (
+        "the window control must not carry a query parameter"
+    )
+
+
+def test_the_stylesheet_shows_exactly_the_checked_window() -> None:
+    """One window is on screen at a time, and it is the checked one."""
+    css = _stylesheet()
+    assert ".site-window-panel{display:none" in css, (
+        "an unselected window must be hidden"
+    )
+    for window in WINDOWS:
+        rule = (
+            f".site-window:has(#site-stats-window-{window}:checked) "
+            f".site-window-panel-{window}{{display:block}}"
+        )
+        assert rule in css, f"the {window} window must follow its own option"
 
 
 def test_the_metric_control_is_a_native_radio_group_with_a_bound_label() -> None:
@@ -213,6 +258,29 @@ def _week_window_hours() -> int:
     return hours // 3600
 
 
+def _month_window_hours() -> int:
+    """The month window's length in hours, read from the constant that owns it."""
+    source = WEEK_WINDOW.read_text(encoding="utf-8")
+    match = re.search(r"pub const PUBLIC_MONTH_WINDOW_SECONDS: u64 = ([^;]+);", source)
+    assert match, "the month window constant must stay readable"
+    seconds = 1
+    for factor in match.group(1).split("*"):
+        factor = factor.strip()
+        assert factor.isdigit(), f"the month window must stay an integer: {factor}"
+        seconds *= int(factor)
+    return seconds // 3600
+
+
+def _max_month_buckets() -> int:
+    """The most daily buckets the month projection can produce.
+
+    The bound is derived from the month window constant rather than written
+    down, so a change to the window moves the bound with it.
+    """
+    hours = _month_window_hours()
+    return -(-hours // 24) + 1
+
+
 def _max_week_buckets() -> int:
     """The most daily buckets the week projection can produce.
 
@@ -243,6 +311,28 @@ def test_the_cross_highlight_covers_every_bucket_the_week_can_produce() -> None:
     assert set(mapping) == expected, (
         f"the cross-highlight must cover the bucket indices {sorted(expected)}, "
         f"not {sorted(mapping)}"
+    )
+
+
+def test_the_cross_highlight_covers_every_bucket_the_month_can_produce() -> None:
+    """A bucket with no rule emphasises no row."""
+    css = _stylesheet()
+    rules = re.findall(
+        r"\.site-window-panel-month:has\(\.site-chart-col-(\d+):hover\)\s*"
+        r"\.site-aligned-row-(\d+)",
+        css,
+    )
+    assert rules, "the month's cross-highlight must carry rules"
+    mapping = {int(column): int(row) for column, row in rules}
+    for column, row in sorted(mapping.items()):
+        assert column == row, (
+            f"month chart column {column} must map to the row at the same "
+            f"index, not {row}"
+        )
+    expected = set(range(_max_month_buckets()))
+    assert set(mapping) == expected, (
+        f"the month's cross-highlight must cover the bucket indices "
+        f"{sorted(expected)}, not {sorted(mapping)}"
     )
 
 
@@ -297,9 +387,11 @@ def test_the_leaderboard_publishes_each_models_own_figures() -> None:
         "<th>Average latency (ms)</th>",
     ):
         assert heading in markup, f"the model rows must carry {heading}"
-    # The card repeats the row's figures, so the two cannot drift apart.
-    assert markup.count("render_share_bar(model.token_share_pct)") == 2, (
-        "the card and the row must publish the same token share"
+    # The card repeats the row's figures, so the two cannot drift apart. The
+    # card and the rows of both rollup-backed windows publish the same
+    # share, so those three cannot drift apart either.
+    assert markup.count("render_share_bar(model.token_share_pct)") == 3, (
+        "the card and both windows' rows must publish the same token share"
     )
 
 

@@ -1,6 +1,6 @@
 # Public Deployment Milestone 033 — The trailing thirty-day window
 
-Status: ready
+Status: implemented
 
 Repository baseline: `545de6c12d38c0552411a561568e17097ab9421c`
 
@@ -16,6 +16,7 @@ Long-term requirements:
 
 Applicable ADRs:
 
+- `plans/adrs/ADR-0030-the-public-statistics-page-publishes-three-windows-behind-one-control.md` (accepted; it takes the window ADR-0029 decision 6 deferred, and it qualifies ADR-0024 decisions 1, 4 and 8 and ADR-0028 decisions 2, 3 and 7)
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 6 defers the trailing thirty days to a later milestone, and this is that milestone)
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (decisions 1, 4 and 8 are the ones this milestone qualifies when it lands)
 - `plans/adrs/ADR-0028-the-public-statistics-page-is-interactive-without-script.md` (the metric control's shape is this milestone's hardest part)
@@ -41,17 +42,17 @@ thirty days, read from the same aggregate store as the published week, and
 stated with the same discipline as the other two — fixed, labelled, and
 carrying its own source.
 
-This milestone is registered and unimplemented. It is the deferred half of
-the work the operator direction review asked for, and it waits until the
-window's panel plumbing, its control, and its bound are designed rather
-than improvised.
+This milestone was the deferred half of the work the operator direction
+review asked for, and it waited until the window's panel plumbing, its
+control, and its bound were designed rather than improvised.
 
 ## 2. Why this milestone is ready
 
 ADR-0029 decision 6 defers the trailing thirty days to a later milestone
 under that record, so the decision is taken and the work is named: this
-milestone is that later milestone. No further architecture decision is
-outstanding, and the hard dependencies (M015, M017, M022, M028) are
+milestone is that later milestone. ADR-0030 takes that window and
+qualifies the window control with it, so no further architecture decision
+is outstanding, and the hard dependencies (M015, M017, M022, M028) are
 closed.
 
 The aggregates a thirty-day window needs are already stored: the rollup
@@ -344,10 +345,10 @@ invariant.
 
 ## 16. Handoff notes
 
-- This milestone is registered and unimplemented. It is the deferred half
-  of the work the operator direction review asked for, and it waits
-  because the panel plumbing, the control, and the bucket bound are the
-  riskiest part of that work and are cheaper to design than to patch.
+- This milestone is implemented and closed. It was the deferred half of the
+  work the operator direction review asked for, and it waited because the
+  panel plumbing, the control, and the bucket bound were the riskiest part
+  of that work and were cheaper to design than to patch.
 - The reference's per-model and comparison pages, its geographic
   breakdown, and its benchmark scores stay out of this milestone; each is
   recorded as deferred work in the public-deployment roadmap with the

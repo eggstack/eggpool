@@ -1564,12 +1564,12 @@ policy unchanged; the two windows, the metric control, the read budget and
 the cache are unchanged; and no migration, configuration leaf, stored state,
 route or query parameter is added.
 
-Deferred work: the change against a preceding period, which is the next
-milestone; the trailing thirty-day window, which is milestone 33; a
-visitor-chosen period or a granularity control, either of which would
-qualify ADR-0024 decisions 4 and 8 and needs a decision of its own; and
-every figure of the reference guide this store does not hold, as milestone
-32 records.
+Deferred work: the change against a preceding period, which milestone 32
+published; the trailing thirty-day window, which milestone 33 published
+behind the window control ADR-0030 took; a visitor-chosen period, which
+would qualify ADR-0024 decisions 4 and 8 and needs a decision of its own;
+and every figure of the reference guide this store does not hold, as
+milestone 32 records.
 
 ### Milestone 32 — A fixed preceding period and the change against it
 
@@ -1613,11 +1613,12 @@ the two published windows, the metric control, the read budget and the
 cache are otherwise unchanged; and no migration, configuration leaf, stored
 state, route or query parameter is added.
 
-Deferred work: the trailing thirty-day window, which is milestone 33 and is
-registered and unimplemented; a visitor-chosen period and a granularity
-control, either of which would qualify ADR-0024 decision 4 and needs a
-decision of its own; and the reference guide's remaining facts, each
-deferred with the condition it needs - unique users and weekly retention,
+Deferred work: a visitor-chosen period, which would qualify ADR-0024
+decision 4 and needs a decision of its own - the reference guide's
+daily-or-weekly control is answered by the window control ADR-0030 took,
+which chooses between three fixed windows and carries no state; and the
+reference guide's remaining facts, each deferred with the condition it needs
+- unique users and weekly retention,
 which need a member dimension the aggregate store does not carry and which
 re-identify a member at a small denominator; market share by provider,
 which is the disclosure the rollup projection sums away on purpose, and by
@@ -1640,8 +1641,9 @@ control that carries no state.
 Dependencies: M031 and M032 (hard) - the model's own figures and the
 comparison they carry are published there. ADR-0029 decision 6 defers the
 trailing thirty days to a later milestone under that record, and this is
-that milestone; the decision is taken and no further architecture decision
-is outstanding.
+that milestone; ADR-0030 takes that window and qualifies the window control
+with it, so the decision is taken and no further architecture decision is
+outstanding.
 
 Deliverable boundary: the third window's constant and its queries in
 `rust/src/public_stats.rs` and `rust/src/db/repositories.rs`, the third
@@ -1672,7 +1674,8 @@ query parameter is added.
 Deferred work: the reference guide's remaining facts, as milestone 32
 records them, and a percentile over the thirty-day window, which the
 aggregate store cannot produce because it keeps a sum rather than a
-distribution.
+distribution. The reference guide's daily-or-weekly control is the window
+control this milestone publishes, so it is no longer deferred.
 
 ## 8. Cross-cutting requirements
 
@@ -1839,4 +1842,4 @@ invariant in §2 regressed.
 | 30 | closed | `plans/implementation/public-deployment/030-corrective-public-statistics-interaction.md` | `plans/closure/public-deployment/030-status.md` | None. Corrective over M029, which is closed; ADR-0028 stands unamended. Implemented and closed at baseline `0bd84932`; the closure is `closed` after the cross-highlight rule set was extended to the derived bucket bound, the aligned table's caption stated the series' model coverage, and an eight-bucket week was captured live with the newest column's hover measured against a neighbouring row. |
 | 31 | closed | `plans/implementation/public-deployment/031-per-model-figures-a-leaderboard-and-a-methodology.md` | `plans/closure/public-deployment/031-status.md` | None. Hard dependencies M015, M017, M022, and M028 are closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after each model's own token, cache and latency figures, the ranked leaderboard, and the methodology block landed, with the served markup captured live. |
 | 32 | closed | `plans/implementation/public-deployment/032-a-fixed-preceding-period-and-the-change-against-it.md` | `plans/closure/public-deployment/032-status.md` | None. Hard dependency M031 is closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after the fixed preceding period and the change against it landed, with the served markup captured live against a model that has a change and a model that has none. |
-| 33 | ready | `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md` | — | None. ADR-0029 decision 6 defers the trailing thirty-day window to this milestone, and M031 and M032 are closed; the plan is registered and unimplemented. |
+| 33 | closed | `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md` | `plans/closure/public-deployment/033-status.md` | None. Hard dependencies M031 and M032 are closed, and ADR-0030 is accepted. Implemented and closed at baseline `6dcbbb86`; the closure is `closed` after the third fixed window, the window control, and the cross-highlight's derived bucket bound landed, with the served markup captured live. |
