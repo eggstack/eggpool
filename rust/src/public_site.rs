@@ -298,6 +298,7 @@ border-radius:var(--site-radius);overflow-x:auto;font-family:var(--site-mono);fo
 .site-chart-grid text,.site-chart-axis text{fill:var(--site-muted);font-family:var(--site-mono);font-size:12px;
 font-variant-numeric:tabular-nums}
 .site-chart-axis text{text-anchor:middle}
+.site-chart-seg{transition:opacity .12s ease}
 .site-chart-seg-0{fill:var(--chart-1)}
 .site-chart-seg-1{fill:var(--chart-2)}
 .site-chart-seg-2{fill:var(--chart-3)}
@@ -313,6 +314,66 @@ font-variant-numeric:tabular-nums}
 .site-swatch-3{background:var(--chart-4)}
 .site-swatch-4{background:var(--chart-5)}
 .site-swatch-other{background:var(--chart-6)}
+.site-metric-control{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:0 0 1.25rem;min-width:0}
+.site-metric-control-title{color:var(--site-muted);font-family:var(--site-mono);font-size:.72rem;
+font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.site-metric-control-options{display:flex;flex-wrap:wrap;gap:.5rem;min-width:0}
+.site-main input.site-metric-choice{position:absolute;width:1px;height:1px;min-height:0;margin:-1px;padding:0;
+border:0;background:transparent;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;
+pointer-events:none}
+.site-metric-label{display:inline-flex;align-items:center;justify-content:center;min-height:44px;
+padding:.5rem 1rem;border:1px solid var(--site-border-strong);border-radius:999px;
+background:var(--site-surface-2);color:var(--site-muted);font-size:.88rem;font-weight:600;cursor:pointer;
+user-select:none;white-space:nowrap;
+transition:border-color .16s ease,background-color .16s ease,color .16s ease}
+.site-metric-label:hover{border-color:var(--site-accent);color:var(--site-text)}
+.site-metric-choice:checked+.site-metric-label{background:var(--site-accent);border-color:var(--site-accent);
+color:var(--site-accent-text)}
+.site-metric-choice:focus-visible+.site-metric-label{outline:2px solid var(--site-accent);outline-offset:3px}
+.site-panels{min-width:0}
+.site-panel{display:none;min-width:0}
+.site-traffic:has(#site-stats-metric-requests:checked) .site-panel-requests{display:block}
+.site-traffic:has(#site-stats-metric-errors:checked) .site-panel-errors{display:block}
+.site-traffic:has(#site-stats-metric-input:checked) .site-panel-input{display:block}
+.site-traffic:has(#site-stats-metric-output:checked) .site-panel-output{display:block}
+.site-chart-hit{fill:transparent;pointer-events:all}
+.site-chart-col{cursor:pointer}
+.site-chart-tip{opacity:0;pointer-events:none;transition:opacity .12s ease}
+.site-chart-col:hover .site-chart-tip,.site-chart-col:focus .site-chart-tip{opacity:1}
+.site-chart-tip-bg{fill:var(--site-surface-2);stroke:var(--site-border-strong);stroke-width:1}
+.site-chart-tip-title{fill:var(--site-text);font-size:13px;font-weight:700}
+.site-chart-tip-total{fill:var(--site-accent);font-size:13px;font-weight:600}
+.site-chart-tip-line{fill:var(--site-muted);font-size:12px}
+.site-aligned table{min-width:52rem}
+.site-caption{padding:.75rem .8rem;color:var(--site-muted);font-size:.82rem;text-align:left}
+.site-aligned th,.site-aligned td{white-space:nowrap}
+.site-aligned-total{font-weight:700}
+.site-share-cell{white-space:nowrap}
+.site-share{display:inline-block;width:4.5rem;height:.55rem;border-radius:999px;background:var(--site-surface-2);
+overflow:hidden;vertical-align:middle}
+.site-share-fill{display:block;height:100%;background:var(--site-accent)}
+.site-share-value{margin-left:.45rem;color:var(--site-muted);font-variant-numeric:tabular-nums}
+.site-legend-name{color:var(--site-text)}
+.site-legend-item-other .site-legend-name{color:var(--site-muted)}
+.site-legend-value{margin-left:.15rem;color:var(--site-muted);font-variant-numeric:tabular-nums}
+.site-panel:has(.site-aligned-col-0:hover) .site-chart-seg:not(.site-chart-seg-0),
+.site-panel:has(.site-legend-item-0:hover) .site-chart-seg:not(.site-chart-seg-0),
+.site-panel:has(.site-aligned-col-1:hover) .site-chart-seg:not(.site-chart-seg-1),
+.site-panel:has(.site-legend-item-1:hover) .site-chart-seg:not(.site-chart-seg-1),
+.site-panel:has(.site-aligned-col-2:hover) .site-chart-seg:not(.site-chart-seg-2),
+.site-panel:has(.site-legend-item-2:hover) .site-chart-seg:not(.site-chart-seg-2),
+.site-panel:has(.site-aligned-col-3:hover) .site-chart-seg:not(.site-chart-seg-3),
+.site-panel:has(.site-legend-item-3:hover) .site-chart-seg:not(.site-chart-seg-3),
+.site-panel:has(.site-aligned-col-4:hover) .site-chart-seg:not(.site-chart-seg-4),
+.site-panel:has(.site-legend-item-4:hover) .site-chart-seg:not(.site-chart-seg-4),
+.site-panel:has(.site-legend-item-other:hover) .site-chart-seg:not(.site-chart-other){opacity:.3}
+.site-panel:has(.site-chart-col-0:hover) .site-aligned-row-0,
+.site-panel:has(.site-chart-col-1:hover) .site-aligned-row-1,
+.site-panel:has(.site-chart-col-2:hover) .site-aligned-row-2,
+.site-panel:has(.site-chart-col-3:hover) .site-aligned-row-3,
+.site-panel:has(.site-chart-col-4:hover) .site-aligned-row-4,
+.site-panel:has(.site-chart-col-5:hover) .site-aligned-row-5,
+.site-panel:has(.site-chart-col-6:hover) .site-aligned-row-6{background:var(--site-surface-2)}
 .site-page-body{max-width:var(--site-measure)}
 @media(min-width:52.0625rem){
  .site-docs-nav{position:sticky;top:1.25rem;box-shadow:var(--site-shadow)}
@@ -342,6 +403,10 @@ font-variant-numeric:tabular-nums}
  .site-doc-facts th,.site-doc-facts td{overflow-wrap:normal;word-break:normal}
  .site-chart-wrap{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
  .site-chart{min-width:960px}
+ .site-metric-control{flex-direction:column;align-items:flex-start;gap:.5rem}
+ .site-metric-control-options{flex-wrap:nowrap;max-width:100%;overflow-x:auto;
+ overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;padding-bottom:.15rem}
+ .site-metric-label{flex:0 0 auto}
  .site-nav:after{content:"";position:sticky;right:0;z-index:1;flex:0 0 2.5rem;margin-left:-2.5rem;
  background:linear-gradient(90deg,transparent,var(--site-page));pointer-events:none}
  .site-nav a:focus-visible{scroll-margin-inline-end:2.5rem}

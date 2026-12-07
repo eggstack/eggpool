@@ -172,6 +172,17 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   changes a window, a granularity, or a series bound. Cache share is
   cache-read over input plus cache-read, defined once in
   `public_stats.rs::cache_read_share_pct`, and is never called a hit rate.
+- The public statistics page is interactive and runs no program (ADR-0028). The
+  metric control is a native radio group over the four already-published
+  metrics - requests, errors, input tokens, output tokens - and the stylesheet
+  shows exactly the checked panel. It carries no query parameter, no
+  fragment, no server-side view state, and no stored setting, so it is not
+  caller-controlled state and it does not reopen ADR-0024's window. Every
+  published figure is also text in a chart-aligned table; the tooltip is a
+  pointer and focus convenience, never the only copy; the cross-highlight
+  changes emphasis and never content. Keep the surface script-free: no
+  client program, no third-party asset, no web font, and no new colour
+  outside the projected palette roles.
 - `rust/src/public_site.rs::SITE_CSS` owns the public pixel design system. Its
   geometry uses projected palette roles and works across all fifty bundled
   themes; sprites are server-rendered SVG rectangles, not image assets. Keep the

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The public statistics page is interactive, and it runs no program.** A visitor can
+  choose the metric on the trailing seven-day window - requests, errors, input tokens, or
+  output tokens - and the page draws that metric over the seven days with the busiest models
+  stacked. Each bucket reveals its own figures on a pointer hover or on a keyboard focus, a
+  table beside the chart carries every published figure as text with the chart's buckets as
+  rows and the chart's series as columns, the per-model leaderboard carries a share bar beside
+  each published percentage, and hovering a table column or a legend entry emphasises that
+  series in the chart. The control is a native radio group and the stylesheet shows exactly
+  the checked panel, so the page still loads nothing and runs nothing: no script, no
+  third-party asset, no web font, and no query parameter. The two fixed windows, their labels,
+  their sources, their bounds, and the disclosure boundary are unchanged.
+
 - **An operator can publish their own pages in Markdown.** The console at
   `/admin/site/pages` creates and edits pages whose body is Markdown, previews a
   draft as the public page it will become, and withdraws a page. A published page

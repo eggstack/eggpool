@@ -243,6 +243,17 @@ The cache read share is cache-read tokens divided by input tokens plus cache-rea
 is never called a hit rate, because providers disagree about whether an input count already
 includes a cache read.
 
+**The week is explorable.** A metric control chooses which published metric the daily chart
+measures - requests, errors, input tokens, or output tokens - and it is a native radio group:
+the four options carry a real name, an id, and a bound label, and the stylesheet shows exactly
+the checked panel. The control carries no parameter, no fragment, and no server-side state, so
+the page reads no query string and the two windows stay fixed. Each bucket of the chart reveals
+its own figures on a pointer hover or on a keyboard focus, a table beside the chart carries
+every published figure as text with the chart's buckets as rows and the chart's series as
+columns, the per-model leaderboard carries a share bar beside each published percentage, and
+hovering a table column or a legend entry emphasises that series in the chart. The page still
+loads nothing and runs nothing: no script, no third-party asset, and no client-side request.
+
 ## Stats & Diagnostics
 
 | Method | Path | Auth | Description |

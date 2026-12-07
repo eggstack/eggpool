@@ -1,0 +1,220 @@
+"""Guard the script-free interaction on the public statistics page.
+
+ADR-0028 makes the public statistics page explorable without a program: a
+native radio group chooses the metric, the stylesheet switches the panels,
+a per-bucket group carries a spoken description, and every published figure
+is also readable as text in a table aligned with the chart. These checks
+keep the interaction script-free, keep every class the statistics markup
+uses styled, keep the control on its own rules rather than on a program,
+and keep the new rules bound to the palette the theme already projects.
+"""
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BRANDING = ROOT / "rust" / "src" / "public_site.rs"
+SURFACE = ROOT / "rust" / "src" / "server" / "public_site.rs"
+
+# The metrics the control offers, in the order it offers them.
+METRICS = ("requests", "errors", "input", "output")
+
+# The section the control and its panels live in.
+TRAFFIC_CLASS = "site-traffic"
+
+# The selectors that must exist for the interaction to work at all.
+REQUIRED_SELECTORS = (
+    ".site-metric-control",
+    ".site-metric-control-title",
+    ".site-metric-control-options",
+    ".site-metric-choice",
+    ".site-metric-label",
+    ".site-panels",
+    ".site-panel",
+    ".site-aligned",
+    ".site-caption",
+    ".site-aligned-total",
+    ".site-share",
+    ".site-share-fill",
+    ".site-share-value",
+    ".site-share-cell",
+    ".site-chart-hit",
+    ".site-chart-col",
+    ".site-chart-tip",
+    ".site-chart-tip-bg",
+    ".site-chart-tip-title",
+    ".site-chart-tip-total",
+    ".site-chart-tip-line",
+    ".site-legend-item-0",
+    ".site-legend-name",
+    ".site-legend-value",
+)
+
+
+def _stylesheet() -> str:
+    """The embedded public stylesheet."""
+    return BRANDING.read_text(encoding="utf-8")
+
+
+def _statistics_markup() -> str:
+    """The Rust that renders the statistics page."""
+    source = SURFACE.read_text(encoding="utf-8")
+    start = source.index("fn render_stats(")
+    end = source.index("fn rounded_milliseconds(")
+    return source[start:end]
+
+
+def _media_block(css: str, marker: str) -> str:
+    """The balanced body of one media rule."""
+    start = css.index(marker) + len(marker)
+    depth = 1
+    for index in range(start, len(css)):
+        if css[index] == "{":
+            depth += 1
+        elif css[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return css[start:index]
+    raise AssertionError(f"the media rule {marker} is not closed")
+
+
+def _names_a_class(css: str, token: str) -> bool:
+    """Whether the stylesheet names this class in a selector."""
+    return re.search(r"\." + re.escape(token) + r"(?![-\w])", css) is not None
+
+
+def test_the_metric_control_is_a_native_radio_group_with_a_bound_label() -> None:
+    """The control is markup the browser already understands."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    assert 'type="radio" name="site-stats-metric"' in surface, (
+        "the control must be one radio group with a real name"
+    )
+    assert 'class="site-metric-choice"' in surface, (
+        "the control's options must carry the class the stylesheet binds"
+    )
+    assert 'class="site-metric-label" for="site-stats-metric-{}"' in surface, (
+        "every option must carry a label bound to it"
+    )
+    assert 'id="site-stats-metric-{}"' in surface, (
+        "every option must carry an id the stylesheet can bind to"
+    )
+    for metric in METRICS:
+        assert f'"{metric}"' in surface, f"the control must offer the {metric} metric"
+
+
+def test_every_class_the_statistics_markup_uses_is_styled() -> None:
+    """A class with no rule would leave the figure unstyled."""
+    css = _stylesheet()
+    markup = _statistics_markup()
+    tokens: set[str] = set()
+    for value in re.findall(r'class=\\?"([^"\\]*)\\?"', markup):
+        tokens.update(value.split())
+    assert tokens, "the statistics markup must carry classes"
+    for token in sorted(tokens):
+        if "{" in token:
+            # A composed class: the stylesheet names a class that starts
+            # with this prefix, one per instance of the template.
+            prefix = token.split("{", 1)[0]
+            assert f".{prefix}" in css, f"the composed class {token} must be styled"
+        else:
+            assert _names_a_class(css, token), f"the class {token} must be styled"
+
+
+def test_the_stylesheet_shows_exactly_the_checked_panel() -> None:
+    """One metric is on screen at a time, and it is the checked one."""
+    css = _stylesheet()
+    assert ".site-panel{display:none" in css, "an unselected panel must be hidden"
+    for metric in METRICS:
+        rule = (
+            f".{TRAFFIC_CLASS}:has(#site-stats-metric-{metric}:checked) "
+            f".site-panel-{metric}{{display:block}}"
+        )
+        assert rule in css, f"the {metric} panel must follow its own option"
+
+
+def test_the_control_meets_the_target_floor_and_shows_its_focus() -> None:
+    """A control nobody can hit or see focused is not a control."""
+    css = _stylesheet()
+    assert (
+        "min-height:44px" in css.split(".site-metric-label{", 1)[-1].split("}", 1)[0]
+    ), "the control's labels must meet the forty-four pixel target floor"
+    assert ".site-metric-choice:checked+.site-metric-label" in css, (
+        "the selected option must look selected"
+    )
+    assert ".site-metric-choice:focus-visible+.site-metric-label" in css, (
+        "the focused option must carry the focus ring"
+    )
+
+
+def test_the_tooltip_and_the_cross_highlight_are_styled() -> None:
+    """The pointer convenience and the link between chart and table."""
+    css = _stylesheet()
+    for selector in REQUIRED_SELECTORS:
+        assert _names_a_class(css, selector.lstrip(".")), (
+            f"the stylesheet must carry a rule for {selector}"
+        )
+    assert ".site-chart-col:hover .site-chart-tip" in css, (
+        "a pointer must reveal the tooltip"
+    )
+    assert ".site-chart-col:focus .site-chart-tip" in css, (
+        "a keyboard focus must reveal the tooltip"
+    )
+    assert ".site-panel:has(.site-aligned-col-0:hover)" in css, (
+        "the table's column must emphasise the chart's series"
+    )
+    assert ".site-panel:has(.site-chart-col-0:hover)" in css, (
+        "the chart's bucket must emphasise the table's row"
+    )
+
+
+def test_the_cross_highlight_names_only_classes_the_markup_carries() -> None:
+    """A selector that names a class no element carries never fires."""
+    css = _stylesheet()
+    markup = _statistics_markup()
+    tokens: set[str] = set()
+    for value in re.findall(r'class=\\?"([^"\\]*)\\?"', markup):
+        tokens.update(value.split())
+    negated = set(re.findall(r"\.site-chart-seg:not\(\.([\w-]+)\)", css))
+    assert negated, "the cross-highlight must negate against the series it keeps"
+    for name in sorted(negated):
+        template = re.sub(r"\d+$", "{}", name)
+        assert template in tokens, (
+            f"the cross-highlight negates against {name}, "
+            "which no element of the statistics markup carries"
+        )
+    assert "site-chart-seg" in tokens, (
+        "the segments must carry the shared class the cross-highlight selects"
+    )
+
+
+def test_the_narrow_block_keeps_the_control_on_one_scrolling_row() -> None:
+    """Four options do not fit a phone, so the row scrolls."""
+    css = _stylesheet()
+    narrow = _media_block(css, "@media(max-width:40rem){")
+    assert ".site-metric-control-options" in narrow, (
+        "the control's options need a narrow-width rule"
+    )
+    assert "flex-wrap:nowrap" in narrow, "the options must stay on one row"
+    assert "overflow-x:auto" in narrow, "the row must scroll rather than wrap"
+
+
+def test_the_stylesheet_carries_no_program_and_no_remote_asset() -> None:
+    """The public surface loads nothing and runs nothing."""
+    css = _stylesheet().lower()
+    for vector in ("expression(", "javascript:", "@import", "url(", "behavior:"):
+        assert vector not in css, f"the public stylesheet must not carry {vector}"
+
+
+def test_the_interaction_binds_to_the_palette_and_to_no_new_colour() -> None:
+    """The new rules borrow the theme's roles rather than inventing one."""
+    css = _stylesheet()
+    block = css.split(".site-metric-control{", 1)[-1].split(".site-page-body{", 1)[0]
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", block), (
+        "the interaction must not carry a literal colour"
+    )
+    assert "rgb(" not in block and "hsl(" not in block, (
+        "the interaction must not carry a literal colour"
+    )
+    assert "--site-accent" in block, (
+        "the interaction must bind to the palette the theme projects"
+    )

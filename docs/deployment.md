@@ -120,6 +120,14 @@ or documentation routes. The public pages are unauthenticated. Content pages set
 registration pages set the sessionless double-submit CSRF cookie. The stats page publishes figures
 only when its console switch is enabled.
 
+A visitor can explore the published figures without an account and without a program. The week
+carries a metric control over requests, errors, input tokens, and output tokens, a per-bucket
+tooltip on pointer hover or keyboard focus, a table beside the chart that carries every figure
+as text, a share bar per model in the leaderboard, and a cross-highlight between the chart and
+the table. All of it is server-rendered markup and stylesheet rules: the public surface still
+loads no script and no third-party asset, and the control adds no query parameter, so an
+operator's visitors can explore the figures without the instance storing anything about them.
+
 Visitors reach the documentation through the landing-page hero buttons and its always-present
 Documentation and topic cards, and through the Documentation and Troubleshooting footer links on
 non-registration pages. The top navigation continues to list only enabled stored public pages.

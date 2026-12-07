@@ -1425,6 +1425,59 @@ operator page.
 Deferred work: per-page theming, custom templates, custom routes, embeds, a
 file-upload surface, a visitor-facing theme toggle, a web font, a script, and a
 third-party asset.
+
+### Milestone 29 — An interactive public statistics page without script
+
+Class: polish
+
+Objective: the published statistics become explorable rather than merely
+readable. The visitor gains a metric control over the traffic, a tooltip on
+every bucket of the charts, a table aligned with the chart's own axis, a
+share bar per model, and a cross-highlight between the chart and the table -
+all of it markup and a stylesheet, because the public surface may not run a
+program and may not load anything. The two fixed windows, their labels, their
+sources, their bounds, the read budget, the cache, and the disclosure
+boundary are untouched.
+
+Dependencies: M015, M017, M022, and M028 (hard) - the stored public content
+and its console editor, the code-owned documentation section, the two-window
+statistics projection, and the precision design system, all closed. ADR-0028
+is accepted, so the interaction model is settled: no program, no parameter,
+no new fact.
+
+Deliverable boundary: the statistics renderers in
+`rust/src/server/public_site.rs`, the interaction rules in the public
+stylesheet, one new Rust integration target, one new tooling guard, and the
+documentation.
+
+Identifier: `plans/implementation/public-deployment/029-interactive-public-statistics-without-script.md`.
+
+User or operator value: a visitor can ask the published traffic a question
+and read the answer, and an operator's visitors can do the same without the
+instance loading a script or a third-party asset to make it possible.
+
+Exit conditions: the statistics page carries a native radio group over the
+four published metrics - requests, errors, input tokens, and output tokens -
+and exactly the checked option's view is on screen, switched by a stylesheet
+rule rather than by a program; every bucket of both charts reveals its own
+figures on hover or keyboard focus; the traffic panel carries a table whose
+rows are the chart's buckets and whose columns are the chart's series, with
+the folded remainder and the bucket total beside them; the week leaderboard
+carries a share bar per model; hovering a table column header emphasises that
+series in the chart and hovering a chart bucket emphasises that row in the
+table; no page under `/site` carries a script, an event handler, an external
+resource, or a query parameter, and the content security policy is unchanged;
+the two windows, their labels, their figures, the read budget, the cache, and
+the disclosure boundary are unchanged; the statistics switch still defaults to
+off; the document overflow is zero at a phone width, the control is one
+scrolling row, and every control meets the forty-four pixel target floor and
+the visible focus ring; and no migration, configuration leaf, stored state,
+route, or query parameter is added.
+
+Deferred work: a visitor-facing theme toggle, a web font, a script, a
+third-party asset, a visitor-chosen period or granularity, a cost or
+geography projection, and a metric control on the request-backed day window.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1586,3 +1639,4 @@ invariant in §2 regressed.
 | 26 | closed | `plans/implementation/public-deployment/026-mobile-legibility-of-the-public-surface.md` | `plans/closure/public-deployment/026-status.md` | None. Hard dependencies M017, M019, M020, and M023 are closed; ADR-0019, ADR-0021, and ADR-0022 are accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the 320/360/390 re-measurement reported zero block-level targets under 44px and zero document overflow on all twelve routes, with the desktop composition unchanged. |
 | 27 | closed | `plans/implementation/public-deployment/027-operator-public-startup-truth-for-ingress-and-origin.md` | `plans/closure/public-deployment/027-status.md` | None. Hard dependencies M001, M005, M017, and M023 are closed; ADR-0013 and ADR-0025 are accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the deployment, firewall, upgrading, and changelog deltas were applied and the full matrix was run. |
 | 28 | closed | `plans/implementation/public-deployment/028-precision-public-surface-and-operator-markdown-pages.md` | `plans/closure/public-deployment/028-status.md` | None. Hard dependencies M005, M015, M017, M019, M020, M023, and M026 are closed; ADR-0026 and ADR-0027 are accepted. Implemented and closed at baseline `6198e55c`; the closure is `closed` after the precision design system, the operator Markdown page store, the bounded `/site/pages/{slug}` namespace, and the console editor with its server-rendered preview landed with the guards revised against ADR-0026 and ADR-0027. |
+| 29 | closed | `plans/implementation/public-deployment/029-interactive-public-statistics-without-script.md` | `plans/closure/public-deployment/029-status.md` | None. Hard dependencies M015, M017, M022, and M028 are closed; ADR-0028 is accepted. Implemented and closed at baseline `9c59ca5e`; the closure is `closed` after the metric control, the per-bucket tooltip, the chart-aligned table, the per-model share bars, and the cross-highlight landed as markup and a stylesheet, with the evidence pass having found and fixed the cross-highlight's inert selector. |

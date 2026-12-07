@@ -1526,13 +1526,89 @@ const CHART_DIVISIONS: i64 = 4;
 ///
 /// The page says what it shows, when the figures were made, and the shape of
 /// the window before it shows the numbers.
+/// The published metric a traffic view measures.
+///
+/// Every metric here is already published per model and per bucket by the
+/// two existing projections, so choosing one changes what the page shows
+/// rather than what the page knows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrafficMetric {
+    /// The request count of a bucket.
+    Requests,
+    /// The error count of a bucket.
+    Errors,
+    /// The input tokens of a bucket.
+    InputTokens,
+    /// The output tokens of a bucket.
+    OutputTokens,
+}
+
+impl TrafficMetric {
+    /// Every metric the control offers, in the order it offers them.
+    const ALL: [TrafficMetric; 4] = [
+        TrafficMetric::Requests,
+        TrafficMetric::Errors,
+        TrafficMetric::InputTokens,
+        TrafficMetric::OutputTokens,
+    ];
+
+    /// The identifier the control, the panel, and the stylesheet share.
+    fn id(self) -> &'static str {
+        match self {
+            TrafficMetric::Requests => "requests",
+            TrafficMetric::Errors => "errors",
+            TrafficMetric::InputTokens => "input",
+            TrafficMetric::OutputTokens => "output",
+        }
+    }
+
+    /// The label the control, the legend, and the axis state.
+    fn label(self) -> &'static str {
+        match self {
+            TrafficMetric::Requests => "Requests",
+            TrafficMetric::Errors => "Errors",
+            TrafficMetric::InputTokens => "Input tokens",
+            TrafficMetric::OutputTokens => "Output tokens",
+        }
+    }
+
+    /// The value of one series point under this metric.
+    fn value(self, point: &crate::public_stats::PublicSeriesPoint) -> i64 {
+        match self {
+            TrafficMetric::Requests => point.requests,
+            TrafficMetric::Errors => point.errors,
+            TrafficMetric::InputTokens => point.input_tokens,
+            TrafficMetric::OutputTokens => point.output_tokens,
+        }
+    }
+
+    /// What a panel says when the window carries no traffic for this metric.
+    fn empty_note(self) -> &'static str {
+        match self {
+            TrafficMetric::Requests => "No requests were recorded in this window.",
+            TrafficMetric::Errors => "No errors were recorded in this window.",
+            TrafficMetric::InputTokens => "No input tokens were recorded in this window.",
+            TrafficMetric::OutputTokens => "No output tokens were recorded in this window.",
+        }
+    }
+}
+
+/// The width of a chart tooltip, in drawing units.
+const TOOLTIP_WIDTH: f64 = 208.0;
+
+/// The height of one tooltip line, in drawing units.
+const TOOLTIP_LINE: f64 = 15.0;
+
+/// The longest model name a tooltip shows.
+const TOOLTIP_NAME_MAX: usize = 20;
+
 fn render_stats(stats: &crate::public_stats::PublicStats) -> String {
     let week = &stats.week;
     let mut html = String::new();
     html.push_str(&render_week_summary(week));
     html.push_str(&render_stats_freshness(stats));
     html.push_str(&render_week_metrics(week));
-    html.push_str(&render_week_chart(week));
+    html.push_str(&render_week_traffic(week));
     html.push_str(&render_week_models(week));
     html.push_str(&render_stats_metrics(stats));
     html.push_str(&render_stats_chart(stats));
@@ -1584,28 +1660,140 @@ fn render_week_metrics(week: &crate::public_stats::PublicWeek) -> String {
     html
 }
 
-/// The daily traffic chart, rendered from the week's rollup series.
-fn render_week_chart(week: &crate::public_stats::PublicWeek) -> String {
-    let series: Vec<crate::public_stats::PublicSeriesPoint> = week
-        .series
-        .iter()
-        .map(|day| crate::public_stats::PublicSeriesPoint {
-            hour: day.day.clone(),
-            model_id: day.model_id.clone(),
-            requests: day.requests,
-            errors: day.errors,
-            input_tokens: day.input_tokens,
-            output_tokens: day.output_tokens,
-        })
-        .collect();
-    let Some(chart) = build_stats_chart(
-        &series,
-        "Requests per day over the trailing 7 days",
-        day_label,
-    ) else {
+/// The week's traffic: the metric control and the panels it switches.
+///
+/// The control carries no parameter and asks the server for nothing. Every
+/// panel is rendered in the same response, and the stylesheet shows the one
+/// the visitor selected.
+fn render_week_traffic(week: &crate::public_stats::PublicWeek) -> String {
+    let series = week_series(week);
+    if series.is_empty() {
         return String::new();
-    };
-    format!(r#"<h2>Traffic by day</h2>{chart}"#)
+    }
+    let days = week.window_seconds / 86_400;
+    let mut html =
+        String::from(r#"<section class="site-card site-traffic"><h2>Traffic by day</h2>"#);
+    html.push_str(&render_metric_control());
+    html.push_str(r#"<div class="site-panels">"#);
+    for metric in TrafficMetric::ALL {
+        html.push_str(&format!(
+            r#"<div class="site-panel site-panel-{}" id="site-stats-panel-{}">"#,
+            metric.id(),
+            metric.id()
+        ));
+        let aria_label = format!("{} per day over the trailing {} days", metric.label(), days);
+        match build_stats_chart(&series, metric, &aria_label, day_label, true) {
+            Some(chart) => {
+                html.push_str(&chart);
+                html.push_str(&render_aligned_table(
+                    &series, metric, "Day", "day", day_label,
+                ));
+            }
+            None => html.push_str(&format!(
+                r#"<p class="site-note">{}</p>"#,
+                html_escape(metric.empty_note())
+            )),
+        }
+        html.push_str("</div>");
+    }
+    html.push_str("</div></section>");
+    html
+}
+
+/// The metric control.
+///
+/// It is a native radio group, so it is announced, operable by keyboard, and
+/// operable by touch. It carries no parameter, and the panels it switches
+/// are all in the response the server already sent.
+fn render_metric_control() -> String {
+    let mut html = String::from(
+        r#"<div class="site-metric-control"><span class="site-metric-control-title" id="site-metric-control-title">Metric</span><div class="site-metric-control-options" role="group" aria-labelledby="site-metric-control-title">"#,
+    );
+    for metric in TrafficMetric::ALL {
+        let checked = if metric == TrafficMetric::Requests {
+            " checked"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            r#"<input type="radio" name="site-stats-metric" id="site-stats-metric-{}" class="site-metric-choice"{}><label class="site-metric-label" for="site-stats-metric-{}">{}</label>"#,
+            metric.id(),
+            checked,
+            metric.id(),
+            html_escape(metric.label())
+        ));
+    }
+    html.push_str("</div></div>");
+    html
+}
+
+/// The table that mirrors the chart.
+///
+/// Its rows are the chart's buckets and its columns are the chart's series,
+/// so every figure the chart draws is also readable as text.
+fn render_aligned_table(
+    series: &[crate::public_stats::PublicSeriesPoint],
+    metric: TrafficMetric,
+    bucket_noun: &str,
+    bucket_noun_lower: &str,
+    label: fn(&str) -> String,
+) -> String {
+    let mut buckets: Vec<&str> = Vec::new();
+    for point in series {
+        if !buckets.contains(&point.hour.as_str()) {
+            buckets.push(point.hour.as_str());
+        }
+    }
+    buckets.sort_unstable();
+    let named = chart_series(series);
+    let has_other = series
+        .iter()
+        .any(|point| !named.contains(&point.model_id.as_str()));
+
+    let mut html = format!(
+        r#"<div class="site-table-wrap site-aligned"><table><caption class="site-caption">{} by {} and model</caption><thead><tr><th scope="col">{}</th>"#,
+        html_escape(metric.label()),
+        html_escape(bucket_noun_lower),
+        html_escape(bucket_noun)
+    );
+    for (index, model) in named.iter().enumerate() {
+        html.push_str(&format!(
+            r#"<th scope="col" class="site-aligned-col-{}">{}</th>"#,
+            index,
+            html_escape(model)
+        ));
+    }
+    if has_other {
+        html.push_str(r#"<th scope="col">Other</th>"#);
+    }
+    html.push_str(r#"<th scope="col">Total</th></tr></thead><tbody>"#);
+    for (index, bucket) in buckets.iter().enumerate() {
+        html.push_str(&format!(
+            r#"<tr class="site-aligned-row-{}"><th scope="row">{}</th>"#,
+            index,
+            html_escape(label(bucket))
+        ));
+        for model in &named {
+            html.push_str(&format!(
+                r#"<td>{}</td>"#,
+                group_digits(bucket_model_value(series, metric, bucket, model))
+            ));
+        }
+        if has_other {
+            let named_total: i64 = named
+                .iter()
+                .map(|model| bucket_model_value(series, metric, bucket, model))
+                .sum();
+            let other = bucket_total(series, metric, bucket) - named_total;
+            html.push_str(&format!(r#"<td>{}</td>"#, group_digits(other)));
+        }
+        html.push_str(&format!(
+            r#"<td class="site-aligned-total">{}</td></tr>"#,
+            group_digits(bucket_total(series, metric, bucket))
+        ));
+    }
+    html.push_str("</tbody></table></div>");
+    html
 }
 
 /// The week's per-model rows, each with its share of the week.
@@ -1619,10 +1807,10 @@ fn render_week_models(week: &crate::public_stats::PublicWeek) -> String {
         );
         for model in &week.models {
             html.push_str(&format!(
-                r#"<tr><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+                r#"<tr><td>{}</td><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
                 html_escape(&model.model_id),
                 group_digits(model.requests),
-                model.share_pct,
+                render_share_bar(model.share_pct),
                 group_digits(model.errors),
                 group_digits(model.input_tokens),
                 group_digits(model.output_tokens)
@@ -1632,6 +1820,19 @@ fn render_week_models(week: &crate::public_stats::PublicWeek) -> String {
     }
     html.push_str("</section>");
     html
+}
+
+/// The published share, beside a bar that shows it.
+///
+/// The bar is decoration: the percentage beside it is the published figure,
+/// and the table cell carries both.
+fn render_share_bar(share_pct: f64) -> String {
+    let width = share_pct.clamp(0.0, 100.0);
+    format!(
+        r#"<span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:{width:.1}%"></span></span><span class="site-share-value">{share:.1}%</span>"#,
+        width = width,
+        share = share_pct
+    )
 }
 
 /// The freshness line.
@@ -1655,61 +1856,53 @@ fn render_stats_freshness(stats: &crate::public_stats::PublicStats) -> String {
 /// folds the rest into one bucket, so the number of columns is the number of
 /// hours that carry traffic.
 fn render_stats_chart(stats: &crate::public_stats::PublicStats) -> String {
+    let hours = stats.window_seconds / 3600;
+    let aria_label = format!("Requests per hour over the trailing {} hours", hours);
     let Some(chart) = build_stats_chart(
         &stats.series,
-        "Requests per hour over the trailing 24 hours",
+        TrafficMetric::Requests,
+        &aria_label,
         hour_label,
+        false,
     ) else {
         return String::new();
     };
-    format!(r#"<h2>Traffic by hour</h2>{chart}"#)
+    format!(r#"<section class="site-card"><h2>Traffic by hour</h2>{chart}</section>"#)
 }
 
 /// Draw the stacked column chart, or nothing when the window carries no
-/// traffic.
+/// traffic for the metric.
+///
+/// Each bucket is its own group with a hit area and a tooltip, so a pointer
+/// can interrogate one bucket without a program. The aligned table beside
+/// the chart carries the same figures as text.
 fn build_stats_chart(
     series: &[crate::public_stats::PublicSeriesPoint],
+    metric: TrafficMetric,
     aria_label: &str,
     label: fn(&str) -> String,
+    interactive: bool,
 ) -> Option<String> {
-    let mut hours: Vec<&str> = Vec::new();
+    let mut buckets: Vec<&str> = Vec::new();
     for point in series {
-        if !hours.contains(&point.hour.as_str()) {
-            hours.push(point.hour.as_str());
+        if !buckets.contains(&point.hour.as_str()) {
+            buckets.push(point.hour.as_str());
         }
     }
-    if hours.is_empty() {
+    if buckets.is_empty() {
         return None;
     }
-    hours.sort_unstable();
+    buckets.sort_unstable();
 
     // The busiest models are a presentational selection: every published row
-    // still comes from the same disclosure-safe projection.
-    let mut totals: Vec<(&str, i64)> = Vec::new();
-    for point in series {
-        match totals
-            .iter_mut()
-            .find(|(model, _)| *model == point.model_id.as_str())
-        {
-            Some((_, total)) => *total += point.requests,
-            None => totals.push((point.model_id.as_str(), point.requests)),
-        }
-    }
-    totals.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
-    let named: Vec<&str> = totals
-        .iter()
-        .take(CHART_SEGMENTS)
-        .map(|(model, _)| *model)
-        .collect();
-    let other_requests: i64 = totals
-        .iter()
-        .skip(CHART_SEGMENTS)
-        .map(|(_, total)| *total)
-        .sum();
+    // still comes from the same disclosure-safe projection. The selection is
+    // the same for every metric, so the views of a window agree about which
+    // model is which.
+    let named = chart_series(series);
 
     let mut busiest = 0i64;
-    for hour in &hours {
-        busiest = busiest.max(hour_total(series, hour));
+    for bucket in &buckets {
+        busiest = busiest.max(bucket_total(series, metric, bucket));
     }
     if busiest <= 0 {
         return None;
@@ -1719,14 +1912,15 @@ fn build_stats_chart(
     let plot_width = CHART_WIDTH - CHART_LEFT - CHART_RIGHT;
     let plot_height = CHART_HEIGHT - CHART_TOP - CHART_BOTTOM;
     let baseline = CHART_TOP + plot_height;
-    let band = plot_width / hours.len() as f64;
+    let band = plot_width / buckets.len() as f64;
     let bar = (band * 0.68).max(1.5);
 
     let mut svg = String::new();
     svg.push_str(&format!(
-        r#"<div class="site-chart-wrap"><svg class="site-chart" viewBox="0 0 {} {}" role="img" aria-label="{}"><g class="site-chart-grid">"#,
+        r#"<div class="site-chart-wrap"><svg class="site-chart" viewBox="0 0 {} {}" role="{}" aria-label="{}"><g class="site-chart-grid" aria-hidden="true">"#,
         CHART_WIDTH as i64,
         CHART_HEIGHT as i64,
+        if interactive { "group" } else { "img" },
         html_escape(aria_label)
     ));
     for division in 0..=CHART_DIVISIONS {
@@ -1743,7 +1937,7 @@ fn build_stats_chart(
             value
         ));
     }
-    svg.push_str(r#"</g><g class="site-chart-axis">"#);
+    svg.push_str(r#"</g><g class="site-chart-axis" aria-hidden="true">"#);
     svg.push_str(&format!(
         r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"></line>"#,
         CHART_LEFT,
@@ -1751,30 +1945,32 @@ fn build_stats_chart(
         CHART_WIDTH - CHART_RIGHT,
         baseline
     ));
-    let label_step = hours.len().div_ceil(3).max(1);
-    for (index, hour) in hours.iter().enumerate() {
-        if index % label_step != 0 && index + 1 != hours.len() {
+    let label_step = buckets.len().div_ceil(3).max(1);
+    for (index, bucket) in buckets.iter().enumerate() {
+        if index % label_step != 0 && index + 1 != buckets.len() {
             continue;
         }
         svg.push_str(&format!(
             r#"<text x="{:.1}" y="{:.1}">{}</text>"#,
             CHART_LEFT + band * index as f64 + band / 2.0,
             baseline + 20.0,
-            html_escape(label(hour))
+            html_escape(label(bucket))
         ));
     }
-    svg.push_str("</g><g>");
-    for (index, hour) in hours.iter().enumerate() {
+    svg.push_str("</g>");
+    for (index, bucket) in buckets.iter().enumerate() {
         let x = CHART_LEFT + band * index as f64 + (band - bar) / 2.0;
         let mut drawn = 0.0f64;
+        let mut stack_top = baseline;
+        let mut breakdown: Vec<(String, String)> = Vec::new();
         for (segment, model) in named.iter().enumerate() {
-            let value = hour_model_requests(series, hour, model);
+            let value = bucket_model_value(series, metric, bucket, model);
             if value <= 0 {
                 continue;
             }
             let height = ((value as f64 / top as f64) * plot_height).max(1.0);
             svg.push_str(&format!(
-                r#"<rect class="site-chart-seg-{}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
+                r#"<rect class="site-chart-seg-{} site-chart-seg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
                 segment,
                 x,
                 baseline - drawn - height,
@@ -1782,70 +1978,264 @@ fn build_stats_chart(
                 height
             ));
             drawn += height;
+            stack_top = stack_top.min(baseline - drawn);
+            breakdown.push(((*model).to_owned(), group_digits(value)));
         }
         let named_total: i64 = named
             .iter()
-            .map(|model| hour_model_requests(series, hour, model))
+            .map(|model| bucket_model_value(series, metric, bucket, model))
             .sum();
-        let other = hour_total(series, hour) - named_total;
+        let other = bucket_total(series, metric, bucket) - named_total;
         if other > 0 {
             let height = ((other as f64 / top as f64) * plot_height).max(1.0);
             svg.push_str(&format!(
-                r#"<rect class="site-chart-other" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
+                r#"<rect class="site-chart-other site-chart-seg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
                 x,
                 baseline - drawn - height,
                 bar,
                 height
             ));
+            drawn += height;
+            stack_top = stack_top.min(baseline - drawn);
+            breakdown.push(("Other models".to_owned(), group_digits(other)));
         }
+        if drawn <= 0.0 {
+            continue;
+        }
+        let total = bucket_total(series, metric, bucket);
+        let description = bucket_description(&label(bucket), metric, total, &breakdown);
+        let attributes = if interactive {
+            format!(
+                r#" tabindex="0" role="img" aria-label="{}""#,
+                html_escape(&description)
+            )
+        } else {
+            String::new()
+        };
+        svg.push_str(&format!(
+            r#"<g class="site-chart-col site-chart-col-{}"{}>"#,
+            index, attributes
+        ));
+        svg.push_str(&format!(
+            r#"<rect class="site-chart-hit" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
+            CHART_LEFT + band * index as f64,
+            CHART_TOP,
+            band,
+            plot_height
+        ));
+        svg.push_str(&render_bucket_tooltip(
+            &label(bucket),
+            metric,
+            total,
+            &breakdown,
+            x + bar / 2.0,
+            stack_top,
+        ));
+        svg.push_str("</g>");
     }
-    svg.push_str("</g></svg></div>");
-    svg.push_str(&render_chart_legend(&named, other_requests));
+    svg.push_str("</svg></div>");
+    svg.push_str(&render_chart_legend(&named, metric, series));
     Some(svg)
 }
 
-/// The chart legend, one swatch per named model plus the other bucket.
-fn render_chart_legend(named: &[&str], other_requests: i64) -> String {
-    let mut legend = String::from(r#"<ul class="site-legend">"#);
-    for (segment, model) in named.iter().enumerate() {
-        legend.push_str(&format!(
-            r#"<li><span class="site-swatch site-swatch-{}"></span>{}</li>"#,
-            segment,
-            html_escape(model)
+/// The tooltip for one bucket of the chart.
+///
+/// The tooltip repeats the bucket's own figures. It is a pointer convenience,
+/// not the only copy of the numbers: the aligned table carries every value it
+/// can show, as text.
+fn render_bucket_tooltip(
+    bucket_label: &str,
+    metric: TrafficMetric,
+    total: i64,
+    breakdown: &[(String, String)],
+    center: f64,
+    top: f64,
+) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    rows.push(html_escape(bucket_label));
+    rows.push(format!(
+        "{} {}",
+        group_digits(total),
+        html_escape(metric.label().to_lowercase())
+    ));
+    for (name, value) in breakdown {
+        rows.push(format!(
+            "{} {}",
+            html_escape(truncate_label(name, TOOLTIP_NAME_MAX)),
+            value
         ));
     }
-    if other_requests > 0 {
-        legend.push_str(
-            r#"<li><span class="site-swatch site-swatch-other"></span>Other models</li>"#,
-        );
+    let height = 12.0 + TOOLTIP_LINE * rows.len() as f64;
+    let x =
+        (center - TOOLTIP_WIDTH / 2.0).clamp(CHART_LEFT, CHART_WIDTH - CHART_RIGHT - TOOLTIP_WIDTH);
+    let mut y = top - height - 8.0;
+    if y < CHART_TOP {
+        y = CHART_TOP + 2.0;
+    }
+    let mut tooltip = format!(
+        r#"<g class="site-chart-tip" transform="translate({:.1},{:.1})"><rect class="site-chart-tip-bg" x="0" y="0" width="{:.1}" height="{:.1}" rx="4"></rect>"#,
+        x, y, TOOLTIP_WIDTH, height
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let class = match index {
+            0 => "site-chart-tip-title",
+            1 => "site-chart-tip-total",
+            _ => "site-chart-tip-line",
+        };
+        tooltip.push_str(&format!(
+            r#"<text class="{}" x="10" y="{:.1}">{}</text>"#,
+            class,
+            16.0 + TOOLTIP_LINE * index as f64,
+            row
+        ));
+    }
+    tooltip.push_str("</g>");
+    tooltip
+}
+
+/// The spoken description of one bucket.
+///
+/// It carries the same figures as the tooltip, so a reader who cannot use
+/// the chart still hears what the bucket holds.
+fn bucket_description(
+    bucket_label: &str,
+    metric: TrafficMetric,
+    total: i64,
+    breakdown: &[(String, String)],
+) -> String {
+    let mut description = format!(
+        "{}: {} {}",
+        bucket_label,
+        group_digits(total),
+        metric.label().to_lowercase()
+    );
+    for (name, value) in breakdown {
+        description.push_str(&format!("; {name} {value}"));
+    }
+    description
+}
+
+/// A label short enough for the tooltip's fixed width.
+fn truncate_label(text: &str, maximum: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= maximum {
+        return trimmed.to_owned();
+    }
+    let kept: String = trimmed.chars().take(maximum.saturating_sub(1)).collect();
+    format!("{kept}\u{2026}")
+}
+
+/// The chart legend, one swatch per named model plus the other bucket.
+///
+/// Each entry states the series' own total, so the legend is a summary as
+/// well as a key.
+fn render_chart_legend(
+    named: &[&str],
+    metric: TrafficMetric,
+    series: &[crate::public_stats::PublicSeriesPoint],
+) -> String {
+    let mut legend = String::from(r#"<ul class="site-legend">"#);
+    for (segment, model) in named.iter().enumerate() {
+        let total: i64 = series
+            .iter()
+            .filter(|point| point.model_id == **model)
+            .map(|point| metric.value(point))
+            .sum();
+        legend.push_str(&format!(
+            r#"<li class="site-legend-item-{}"><span class="site-swatch site-swatch-{}"></span><span class="site-legend-name">{}</span><span class="site-legend-value">{}</span></li>"#,
+            segment,
+            segment,
+            html_escape(model),
+            group_digits(total)
+        ));
+    }
+    let has_other = series
+        .iter()
+        .any(|point| !named.contains(&point.model_id.as_str()));
+    if has_other {
+        let other: i64 = series
+            .iter()
+            .filter(|point| !named.contains(&point.model_id.as_str()))
+            .map(|point| metric.value(point))
+            .sum();
+        legend.push_str(&format!(
+            r#"<li class="site-legend-item-other"><span class="site-swatch site-swatch-other"></span><span class="site-legend-name">Other models</span><span class="site-legend-value">{}</span></li>"#,
+            group_digits(other)
+        ));
     }
     legend.push_str("</ul>");
     legend
 }
 
-/// The requests of one hour of the series.
-fn hour_total(series: &[crate::public_stats::PublicSeriesPoint], hour: &str) -> i64 {
+/// The models the chart and its table name.
+///
+/// The selection is a presentational choice made from the published series:
+/// the busiest models by request count. It is the same for every metric, so
+/// the views of a window agree about which model is which.
+fn chart_series(series: &[crate::public_stats::PublicSeriesPoint]) -> Vec<&str> {
+    let mut totals: Vec<(&str, i64)> = Vec::new();
+    for point in series {
+        match totals
+            .iter_mut()
+            .find(|(model, _)| *model == point.model_id.as_str())
+        {
+            Some((_, total)) => *total += point.requests,
+            None => totals.push((point.model_id.as_str(), point.requests)),
+        }
+    }
+    totals.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    totals
+        .iter()
+        .take(CHART_SEGMENTS)
+        .map(|(model, _)| *model)
+        .collect()
+}
+
+/// The week's daily series, projected onto the shared series shape.
+fn week_series(
+    week: &crate::public_stats::PublicWeek,
+) -> Vec<crate::public_stats::PublicSeriesPoint> {
+    week.series
+        .iter()
+        .map(|day| crate::public_stats::PublicSeriesPoint {
+            hour: day.day.clone(),
+            model_id: day.model_id.clone(),
+            requests: day.requests,
+            errors: day.errors,
+            input_tokens: day.input_tokens,
+            output_tokens: day.output_tokens,
+        })
+        .collect()
+}
+
+/// The requests of one bucket of the series, under one metric.
+fn bucket_total(
+    series: &[crate::public_stats::PublicSeriesPoint],
+    metric: TrafficMetric,
+    bucket: &str,
+) -> i64 {
     series
         .iter()
-        .filter(|point| point.hour == hour)
-        .map(|point| point.requests)
+        .filter(|point| point.hour == bucket)
+        .map(|point| metric.value(point))
         .sum()
 }
 
-/// The requests of one model in one hour of the series.
-fn hour_model_requests(
+/// The requests of one model in one bucket of the series, under one metric.
+fn bucket_model_value(
     series: &[crate::public_stats::PublicSeriesPoint],
-    hour: &str,
+    metric: TrafficMetric,
+    bucket: &str,
     model: &str,
 ) -> i64 {
     series
         .iter()
-        .filter(|point| point.hour == hour && point.model_id == model)
-        .map(|point| point.requests)
+        .filter(|point| point.hour == bucket && point.model_id == model)
+        .map(|point| metric.value(point))
         .sum()
 }
 
-/// The smallest round value that is not below the busiest hour.
+/// The smallest round value that is not below the busiest bucket.
 fn nice_ceiling(value: i64) -> i64 {
     if value <= 0 {
         return 1;
