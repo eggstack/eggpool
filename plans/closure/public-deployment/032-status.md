@@ -14,7 +14,7 @@ Repository baseline reviewed: `545de6c12d38c0552411a561568e17097ab9421c` on bran
 
 Implementation commits or pull requests:
 
-- Uncommitted change set at baseline `545de6c1` — the preceding-period query and its mapping, the published model's preceding-period token count and its change, the change figure on the leaderboard card and in the per-model rows, the definition of the change in the methodology block, the unit tests, the Rust integration target's change assertions, the `CHANGELOG.md` entry, the API reference, the deployment guide, this closure record, the roadmap row, and the registry rows. The change set shares a worktree with the Routing Policy and Request Admission change sets, which are separate and untouched by this record. The untracked `artifacts/` tree and `mock.pid` are development artefacts and are not part of this change set.
+- `496f6488` — the M032 change against the preceding period: the preceding-period query and its mapping, the published model's preceding-period token count and its change, the change figure on the leaderboard card and in the per-model rows, the definition of the change in the methodology block, the unit tests, the Rust integration target's change assertions, the `CHANGELOG.md` entry, the API reference, the deployment guide, this closure record, the roadmap row, and the registry rows. The change set was created from `545de6c1` on branch `feat/routing-exposure-provider-family-correction` and it shares a worktree with the Routing Policy and Request Admission change sets, which are separate and untouched by this record. The untracked `artifacts/` tree and `mock.pid` are development artefacts and are not part of this change set.
 
 ## 1. Executive finding
 
