@@ -254,6 +254,23 @@ columns, the per-model leaderboard carries a share bar beside each published per
 hovering a table column or a legend entry emphasises that series in the chart. The page still
 loads nothing and runs nothing: no script, no third-party asset, and no client-side request.
 
+**Each model publishes its own figures.** Every model of the published week carries its own
+tokens - input plus output - and its share of the window's tokens, its cache-read and
+cache-write counters, its cache read share, and its mean upstream latency, taken from the
+counters the aggregate store already keeps and the week projection was already allowed to
+select. A ranked leaderboard repeats those figures above the complete rows, so a reader sees
+the shape of the traffic before the table, and a methodology block on the same page states what
+each published figure means and where it comes from. The cache counters are published beside
+the token figure rather than inside it, because providers disagree about whether an input count
+already contains a cache read.
+
+**The change against the preceding week.** Each model also carries the change in its token
+volume against the same seven-day window one period earlier, read from the same aggregate store
+over a fixed window that no request can move. A model with no traffic in the preceding period
+carries no change rather than a percentage of zero. The two published windows stay in force:
+the comparison is a figure of the published week rather than a third window, and no visitor can
+choose a period, a granularity, or a bound.
+
 ## Stats & Diagnostics
 
 | Method | Path | Auth | Description |

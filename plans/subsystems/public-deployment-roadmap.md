@@ -1516,6 +1516,164 @@ Deferred work: a `:has()` fallback for an engine that supports the stylesheet
 but not the selector, the day window's hover-only bucket tooltips, and any
 widening of the published series beyond its present bound.
 
+### Milestone 31 — Each model's own figures, a leaderboard, and a methodology
+
+Class: polish
+
+Objective: the published week says what each model carried, not only how
+many calls it answered. Every model's own token total and its share of the
+window, its cache-read and cache-write counters, its cache read share and
+its mean upstream latency reach the page; a ranked leaderboard puts those
+figures in front of the complete rows; and a code-owned methodology block
+defines every figure the page publishes. No window changes, no
+caller-controlled period, no new store, no new state, and no program.
+
+Dependencies: M015, M017, M022, and M028 (hard) - the stored public content
+and its console editor, the code-owned documentation section, the two-window
+statistics projection, and the precision design system, all closed. ADR-0029
+is accepted and qualifies ADR-0024's published figure set; the counters
+themselves were already inside ADR-0024 decision 2's allowlist, so the
+projection does not widen.
+
+Deliverable boundary: the per-model week query and its published row in
+`rust/src/db/repositories.rs` and `rust/src/public_stats.rs`, the
+statistics renderer and the public stylesheet in
+`rust/src/server/public_site.rs` and `rust/src/public_site.rs`, one new
+Rust integration target, the tooling guard, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/031-per-model-figures-a-leaderboard-and-a-methodology.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`, and each milestone's
+implementation plan names which capture carries which section.
+
+User or operator value: an operator's visitors can see which model carried
+the traffic in tokens rather than in calls, how much of a model's input
+came from a provider cache, and how long that model took on average -
+facts an instance already records and did not publish.
+
+Exit conditions: each published model carries its tokens, its share of the
+window's tokens, its cache-read and cache-write counters, its cache read
+share and its mean upstream latency; the leaderboard ranks the published
+models by their traffic and every figure on a card is text; the page
+carries a methodology block that defines every figure it publishes; the
+cache read share keeps its definition and is never called a hit rate; no
+provider, account, member, cost, byte count, error text or geography
+reaches the page; the surface stays script-free with its content security
+policy unchanged; the two windows, the metric control, the read budget and
+the cache are unchanged; and no migration, configuration leaf, stored state,
+route or query parameter is added.
+
+Deferred work: the change against a preceding period, which is the next
+milestone; the trailing thirty-day window, which is milestone 33; a
+visitor-chosen period or a granularity control, either of which would
+qualify ADR-0024 decisions 4 and 8 and needs a decision of its own; and
+every figure of the reference guide this store does not hold, as milestone
+32 records.
+
+### Milestone 32 — A fixed preceding period and the change against it
+
+Class: polish
+
+Objective: a reader can tell whether a model is growing or shrinking. Each
+published model carries the change in its token volume against the same
+seven-day window one period earlier, read from the same aggregate store.
+The comparison period is fixed and stated on the page: the seven days that
+end where the published week begins. No visitor chooses it, and it is not a
+third published window.
+
+Dependencies: M031 (hard) - the token totals this milestone compares are
+published there. M015, M017, M022, and M028 (hard) - all closed. ADR-0029
+is accepted, and its decision 5 is this milestone's work; its decision 6
+keeps the two published windows in force for now.
+
+Deliverable boundary: the preceding-period query and the published row in
+`rust/src/db/repositories.rs` and `rust/src/public_stats.rs`, the change
+figure and its definition in the statistics renderer, the unit tests in
+`rust/src/public_stats.rs`, the Rust integration target and the tooling
+guard, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/032-a-fixed-preceding-period-and-the-change-against-it.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`, and each milestone's
+implementation plan names which capture carries which section.
+
+User or operator value: a visitor reads the direction of a model's traffic
+without reading two windows side by side, and an operator sees which model
+is gaining or losing the traffic their instance carries.
+
+Exit conditions: each published model carries the change in its token
+volume against the seven-day window one period earlier, with the sign
+carrying the direction; a model with no traffic in the preceding period
+carries no change rather than a percentage of zero; the comparison period
+is fixed, parameter-free, stated on the page, and bounded by the same model
+set the rows carry; the comparison stays inside the disclosure boundary;
+the two published windows, the metric control, the read budget and the
+cache are otherwise unchanged; and no migration, configuration leaf, stored
+state, route or query parameter is added.
+
+Deferred work: the trailing thirty-day window, which is milestone 33 and is
+registered and unimplemented; a visitor-chosen period and a granularity
+control, either of which would qualify ADR-0024 decision 4 and needs a
+decision of its own; and the reference guide's remaining facts, each
+deferred with the condition it needs - unique users and weekly retention,
+which need a member dimension the aggregate store does not carry and which
+re-identify a member at a small denominator; market share by provider,
+which is the disclosure the rollup projection sums away on purpose, and by
+model author, which needs a mapping the repository does not hold; cost per
+session, which needs a session the request log does not record; a
+geographic breakdown, which needs a client address the request log does not
+keep; benchmark scores, which need a third-party catalogue and whose
+provider source is disabled by default; and per-model and comparison pages,
+which need a route family and a per-model view of the store.
+
+### Milestone 33 — The trailing thirty-day window
+
+Class: polish
+
+Objective: the page publishes a third fixed window beside the two it
+already publishes - the trailing thirty days, read from the same aggregate
+store, stated with the same discipline as the other two, and chosen with a
+control that carries no state.
+
+Dependencies: M031 and M032 (hard) - the model's own figures and the
+comparison they carry are published there. ADR-0029 decision 6 defers the
+trailing thirty days to a later milestone under that record, and this is
+that milestone; the decision is taken and no further architecture decision
+is outstanding.
+
+Deliverable boundary: the third window's constant and its queries in
+`rust/src/public_stats.rs` and `rust/src/db/repositories.rs`, the third
+panel and the control in the statistics renderer, the cross-highlight's
+rule set and its derived bound in the public stylesheet and the tooling
+guard, one new Rust integration target, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`, and each milestone's
+implementation plan names which capture carries which section.
+
+User or operator value: a visitor sees a month of traffic beside a week of
+traffic, and an operator's own traffic is judged over a span that matches
+how their members work.
+
+Exit conditions: the page publishes a third labelled window with its own
+figures and its own source statement; the three windows are chosen with a
+native radio group that carries no parameter and no state and exactly the
+checked panel is on screen; the third window's chart and aligned table
+agree and the cross-highlight covers every bucket it can produce, with the
+bound derived from the window constant; every new query groups by model
+alone; the surface stays script-free with its content security policy
+unchanged; and no migration, configuration leaf, stored state, route or
+query parameter is added.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them, and a percentile over the thirty-day window, which the
+aggregate store cannot produce because it keeps a sum rather than a
+distribution.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1679,3 +1837,6 @@ invariant in §2 regressed.
 | 28 | closed | `plans/implementation/public-deployment/028-precision-public-surface-and-operator-markdown-pages.md` | `plans/closure/public-deployment/028-status.md` | None. Hard dependencies M005, M015, M017, M019, M020, M023, and M026 are closed; ADR-0026 and ADR-0027 are accepted. Implemented and closed at baseline `6198e55c`; the closure is `closed` after the precision design system, the operator Markdown page store, the bounded `/site/pages/{slug}` namespace, and the console editor with its server-rendered preview landed with the guards revised against ADR-0026 and ADR-0027. |
 | 29 | closed | `plans/implementation/public-deployment/029-interactive-public-statistics-without-script.md` | `plans/closure/public-deployment/029-status.md` | None. Hard dependencies M015, M017, M022, and M028 are closed; ADR-0028 is accepted. Implemented and closed at baseline `9c59ca5e`; the closure is `closed` after the metric control, the per-bucket tooltip, the chart-aligned table, the per-model share bars, and the cross-highlight landed as markup and a stylesheet, with the evidence pass having found and fixed the cross-highlight's inert selector. |
 | 30 | closed | `plans/implementation/public-deployment/030-corrective-public-statistics-interaction.md` | `plans/closure/public-deployment/030-status.md` | None. Corrective over M029, which is closed; ADR-0028 stands unamended. Implemented and closed at baseline `0bd84932`; the closure is `closed` after the cross-highlight rule set was extended to the derived bucket bound, the aligned table's caption stated the series' model coverage, and an eight-bucket week was captured live with the newest column's hover measured against a neighbouring row. |
+| 31 | closed | `plans/implementation/public-deployment/031-per-model-figures-a-leaderboard-and-a-methodology.md` | `plans/closure/public-deployment/031-status.md` | None. Hard dependencies M015, M017, M022, and M028 are closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after each model's own token, cache and latency figures, the ranked leaderboard, and the methodology block landed, with the served markup captured live. |
+| 32 | closed | `plans/implementation/public-deployment/032-a-fixed-preceding-period-and-the-change-against-it.md` | `plans/closure/public-deployment/032-status.md` | None. Hard dependency M031 is closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after the fixed preceding period and the change against it landed, with the served markup captured live against a model that has a change and a model that has none. |
+| 33 | ready | `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md` | — | None. ADR-0029 decision 6 defers the trailing thirty-day window to this milestone, and M031 and M032 are closed; the plan is registered and unimplemented. |

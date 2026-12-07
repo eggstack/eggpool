@@ -37,7 +37,9 @@ RAISED_SELECTORS = (
 # The rules that may name the monospace stack. Monospace means code, a
 # protocol label, a metric, or navigation; it does not mean a headline. A
 # published price is a metric and an upper-bound marker is a label, so the
-# pricing page names the same stack for its aligned figures.
+# pricing page names the same stack for its aligned figures. The
+# leaderboard's token count and its change are metrics and its rank is an
+# index label, so the model leaderboard names the same stack for them.
 MONO_SELECTORS = (
     ".site-brand",
     ".site-button",
@@ -47,6 +49,9 @@ MONO_SELECTORS = (
     ".site-eyebrow",
     ".site-footer-brand",
     ".site-footer-heading",
+    ".site-leaderboard-change",
+    ".site-leaderboard-rank",
+    ".site-leaderboard-tokens",
     ".site-metric",
     ".site-nav a",
     ".site-pipeline-index",

@@ -152,6 +152,9 @@ pub struct PublicWeekTotals {
 }
 
 /// One model over the week, with its share of the week's requests.
+///
+/// The row carries the model's own figures and nothing else: no provider,
+/// no account, and no member.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublicWeekModel {
     /// Model identifier.
@@ -164,8 +167,33 @@ pub struct PublicWeekModel {
     pub input_tokens: i64,
     /// Output tokens for this model in the week.
     pub output_tokens: i64,
+    /// Tokens served from a provider cache.
+    pub cache_read_tokens: i64,
+    /// Tokens written to a provider cache.
+    pub cache_write_tokens: i64,
+    /// The model's tokens in the week: input plus output.
+    ///
+    /// The cache counters stay beside this figure rather than inside it,
+    /// because a provider's input count may already contain the reads it
+    /// served from a cache.
+    pub tokens: i64,
+    /// This model's tokens in the seven-day window one period earlier.
+    pub previous_tokens: i64,
+    /// The change in this model's tokens against the preceding window, in
+    /// percent.
+    ///
+    /// A model with no traffic in the preceding window has no change to
+    /// report, so the figure is absent rather than a percentage of zero.
+    pub token_change_pct: Option<f64>,
     /// This model's share of the week's requests, in percent.
     pub share_pct: f64,
+    /// This model's share of the week's tokens, in percent.
+    pub token_share_pct: f64,
+    /// Cache reads as a share of this model's input plus cache reads, in
+    /// percent.
+    pub cache_read_share_pct: f64,
+    /// The model's mean upstream latency per request, in milliseconds.
+    pub avg_latency_ms: f64,
 }
 
 /// One model's traffic on one day of the published week.
@@ -218,6 +246,18 @@ pub fn share_pct(part: i64, whole: i64) -> f64 {
 pub fn cache_read_share_pct(cache_read: i64, input: i64) -> f64 {
     let total = input.max(0).saturating_add(cache_read.max(0));
     share_pct(cache_read.max(0), total)
+}
+
+/// The change of one figure against the same figure a period earlier.
+///
+/// A period with nothing to compare against has no change to report, so the
+/// figure is absent rather than a percentage of zero.
+pub fn change_pct(current: i64, previous: i64) -> Option<f64> {
+    if previous <= 0 {
+        return None;
+    }
+    let change = (current - previous) as f64 * 100.0 / previous as f64;
+    Some((change * 10.0).round() / 10.0)
 }
 
 /// Verdict for one public stats read-budget check.
@@ -365,11 +405,12 @@ mod tests {
     use super::{
         CACHE_TTL, PUBLIC_STATS_BUCKET_LIMIT, PUBLIC_STATS_READ_LIMIT, PublicModelStat,
         PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals, PublicWeek,
-        SingleFlightCache, cache_read_share_pct, share_pct,
+        SingleFlightCache, cache_read_share_pct, change_pct, share_pct,
     };
     use crate::db::repositories::{
         PUBLIC_STATS_MODELS_SQL, PUBLIC_STATS_SERIES_SQL, PUBLIC_STATS_TOTALS_SQL,
-        PUBLIC_WEEK_MODELS_SQL, PUBLIC_WEEK_SERIES_SQL, PUBLIC_WEEK_TOTALS_SQL,
+        PUBLIC_WEEK_MODELS_SQL, PUBLIC_WEEK_PREVIOUS_MODELS_SQL, PUBLIC_WEEK_SERIES_SQL,
+        PUBLIC_WEEK_TOTALS_SQL,
     };
     use std::net::{IpAddr, Ipv6Addr};
     use std::sync::Arc;
@@ -474,6 +515,7 @@ mod tests {
             PUBLIC_WEEK_TOTALS_SQL,
             PUBLIC_WEEK_MODELS_SQL,
             PUBLIC_WEEK_SERIES_SQL,
+            PUBLIC_WEEK_PREVIOUS_MODELS_SQL,
         ] {
             let sql = sql.to_ascii_lowercase();
             for column in forbidden {
@@ -507,6 +549,38 @@ mod tests {
         );
         // The day keeps its own source, so the percentiles survive.
         assert!(PUBLIC_STATS_TOTALS_SQL.contains("FROM requests"));
+    }
+
+    #[test]
+    fn the_change_against_a_preceding_period_is_defined_at_every_denominator() {
+        // A period with nothing to compare against has no change to report,
+        // so the figure is absent rather than a percentage of zero.
+        assert_eq!(change_pct(1500, 1200), Some(25.0));
+        assert_eq!(change_pct(600, 450), Some(33.3));
+        assert_eq!(change_pct(450, 600), Some(-25.0));
+        assert_eq!(change_pct(100, 100), Some(0.0));
+        assert_eq!(change_pct(100, 0), None);
+        assert_eq!(change_pct(0, 100), Some(-100.0));
+        assert_eq!(change_pct(0, 0), None);
+    }
+
+    #[test]
+    fn the_preceding_period_is_a_fixed_window_beside_the_published_one() {
+        let sql = PUBLIC_WEEK_PREVIOUS_MODELS_SQL;
+        // The comparison ends where the published week begins, so the two
+        // periods share a boundary rather than overlapping.
+        assert!(sql.contains("datetime('now', '-14 days')"));
+        assert!(sql.contains("datetime('now', '-7 days')"));
+        // It accepts no caller-supplied parameter, so no request can move
+        // the period it compares against.
+        assert!(!sql.contains('?'));
+        // It is bounded by the same published model set the rows carry.
+        assert!(sql.contains("LIMIT 25"));
+        assert_eq!(
+            query_model_limit(PUBLIC_WEEK_PREVIOUS_MODELS_SQL),
+            PUBLIC_WEEK_SERIES_MODEL_LIMIT,
+            "the preceding period must cover the same models the rows publish"
+        );
     }
 
     #[test]

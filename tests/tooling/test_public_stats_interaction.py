@@ -278,6 +278,74 @@ def test_the_caption_states_the_model_bound_the_series_query_carries() -> None:
     )
 
 
+def test_the_leaderboard_publishes_each_models_own_figures() -> None:
+    """A model publishes its own volume, its own cache share, its own latency."""
+    markup = _statistics_markup()
+    assert "site-leaderboard-section" in markup, "the page must carry the leaderboard"
+    assert "site-leaderboard-rank" in markup, "a card must carry its rank"
+    assert "site-leaderboard-tokens" in markup, "a card must carry its tokens"
+    assert "site-leaderboard-facts" in markup, (
+        "a card must carry its cache share and its mean latency"
+    )
+    for heading in (
+        "<th>Rank</th>",
+        "<th>Tokens</th>",
+        "<th>Token share</th>",
+        "<th>Cache reads</th>",
+        "<th>Cache writes</th>",
+        "<th>Cache read share</th>",
+        "<th>Average latency (ms)</th>",
+    ):
+        assert heading in markup, f"the model rows must carry {heading}"
+    # The card repeats the row's figures, so the two cannot drift apart.
+    assert markup.count("render_share_bar(model.token_share_pct)") == 2, (
+        "the card and the row must publish the same token share"
+    )
+
+
+def test_the_week_projection_carries_the_figures_the_models_publish() -> None:
+    """A published figure needs a source in the projection."""
+    repositories = REPOSITORIES.read_text(encoding="utf-8")
+    declaration = repositories.index("pub(crate) const PUBLIC_WEEK_MODELS_SQL")
+    models = repositories[declaration:].split('r#"', 1)[1].split('"#', 1)[0]
+    for column in (
+        "SUM(cache_read_tokens)",
+        "SUM(cache_write_tokens)",
+        "SUM(latency_ms_sum)",
+    ):
+        assert column in models, f"the per-model week query must carry {column}"
+    # The projection still sums away every operator-identifying dimension.
+    for column in ("provider_id", "account_id", "cost_microdollars"):
+        assert column not in models, (
+            f"the per-model week query must not select {column}"
+        )
+
+
+def test_the_methodology_states_every_published_figure() -> None:
+    """A reader must be able to find what a figure means on the page."""
+    markup = _statistics_markup()
+    assert "site-methodology" in markup, "the page must carry the methodology"
+    for figure in (
+        "Windows",
+        "Updates",
+        "Requests",
+        "Errors",
+        "Tokens",
+        "Cache read share",
+        "Token share",
+        "Average latency",
+        "Change against the preceding week",
+        "Model coverage",
+    ):
+        assert f'"{figure}"' in markup, f"the methodology must define {figure}"
+
+
+def test_the_public_surface_never_calls_a_cache_share_a_hit_rate() -> None:
+    """The published ratio has one name, and it is not a hit rate."""
+    surface = SURFACE.read_text(encoding="utf-8").lower()
+    assert "hit rate" not in surface, "the cache read share is never called a hit rate"
+
+
 def test_the_stylesheet_carries_no_program_and_no_remote_asset() -> None:
     """The public surface loads nothing and runs nothing."""
     css = _stylesheet().lower()

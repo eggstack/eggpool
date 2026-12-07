@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The public statistics page publishes what each model carried.** Every model
+  in the published week now carries its own token total and its share of the
+  window's tokens, its cache-read and cache-write counters, its cache read
+  share, and its mean upstream latency — figures the aggregate store already
+  recorded and the week projection already allowed. A ranked leaderboard puts
+  those figures above the complete rows, so a reader sees the shape of the
+  traffic before the table, and a methodology block states on the page how
+  every published figure is collected: which window it belongs to, where its
+  source is, and how each ratio is defined. A model's tokens are its input
+  plus its output tokens, and the cache counters are published beside that
+  figure rather than inside it, because providers disagree about whether an
+  input count already contains a cache read. The cache read share keeps its
+  definition — cache reads over input plus cache reads — and is never called a
+  hit rate. The two fixed windows, their labels, the metric control, the read
+  budget, the cache, and the disclosure boundary are unchanged, and the page
+  still loads nothing and runs nothing.
+
+- **A model can now be read as growing or shrinking.** Each model in the
+  published week carries the change in its token volume against the same
+  seven-day window one period earlier, read from the same aggregate store.
+  The comparison period is fixed: the seven days that end where the published
+  week begins, so no visitor can move it and no request can widen it. The sign
+  carries the direction, and a model with no traffic in the preceding period
+  shows no change at all rather than a percentage of zero. The aggregates are
+  flushed periodically, so the newest period is the less complete of the two
+  and the figure is a direction rather than an exact number. The two published
+  windows stay in force: no third window is published, and the metric
+  control, the read budget, the cache, and the disclosure boundary are
+  unchanged.
+
 - **The public statistics page is interactive, and it runs no program.** A visitor can
   choose the metric on the trailing seven-day window - requests, errors, input tokens, or
   output tokens - and the page draws that metric over the seven days with the busiest models

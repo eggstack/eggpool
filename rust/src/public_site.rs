@@ -375,6 +375,21 @@ overflow:hidden;vertical-align:middle}
 .site-panel:has(.site-chart-col-5:hover) .site-aligned-row-5,
 .site-panel:has(.site-chart-col-6:hover) .site-aligned-row-6,
 .site-panel:has(.site-chart-col-7:hover) .site-aligned-row-7{background:var(--site-surface-2)}
+.site-leaderboard-section .site-leaderboard{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.75rem;margin:0;padding:0;list-style:none}
+.site-leaderboard-item{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.2rem .65rem;align-items:baseline;
+min-width:0;padding:.9rem 1rem;background:var(--site-surface-2);border:1px solid var(--site-border);
+border-radius:var(--site-radius)}
+.site-leaderboard-rank{color:var(--site-muted);font-family:var(--site-mono);font-size:.68rem;letter-spacing:.14em}
+.site-leaderboard-model{font-weight:700;font-size:.98rem;overflow-wrap:anywhere}
+.site-leaderboard-tokens{grid-column:1/-1;font-family:var(--site-mono);font-size:1.3rem;font-weight:700;
+font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.site-leaderboard-change{grid-column:1/-1;color:var(--site-muted);font-family:var(--site-mono);font-size:.78rem;
+letter-spacing:.02em}
+.site-leaderboard-share{grid-column:1/-1;display:flex;align-items:center;gap:.45rem}
+.site-leaderboard-facts{grid-column:1/-1;color:var(--site-muted);font-size:.78rem;line-height:1.55}
+.site-methodology .site-facts th[scope="row"]{width:11rem}
+.site-model-table table{min-width:74rem}
+.site-model-table th,.site-model-table td{white-space:nowrap}
 .site-page-body{max-width:var(--site-measure)}
 @media(min-width:52.0625rem){
  .site-docs-nav{position:sticky;top:1.25rem;box-shadow:var(--site-shadow)}

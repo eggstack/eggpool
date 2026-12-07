@@ -1609,11 +1609,13 @@ fn render_stats(stats: &crate::public_stats::PublicStats) -> String {
     html.push_str(&render_week_summary(week));
     html.push_str(&render_stats_freshness(stats));
     html.push_str(&render_week_metrics(week));
+    html.push_str(&render_week_leaderboard(week));
     html.push_str(&render_week_traffic(week));
     html.push_str(&render_week_models(week));
     html.push_str(&render_stats_metrics(stats));
     html.push_str(&render_stats_chart(stats));
     html.push_str(&render_stats_models(stats));
+    html.push_str(&render_stats_methodology());
     html
 }
 
@@ -1658,6 +1660,38 @@ fn render_week_metrics(week: &crate::public_stats::PublicWeek) -> String {
         ));
     }
     html.push_str("</dl></section>");
+    html
+}
+
+/// The model's own leaderboard: one card per model.
+///
+/// The cards repeat the figures the model rows publish, so a reader sees the
+/// shape of the traffic before the complete rows. Every figure on a card is
+/// text, and the card is decoration over the same numbers, never a second
+/// source of them.
+fn render_week_leaderboard(week: &crate::public_stats::PublicWeek) -> String {
+    if week.models.is_empty() {
+        return String::new();
+    }
+    let mut html = format!(
+        r#"<section class="site-card site-leaderboard-section"><h2>Model leaderboard, last {} days</h2><p class="site-note">The change is against the same seven-day window one period earlier.</p><ol class="site-leaderboard">"#,
+        week.window_seconds / 86_400
+    );
+    for (index, model) in week.models.iter().enumerate() {
+        html.push_str(&format!(
+            r#"<li class="site-leaderboard-item"><span class="site-leaderboard-rank">{:02}</span><span class="site-leaderboard-model">{}</span><span class="site-leaderboard-tokens">{}</span><span class="site-leaderboard-change">{}</span><span class="site-leaderboard-share">{}</span><span class="site-leaderboard-facts">{} requests &middot; {} errors &middot; cache read share {:.1}% &middot; mean latency {} ms</span></li>"#,
+            index + 1,
+            html_escape(&model.model_id),
+            group_digits(model.tokens),
+            html_escape(render_change(model.token_change_pct)),
+            render_share_bar(model.token_share_pct),
+            group_digits(model.requests),
+            group_digits(model.errors),
+            model.cache_read_share_pct,
+            rounded_milliseconds(model.avg_latency_ms)
+        ));
+    }
+    html.push_str("</ol></section>");
     html
 }
 
@@ -1799,29 +1833,55 @@ fn render_aligned_table(
 }
 
 /// The week's per-model rows, each with its share of the week.
+///
+/// The rows carry the model's own figures: its requests and their share, its
+/// tokens and their share, its errors, the two token counts, its cache
+/// counters and their share, and its mean latency. No provider, no account,
+/// and no member appears.
 fn render_week_models(week: &crate::public_stats::PublicWeek) -> String {
     let mut html = String::from(r#"<section class="site-card"><h2>By model, last 7 days</h2>"#);
     if week.models.is_empty() {
         html.push_str("<p>No per-model statistics are available for this window.</p>");
     } else {
         html.push_str(
-            r#"<div class="site-table-wrap"><table><thead><tr><th>Model</th><th>Requests</th><th>Share</th><th>Errors</th><th>Input tokens</th><th>Output tokens</th></tr></thead><tbody>"#,
+            r#"<div class="site-table-wrap site-model-table"><table><thead><tr><th>Rank</th><th>Model</th><th>Requests</th><th>Request share</th><th>Tokens</th><th>Token share</th><th>Token change</th><th>Errors</th><th>Input tokens</th><th>Output tokens</th><th>Cache reads</th><th>Cache writes</th><th>Cache read share</th><th>Average latency (ms)</th></tr></thead><tbody>"#,
         );
-        for model in &week.models {
+        for (index, model) in week.models.iter().enumerate() {
             html.push_str(&format!(
-                r#"<tr><td>{}</td><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+                r#"<tr><td>{:02}</td><td>{}</td><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td></tr>"#,
+                index + 1,
                 html_escape(&model.model_id),
                 group_digits(model.requests),
                 render_share_bar(model.share_pct),
+                group_digits(model.tokens),
+                render_share_bar(model.token_share_pct),
+                html_escape(render_change(model.token_change_pct)),
                 group_digits(model.errors),
                 group_digits(model.input_tokens),
-                group_digits(model.output_tokens)
+                group_digits(model.output_tokens),
+                group_digits(model.cache_read_tokens),
+                group_digits(model.cache_write_tokens),
+                model.cache_read_share_pct,
+                rounded_milliseconds(model.avg_latency_ms)
             ));
         }
         html.push_str("</tbody></table></div>");
     }
     html.push_str("</section>");
     html
+}
+
+/// The change of a model's traffic against the preceding period.
+///
+/// The sign is part of the figure, so a reader does not have to infer a
+/// direction from a bare number. A model with no traffic in the preceding
+/// period has no change to report.
+fn render_change(change: Option<f64>) -> String {
+    match change {
+        Some(value) if value > 0.0 => format!("+{value:.1}%"),
+        Some(value) => format!("{value:.1}%"),
+        None => "—".to_owned(),
+    }
 }
 
 /// The published share, beside a bar that shows it.
@@ -2336,6 +2396,66 @@ fn render_stats_models(stats: &crate::public_stats::PublicStats) -> String {
         html.push_str("</tbody></table></div>");
     }
     html.push_str("</section>");
+    html
+}
+
+/// How the published figures are collected.
+///
+/// The block is code-owned and states each published figure's definition, so
+/// a reader can tell a window, a source, and a definition apart without
+/// leaving the page. It describes the figures the page publishes and states
+/// no figure of its own.
+fn render_stats_methodology() -> String {
+    let rows = [
+        (
+            "Windows",
+            "Two fixed windows: the trailing seven days, read from periodically flushed aggregates, and the trailing twenty-four hours, read from the request log. No visitor can change either, and no figure appears without the window it belongs to.",
+        ),
+        (
+            "Updates",
+            "The aggregates are flushed periodically, so the newest day is still being written while the page is served.",
+        ),
+        (
+            "Requests",
+            "One call to the gateway, counted under the model that answered it.",
+        ),
+        ("Errors", "Requests that finished with an error status."),
+        (
+            "Tokens",
+            "Input tokens plus output tokens, as the provider reported them. Cache reads and cache writes are published beside this figure rather than inside it, because providers disagree about whether an input count already contains a cache read.",
+        ),
+        (
+            "Cache read share",
+            "Cache reads divided by input tokens plus cache reads.",
+        ),
+        (
+            "Token share",
+            "A model's tokens divided by the tokens of its window.",
+        ),
+        (
+            "Average latency",
+            "The summed upstream latency of a model's requests divided by the number of those requests.",
+        ),
+        (
+            "Change against the preceding week",
+            "A model's tokens in the published week against its tokens in the seven-day window one period earlier, read from the same store. The aggregates are flushed periodically, so the newest period is the least complete of the two. A model with no traffic in the preceding period has no change to report.",
+        ),
+        (
+            "Model coverage",
+            "The model rows and the charts cover the busiest models of their window, and their totals are the sum of those rows rather than the window total.",
+        ),
+    ];
+    let mut html = String::from(
+        r#"<section class="site-card site-methodology"><h2>Methodology</h2><p class="site-note">How this page's figures are collected.</p><div class="site-table-wrap site-facts"><table><thead><tr><th scope="col">Figure</th><th scope="col">Definition</th></tr></thead><tbody>"#,
+    );
+    for (figure, definition) in rows {
+        html.push_str(&format!(
+            r#"<tr><th scope="row">{}</th><td>{}</td></tr>"#,
+            html_escape(figure),
+            html_escape(definition)
+        ));
+    }
+    html.push_str("</tbody></table></div></section>");
     html
 }
 

@@ -2357,12 +2357,20 @@ WHERE bucket_start >= datetime('now', '-7 days')
 
 /// The public per-model week query. It groups by model ID alone, so no
 /// provider or account dimension can reach the page.
+///
+/// The cache counters and the latency sum it selects are the ones ADR-0024
+/// already allows the week projection to carry, so a model can publish its
+/// own cache share and its own mean latency without widening the
+/// projection's allowlist.
 pub(crate) const PUBLIC_WEEK_MODELS_SQL: &str = r#"
 SELECT model_id,
   COALESCE(SUM(request_count), 0),
   COALESCE(SUM(error_count), 0),
   COALESCE(SUM(input_tokens), 0),
-  COALESCE(SUM(output_tokens), 0)
+  COALESCE(SUM(output_tokens), 0),
+  COALESCE(SUM(cache_read_tokens), 0),
+  COALESCE(SUM(cache_write_tokens), 0),
+  COALESCE(SUM(latency_ms_sum), 0)
 FROM usage_rollups
 WHERE bucket_start >= datetime('now', '-7 days')
   AND bucket_start < datetime('now')
@@ -2370,6 +2378,34 @@ WHERE bucket_start >= datetime('now', '-7 days')
 GROUP BY model_id
 ORDER BY SUM(request_count) DESC
 LIMIT 25
+"#;
+
+/// The public per-model query for the period before the published week.
+///
+/// It reads the same aggregate store over the seven-day window one period
+/// earlier, and it is bounded by the same busiest-model set the published
+/// rows carry, so the comparison a model is given is against a figure of the
+/// same model in the same bounded set. The window is fixed: no request can
+/// move it, and it accepts no parameter.
+pub(crate) const PUBLIC_WEEK_PREVIOUS_MODELS_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id
+  FROM usage_rollups
+  WHERE bucket_start >= datetime('now', '-7 days')
+    AND bucket_start < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id
+  ORDER BY SUM(request_count) DESC
+  LIMIT 25
+)
+SELECT u.model_id,
+  COALESCE(SUM(u.input_tokens), 0),
+  COALESCE(SUM(u.output_tokens), 0)
+FROM usage_rollups AS u
+JOIN top_models ON top_models.model_id = u.model_id
+WHERE u.bucket_start >= datetime('now', '-14 days')
+  AND u.bucket_start < datetime('now', '-7 days')
+GROUP BY u.model_id
 "#;
 
 /// The public daily series over the week.
@@ -2442,6 +2478,16 @@ struct PublicWeekModelRow {
     model_id: String,
     requests: i64,
     errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    latency_ms_sum: i64,
+}
+
+#[derive(Debug)]
+struct PublicWeekPreviousModelRow {
+    model_id: String,
     input_tokens: i64,
     output_tokens: i64,
 }
@@ -2539,9 +2585,31 @@ impl UsageRollupRepository {
                             errors: row.get(2)?,
                             input_tokens: row.get(3)?,
                             output_tokens: row.get(4)?,
+                            cache_read_tokens: row.get(5)?,
+                            cache_write_tokens: row.get(6)?,
+                            latency_ms_sum: row.get(7)?,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                let mut week_previous_statement =
+                    connection.prepare(PUBLIC_WEEK_PREVIOUS_MODELS_SQL)?;
+                let week_previous = week_previous_statement
+                    .query_map([], |row| {
+                        Ok(PublicWeekPreviousModelRow {
+                            model_id: row.get(0)?,
+                            input_tokens: row.get(1)?,
+                            output_tokens: row.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.model_id,
+                            row.input_tokens.saturating_add(row.output_tokens),
+                        )
+                    })
+                    .collect::<std::collections::BTreeMap<String, i64>>();
                 let mut week_series_statement = connection.prepare(PUBLIC_WEEK_SERIES_SQL)?;
                 let week_series = week_series_statement
                     .query_map([], |row| {
@@ -2610,16 +2678,59 @@ impl UsageRollupRepository {
                         },
                         models: week_models
                             .into_iter()
-                            .map(|model| crate::public_stats::PublicWeekModel {
-                                share_pct: crate::public_stats::share_pct(
-                                    model.requests,
-                                    week_totals.requests,
-                                ),
-                                model_id: model.model_id,
-                                requests: model.requests,
-                                errors: model.errors,
-                                input_tokens: model.input_tokens,
-                                output_tokens: model.output_tokens,
+                            .map(|model| {
+                                // A model's tokens are its input plus its
+                                // output tokens. The cache counters stay
+                                // beside them rather than inside them,
+                                // because a provider's input count may
+                                // already contain the reads it served from
+                                // a cache.
+                                let tokens = model.input_tokens.saturating_add(model.output_tokens);
+                                let window_tokens = week_totals
+                                    .input_tokens
+                                    .saturating_add(week_totals.output_tokens);
+                                // The preceding period is a fixed window
+                                // beside the published one, read from the
+                                // same store, so the change a model is
+                                // given is against its own figure in that
+                                // window and not against a window the
+                                // visitor chose.
+                                let previous_tokens = week_previous
+                                    .get(model.model_id.as_str())
+                                    .copied()
+                                    .unwrap_or_default();
+                                crate::public_stats::PublicWeekModel {
+                                    token_change_pct: crate::public_stats::change_pct(
+                                        tokens,
+                                        previous_tokens,
+                                    ),
+                                    previous_tokens,
+                                    share_pct: crate::public_stats::share_pct(
+                                        model.requests,
+                                        week_totals.requests,
+                                    ),
+                                    token_share_pct: crate::public_stats::share_pct(
+                                        tokens,
+                                        window_tokens,
+                                    ),
+                                    cache_read_share_pct: crate::public_stats::cache_read_share_pct(
+                                        model.cache_read_tokens,
+                                        model.input_tokens,
+                                    ),
+                                    avg_latency_ms: if model.requests > 0 {
+                                        model.latency_ms_sum as f64 / model.requests as f64
+                                    } else {
+                                        0.0
+                                    },
+                                    model_id: model.model_id,
+                                    requests: model.requests,
+                                    errors: model.errors,
+                                    input_tokens: model.input_tokens,
+                                    output_tokens: model.output_tokens,
+                                    cache_read_tokens: model.cache_read_tokens,
+                                    cache_write_tokens: model.cache_write_tokens,
+                                    tokens,
+                                }
                             })
                             .collect(),
                         series: week_series

@@ -128,6 +128,13 @@ the table. All of it is server-rendered markup and stylesheet rules: the public 
 loads no script and no third-party asset, and the control adds no query parameter, so an
 operator's visitors can explore the figures without the instance storing anything about them.
 
+The published week also says what each model carried. Every model carries its own tokens and
+their share of the window, its cache-read and cache-write counters, its cache read share, and
+its mean upstream latency, and each model carries the change in its token volume against the
+same seven-day window one period earlier. The figures come from the aggregates the instance
+already keeps, the comparison is a fixed window no visitor can move, and the page states what
+each published figure means.
+
 Visitors reach the documentation through the landing-page hero buttons and its always-present
 Documentation and topic cards, and through the Documentation and Troubleshooting footer links on
 non-registration pages. The top navigation continues to list only enabled stored public pages.
