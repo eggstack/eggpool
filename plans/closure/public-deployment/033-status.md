@@ -14,7 +14,7 @@ Repository baseline reviewed: `6dcbbb86` on branch `feat/routing-exposure-provid
 
 Implementation commits or pull requests:
 
-- The M033 implementation change set: ADR-0030, the third window's constant, its three aggregate-store queries and their mapping, the window control and the three panels, the stylesheet's window rules and the month's derived cross-highlight, the new Rust integration target, the tooling guards, the documentation, this closure record, the roadmap rows, and the registry rows. The change set was created from `6dcbbb86` on branch `feat/routing-exposure-provider-family-correction`; the implementing commit is named in the follow-up commit that records it, as the M031 and M032 records were. The untracked `artifacts/` tree and `mock.pid` are development artefacts and are not part of this change set.
+- `526ab959` — the M033 implementation: ADR-0030, the third window's constant, its three aggregate-store queries and their mapping, the window control and the three panels, the stylesheet's window rules and the month's derived cross-highlight, the new Rust integration target, the tooling guards, the documentation, this closure record, the roadmap rows, and the registry rows. The change set was created from `6dcbbb86` on branch `feat/routing-exposure-provider-family-correction`. The untracked `artifacts/` tree and `mock.pid` are development artefacts and are not part of this change set.
 
 ## 1. Executive finding
 
