@@ -14,17 +14,16 @@ Repository baseline reviewed: `9c59ca5eb6c3c88e8eb2ca59d280c3ae8821da44` on bran
 
 Implementation commits or pull requests:
 
-- No commit. The change set is uncommitted on branch
-  `feat/routing-exposure-provider-family-correction`, created from `9c59ca5e`.
-  It is the M029 interactive public statistics: the metric control and its four
-  panels, the metric-aware chart with its per-bucket tooltip and spoken
-  description, the chart-aligned table, the per-model share bars, the
-  cross-highlight between the chart and the table, the interaction rules in
-  the public stylesheet, a new Rust integration target, a new tooling guard,
-  and the documentation. It shares a worktree with the Routing Policy and
-  Request Admission change sets, which are separate and untouched by this
-  record. The untracked `artifacts/` tree and `mock.pid` are development
-  artefacts and are not part of this change set.
+- `1976f5b4` — the M029 interactive public statistics page: the metric control
+  and its four panels, the metric-aware chart with its per-bucket tooltip and
+  spoken description, the chart-aligned table, the per-model share bars, the
+  cross-highlight between the chart and the table, the interaction rules in the
+  public stylesheet, a new Rust integration target, a new tooling guard, and
+  the documentation. The change set was created from `9c59ca5e` on branch
+  `feat/routing-exposure-provider-family-correction` and it shares a worktree with the
+  Routing Policy and Request Admission change sets, which are separate and
+  untouched by this record. The untracked `artifacts/` tree and `mock.pid` are
+  development artefacts and are not part of this change set.
 
 ## 1. Executive finding
 
