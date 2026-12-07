@@ -34,6 +34,7 @@ use crate::{
     public_site_docs::{
         DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic, with_origin,
     },
+    public_stats::PUBLIC_WEEK_SERIES_MODEL_LIMIT,
     theme::{PublicPalette, public_palette, public_palette_css, resolve_public_theme},
 };
 
@@ -1751,9 +1752,10 @@ fn render_aligned_table(
         .any(|point| !named.contains(&point.model_id.as_str()));
 
     let mut html = format!(
-        r#"<div class="site-table-wrap site-aligned"><table><caption class="site-caption">{} by {} and model</caption><thead><tr><th scope="col">{}</th>"#,
+        r#"<div class="site-table-wrap site-aligned"><table><caption class="site-caption">{} by {} and model. Figures cover the {} busiest models of the window; Total is their sum, not the window total.</caption><thead><tr><th scope="col">{}</th>"#,
         html_escape(metric.label()),
         html_escape(bucket_noun_lower),
+        PUBLIC_WEEK_SERIES_MODEL_LIMIT,
         html_escape(bucket_noun)
     );
     for (index, model) in named.iter().enumerate() {

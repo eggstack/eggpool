@@ -15,6 +15,15 @@ pub const PUBLIC_STATS_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 /// Length of the fixed trailing week the rollup projection covers, in seconds.
 pub const PUBLIC_WEEK_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
 
+/// The number of models the published week series covers.
+///
+/// The week series query bounds its model set, so the figures the public
+/// page publishes from that series, including the aligned table's Total
+/// column, cover at most this many models. The page states the bound so a
+/// reader cannot take a series total for the window total, and a unit test
+/// pins it against the query's own limit.
+pub(crate) const PUBLIC_WEEK_SERIES_MODEL_LIMIT: usize = 25;
+
 /// Maximum reads admitted for one peer during a budget window.
 ///
 /// The page is cache-backed, so sixty reads per minute permits ordinary
@@ -352,6 +361,7 @@ pub async fn cached(
 
 #[cfg(test)]
 mod tests {
+    use super::PUBLIC_WEEK_SERIES_MODEL_LIMIT;
     use super::{
         CACHE_TTL, PUBLIC_STATS_BUCKET_LIMIT, PUBLIC_STATS_READ_LIMIT, PublicModelStat,
         PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals, PublicWeek,
@@ -365,6 +375,19 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::Barrier;
+
+    /// The model bound a published series query carries.
+    ///
+    /// The bound is read out of the query itself rather than repeated here,
+    /// so the test compares two live values instead of two copies of a
+    /// number.
+    fn query_model_limit(sql: &str) -> usize {
+        sql.lines()
+            .map(str::trim)
+            .find_map(|line| line.strip_prefix("LIMIT "))
+            .and_then(|limit| limit.trim().parse::<usize>().ok())
+            .expect("the published series query bounds its model set")
+    }
 
     fn stats_fixture() -> PublicStats {
         PublicStats {
@@ -467,9 +490,21 @@ mod tests {
             );
         }
         assert!(PUBLIC_WEEK_MODELS_SQL.contains("GROUP BY model_id"));
-        assert!(PUBLIC_WEEK_MODELS_SQL.contains("LIMIT 25"));
         assert!(PUBLIC_WEEK_SERIES_SQL.contains("date(u.bucket_start)"));
-        assert!(PUBLIC_WEEK_SERIES_SQL.contains("LIMIT 25"));
+        // The page states the model coverage of the published series, so the
+        // sentence a reader sees and the bound the query carries are one
+        // number and cannot drift apart. The per-model rows publish the same
+        // selection, so they carry the same bound.
+        assert_eq!(
+            query_model_limit(PUBLIC_WEEK_SERIES_SQL),
+            PUBLIC_WEEK_SERIES_MODEL_LIMIT,
+            "the stated coverage and the series query's bound must be the same number"
+        );
+        assert_eq!(
+            query_model_limit(PUBLIC_WEEK_MODELS_SQL),
+            PUBLIC_WEEK_SERIES_MODEL_LIMIT,
+            "the per-model rows and the series must cover the same models"
+        );
         // The day keeps its own source, so the percentiles survive.
         assert!(PUBLIC_STATS_TOTALS_SQL.contains("FROM requests"));
     }

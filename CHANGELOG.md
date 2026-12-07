@@ -371,6 +371,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The newest day of the published week could not be highlighted, and the
+  aligned table's total could not be reconciled with the window.** The
+  chart-to-table cross-highlight stopped at the seventh daily bucket, while a
+  seven-day week grouped by UTC date can carry eight, so the newest column —
+  the one a visitor reaches first — emphasised no row. The aligned table's
+  Total column sums the published series, whose model set is bounded, so
+  above that bound it could not agree with the week's own figures. The
+  cross-highlight now covers every bucket the week can produce, and the
+  table's caption states which models its rows and Total column cover. The
+  two fixed windows, their labels, their sources, the read budget, the cache,
+  and the disclosure boundary are unchanged.
+
 - **A replayed plan grant could report success for a different amount.** The plan-grant
   handler dropped the confirmation's amount before the idempotency lookup, so a replay
   carrying the same payment reference with a different amount was answered as a replay

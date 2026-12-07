@@ -352,12 +352,18 @@ async fn every_published_figure_is_also_text_in_the_aligned_table() {
         "Output tokens by day and model",
     ] {
         assert!(
-            body.contains(&format!(
-                r#"<caption class="site-caption">{caption}</caption>"#
-            )),
+            body.contains(&format!(r#"<caption class="site-caption">{caption}. "#)),
             "the aligned table names its metric: {caption}"
         );
     }
+    // The Total column sums the published series, whose model set is
+    // bounded, so the caption states what the rows cover.
+    assert!(
+        body.contains(
+            "Figures cover the 25 busiest models of the window; Total is their sum, not the window total.</caption>"
+        ),
+        "the aligned table states the coverage its figures carry: {body}"
+    );
     // The week's own figures, read as text: the model's four requests and
     // the bucket total, beside one error and the two token totals.
     assert!(

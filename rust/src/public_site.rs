@@ -373,7 +373,8 @@ overflow:hidden;vertical-align:middle}
 .site-panel:has(.site-chart-col-3:hover) .site-aligned-row-3,
 .site-panel:has(.site-chart-col-4:hover) .site-aligned-row-4,
 .site-panel:has(.site-chart-col-5:hover) .site-aligned-row-5,
-.site-panel:has(.site-chart-col-6:hover) .site-aligned-row-6{background:var(--site-surface-2)}
+.site-panel:has(.site-chart-col-6:hover) .site-aligned-row-6,
+.site-panel:has(.site-chart-col-7:hover) .site-aligned-row-7{background:var(--site-surface-2)}
 .site-page-body{max-width:var(--site-measure)}
 @media(min-width:52.0625rem){
  .site-docs-nav{position:sticky;top:1.25rem;box-shadow:var(--site-shadow)}

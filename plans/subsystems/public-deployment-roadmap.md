@@ -1478,6 +1478,44 @@ Deferred work: a visitor-facing theme toggle, a web font, a script, a
 third-party asset, a visitor-chosen period or granularity, a cost or
 geography projection, and a metric control on the request-backed day window.
 
+### Milestone 30 — Corrective pass on the public statistics interaction
+
+Class: polish
+
+Objective: close the two defects a post-closure review of milestone 29 found
+in the statistics interaction. The chart-to-table cross-highlight covers every
+daily bucket the week projection can produce, so the newest day's column
+highlights its row again, and the chart-aligned table states which models its
+rows and Total column cover, so a reader cannot take the series total for the
+window total. No window, projection, route, policy, or stored state changes.
+
+Dependencies: M029 (hard) - closed, and the milestone whose interaction this
+repairs. ADR-0028 is accepted and stands unamended: this pass closes two of
+that milestone's exit conditions under its decisions 4 and 7 rather than
+deciding anything new.
+
+Deliverable boundary: the interaction rules in the public stylesheet, the
+aligned table's caption in the statistics renderer, the regression evidence in
+the existing Rust integration target and tooling guard, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/030-corrective-public-statistics-interaction.md`.
+
+User or operator value: the exploration milestone 29 added works on the
+newest day of the published week, which is the column a visitor looks at
+first, and the figures a visitor adds up reconcile with the figures the page
+states.
+
+Exit conditions: every bucket index the week series can emit has a matching
+cross-highlight rule; a reader can tell that the table's rows and Total column
+cover the published series rather than the whole window; the full verification
+matrix passes with the existing public-site and statistics suites unchanged;
+and no migration, configuration leaf, stored state, route, query parameter,
+projection, or window changed.
+
+Deferred work: a `:has()` fallback for an engine that supports the stylesheet
+but not the selector, the day window's hover-only bucket tooltips, and any
+widening of the published series beyond its present bound.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1640,3 +1678,4 @@ invariant in §2 regressed.
 | 27 | closed | `plans/implementation/public-deployment/027-operator-public-startup-truth-for-ingress-and-origin.md` | `plans/closure/public-deployment/027-status.md` | None. Hard dependencies M001, M005, M017, and M023 are closed; ADR-0013 and ADR-0025 are accepted. Implemented and closed at baseline `4d7c41dc`; the closure is `closed` after the deployment, firewall, upgrading, and changelog deltas were applied and the full matrix was run. |
 | 28 | closed | `plans/implementation/public-deployment/028-precision-public-surface-and-operator-markdown-pages.md` | `plans/closure/public-deployment/028-status.md` | None. Hard dependencies M005, M015, M017, M019, M020, M023, and M026 are closed; ADR-0026 and ADR-0027 are accepted. Implemented and closed at baseline `6198e55c`; the closure is `closed` after the precision design system, the operator Markdown page store, the bounded `/site/pages/{slug}` namespace, and the console editor with its server-rendered preview landed with the guards revised against ADR-0026 and ADR-0027. |
 | 29 | closed | `plans/implementation/public-deployment/029-interactive-public-statistics-without-script.md` | `plans/closure/public-deployment/029-status.md` | None. Hard dependencies M015, M017, M022, and M028 are closed; ADR-0028 is accepted. Implemented and closed at baseline `9c59ca5e`; the closure is `closed` after the metric control, the per-bucket tooltip, the chart-aligned table, the per-model share bars, and the cross-highlight landed as markup and a stylesheet, with the evidence pass having found and fixed the cross-highlight's inert selector. |
+| 30 | closed | `plans/implementation/public-deployment/030-corrective-public-statistics-interaction.md` | `plans/closure/public-deployment/030-status.md` | None. Corrective over M029, which is closed; ADR-0028 stands unamended. Implemented and closed at baseline `0bd84932`; the closure is `closed` after the cross-highlight rule set was extended to the derived bucket bound, the aligned table's caption stated the series' model coverage, and an eight-bucket week was captured live with the newest column's hover measured against a neighbouring row. |

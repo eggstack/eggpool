@@ -324,12 +324,20 @@ page vocabulary.
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
-| — | None. | — | — |
+| medium | The chart-to-table cross-highlight's rule set stops at bucket index 6, while a 168-hour week grouped by UTC date yields up to eight daily buckets. | The newest day's column, `site-chart-col-7`, highlights no table row, and `site-aligned-row-7` cannot be reached from the chart. | Closed by `plans/implementation/public-deployment/030-corrective-public-statistics-interaction.md`, work package A. |
+| low | The chart-aligned table's Total column sums the published series, which covers the busiest twenty-five models, while the week's figures sum every rollup. | Above twenty-five models the table's totals do not reconcile with the Requests, Errors, Input tokens, and Output tokens figures on the same page. | Closed by the same corrective plan, work package B. |
 
-The one defect the evidence pass found — the cross-highlight's inert
-selector — was fixed and re-verified before this record was written, and it
-is described in section 6 rather than listed here because it is not
-outstanding.
+The defect the evidence pass found — the cross-highlight's inert selector —
+was fixed and re-verified before this record was written, and it is described
+in section 6 rather than listed here because it is not outstanding.
+
+The two findings above were recorded after this record was written. A
+post-closure review at baseline `0bd84932` measured both against the same
+code: the rule set covers indices 0 to 6 while the week projection can emit
+eight daily buckets, and the Total column sums a series bounded at
+twenty-five models. This record's disposition is unchanged — the milestone
+closed on the evidence in section 4 — and the corrective milestone named in
+the action column is where they are closed.
 
 ## 11. Roadmap disposition
 

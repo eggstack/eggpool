@@ -15,6 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BRANDING = ROOT / "rust" / "src" / "public_site.rs"
 SURFACE = ROOT / "rust" / "src" / "server" / "public_site.rs"
+WEEK_WINDOW = ROOT / "rust" / "src" / "public_stats.rs"
+REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
 
 # The metrics the control offers, in the order it offers them.
 METRICS = ("requests", "errors", "input", "output")
@@ -196,6 +198,84 @@ def test_the_narrow_block_keeps_the_control_on_one_scrolling_row() -> None:
     )
     assert "flex-wrap:nowrap" in narrow, "the options must stay on one row"
     assert "overflow-x:auto" in narrow, "the row must scroll rather than wrap"
+
+
+def _week_window_hours() -> int:
+    """The week window's length in hours, read from the constant that owns it."""
+    source = WEEK_WINDOW.read_text(encoding="utf-8")
+    match = re.search(r"pub const PUBLIC_WEEK_WINDOW_SECONDS: u64 = ([^;]+);", source)
+    assert match, "the week window constant must stay readable"
+    hours = 1
+    for factor in match.group(1).split("*"):
+        factor = factor.strip()
+        assert factor.isdigit(), f"the week window must stay an integer: {factor}"
+        hours *= int(factor)
+    return hours // 3600
+
+
+def _max_week_buckets() -> int:
+    """The most daily buckets the week projection can produce.
+
+    The projection groups by UTC date over a window that begins a fixed
+    distance from now, so a window that starts late in a date and ends early
+    in another touches one more date than its own length in days. The bound
+    is derived from the window constant rather than written down, so a
+    change to the window moves the bound with it.
+    """
+    hours = _week_window_hours()
+    return -(-hours // 24) + 1
+
+
+def test_the_cross_highlight_covers_every_bucket_the_week_can_produce() -> None:
+    """A bucket with no rule emphasises no row."""
+    css = _stylesheet()
+    rules = re.findall(
+        r"\.site-panel:has\(\.site-chart-col-(\d+):hover\)\s*\.site-aligned-row-(\d+)",
+        css,
+    )
+    assert rules, "the chart-to-table cross-highlight must carry rules"
+    mapping = {int(column): int(row) for column, row in rules}
+    for column, row in sorted(mapping.items()):
+        assert column == row, (
+            f"chart column {column} must map to the row at the same index, not {row}"
+        )
+    expected = set(range(_max_week_buckets()))
+    assert set(mapping) == expected, (
+        f"the cross-highlight must cover the bucket indices {sorted(expected)}, "
+        f"not {sorted(mapping)}"
+    )
+
+
+def test_the_caption_states_the_model_bound_the_series_query_carries() -> None:
+    """A total that cannot reconcile with the window must say so."""
+    window = WEEK_WINDOW.read_text(encoding="utf-8")
+    match = re.search(
+        r"pub\(crate\) const PUBLIC_WEEK_SERIES_MODEL_LIMIT: usize = (\d+);", window
+    )
+    assert match, "the published series bound must be named once"
+    stated = int(match.group(1))
+
+    surface = SURFACE.read_text(encoding="utf-8")
+
+    repositories = REPOSITORIES.read_text(encoding="utf-8")
+    declaration = repositories.index("pub(crate) const PUBLIC_WEEK_SERIES_SQL")
+    series = repositories[declaration:].split('r#"', 1)[1].split('"#', 1)[0]
+    limits = {int(limit) for limit in re.findall(r"LIMIT (\d+)", series)}
+    assert limits == {stated}, (
+        f"the caption states {stated} models and the series query carries "
+        f"{sorted(limits)}"
+    )
+
+    caption = re.search(r'<caption class="site-caption">(.*?)</caption>', surface)
+    assert caption, "the aligned table must carry a caption"
+    assert "{} busiest models" in caption.group(1), (
+        "the caption must state the model coverage its figures carry"
+    )
+    start = surface.index('<caption class="')
+    block = surface[start : surface.index(");", start)]
+    assert "PUBLIC_WEEK_SERIES_MODEL_LIMIT" in block, (
+        "the caption must be built from the named constant, not from a literal"
+    )
 
 
 def test_the_stylesheet_carries_no_program_and_no_remote_asset() -> None:
