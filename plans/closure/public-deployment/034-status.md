@@ -15,13 +15,13 @@ Repository baseline reviewed: `4399fcd3` on branch
 
 Implementation commits or pull requests:
 
-- The implementing commit is named in the follow-up commit that records it,
-  because a commit cannot carry its own hash. The change set was created from
-  `4399fcd3` on branch `feat/routing-exposure-provider-family-correction`.
-  It carries the shortened copy, the Rust target's asserted definitions, the
-  tooling guard, this closure record, the roadmap rows, and the registry rows.
-  The untracked `artifacts/` tree and `mock.pid` are development artefacts
-  and are not part of the change set.
+- `59bc1c57` — the M034 implementation: the shortened copy in the
+  statistics renderer, the Rust target's asserted definitions, the tooling
+  guard, this closure record, the roadmap rows, the registry rows, and the
+  documentation. The change set was created from `4399fcd3` on branch
+  `feat/routing-exposure-provider-family-correction`. The untracked
+  `artifacts/` tree and `mock.pid` are development artefacts and are not
+  part of the change set.
 
 ## 1. Executive finding
 
