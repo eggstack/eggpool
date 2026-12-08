@@ -2611,11 +2611,11 @@ fn render_stats_methodology() -> String {
     let rows = [
         (
             "Windows",
-            "Three fixed windows: the trailing thirty days and the trailing seven days, read from periodically flushed aggregates, and the trailing twenty-four hours, read from the request log. A control chooses which of them is on screen; no visitor can change what a window covers, and no figure appears without the window it belongs to.",
+            "Three fixed windows: the trailing thirty days and the trailing seven days from flushed aggregates, and the trailing twenty-four hours from the request log; a control chooses which is on screen, and no request can change what a window covers.",
         ),
         (
             "Updates",
-            "The aggregates are flushed periodically, so the newest day is still being written while the page is served.",
+            "The aggregates are flushed periodically, so the newest day is still being written.",
         ),
         (
             "Requests",
@@ -2624,7 +2624,7 @@ fn render_stats_methodology() -> String {
         ("Errors", "Requests that finished with an error status."),
         (
             "Tokens",
-            "Input tokens plus output tokens, as the provider reported them. Cache reads and cache writes are published beside this figure rather than inside it, because providers disagree about whether an input count already contains a cache read.",
+            "Input tokens plus output tokens, as the provider reported them, with cache reads and cache writes published beside the figure.",
         ),
         (
             "Cache read share",
@@ -2640,11 +2640,11 @@ fn render_stats_methodology() -> String {
         ),
         (
             "Change against the preceding week",
-            "A model's tokens in the published week against its tokens in the seven-day window one period earlier, read from the same store. The aggregates are flushed periodically, so the newest period is the least complete of the two. A model with no traffic in the preceding period has no change to report.",
+            "A model's tokens in the published week against its tokens in the seven-day window one period earlier; a model with no traffic in that period has no change to report.",
         ),
         (
             "Model coverage",
-            "The model rows and the charts cover the busiest models of their window, and their totals are the sum of those rows rather than the window total.",
+            "The model rows and the charts cover the busiest models of their window, and their totals are the sum of those rows, not the window total.",
         ),
     ];
     let mut html = String::from(

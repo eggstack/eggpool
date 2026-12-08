@@ -1677,6 +1677,46 @@ aggregate store cannot produce because it keeps a sum rather than a
 distribution. The reference guide's daily-or-weekly control is the window
 control this milestone publishes, so it is no longer deferred.
 
+### Milestone 34 — The methodology in one sentence each
+
+Class: polish
+
+Objective: the public statistics page's methodology block states what each
+published figure means in one sentence at most, so a reader finds the
+definition without reading an essay to get to it.
+
+Dependencies: M031 and M033 (hard) - the block and the third window it
+names are published there. ADR-0029 decision 4 is the contract: the block
+states each published figure's definition, and a one-sentence definition
+still does. No new decision is outstanding.
+
+Deliverable boundary: the ten definitions in
+`rust/src/server/public_site.rs::render_stats_methodology`, the Rust
+target's asserted definitions, one tooling guard that pins the
+one-sentence rule, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/034-the-methodology-in-one-sentence-each.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`, and `ref_5.png` is the
+methodology table whose one-line-per-figure shape this milestone's copy
+follows.
+
+User or operator value: a visitor reads a definition, not a paragraph, and
+the page says the same thing about every figure instead of making three
+figures the long ones.
+
+Exit conditions: every definition is one sentence at most and the block
+defines the same ten published figures; the served page carries the
+shortened definitions; a tooling guard fails against a two-sentence
+definition; the figures, the disclosure boundary, the script-free surface,
+the read budget and the cache are unchanged; and no migration,
+configuration leaf, stored state, route or query parameter is added.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them. The reference's methodology table is the shape this copy
+follows, so nothing about it stays deferred.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -1843,3 +1883,4 @@ invariant in §2 regressed.
 | 31 | closed | `plans/implementation/public-deployment/031-per-model-figures-a-leaderboard-and-a-methodology.md` | `plans/closure/public-deployment/031-status.md` | None. Hard dependencies M015, M017, M022, and M028 are closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after each model's own token, cache and latency figures, the ranked leaderboard, and the methodology block landed, with the served markup captured live. |
 | 32 | closed | `plans/implementation/public-deployment/032-a-fixed-preceding-period-and-the-change-against-it.md` | `plans/closure/public-deployment/032-status.md` | None. Hard dependency M031 is closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after the fixed preceding period and the change against it landed, with the served markup captured live against a model that has a change and a model that has none. |
 | 33 | closed | `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md` | `plans/closure/public-deployment/033-status.md` | None. Hard dependencies M031 and M032 are closed, and ADR-0030 is accepted. Implemented and closed at baseline `6dcbbb86`; the closure is `closed` after the third fixed window, the window control, and the cross-highlight's derived bucket bound landed, with the served markup captured live. |
+| 34 | closed | `plans/implementation/public-deployment/034-the-methodology-in-one-sentence-each.md` | `plans/closure/public-deployment/034-status.md` | None. Hard dependencies M031 and M033 are closed, and ADR-0029 decision 4 is the contract the copy keeps. Implemented and closed at baseline `4399fcd3`; the closure is `closed` after every methodology definition became one sentence at most and a tooling guard pinned the rule, with the served markup captured live. |

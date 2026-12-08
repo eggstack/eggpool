@@ -383,6 +383,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The public statistics page's methodology says it in one sentence each.**
+  The methodology block still defines every published figure, but each definition
+  is now a single sentence: the windows say which stores they read and that no
+  request can move one, the token figure says where the cache counters sit
+  beside it, and the change against the preceding week says what a model with
+  no earlier traffic shows. A tooling guard keeps the rule, so a later definition
+  cannot grow back into an essay. The block publishes no figure of its own, and
+  the figures, the windows, the disclosure boundary, the read budget, the
+  cache, and the script-free surface are unchanged.
 - **An operator-public instance states its ingress truth at startup.** A `public-paid`
   instance now refuses to start without a declared public origin and names the
   configuration leaf that is missing; that origin is the registration base URL which

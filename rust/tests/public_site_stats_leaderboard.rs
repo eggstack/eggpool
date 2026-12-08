@@ -395,10 +395,10 @@ async fn the_page_states_how_its_figures_are_collected() {
         "the page carries the methodology: {body}"
     );
     for definition in [
-        "Input tokens plus output tokens, as the provider reported them.",
+        "Input tokens plus output tokens, as the provider reported them, with cache reads and cache writes published beside the figure.",
         "Cache reads divided by input tokens plus cache reads.",
         "A model&#x27;s tokens divided by the tokens of its window.",
-        "Three fixed windows: the trailing thirty days and the trailing seven days",
+        "Three fixed windows: the trailing thirty days and the trailing seven days from flushed aggregates, and the trailing twenty-four hours from the request log",
     ] {
         assert!(
             body.contains(definition),

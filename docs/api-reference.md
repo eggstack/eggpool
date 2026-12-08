@@ -272,7 +272,7 @@ cache-write counters, its cache read share, and its mean upstream latency, taken
 counters the aggregate store already keeps and the week projection was already allowed to
 select. A ranked leaderboard repeats those figures above the complete rows, so a reader sees
 the shape of the traffic before the table, and a methodology block on the same page states what
-each published figure means and where it comes from. The cache counters are published beside
+each published figure means and where it comes from, in one sentence each. The cache counters are published beside
 the token figure rather than inside it, because providers disagree about whether an input count
 already contains a cache read.
 

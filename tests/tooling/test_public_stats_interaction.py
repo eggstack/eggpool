@@ -432,6 +432,34 @@ def test_the_methodology_states_every_published_figure() -> None:
         assert f'"{figure}"' in markup, f"the methodology must define {figure}"
 
 
+def _methodology_definitions() -> list[tuple[str, str]]:
+    """The (figure, definition) pairs the methodology block renders."""
+    source = SURFACE.read_text(encoding="utf-8")
+    start = source.index("fn render_stats_methodology(")
+    rows_start = source.index("let rows = [", start)
+    rows_end = source.index("];", rows_start)
+    pairs = re.findall(r'"([^"]+)",\s*"([^"]+)"', source[rows_start:rows_end])
+    return pairs
+
+
+def test_every_methodology_definition_is_one_sentence() -> None:
+    """A definition says what the figure is, and stops there."""
+    definitions = _methodology_definitions()
+    assert len(definitions) == 10, (
+        "the methodology must define every published figure exactly once"
+    )
+    for figure, definition in definitions:
+        sentences = [
+            part for part in re.split(r"[.!?](?:\s|$)", definition) if part.strip()
+        ]
+        assert len(sentences) <= 1, (
+            f"the {figure} definition must be one sentence: {definition}"
+        )
+        assert len(definition) <= 260, (
+            f"the {figure} definition must stay short: {definition}"
+        )
+
+
 def test_the_public_surface_never_calls_a_cache_share_a_hit_rate() -> None:
     """The published ratio has one name, and it is not a hit rate."""
     surface = SURFACE.read_text(encoding="utf-8").lower()
