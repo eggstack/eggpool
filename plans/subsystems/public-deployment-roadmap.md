@@ -352,6 +352,24 @@ envelope and needs its own decision.
 - ADR-0016 → M014 (decision, satisfied): the record is accepted and supersedes
   ADR-0015 decision 2's fixed order, so the contract M014 implements is in
   force.
+- M031 and M033 → M035 (hard): the published figures and the window control
+  that a caller-chosen period replaces are published there, and both are
+  closed.
+- M031 → M036 to M043 (hard): the published figures and the store they are
+  read from; every deferred milestone publishes beside the figures M031
+  established.
+- the disclosure record → M036 to M041 (decision, outstanding): each fact
+  needs a decision no existing record makes, so the milestone is blocked
+  until one is accepted; the family may share a single record.
+- the period record → M035 (decision, outstanding): a caller-chosen period
+  qualifies ADR-0024 decision 8, ADR-0028 decision 3, ADR-0030 decision 3,
+  and ADR-0017 decision 6.
+- the route record → M042 (decision, outstanding): a route family and a
+  comparison form qualify ADR-0025, ADR-0024 decision 8, and ADR-0028
+  decision 2.
+- the distribution record → M043 (decision, outstanding): a quantile needs a
+  distribution the aggregate store does not carry, and the record fixes the
+  buckets and the resolution the published figure claims.
 
 ## 7. Milestones
 
@@ -1651,6 +1669,30 @@ measurement; and per-model and comparison pages, whose store side the rollup
 already carries and whose route side `is_public_site_path` lists one exact
 literal at a time.
 
+Each of those facts is now registered as a milestone of its own, and every
+one of them is blocked on the decision it needs rather than on code: M035 (a
+caller-chosen period) at
+`plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md`,
+M036 (unique users and weekly-retention) at
+`plans/implementation/public-deployment/036-unique-users-and-weekly-retention.md`,
+M037 (market share by provider) at
+`plans/implementation/public-deployment/037-market-share-by-provider.md`,
+M038 (market share by model author) at
+`plans/implementation/public-deployment/038-market-share-by-model-author.md`,
+M039 (cost per session) at
+`plans/implementation/public-deployment/039-cost-per-session.md`, M040 (a
+geographic breakdown) at
+`plans/implementation/public-deployment/040-a-geographic-breakdown.md`, M041
+(benchmark scores) at
+`plans/implementation/public-deployment/041-benchmark-scores.md`, M042
+(per-model and comparison pages) at
+`plans/implementation/public-deployment/042-per-model-and-comparison-pages.md`,
+and M043 (a percentile over the thirty-day window) at
+`plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md`.
+The six disclosure milestones M036 to M041 may share one accepted decision
+record; M035 and M042 need one each, because a period a caller may name and
+a route family are different kinds of decision.
+
 ### Milestone 33 — The trailing thirty-day window
 
 Class: polish
@@ -1698,6 +1740,11 @@ records them, and a percentile over the thirty-day window, which the
 aggregate store cannot produce because it keeps a sum rather than a
 distribution. The reference guide's daily-or-weekly control is the window
 control this milestone publishes, so it is no longer deferred.
+The percentile is registered as milestone 43 at
+`plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md`,
+which is blocked on the decision about the distribution the aggregate store
+must carry; the remaining facts are registered as milestone 32 now records
+them.
 
 ### Milestone 34 — The methodology in one sentence each
 
@@ -1738,6 +1785,414 @@ configuration leaf, stored state, route or query parameter is added.
 Deferred work: the reference guide's remaining facts, as milestone 32
 records them. The reference's methodology table is the shape this copy
 follows, so nothing about it stays deferred.
+
+### Milestone 35 — A caller-chosen statistics window
+
+Class: capability
+
+Objective: let a visitor name the period the statistics page reports, so the
+page can answer a question about a period no trailing window covers.
+
+Dependencies: M031 and M033 (hard) — the published figures and the window
+control this milestone replaces are published there, and both are closed.
+ADR-0024 decision 8, ADR-0028 decision 3, ADR-0030 decisions 2 and 3, and
+ADR-0017 decision 6 forbid exactly what this milestone proposes. A new ADR
+(the next global number) is a hard dependency: it must decide the period
+vocabulary, the bounds and the validation of a chosen period, the cache key
+and read budget it implies, the cost of a period no index answers, and the
+degradation for an out-of-range period. The milestone is blocked until that
+record is accepted.
+
+Deliverable boundary: the period parameter and its parser, the window
+binding in the projection queries in `rust/src/public_stats.rs` and
+`rust/src/db/repositories.rs`, the cache key and the read-budget accounting,
+the period labelling and control in `rust/src/server/public_site.rs`, the
+guards, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_1.png` is the
+model-data header with the reference's own daily-or-weekly control, which
+ADR-0030 already answered, and this milestone deliberately goes beyond it.
+
+User or operator value: a reader asks about a period the three trailing
+windows cannot answer — the quarter before a release, the calendar month
+that ended — and an operator can show a visitor the traffic of a period they
+chose.
+
+Exit conditions: a visitor names a period and the page reports that period's
+figures, labelled with the period they belong to; the named period's figures
+equal the fixed window's figures over the same span; an out-of-range,
+unparsable, or unanswerable period is refused with a typed outcome and
+publishes no figure; the read budget, the cache, the model bound, and the
+granularity are unchanged; the disclosure boundary and the script-free
+surface are unchanged; and no stored state, configuration leaf, or migration
+is added unless the accepted ADR required one.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 36 — Unique users and weekly retention
+
+Class: capability
+
+Objective: publish how many distinct members used the instance over a
+published window, and what share of a cohort came back in a later window.
+
+Dependencies: M031 (hard) — the published figures and the methodology block
+these two definitions join are published there, and it is closed. ADR-0029
+decision 7 keeps both figures out, and ADR-0017 decision 5 keeps the
+projection free of member identity. A new ADR (the next global number) is a
+hard dependency: it must decide whether a member-derived count may be
+published at all, the minimum denominator below which no count is published,
+the cohort and the retention window, and the aggregate that carries the
+member key. The milestone is blocked until that record is accepted.
+
+Deliverable boundary: the member-keyed aggregate and its flush if the
+accepted ADR requires one, the distinct-member count and the retention
+figure in the projection queries, the panels and their one-sentence
+definitions in `rust/src/server/public_site.rs`, the guards, and the
+documentation.
+
+Identifier: `plans/implementation/public-deployment/036-unique-users-and-weekly-retention.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_2.png` is the
+new-models, unique-users and weekly-retention sections this milestone
+answers.
+
+User or operator value: a reader can tell how many people an instance
+actually serves, which is the first question a shared instance raises, and an
+operator can see whether the members who signed up are the members who
+stay.
+
+Exit conditions: the page publishes a distinct-member count and a retention
+figure, each labelled with its window and defined in one sentence; a window
+below the accepted ADR's minimum denominator publishes no count and states
+that it was withheld; no member is identified; shared-key traffic is
+excluded from the count and the exclusion is stated; the published models,
+their windows, their figures, the read budget, the cache, and the script-free
+surface are unchanged; and no stored state, configuration leaf, or migration
+is added unless the accepted ADR required one.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 37 — Market share by provider
+
+Class: capability
+
+Objective: publish which providers carried the traffic behind the published
+models, as a share of the window.
+
+Dependencies: M031 (hard) — the published figures and the store this share is
+read from are published there, and it is closed. ADR-0024 decision 2 sums the
+provider dimension away on purpose and ADR-0017 decision 5 keeps the
+projection grouped by model alone. A new ADR (the next global number) is a
+hard dependency: it must decide whether a provider may be named on the
+public surface, which provider dimension may be published, what the share is
+measured over, and the rule that keeps a share from re-identifying an
+account or a single upstream. The milestone is blocked until that record is
+accepted.
+
+Deliverable boundary: the provider grouping query in
+`rust/src/db/repositories.rs`, the panel and its one-sentence definition in
+`rust/src/server/public_site.rs`, the revised forbidden-column guard, and the
+documentation.
+
+Identifier: `plans/implementation/public-deployment/037-market-share-by-provider.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_4.png` is the
+cache-ratio tail with the market-share section this milestone answers for the
+provider dimension.
+
+User or operator value: a reader can see whether an instance's traffic
+concentrates on one upstream, and an operator can see which provider their
+members actually reach.
+
+Exit conditions: the page publishes a provider share for a published window,
+labelled with that window and defined in one sentence; the shares sum to the
+window's total; no account, credential, cost, byte count, error text,
+request identity, or member reaches the page; the provider-free projections
+stay provider-free; the published models, their windows, their figures, the
+read budget, the cache, and the script-free surface are unchanged; and no
+stored state, configuration leaf, or migration is added unless the accepted
+ADR required one.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 38 — Market share by model author
+
+Class: capability
+
+Objective: publish which authors' models carried the traffic, as a share of
+the window, over a mapping the instance owns.
+
+Dependencies: M031 (hard) — the published figures and the store this share is
+read from are published there, and it is closed. ADR-0029 decision 7 keeps
+market share by author out, and ADR-0017 decision 5 keeps the projection
+grouped by model alone. A new ADR (the next global number) is a hard
+dependency: it must decide where the model-to-author mapping comes from and
+who owns it, what counts as an author, whether an author may be named, and
+how an unmapped model is presented. The milestone is blocked until that
+record is accepted.
+
+Deliverable boundary: the mapping in the shape the accepted ADR chose, the
+author grouping query in `rust/src/db/repositories.rs`, the panel and its
+one-sentence definition in `rust/src/server/public_site.rs`, the guards, and
+the documentation.
+
+Identifier: `plans/implementation/public-deployment/038-market-share-by-model-author.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_4.png` is the
+cache-ratio tail with the market-share section this milestone answers for the
+author dimension.
+
+User or operator value: a reader can see the shape of an ecosystem behind a
+model's name, and an operator can see whether their instance's traffic
+depends on one author's models.
+
+Exit conditions: the page publishes an author share for a published window,
+labelled with that window and defined in one sentence; the shares sum to the
+window's total; a model with no mapping is published as unmapped and is
+never assigned by inference; a model resolves to exactly one author; the
+mapping's authority is stated on the page; the provider-free projections stay
+provider-free; and no stored state or configuration leaf is added unless the
+accepted ADR chose one.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 39 — Cost per session
+
+Class: capability
+
+Objective: publish what a session of use costs the instance, beside the
+per-model and per-window figures the page already publishes.
+
+Dependencies: M031 (hard) — the published figures and the methodology block
+this definition joins are published there, and it is closed. ADR-0024
+decision 2 forbids the cost column, ADR-0017 decision 5 keeps the projection
+free of cost, and ADR-0029 decision 7 keeps the figure out. A new ADR (the
+next global number) is a hard dependency: it must decide whether cost may be
+published at all, what an inference session is, which cost is published, the
+currency and the unit, and the suppression rule that keeps a small session's
+cost from being a pricing signal. The milestone is blocked until that record
+is accepted.
+
+Deliverable boundary: the session derivation and the cost projection, the
+panel and its one-sentence definition in `rust/src/server/public_site.rs`,
+the revised forbidden-column guard, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/039-cost-per-session.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_3.png` is the retention
+tail with session cost, token cost and cache ratio this milestone answers
+for the session dimension.
+
+User or operator value: a reader can see what the traffic they caused costs,
+and an operator can see what a member's work costs the instance.
+
+Exit conditions: the page publishes a cost per session for a published
+window, labelled with that window, its unit, and its definition; the page
+states what a session is and what the cost covers; a session below the
+accepted ADR's threshold is withheld and the withheld state names the reason;
+no published figure is derived from a settlement record and no published cost
+becomes a price, a quote, or a charge; the billing paths are unchanged; and
+no stored state, configuration leaf, or migration is added unless the
+accepted ADR required one.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 40 — A geographic breakdown
+
+Class: capability
+
+Objective: publish where the traffic behind the published windows comes from,
+as a share of the window, at the granularity the accepted ADR admits.
+
+Dependencies: M031 (hard) — the published figures and the store this share is
+read from are published there, and it is closed. ADR-0024 decision 2 forbids
+the geography-bearing dimensions, and ADR-0017 decision 5 keeps the
+projection free of geography. A new ADR (the next global number) is a hard
+dependency: it must decide whether geography may be published, at what
+granularity, where the geolocation source comes from and who licenses it,
+what the ingress change may record and under what trust rule, and the
+minimum traffic a region needs before it is published. The milestone is
+blocked until that record is accepted.
+
+Deliverable boundary: the ingress change that records a client address, the
+geolocation source and the derivation, the region-keyed aggregate if the
+accepted ADR requires one, the panel and its one-sentence definition in
+`rust/src/server/public_site.rs`, the guards, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/040-a-geographic-breakdown.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_4.png` is the
+cache-ratio tail with the geographic breakdown this milestone answers.
+
+User or operator value: a reader can see where an instance's users are, and
+an operator can see that traffic is not coming from where they assumed.
+
+Exit conditions: the page publishes a geographic share for a published window,
+labelled with that window, its granularity, and its definition; the shares
+sum to the window's total and a region below the accepted ADR's minimum
+traffic is not published; no raw address reaches the page or the aggregate
+store; an untrusted forwarded address is never believed and the trust rule is
+documented; the admission, publication, and settlement paths are unchanged;
+and no stored state, configuration leaf, or migration is added unless the
+accepted ADR required one.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 41 — Benchmark scores
+
+Class: capability
+
+Objective: publish, beside a model's own figures, the benchmark scores the
+instance already collects for it, credited to the party that produced them.
+
+Dependencies: M031 (hard) — the published figures and the model rows the
+score sits beside are published there, and it is closed. ADR-0029 decision 7
+keeps benchmark scores out, and ADR-0017 decision 5 holds that the
+interaction publishes no column the projection does not already select. A new
+ADR (the next global number) is a hard dependency: it must decide whether a
+third party's score may be published on an unauthenticated surface, which
+source may be credited, whether the score is a claim or a measurement, the
+freshness statement a cached third-party figure needs, and the attribution
+the source's terms require. The milestone is blocked until that record is
+accepted.
+
+Deliverable boundary: the read from the model-info store, the panel and its
+one-sentence definition in `rust/src/server/public_site.rs`, the guards, and
+the documentation.
+
+Identifier: `plans/implementation/public-deployment/041-benchmark-scores.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_4.png` is the
+cache-ratio tail with the benchmarks section this milestone answers.
+
+User or operator value: a reader can see how a model has been evaluated
+elsewhere, beside what it actually did on this instance, without the two
+being read as the same kind of fact.
+
+Exit conditions: the page publishes a benchmark score for a model, labelled
+with its source, its age, and its definition; a published score is never
+presented as this instance's measurement and never influences routing,
+pricing, or admission; a model whose operator hid its benchmark sources
+publishes no score; serving the page makes no outbound request; the
+disclosure boundary and the script-free surface are unchanged; and no
+stored state, configuration leaf, or migration is added unless the accepted
+ADR required one.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 42 — Per-model and comparison pages
+
+Class: capability
+
+Objective: publish a page per model and a page that compares two models, so
+a reader can read about one model or read two against each other.
+
+Dependencies: M031 and M033 (hard) — the per-model figures and the window
+control these pages sit beside are published there, and both are closed.
+ADR-0025 fixes the discovery artefacts and the one declared origin, ADR-0024
+decision 8 forbids a query parameter that changes a bound, and ADR-0028
+decision 2 refuses a view state in the URL on this surface. A new ADR (the
+next global number) is a hard dependency: it must decide the route family
+and its bound, how a comparison names two models without putting
+caller-controlled state on the surface, what the sitemap may list given
+that a model set is unbounded, and the canonical rule for a path outside the
+stored page vocabulary. The milestone is blocked until that record is
+accepted.
+
+Deliverable boundary: the route family and the profile-gated predicate in
+`rust/src/server/middleware.rs`, the per-model and comparison handlers in
+`rust/src/server/public_site.rs`, the sitemap and the canonical rule, the
+guards, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; `ref_5.png` is the
+methodology table and the model comparisons this milestone answers.
+
+User or operator value: a reader reads about the model they care about
+instead of finding it in a leaderboard, and an operator can point a visitor
+at one model rather than at a page.
+
+Exit conditions: a per-model page publishes that model's own figures over a
+published window, labelled with the window and defined in one sentence each;
+a comparison publishes two models against each other with no
+caller-controlled state the accepted ADR did not admit; the path list stays
+exact-literal or is deliberately bounded by the accepted ADR, and a closed
+instance mounts none of it; the sitemap lists exactly what the accepted ADR
+admits and a canonical is built from the declared origin; the stored page
+vocabulary stays at eight slugs and the documentation vocabulary at six
+topics; and the disclosure boundary is unchanged.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
+
+### Milestone 43 — A percentile over the thirty-day window
+
+Class: capability
+
+Objective: publish the time-to-first-token percentiles over the thirty-day
+window beside that window's other figures, so a reader can compare a month's
+quality with the day's exact percentiles.
+
+Dependencies: M031 and M033 (hard) — the published figures and the third
+window this figure joins are published there, and both are closed. ADR-0024
+decision 3 kept the day on the request-backed queries because the aggregate
+store carries sums rather than a distribution, and ADR-0030 decision 1
+publishes the month from that store. A new ADR (the next global number) is a
+hard dependency: it must decide which measure the percentile is over, which
+quantiles are published, the distribution the aggregate store must carry and
+how its buckets merge, whether the published percentile is an exact figure or
+an estimate, and whether the day's exact percentiles and the month's
+estimated percentiles may share one presentation. The milestone is blocked
+until that record is accepted.
+
+Deliverable boundary: the additive migration and the histogram the accepted
+ADR specifies, the flush write, the quantile read in
+`rust/src/db/repositories.rs`, the figure and its one-sentence definition in
+`rust/src/server/public_site.rs`, the guards, and the documentation.
+
+Identifier: `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md`.
+
+Reference captures: the five screenshots of the reference guide live at
+`/Users/davidbowman/projects/references/eggui`; this milestone's figure is
+the percentile the request-backed day already publishes, carried over the
+rollup-backed month, and the reference guide is a guide for facts and layout,
+never for an interaction model.
+
+User or operator value: a reader can see whether a model's traffic was fast
+over a month and not only over a day, and an operator can see a quality
+trend rather than a single day's reading.
+
+Exit conditions: the thirty-day window publishes a percentile over the
+accepted ADR's measure and quantiles, labelled with its window and its
+definition; the published figure states that it is an estimate and states the
+resolution that bounds it; the day window's exact percentiles are unchanged
+and the day and the month are never blended; a window whose histogram is
+empty publishes no percentile and names the reason; the aggregate store's
+existing counters are unchanged and the histogram is written in the flush's
+own transaction; and the disclosure boundary, the read budget, the cache,
+and the script-free surface are unchanged.
+
+Deferred work: the reference guide's remaining facts, as milestone 32
+records them and now points at by plan.
 
 ## 8. Cross-cutting requirements
 
@@ -1906,3 +2361,12 @@ invariant in §2 regressed.
 | 32 | closed | `plans/implementation/public-deployment/032-a-fixed-preceding-period-and-the-change-against-it.md` | `plans/closure/public-deployment/032-status.md` | None. Hard dependency M031 is closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after the fixed preceding period and the change against it landed, with the served markup captured live against a model that has a change and a model that has none. |
 | 33 | closed | `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md` | `plans/closure/public-deployment/033-status.md` | None. Hard dependencies M031 and M032 are closed, and ADR-0030 is accepted. Implemented and closed at baseline `6dcbbb86`; the closure is `closed` after the third fixed window, the window control, and the cross-highlight's derived bucket bound landed, with the served markup captured live. |
 | 34 | closed | `plans/implementation/public-deployment/034-the-methodology-in-one-sentence-each.md` | `plans/closure/public-deployment/034-status.md` | None. Hard dependencies M031 and M033 are closed, and ADR-0029 decision 4 is the contract the copy keeps. Implemented and closed at baseline `4399fcd3`; the closure is `closed` after every methodology definition became one sentence at most and a tooling guard pinned the rule, with the served markup captured live. |
+| 35 | blocked | `plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md` | — | Hard: an accepted ADR for the period a visitor may name, its bounds, its validation, its cache key, and its read cost. |
+| 36 | blocked | `plans/implementation/public-deployment/036-unique-users-and-weekly-retention.md` | — | Hard: an accepted ADR for whether a member-derived count may be published, the minimum denominator, the cohort, and the member-keyed aggregate. |
+| 37 | blocked | `plans/implementation/public-deployment/037-market-share-by-provider.md` | — | Hard: an accepted ADR for whether a provider may be named, which provider dimension is published, and the disclosure rule. |
+| 38 | blocked | `plans/implementation/public-deployment/038-market-share-by-model-author.md` | — | Hard: an accepted ADR for where the model-to-author mapping comes from, who owns it, and whether an author may be named. |
+| 39 | blocked | `plans/implementation/public-deployment/039-cost-per-session.md` | — | Hard: an accepted ADR for whether cost may be published, what an inference session is, and the suppression rule. |
+| 40 | blocked | `plans/implementation/public-deployment/040-a-geographic-breakdown.md` | — | Hard: an accepted ADR for whether geography may be published, at what granularity, from what source, and under what ingress trust rule. |
+| 41 | blocked | `plans/implementation/public-deployment/041-benchmark-scores.md` | — | Hard: an accepted ADR for whether a third party's score may be published, which source may be credited, and the attribution and freshness rules. |
+| 42 | blocked | `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md` | — | Hard: an accepted ADR for the route family and its bound, the comparison's form, the sitemap's rule, and the canonical. |
+| 43 | blocked | `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md` | — | Hard: an accepted ADR for the measure, the quantiles, the distribution the aggregate store must carry, and the resolution the published figure claims. |
