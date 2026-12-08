@@ -1618,16 +1618,38 @@ decision 4 and needs a decision of its own - the reference guide's
 daily-or-weekly control is answered by the window control ADR-0030 took,
 which chooses between three fixed windows and carries no state; and the
 reference guide's remaining facts, each deferred with the condition it needs
-- unique users and weekly retention,
-which need a member dimension the aggregate store does not carry and which
-re-identify a member at a small denominator; market share by provider,
-which is the disclosure the rollup projection sums away on purpose, and by
-model author, which needs a mapping the repository does not hold; cost per
-session, which needs a session the request log does not record; a
-geographic breakdown, which needs a client address the request log does not
-keep; benchmark scores, which need a third-party catalogue and whose
-provider source is disabled by default; and per-model and comparison pages,
-which need a route family and a per-model view of the store.
+- unique users and weekly retention, whose member dimension the request log
+does carry and the aggregate store does not: the request insert binds
+`requests.user_id` for member-attributed traffic (migration `0057` added
+the column), so a distinct-member count is computable over the
+request-backed day, while the rollup's key holds no member, so the week and
+the month need either a member-keyed aggregate or a bounded request scan,
+and publishing any member-derived count needs a decision of its own because
+a small denominator re-identifies a member; market share by provider, whose
+dimension the aggregate store still keeps - `usage_rollups` keys on
+`provider_id` (migration `0032`) while the public projection groups by
+model alone and forbids the column - so it needs a disclosure decision
+rather than a new store, and by model author, whose mapping the repository
+does not hold: `models` carries a provider and advisory source metadata but
+no author, and the model-info layer's `family` is a catalogue's or an
+operator's label rather than a stored authorship fact; cost per session,
+whose figure the budget stores already keep per member and window -
+`user_budget_usage` carries `cost_microdollars` (migration `0070`) - while
+the request log records no inference session, so it needs a session
+definition and a decision to publish cost at all, since cost is on the
+public projection's forbidden column list; a geographic breakdown, whose
+address the request log does not keep: the `requests.client_ip` column
+(migration `0019`) has no writer, so the console's own LAN panel, which
+groups by that column and coalesces an empty address to `unknown`, can
+only find `unknown`, and the breakdown needs an ingress change, a
+geolocation source the repository does not carry, and a decision to publish
+geography; benchmark scores, which the model-info sources carry -
+`openrouter` is on by default and `artificial_analysis` and `huggingface`
+are off - so they need a source the operator enables and a decision to
+publish a third party's score for a model rather than this instance's
+measurement; and per-model and comparison pages, whose store side the rollup
+already carries and whose route side `is_public_site_path` lists one exact
+literal at a time.
 
 ### Milestone 33 — The trailing thirty-day window
 
