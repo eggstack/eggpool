@@ -13,7 +13,8 @@ use tokio_rusqlite::rusqlite::params_from_iter;
 
 use crate::db::Database;
 use crate::public_latency::{
-    LATENCY_BUCKET_COUNT, LATENCY_RESOLUTION_MS, latency_bucket_upper_bound_ms,
+    LATENCY_BUCKET_COUNT, LATENCY_RESOLUTION_MS, latency_bucket_is_open,
+    latency_bucket_upper_bound_ms,
 };
 
 /// Length of the fixed trailing statistics window, in seconds.
@@ -610,11 +611,22 @@ pub struct PublicModelBenchmarks {
     pub sources_hidden: bool,
 }
 
+/// One published quantile estimate read from the latency histogram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicQuantileEstimate {
+    /// The published figure, in milliseconds.
+    pub ms: u64,
+    /// True when the quantile's rank falls in the histogram's open-ended
+    /// band, which has no upper bound. The figure is then that band's lower
+    /// edge, so it is a floor and the resolution does not bound it.
+    pub lower_bound_only: bool,
+}
+
 /// Estimated p50/p99 from the thirty-day aggregate latency histogram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicLatencyPercentiles {
-    pub p50_ms: u64,
-    pub p99_ms: u64,
+    pub p50: PublicQuantileEstimate,
+    pub p99: PublicQuantileEstimate,
     pub resolution_ms: u64,
 }
 
@@ -736,7 +748,12 @@ pub(crate) fn project_geography_shares(
     shares
 }
 
-/// Derive estimated p50 and p99 upper bounds from the code-owned bucket counts.
+/// Derive the estimated p50 and p99 from the code-owned bucket counts.
+///
+/// A quantile whose rank falls in a bounded band is that band's upper
+/// bound, and the histogram's resolution bounds its error. A quantile whose
+/// rank falls in the open-ended band has no upper bound, so its figure is
+/// the band's lower edge and is published as a floor.
 #[must_use]
 pub fn latency_histogram_percentiles(
     buckets: &[i64; LATENCY_BUCKET_COUNT],
@@ -749,17 +766,20 @@ pub fn latency_histogram_percentiles(
         return None;
     }
     let target = |percentile: u64| total.saturating_mul(percentile).saturating_add(99) / 100;
-    let upper_bound = |rank: u64| {
+    let estimate = |rank: u64| {
         let mut cumulative = 0_u64;
         buckets.iter().enumerate().find_map(|(index, count)| {
             cumulative =
                 cumulative.saturating_add(u64::try_from((*count).max(0)).unwrap_or_default());
-            (cumulative >= rank).then(|| latency_bucket_upper_bound_ms(index))
+            (cumulative >= rank).then(|| PublicQuantileEstimate {
+                ms: latency_bucket_upper_bound_ms(index),
+                lower_bound_only: latency_bucket_is_open(index),
+            })
         })
     };
     Some(PublicLatencyPercentiles {
-        p50_ms: upper_bound(target(50))?,
-        p99_ms: upper_bound(target(99))?,
+        p50: estimate(target(50))?,
+        p99: estimate(target(99))?,
         resolution_ms: LATENCY_RESOLUTION_MS,
     })
 }
@@ -867,6 +887,12 @@ impl PublicStatsReadBudget {
 
 struct CachedEntry {
     fetched_at: Instant,
+    /// The database the entry was fetched from.
+    ///
+    /// The cache is process-local and one process serves one database, so
+    /// the identity always matches in production. It keeps two databases in
+    /// one process - two test instances - from answering each other's read.
+    database: String,
     stats: Arc<PublicStats>,
 }
 
@@ -887,7 +913,11 @@ impl Default for SingleFlightCache {
 }
 
 impl SingleFlightCache {
-    async fn get_or_refresh<E, F, Fut>(&self, fetch: F) -> Result<Arc<PublicStats>, E>
+    async fn get_or_refresh<E, F, Fut>(
+        &self,
+        database: &str,
+        fetch: F,
+    ) -> Result<Arc<PublicStats>, E>
     where
         E: Send,
         F: FnOnce() -> Fut + Send,
@@ -895,6 +925,7 @@ impl SingleFlightCache {
     {
         let mut entry = self.entry.lock().await;
         if let Some(cached) = entry.as_ref()
+            && cached.database == database
             && Instant::now().duration_since(cached.fetched_at) < self.ttl
         {
             return Ok(Arc::clone(&cached.stats));
@@ -904,6 +935,7 @@ impl SingleFlightCache {
         let stats = Arc::new(fetch().await?);
         *entry = Some(CachedEntry {
             fetched_at: Instant::now(),
+            database: database.to_owned(),
             stats: Arc::clone(&stats),
         });
         Ok(stats)
@@ -914,6 +946,12 @@ const PERIOD_CACHE_SIZE: usize = PUBLIC_PERIODS.len();
 
 struct PeriodCachedEntry {
     fetched_at: Instant,
+    /// The database the entry was fetched from.
+    ///
+    /// One process serves one database, so the identity always matches in
+    /// production. It keeps two databases in one process - two test
+    /// instances - from answering each other's read.
+    database: String,
     stats: Arc<PublicPeriodStats>,
 }
 
@@ -942,6 +980,7 @@ impl PeriodSingleFlightCache {
     async fn get_or_refresh<E, F, Fut>(
         &self,
         period: PublicPeriod,
+        database: &str,
         fetch: F,
     ) -> Result<Arc<PublicPeriodStats>, E>
     where
@@ -952,6 +991,7 @@ impl PeriodSingleFlightCache {
         let index = period.cache_index();
         let mut entry = self.entries[index].lock().await;
         if let Some(cached) = entry.as_ref()
+            && cached.database == database
             && Instant::now().duration_since(cached.fetched_at) < self.ttl
         {
             return Ok(Arc::clone(&cached.stats));
@@ -961,6 +1001,7 @@ impl PeriodSingleFlightCache {
         let stats = Arc::new(fetch().await?);
         *entry = Some(PeriodCachedEntry {
             fetched_at: Instant::now(),
+            database: database.to_owned(),
             stats: Arc::clone(&stats),
         });
         Ok(stats)
@@ -1266,8 +1307,9 @@ pub async fn cached_for_period(
 ) -> Result<Arc<PublicPeriodStats>, crate::db::DatabaseError> {
     let repository = crate::db::UsageRollupRepository::new(database);
     let model_authors = model_authors.clone();
+    let database_identity = database.config().path.clone();
     process_period_cache()
-        .get_or_refresh(period, move || async move {
+        .get_or_refresh(period, &database_identity, move || async move {
             repository
                 .public_stats_for_period(period, &model_authors)
                 .await
@@ -1280,8 +1322,11 @@ pub async fn cached(
     database: &crate::db::Database,
 ) -> Result<Arc<PublicStats>, crate::db::DatabaseError> {
     let repository = crate::db::UsageRollupRepository::new(database);
+    let database_identity = database.config().path.clone();
     process_cache()
-        .get_or_refresh(move || async move { repository.public_stats().await })
+        .get_or_refresh(&database_identity, move || async move {
+            repository.public_stats().await
+        })
         .await
 }
 
@@ -1618,8 +1663,10 @@ mod tests {
         buckets[1] = 1;
         buckets[7] = 1;
         let percentiles = latency_histogram_percentiles(&buckets).expect("observations exist");
-        assert_eq!(percentiles.p50_ms, 25);
-        assert_eq!(percentiles.p99_ms, 2_000);
+        assert_eq!(percentiles.p50.ms, 25);
+        assert_eq!(percentiles.p99.ms, 2_000);
+        assert!(!percentiles.p50.lower_bound_only);
+        assert!(!percentiles.p99.lower_bound_only);
         assert_eq!(
             percentiles.resolution_ms,
             crate::public_latency::LATENCY_RESOLUTION_MS
@@ -1631,6 +1678,18 @@ mod tests {
         let mut negative_only = [0_i64; crate::public_latency::LATENCY_BUCKET_COUNT];
         negative_only[0] = -4;
         assert_eq!(latency_histogram_percentiles(&negative_only), None);
+    }
+
+    #[test]
+    fn an_open_ended_quantile_is_published_as_a_floor() {
+        let mut buckets = [0_i64; crate::public_latency::LATENCY_BUCKET_COUNT];
+        buckets[3] = 95;
+        buckets[10] = 5;
+        let percentiles = latency_histogram_percentiles(&buckets).expect("observations exist");
+        assert_eq!(percentiles.p50.ms, 100);
+        assert!(!percentiles.p50.lower_bound_only);
+        assert_eq!(percentiles.p99.ms, 10_000);
+        assert!(percentiles.p99.lower_bound_only);
     }
 
     #[test]
@@ -1718,7 +1777,7 @@ mod tests {
             readers.push(tokio::spawn(async move {
                 start.wait().await;
                 cache
-                    .get_or_refresh(PublicPeriod::Week, move || async move {
+                    .get_or_refresh(PublicPeriod::Week, "test-database", move || async move {
                         fetches.fetch_add(1, Ordering::Relaxed);
                         Ok::<_, ()>(period_stats_fixture(PublicPeriod::Week))
                     })
@@ -1743,13 +1802,13 @@ mod tests {
         );
 
         let month = cache
-            .get_or_refresh(PublicPeriod::Month, || async {
+            .get_or_refresh(PublicPeriod::Month, "test-database", || async {
                 Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
             })
             .await
             .expect("month refresh succeeds");
         let week = cache
-            .get_or_refresh::<(), _, _>(PublicPeriod::Week, || async {
+            .get_or_refresh::<(), _, _>(PublicPeriod::Week, "test-database", || async {
                 panic!("fresh week entry must not refresh")
             })
             .await
@@ -1772,7 +1831,7 @@ mod tests {
             let rendezvous = Arc::clone(&rendezvous);
             tokio::spawn(async move {
                 cache
-                    .get_or_refresh(PublicPeriod::OneHour, move || async move {
+                    .get_or_refresh(PublicPeriod::OneHour, "test-database", move || async move {
                         rendezvous.wait().await;
                         Ok::<_, ()>(period_stats_fixture(PublicPeriod::OneHour))
                     })
@@ -1784,7 +1843,7 @@ mod tests {
             let rendezvous = Arc::clone(&rendezvous);
             tokio::spawn(async move {
                 cache
-                    .get_or_refresh(PublicPeriod::Month, move || async move {
+                    .get_or_refresh(PublicPeriod::Month, "test-database", move || async move {
                         rendezvous.wait().await;
                         Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
                     })
@@ -1810,7 +1869,9 @@ mod tests {
         let period = PublicPeriod::Week;
         assert_eq!(
             cache
-                .get_or_refresh(period, || async { Err::<PublicPeriodStats, _>("failed") })
+                .get_or_refresh(period, "test-database", || async {
+                    Err::<PublicPeriodStats, _>("failed")
+                })
                 .await,
             Err("failed")
         );
@@ -1819,7 +1880,7 @@ mod tests {
             1
         );
         let first = cache
-            .get_or_refresh(period, || async {
+            .get_or_refresh(period, "test-database", || async {
                 Ok::<_, &str>(period_stats_fixture(period))
             })
             .await
@@ -1832,7 +1893,7 @@ mod tests {
         cache.ttl = Duration::ZERO;
         assert_eq!(
             cache
-                .get_or_refresh(period, || async {
+                .get_or_refresh(period, "test-database", || async {
                     Err::<PublicPeriodStats, _>("failed again")
                 })
                 .await,
@@ -1843,7 +1904,7 @@ mod tests {
             3
         );
         let second = cache
-            .get_or_refresh(period, || async {
+            .get_or_refresh(period, "test-database", || async {
                 Ok::<_, &str>(period_stats_fixture(period))
             })
             .await
@@ -1873,6 +1934,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_period_cache_separates_one_database_from_another() {
+        let cache = PeriodSingleFlightCache::default();
+        let first = cache
+            .get_or_refresh(PublicPeriod::Month, "database-one", || async {
+                Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
+            })
+            .await
+            .expect("the first refresh succeeds");
+        let same = cache
+            .get_or_refresh(PublicPeriod::Month, "database-one", || async {
+                Ok::<_, &str>(period_stats_fixture(PublicPeriod::Month))
+            })
+            .await
+            .expect("the same database is answered from the cache");
+        assert_eq!(first, same);
+        assert_eq!(
+            cache.refreshes[PublicPeriod::Month.cache_index()].load(Ordering::Relaxed),
+            1,
+            "the same database must be answered from the cache"
+        );
+
+        let other = cache
+            .get_or_refresh(PublicPeriod::Month, "database-two", || async {
+                Ok::<_, &str>(period_stats_fixture(PublicPeriod::Month))
+            })
+            .await
+            .expect("another database refreshes rather than reusing the entry");
+        assert_eq!(
+            cache.refreshes[PublicPeriod::Month.cache_index()].load(Ordering::Relaxed),
+            2,
+            "an entry read from another database must be treated as a miss"
+        );
+        assert_eq!(first, other);
+    }
+
+    #[tokio::test]
     async fn cache_refresh_is_single_flight_and_ttl_expiry_refreshes_once() {
         const READERS: usize = 16;
         let mut cache = Arc::new(SingleFlightCache::default());
@@ -1885,7 +1982,7 @@ mod tests {
             readers.push(tokio::spawn(async move {
                 start.wait().await;
                 cache
-                    .get_or_refresh(|| async { Ok::<_, ()>(stats_fixture()) })
+                    .get_or_refresh("test-database", || async { Ok::<_, ()>(stats_fixture()) })
                     .await
             }));
         }
@@ -1912,7 +2009,7 @@ mod tests {
             .ttl = Duration::ZERO;
         tokio::time::timeout(
             Duration::from_secs(2),
-            cache.get_or_refresh(|| async { Ok::<_, ()>(stats_fixture()) }),
+            cache.get_or_refresh("test-database", || async { Ok::<_, ()>(stats_fixture()) }),
         )
         .await
         .expect("expired cache refresh should finish within the bound")

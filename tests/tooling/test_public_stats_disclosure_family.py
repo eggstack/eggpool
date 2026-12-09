@@ -144,7 +144,7 @@ def test_sensitive_share_queries_have_bounded_sources_and_thresholds() -> None:
     geography_projection = _region(
         PUBLIC_STATS.read_text(encoding="utf-8"),
         "pub(crate) fn project_geography_shares(",
-        "/// Derive estimated p50 and p99 upper bounds",
+        "/// Derive the estimated p50 and p99 from the code-owned bucket counts.",
     )
     assert "if requests < 5" in geography_projection
     assert 'country: "Other countries".to_owned()' in geography_projection

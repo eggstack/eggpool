@@ -2471,9 +2471,27 @@ fn render_period_latency(stats: &crate::public_stats::PublicPeriodStats) -> Stri
     let Some(percentiles) = stats.histogram_percentiles else {
         return r#"<section class="site-card"><h2>Estimated time to first token, last 30 days</h2><p class="site-note">No latency histogram observations are available for this period.</p></section>"#.to_owned();
     };
+    let estimate = |label: &str, value: crate::public_stats::PublicQuantileEstimate| {
+        let bound = if value.lower_bound_only {
+            ", at least"
+        } else {
+            ""
+        };
+        format!(
+            r#"<div class="site-metric"><dt>{label} (ms{bound})</dt><dd>{}</dd></div>"#,
+            value.ms
+        )
+    };
+    let floor_note = if percentiles.p50.lower_bound_only || percentiles.p99.lower_bound_only {
+        r#"<p class="site-note">A figure marked at least is read from the histogram's open-ended band, which has no upper bound, so the resolution does not bound that figure.</p>"#
+    } else {
+        ""
+    };
     format!(
-        r#"<section class="site-card"><h2>Estimated time to first token, last 30 days</h2><dl class="site-metrics"><div class="site-metric"><dt>Estimated p50 (ms)</dt><dd>{}</dd></div><div class="site-metric"><dt>Estimated p99 (ms)</dt><dd>{}</dd></div><div class="site-metric"><dt>Histogram resolution (ms)</dt><dd>{}</dd></div></dl></section>"#,
-        percentiles.p50_ms, percentiles.p99_ms, percentiles.resolution_ms
+        r#"<section class="site-card"><h2>Estimated time to first token, last 30 days</h2><dl class="site-metrics">{}{}<div class="site-metric"><dt>Histogram resolution (ms)</dt><dd>{resolution}</dd></div></dl>{floor_note}</section>"#,
+        estimate("Estimated p50", percentiles.p50),
+        estimate("Estimated p99", percentiles.p99),
+        resolution = percentiles.resolution_ms,
     )
 }
 
@@ -2812,7 +2830,7 @@ fn render_stats_methodology() -> String {
         ),
         (
             "Estimated time to first token",
-            "The thirty-day period publishes an estimated p50 and p99 read from the aggregate histogram, with the histogram's widest finite band as its resolution.",
+            "The thirty-day period publishes an estimated p50 and p99 read from the aggregate histogram, with the histogram's widest finite band as its resolution and a figure read from its open-ended band published as a lower bound.",
         ),
         (
             "Token change",

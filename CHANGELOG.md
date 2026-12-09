@@ -420,11 +420,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The public statistics page distinguishes exact and estimated first-token
   percentiles.** The request-backed trailing 24-hour window keeps exact p50 and
   p99 time-to-first-token. The trailing 30-day window reports estimated p50 and
-  p99 from the flushed histogram, states its widest finite bucket (5,000 ms)
-  as the resolution, and says the true value is at or below the published bound. The two windows
-  have separate headings and are never blended; an empty thirty-day histogram
-  produces neither percentile and names the absence as the reason. The
-  aggregate distribution does not change the request-backed exact result.
+  p99 from the flushed histogram and states its widest finite bucket (5,000 ms)
+  as the resolution. A figure read from a bounded band is that band's upper
+  bound, so the true value lies at or below it; a quantile whose observations
+  fall in the histogram's open-ended band has no upper bound, so its figure is
+  published as a lower bound and marked as one, and the resolution does not
+  bound it. The two windows have separate headings and are never blended; an
+  empty thirty-day histogram produces neither percentile and names the absence
+  as the reason. The aggregate distribution does not change the request-backed
+  exact result.
 
 - **Third-party benchmark scores have a separate public panel.** Each score
   names its producing party and the age of its observation, and the page states

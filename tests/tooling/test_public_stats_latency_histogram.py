@@ -68,6 +68,46 @@ def test_histogram_vocabulary_is_fixed_eleven_buckets_with_open_tail() -> None:
     )
 
 
+def test_an_open_ended_quantile_is_published_as_a_lower_bound() -> None:
+    """ADR-0034's open band has no upper bound, so its figure must say so."""
+    latency = LATENCY.read_text(encoding="utf-8")
+    assert "pub fn latency_bucket_is_open(" in latency, (
+        "the histogram must expose which band has no upper bound"
+    )
+    open_band_bound = (
+        "LATENCY_BUCKET_UPPER_BOUNDS_MS[index.min(LATENCY_BUCKET_COUNT - 1)]"
+        " == u64::MAX"
+    )
+    assert open_band_bound in latency, (
+        "the open band must be the one whose bound is unbounded"
+    )
+
+    stats = PUBLIC_STATS.read_text(encoding="utf-8")
+    percentile = _region(
+        stats,
+        "pub fn latency_histogram_percentiles(",
+        "/// Cache reads as a share",
+    )
+    assert "lower_bound_only: latency_bucket_is_open(index)" in percentile, (
+        "a quantile read from the open band must be marked as a lower bound"
+    )
+
+    site = (ROOT / "rust" / "src" / "server" / "public_site.rs").read_text(
+        encoding="utf-8"
+    )
+    renderer = _region(site, "fn render_period_latency(", "fn render_period_members(")
+    assert '", at least"' in renderer, (
+        "the published figure must say when it is a lower bound"
+    )
+    assert "lower_bound_only" in renderer
+    assert "open-ended band" in renderer, (
+        "the page must name the band that has no upper bound"
+    )
+    assert "does not bound that figure" in renderer, (
+        "the page must say that the resolution does not bound a lower-bound figure"
+    )
+
+
 def test_histogram_columns_merge_additively_in_the_existing_flush_transaction() -> None:
     """ADR-0034 requires all counters to join each aggregate upsert atomically."""
     migration = MIGRATION.read_text(encoding="utf-8")

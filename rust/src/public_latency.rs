@@ -34,11 +34,12 @@ pub const LATENCY_BUCKET_UPPER_BOUNDS_MS: [u64; LATENCY_BUCKET_COUNT] = [
 
 /// The width of the widest finite band, in milliseconds.
 ///
-/// It bounds the error of a published percentile: the reported figure is a
-/// band's upper bound, so the true value lies at or below it and within one
-/// band width. A quantile whose observation falls in the open-ended band
-/// above the last finite boundary is published as that band's lower edge, so
-/// its figure is a floor rather than a ceiling.
+/// It bounds the error of a published percentile read from a bounded band:
+/// the reported figure is that band's upper bound, so the true value lies at
+/// or below it and within one band width. A quantile whose observations fall
+/// in the open-ended band above the last finite boundary has no such bound:
+/// its figure is that band's lower edge, a floor rather than a ceiling, and
+/// the page marks it as one.
 pub const LATENCY_RESOLUTION_MS: u64 = 5_000;
 
 /// The bucket an observation of `first_byte_ms` belongs to.
@@ -70,11 +71,21 @@ pub fn latency_bucket_upper_bound_ms(index: usize) -> u64 {
     }
 }
 
+/// True when the bucket is the histogram's open-ended band.
+///
+/// The open band has no upper bound of its own, so a quantile whose rank
+/// falls in it cannot be published as a bounded figure: the published
+/// number is the band's lower edge, and the caller must say so.
+#[must_use]
+pub fn latency_bucket_is_open(index: usize) -> bool {
+    LATENCY_BUCKET_UPPER_BOUNDS_MS[index.min(LATENCY_BUCKET_COUNT - 1)] == u64::MAX
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         LATENCY_BUCKET_COUNT, LATENCY_BUCKET_UPPER_BOUNDS_MS, LATENCY_RESOLUTION_MS,
-        latency_bucket_index, latency_bucket_upper_bound_ms,
+        latency_bucket_index, latency_bucket_is_open, latency_bucket_upper_bound_ms,
     };
 
     #[test]
@@ -105,6 +116,13 @@ mod tests {
         assert_eq!(latency_bucket_upper_bound_ms(10), 10_000);
         assert_eq!(latency_bucket_upper_bound_ms(9), 10_000);
         assert_eq!(latency_bucket_upper_bound_ms(1), 25);
+    }
+
+    #[test]
+    fn the_open_ended_bucket_is_the_only_open_band() {
+        assert!(latency_bucket_is_open(10));
+        assert!(!latency_bucket_is_open(9));
+        assert!(!latency_bucket_is_open(0));
     }
 
     #[test]

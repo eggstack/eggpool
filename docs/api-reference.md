@@ -298,12 +298,15 @@ benchmark sources publishes no score.
 
 **Time to first token.** When `24h` is selected, the request-backed window
 publishes exact p50 and p99. When `30d` is selected, the aggregate-backed
-window publishes estimated p50 and p99 from the flushed latency histogram;
-the page states the histogram's widest finite bucket, 5,000 ms, as its
-resolution and that the true value is at or below the published bound. These percentiles have separate
-headings and are never blended. Other periods publish neither percentile. A
-thirty-day histogram with no observations publishes neither percentile and
-names the absence as the reason.
+window publishes estimated p50 and p99 from the flushed latency histogram and
+states the histogram's widest finite bucket, 5,000 ms, as its resolution. A
+figure read from a bounded band is that band's upper bound, so the true value
+lies at or below it. A quantile whose observations fall in the histogram's
+open-ended band has no upper bound, so its figure is published as a lower
+bound and marked as one, and the resolution does not bound it. These
+percentiles have separate headings and are never blended. Other periods
+publish neither percentile. A thirty-day histogram with no observations
+publishes neither percentile and names the absence as the reason.
 
 The page remains server-rendered and runs no program: no script, third-party
 asset, web font, or client-side request. The public content security policy

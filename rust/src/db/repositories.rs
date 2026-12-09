@@ -4188,7 +4188,7 @@ mod public_stats_repository_tests {
         let histogram = month
             .histogram_percentiles
             .expect("aggregate histogram has observations");
-        assert_eq!((histogram.p50_ms, histogram.p99_ms), (100, 1_000));
+        assert_eq!((histogram.p50.ms, histogram.p99.ms), (100, 1_000));
         assert_eq!(week.histogram_percentiles, None);
         assert_eq!(month.totals.p50_ttft_ms, None);
         assert_eq!(month.totals.p99_ttft_ms, None);

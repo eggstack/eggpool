@@ -442,7 +442,7 @@ async fn the_page_states_how_its_figures_are_collected() {
         ),
         (
             "Estimated time to first token",
-            "The thirty-day period publishes an estimated p50 and p99 read from the aggregate histogram, with the histogram&#x27;s widest finite band as its resolution.",
+            "The thirty-day period publishes an estimated p50 and p99 read from the aggregate histogram, with the histogram&#x27;s widest finite band as its resolution and a figure read from its open-ended band published as a lower bound.",
         ),
         (
             "Token change",

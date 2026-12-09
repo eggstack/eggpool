@@ -941,6 +941,70 @@ async fn page_uses_native_period_and_metric_controls_with_csp_and_benchmark_stat
 }
 
 #[tokio::test]
+async fn an_open_ended_quantile_is_published_as_a_lower_bound() {
+    let (_directory, database) = database().await;
+    let account_id = insert_catalog(&database).await;
+    // One month whose observations sit in a bounded band except for the last
+    // few, so the p99's rank falls in the histogram's open-ended band while
+    // the p50's rank stays inside the bounded one.
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO usage_rollups(
+                    bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                    protocol, streamed, status, request_count, error_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                    latency_ms_sum, first_byte_ms_sum, first_byte_ms_count,
+                    first_byte_ms_bucket_3, first_byte_ms_bucket_10)
+                 VALUES (datetime('now', '-2 days'), 300, 'fixture-provider', 'period-alpha', ?1,
+                    'openai', 1, 'completed', 100, 0, 1000, 1000, 0, 0, 10000, 0, 100,
+                    95, 5)",
+                params![account_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the open-tailed month fixture inserts");
+
+    let app = stats_router(database, public_config()).await;
+    let month = get(
+        &app,
+        "/site/stats?period=30d",
+        SocketAddr::from(([198, 51, 100, 66], 8080)),
+    )
+    .await;
+    assert_eq!(month.status, 200, "{}", month.body);
+    assert!(
+        month
+            .body
+            .contains(r#"<dt>Estimated p50 (ms)</dt><dd>100</dd>"#),
+        "{}",
+        month.body
+    );
+    assert!(
+        month
+            .body
+            .contains(r#"<dt>Estimated p99 (ms, at least)</dt><dd>10000</dd>"#),
+        "{}",
+        month.body
+    );
+    assert!(
+        month
+            .body
+            .contains("A figure marked at least is read from the histogram's open-ended band"),
+        "{}",
+        month.body
+    );
+    assert!(
+        month
+            .body
+            .contains("the resolution does not bound that figure"),
+        "{}",
+        month.body
+    );
+}
+
+#[tokio::test]
 async fn invalid_period_queries_are_refused_without_publishing_figures() {
     let (_directory, database) = database().await;
     let app = stats_router(database, public_config()).await;
