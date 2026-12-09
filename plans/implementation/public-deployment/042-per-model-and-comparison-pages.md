@@ -1,6 +1,6 @@
 # Public Deployment Milestone 042 — Per-model and comparison pages
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 

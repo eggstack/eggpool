@@ -1,6 +1,6 @@
 # Public Deployment Milestone 038 — Market share by model author
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 

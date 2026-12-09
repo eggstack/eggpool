@@ -1,6 +1,6 @@
 # Public Deployment Milestone 035 — A caller-chosen statistics window
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 

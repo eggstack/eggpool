@@ -1,6 +1,6 @@
 # Public Deployment Milestone 041 — Benchmark scores
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 

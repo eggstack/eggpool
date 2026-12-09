@@ -1,6 +1,6 @@
 # Public Deployment Milestone 037 — Market share by provider
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 
@@ -20,6 +20,7 @@ Applicable ADRs:
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 7 keeps market share by provider out until it has a store, a boundary, or an external supply)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 5 groups by model alone and selects no provider id — this milestone qualifies it)
 - `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; it decides whether a provider may be named, which provider dimension may be published, what the share is measured over, and the disclosure rule that keeps a share from re-identifying an account or a single upstream)
+- `plans/adrs/ADR-0035-the-provider-share-window-and-the-open-ended-quantile.md` (accepted; it qualifies ADR-0032 decision 3 by reading that decision's window list as the aggregate-backed periods of ADR-0031's vocabulary - `2d`, `7d`, `14d`, and `30d` - so a request-backed period publishes no provider share, while the share's measure, its derivation, and its disclosure rule are unchanged)
 - ADR-0032 is the accepted record for the deferred disclosure family, so this plan and its siblings cite one record rather than opening a second one.
 
 Primary class: capability

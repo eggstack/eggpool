@@ -1,6 +1,6 @@
 # Public Deployment Milestone 043 — A percentile over the thirty-day window
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 
@@ -20,6 +20,7 @@ Applicable ADRs:
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 6 deferred the thirty-day window, and its decision 7 keeps a percentile out)
 - `plans/adrs/ADR-0030-the-public-statistics-page-publishes-three-windows-behind-one-control.md` (accepted; decision 1 publishes the month from the aggregate store and decision 2 keeps the windows labelled and never blended — this milestone qualifies decision 1)
 - `plans/adrs/ADR-0034-a-latency-distribution-for-the-thirty-day-window.md` (accepted; it decides which measure the percentile is over, which quantiles are published, the distribution the aggregate store must carry (its buckets, their bounds, and how they are merged), whether the published percentile is an exact figure or an estimate and how the page says so, and whether the day window's exact percentiles and the month's estimated percentiles may share one presentation)
+- `plans/adrs/ADR-0035-the-provider-share-window-and-the-open-ended-quantile.md` (accepted; it qualifies ADR-0034 decision 4 - a quantile read from the histogram's open-ended band is published as a lower bound marked as one, because the resolution that bounds a bounded band's figure does not bound the open band's)
 
 Primary class: capability
 

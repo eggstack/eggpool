@@ -1,6 +1,6 @@
 # Public Deployment Milestone 039 — Cost per session
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 

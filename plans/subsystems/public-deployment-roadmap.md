@@ -1892,10 +1892,14 @@ Dependencies: M031 (hard) — the published figures and the store this share is
 read from are published there, and it is closed. ADR-0024 decision 2 sums the
 provider dimension away on purpose and ADR-0017 decision 5 keeps the
 projection grouped by model alone.
-ADR-0032 decision 3 is accepted and governs the share: it is the percentage
-of requests in the week and month windows, grouped by provider. Shares below
-one percent are grouped as *Other providers*; no model-level provider or
-account-level fact is published. No new decision is outstanding.
+ADR-0032 decision 3 is accepted and governs the share; ADR-0035 qualifies
+it: it is the percentage of requests grouped by provider over the
+aggregate-backed periods in ADR-0031's closed period vocabulary — `2d`, `7d`,
+`14d`, and `30d`; request-backed periods publish no provider share. The
+share's measure, derivation from the aggregate store, and disclosure rule are
+unchanged. Shares below one percent are grouped as *Other providers*; no
+model-level provider or account-level fact is published. No new decision is
+outstanding.
 
 Deliverable boundary: the provider grouping query in
 `rust/src/db/repositories.rs`, the panel and its one-sentence definition in
@@ -2155,10 +2159,13 @@ window this figure joins are published there, and both are closed. ADR-0024
 decision 3 kept the day on the request-backed queries because the aggregate
 store carries sums rather than a distribution, and ADR-0030 decision 1
 publishes the month from that store.
-ADR-0034 is accepted and governs the month percentile: it publishes p50 and
-p99 time-to-first-token from a fixed aggregate histogram as upper-bound
-estimates with stated resolution, keeps the exact day separate, and does not
-scan thirty days of request logs. No new decision is outstanding.
+ADR-0034 decision 4 is accepted and governs the month percentile; ADR-0035
+qualifies it: p50 and p99 time-to-first-token come from a fixed aggregate
+histogram as estimates; a quantile in the open-ended band has no upper bound
+and is published as a lower bound marked as one, and the resolution that
+bounds a bounded-band figure does not bound it. The exact day stays separate,
+and thirty days of request logs are not scanned. No new decision is
+outstanding.
 
 Deliverable boundary: the additive migration and the histogram the accepted
 ADR specifies, the flush write, the quantile read in
@@ -2179,8 +2186,10 @@ trend rather than a single day's reading.
 
 Exit conditions: the thirty-day window publishes a percentile over the
 accepted ADR's measure and quantiles, labelled with its window and its
-definition; the published figure states that it is an estimate and states the
-resolution that bounds it; the day window's exact percentiles are unchanged
+definition; the published figure states that it is an estimate and, if read
+from a bounded band, states the resolution that bounds it; if read from the
+open-ended band, it is published as a lower bound marked as one and the page
+says so; the day window's exact percentiles are unchanged
 and the day and the month are never blended; a window whose histogram is
 empty publishes no percentile and names the reason; the aggregate store's
 existing counters are unchanged and the histogram is written in the flush's
@@ -2357,12 +2366,12 @@ invariant in §2 regressed.
 | 32 | closed | `plans/implementation/public-deployment/032-a-fixed-preceding-period-and-the-change-against-it.md` | `plans/closure/public-deployment/032-status.md` | None. Hard dependency M031 is closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after the fixed preceding period and the change against it landed, with the served markup captured live against a model that has a change and a model that has none. |
 | 33 | closed | `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md` | `plans/closure/public-deployment/033-status.md` | None. Hard dependencies M031 and M032 are closed, and ADR-0030 is accepted. Implemented and closed at baseline `6dcbbb86`; the closure is `closed` after the third fixed window, the window control, and the cross-highlight's derived bucket bound landed, with the served markup captured live. |
 | 34 | closed | `plans/implementation/public-deployment/034-the-methodology-in-one-sentence-each.md` | `plans/closure/public-deployment/034-status.md` | None. Hard dependencies M031 and M033 are closed, and ADR-0029 decision 4 is the contract the copy keeps. Implemented and closed at baseline `4399fcd3`; the closure is `closed` after every methodology definition became one sentence at most and a tooling guard pinned the rule, with the served markup captured live. |
-| 35 | active | `plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md` | — | None. ADR-0031 is accepted and decides the period a visitor may name, its bounds, its validation, its cache key, and its read cost. |
-| 36 | active | `plans/implementation/public-deployment/036-unique-users-and-weekly-retention.md` | — | None. ADR-0032 is accepted and decides whether a member-derived count may be published, the minimum denominator, the cohort, and the member-keyed aggregate. |
-| 37 | active | `plans/implementation/public-deployment/037-market-share-by-provider.md` | — | None. ADR-0032 is accepted and decides whether a provider may be named, which provider dimension is published, and the disclosure rule. |
-| 38 | active | `plans/implementation/public-deployment/038-market-share-by-model-author.md` | — | None. ADR-0032 is accepted and decides where the model-to-author mapping comes from, who owns it, and whether an author may be named. |
-| 39 | active | `plans/implementation/public-deployment/039-cost-per-session.md` | — | None. ADR-0032 is accepted and refuses the figure, so no cost, session boundary, currency, unit, or rounding rule is decided. |
-| 40 | active | `plans/implementation/public-deployment/040-a-geographic-breakdown.md` | — | None. ADR-0032 is accepted and decides whether geography may be published, at what granularity, from what source, and under what ingress trust rule. |
-| 41 | active | `plans/implementation/public-deployment/041-benchmark-scores.md` | — | None. ADR-0032 is accepted and decides whether a third party's score may be published, which source may be credited, and the attribution and freshness rules. |
-| 42 | active | `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md` | — | None. ADR-0033 is accepted and decides the route family and its bound, the comparison's form, the sitemap's rule, and the canonical. |
-| 43 | active | `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md` | — | None. ADR-0034 is accepted and decides the measure, the quantiles, the distribution the aggregate store must carry, and the resolution the published figure claims. |
+| 35 | closed | `plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md` | `plans/closure/public-deployment/035-status.md` | None. ADR-0031 is accepted and decides the period a visitor may name, its bounds, its validation, its cache key, and its read cost. Implemented and closed at baseline `585a089f`; the closure is `closed` after the caller-chosen period, its closed vocabulary, validation, cache key, and native period control on the public statistics page landed. |
+| 36 | closed | `plans/implementation/public-deployment/036-unique-users-and-weekly-retention.md` | `plans/closure/public-deployment/036-status.md` | None. ADR-0032 is accepted and decides whether a member-derived count may be published, the minimum denominator, the cohort, and the member-keyed aggregate. Implemented and closed at baseline `585a089f`; the closure is `closed` after the distinct-member count with its five-member minimum and the weekly-retention figure with its withheld cohort landed. |
+| 37 | closed | `plans/implementation/public-deployment/037-market-share-by-provider.md` | `plans/closure/public-deployment/037-status.md` | None. ADR-0032 is accepted and decides whether a provider may be named, which provider dimension is published, and the disclosure rule. ADR-0035 qualifies that decision's window list as the aggregate-backed periods of ADR-0031's vocabulary, so a request-backed period publishes no provider share. Implemented and closed at baseline `585a089f`; the closure is `closed` after the provider share, its one-percent rule, and the *Other providers* row landed. |
+| 38 | closed | `plans/implementation/public-deployment/038-market-share-by-model-author.md` | `plans/closure/public-deployment/038-status.md` | None. ADR-0032 is accepted and decides where the model-to-author mapping comes from, who owns it, and whether an author may be named. Implemented and closed at baseline `585a089f`; the closure is `closed` after the operator-configured model-to-author map, the *Unmapped models* row, and the page's statement that the mapping is operator-set landed. |
+| 39 | closed | `plans/implementation/public-deployment/039-cost-per-session.md` | `plans/closure/public-deployment/039-status.md` | None. ADR-0032 is accepted and refuses the figure, so no cost, session boundary, currency, unit, or rounding rule is decided. Implemented and closed at baseline `585a089f`; the closure is `closed` after the cost-per-session figure was refused without publishing a cost panel. |
+| 40 | closed | `plans/implementation/public-deployment/040-a-geographic-breakdown.md` | `plans/closure/public-deployment/040-status.md` | None. ADR-0032 is accepted and decides whether geography may be published, at what granularity, from what source, and under what ingress trust rule. Implemented and closed at baseline `585a089f`; the closure is `closed` after the country-granularity breakdown, bundled address-to-country asset, and five-request minimum landed. |
+| 41 | closed | `plans/implementation/public-deployment/041-benchmark-scores.md` | `plans/closure/public-deployment/041-status.md` | None. ADR-0032 is accepted and decides whether a third party's score may be published, which source may be credited, and the attribution and freshness rules. Implemented and closed at baseline `585a089f`; the closure is `closed` after the third-party benchmark panel, its attribution, and its per-model hide flag landed. |
+| 42 | closed | `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md` | `plans/closure/public-deployment/042-status.md` | None. ADR-0033 is accepted and decides the route family and its bound, the comparison's form, the sitemap's rule, and the canonical. Implemented and closed at baseline `585a089f`; the closure is `closed` after the bounded per-model and comparison route family and the declared-origin canonical landed. |
+| 43 | closed | `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md` | `plans/closure/public-deployment/043-status.md` | None. ADR-0034 is accepted and decides the measure, the quantiles, the distribution the aggregate store must carry, and the resolution the published figure claims. ADR-0035 qualifies its decision 4: a quantile read from the histogram's open-ended band is published as a lower bound marked as one. Implemented and closed at baseline `585a089f`; the closure is `closed` after the thirty-day time-to-first-token percentile was read from the fixed aggregate histogram. |

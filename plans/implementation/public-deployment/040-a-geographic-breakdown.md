@@ -1,6 +1,6 @@
 # Public Deployment Milestone 040 — A geographic breakdown
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 

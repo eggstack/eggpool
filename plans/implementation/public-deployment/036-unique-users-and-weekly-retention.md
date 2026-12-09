@@ -1,6 +1,6 @@
 # Public Deployment Milestone 036 — Unique users and weekly retention
 
-Status: active
+Status: implemented
 
 Repository baseline: `585a089f`
 
