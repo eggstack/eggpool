@@ -10,7 +10,7 @@ Source subsystem roadmap:
 
 - `plans/subsystems/public-deployment-roadmap.md#milestone-44--the-statistics-documentation-the-caller-chosen-period-left-stale`
 
-Repository baseline reviewed: `ad251073` on branch
+Repository baseline reviewed: `9d71cf63` on branch
 `feat/routing-exposure-provider-family-correction`.
 
 Implementation commits or pull requests:

@@ -1,6 +1,6 @@
 # Public deployment Milestone 046 — The author map and the period cache identity
 
-Status: closing
+Status: implemented
 
 Repository baseline: `274193fd`
 
