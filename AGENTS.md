@@ -165,14 +165,18 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   `CommercialPlanService` under `with_browser_admin_session` and reuses
   `parse_limit_spec`; do not write the plan tables from a handler, add a price
   configuration leaf, or cache either projection.
-- The public statistics page publishes two fixed windows from two stores, and
-  never blends them: a week aggregated from `usage_rollups` (every key
-  dimension except the model summed away) and a day scanned from `requests`,
-  which is the only source of the p50/p99 time-to-first-token the page
-  publishes. The week must not become a seven-day request scan, and the day's
-  SQL must not move onto the aggregate store, because a sum cannot produce a
-  percentile. Neither window may become caller-controlled: no query parameter
-  changes a window, a granularity, or a series bound. Cache share is
+- The public statistics page accepts one of eight trailing periods, and nothing
+  else: `1h`, `6h`, `12h`, `24h`, `2d`, `7d`, `14d`, or `30d`; the period is its
+  only caller-controlled input. A span of at most twenty-four hours reads
+  `requests`, while a longer span reads `usage_rollups`. The week remains
+  aggregated from `usage_rollups` (every key dimension except the model summed
+  away), and the day remains scanned from `requests`, the only source of exact
+  p50/p99 time-to-first-token percentiles; a sum cannot produce them. Provider
+  share follows aggregate-backed periods only, geography request-backed periods
+  only, and the thirty-day period publishes estimated time-to-first-token
+  percentiles. Do not turn the week into a seven-day request scan or move the
+  day's SQL onto the aggregate store. No query parameter changes a granularity,
+  a series bound, a threshold, or a figure beyond the period. Cache share is
   cache-read over input plus cache-read, defined once in
   `public_stats.rs::cache_read_share_pct`, and is never called a hit rate.
 - The public statistics page is interactive and runs no program (ADR-0028). The

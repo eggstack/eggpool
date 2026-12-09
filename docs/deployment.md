@@ -280,28 +280,37 @@ it never joins the eight fixed pages. A write and a withdrawal are audited as
 stored in their own table, so the eight fixed pages and the `CHECK` constraint over their
 slugs are exactly as they were.
 
-Public stats publish three fixed windows and use a short-lived process-local cache.
+Public stats publish one trailing period, chosen by the visitor through a native `<select>` in a
+plain GET form that submits `?period=<token>`, and use a short-lived process-local cache. Tokens
+are a decimal count of one to three digits followed by lowercase `h` or `d`; only the exact
+values `1h`, `6h`, `12h`, `24h`, `2d`, `7d`, `14d`, and `30d` are admitted. Without a `period`
+parameter, `7d` is the default. An empty, malformed, unknown, or unlisted token is refused with
+HTTP `400`, publishes no figure, and is never replaced by the default. The period is the only
+caller-controlled input; no other query parameter changes a window, granularity, series bound,
+threshold, or figure.
 
-- **Last 7 days** is read from `usage_rollups`: request and error counts, input, output,
-  cache-read, and cache-write tokens, a cache read share, output tokens per second, the
-  distinct-model count, a daily series, and at most 25 per-model rows each carrying its share
-  of the week. An instance whose rollups are empty publishes an empty week; the aggregate is
-  flushed periodically, so the most recent minutes of the week can lag.
-- **Last 30 days** is the same read over a longer fixed span: the same counters, summed away the
-  same way, bounded by the same busiest-model set, with a daily series of its own. It carries no
-  percentile, because the aggregate store keeps a sum rather than a distribution.
-- **Last 24 hours** stays request-backed: success and error counts, average latency, and the
-  median and 99th-percentile time to first token, which the aggregate store cannot supply
-  because it keeps sums rather than a distribution.
+- **At most 24 hours (`1h`, `6h`, `12h`, `24h`)** reads request rows from `requests` with an
+  hourly series: request and error counts, average latency, and exact p50/p99 time-to-first-token.
+  Geography follows the selected request-backed period only; countries with fewer than five
+  requests are grouped into one *Other countries* row.
+- **More than 24 hours (`2d`, `7d`, `14d`, `30d`)** reads `usage_rollups` and uses a daily
+  series: request and error counts, input, output, cache-read, and cache-write tokens, cache-read
+  share, output tokens per second, the distinct-model count, and at most 25 busiest-model rows,
+  each carrying its share of the selected period. An instance whose rollups are empty publishes
+  an empty aggregate-backed period; periodic flushes can leave recent minutes lagging. Provider
+  share follows the selected aggregate-backed period only; request-backed periods publish none.
+  Providers below one percent are grouped into one *Other providers* row.
+- **Last 30 days (`30d`)** publishes estimated p50 and p99 time-to-first-token
+  percentiles from its histogram. Its widest finite band is the stated resolution;
+  a figure from the open-ended band is a lower bound, and the resolution does not bound it.
 
-Neither projection selects a provider, an account, a cost column, a request identity, or a
-geography, and no window is caller-controlled. A native control chooses which of the three
-windows is on screen; it carries no parameter, so no request can move a window's span. The cache read share is cache-read tokens
-divided by input tokens plus cache-read tokens; it is not called a hit rate, because providers
-disagree about whether an input count already includes a cache read. The page adds a one-sentence
-summary, a freshness line naming when figures were generated and stating that visitors cannot
-change the fixed window, and an inline SVG chart titled “Traffic by hour,” stacked by model across
-hours with traffic.
+Neither traffic projection selects an account, cost column, cost per session, or request identity.
+The cache read share is cache-read tokens divided by input tokens plus cache-read tokens; it is not
+called a hit rate, because providers disagree about whether an input count already includes a
+cache read. The page adds a one-sentence summary, a freshness line naming when figures were
+generated, and an inline SVG chart titled “Traffic by hour” for request-backed periods or
+“Traffic by day” for aggregate-backed periods, stacked by model across the selected period's
+buckets with traffic.
 
 Public HTML uses its own content security policy: `default-src 'none'; style-src 'unsafe-inline';
 img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Public pages run no

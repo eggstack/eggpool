@@ -1,6 +1,6 @@
 # Public deployment Milestone 044 — The statistics documentation the caller-chosen period left stale
 
-Status: ready
+Status: implemented
 
 Repository baseline: `274193fd`
 
