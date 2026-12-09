@@ -19,7 +19,17 @@ pub const LATENCY_BUCKET_COUNT: usize = 11;
 /// `10000`. The lower boundaries sit closer together so a fast response is
 /// not lost inside a wide bucket.
 pub const LATENCY_BUCKET_UPPER_BOUNDS_MS: [u64; LATENCY_BUCKET_COUNT] = [
-    0, 25, 50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000, u64::MAX,
+    0,
+    25,
+    50,
+    100,
+    250,
+    500,
+    1_000,
+    2_000,
+    5_000,
+    10_000,
+    u64::MAX,
 ];
 
 /// The widest finite bucket, in milliseconds.
@@ -78,7 +88,11 @@ mod tests {
     #[test]
     fn the_table_is_sorted_and_bounded() {
         assert_eq!(LATENCY_BUCKET_COUNT, 11);
-        assert!(LATENCY_BUCKET_UPPER_BOUNDS_MS.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            LATENCY_BUCKET_UPPER_BOUNDS_MS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
         assert_eq!(*LATENCY_BUCKET_UPPER_BOUNDS_MS.last().unwrap(), u64::MAX);
     }
 

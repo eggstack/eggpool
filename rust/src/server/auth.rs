@@ -9,6 +9,9 @@ use axum::{
 use serde::Deserialize;
 use std::net::IpAddr;
 
+#[path = "../public_geo.rs"]
+pub(super) mod public_geo;
+
 /// The member landing page. A member who signs in lands here rather than on a
 /// bare password form, so the member surface is reachable without knowing a
 /// URL. The path is registered next to the other `/account` routes.
@@ -426,6 +429,19 @@ pub(super) fn throttle_peer_ip(
     headers: &HeaderMap,
     server: &ServerState,
 ) -> Option<IpAddr> {
+    trusted_client_ip(connection, headers, server)
+}
+
+/// Resolve the client address using the throttle's trusted-proxy rule.
+///
+/// A forwarded address is considered only for a socket peer that is one of
+/// the configured literal trusted proxies. Ambiguous or invalid forwarding
+/// falls back to the peer, matching the existing throttle behavior.
+pub(super) fn trusted_client_ip(
+    connection: Option<&eggserve_primitives::connection_info::ConnectionInfo>,
+    headers: &HeaderMap,
+    server: &ServerState,
+) -> Option<IpAddr> {
     let peer = connection
         .and_then(|connection| connection.remote_addr)
         .map(|address| address.ip())?;
@@ -440,6 +456,14 @@ pub(super) fn throttle_peer_ip(
         return Some(peer);
     }
     Some(value.trim().parse().unwrap_or(peer))
+}
+
+pub(super) fn request_country(
+    connection: Option<&eggserve_primitives::connection_info::ConnectionInfo>,
+    headers: &HeaderMap,
+    server: &ServerState,
+) -> Option<&'static str> {
+    trusted_client_ip(connection, headers, server).and_then(public_geo::country_for)
 }
 
 fn trusted_proxy(peer: IpAddr, server: &ServerState) -> bool {

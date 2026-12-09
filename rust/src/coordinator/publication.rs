@@ -8,6 +8,10 @@ use std::sync::{
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::oneshot;
+
+tokio::task_local! {
+    static REQUEST_COUNTRY: Option<&'static str>;
+}
 use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
 use crate::{
@@ -66,7 +70,7 @@ pub struct RuntimePublicationReceipt {
 }
 
 /// The facts supplied by the future canonical request layer to C002.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PublicationInput {
     pub proxy_request_id: String,
     pub client_protocol: String,
@@ -86,12 +90,41 @@ pub struct PublicationInput {
     /// read. It enables the secret-free disagreement diagnostic and never
     /// decides money or concurrency.
     pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
+    /// Country derived at ingress from the trusted client address. No raw
+    /// address is retained in the publication input or request row.
+    pub client_country: Option<&'static str>,
     /// Process-local requested-tokens-per-second bucket. Absent in tests and
     /// unattributed paths, where no profile ceiling applies.
     pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
 }
 
+impl std::fmt::Debug for PublicationInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PublicationInput")
+            .field("proxy_request_id", &self.proxy_request_id)
+            .field("client_protocol", &self.client_protocol)
+            .field("upstream_protocol", &self.upstream_protocol)
+            .field("streamed", &self.streamed)
+            .field("attempt_number", &self.attempt_number)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PublicationInput {
+    /// Run one endpoint request with its ingress-derived country in task-local
+    /// scope so both finite and streaming publication constructors capture the
+    /// same value without widening their public request shapes.
+    pub(crate) async fn with_client_country<F>(
+        country: Option<&'static str>,
+        future: F,
+    ) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        REQUEST_COUNTRY.scope(country, future).await
+    }
+
     pub fn new(
         proxy_request_id: impl Into<String>,
         client_protocol: impl Into<String>,
@@ -110,6 +143,7 @@ impl PublicationInput {
             plan_rate_tier: crate::model_policy::ProfileRateTier::default(),
             prepaid_rate_tier: crate::model_policy::ProfileRateTier::default(),
             predicted_source: None,
+            client_country: REQUEST_COUNTRY.try_with(|country| *country).ok().flatten(),
             token_rate: None,
         }
     }
@@ -1089,7 +1123,7 @@ impl PublicationService {
                         attribution.credential_id, attribution.auth_epoch,
                         attribution.principal_kind.as_str(), attribution.request_kind.as_str(),
                         attribution.parent_proxy_request_id, tariff_revision, plan_id,
-                        plan_assignment_version,
+                        plan_assignment_version, input.client_country,
                     ],
                 )?;
                 let request_id = connection.last_insert_rowid();
@@ -1627,5 +1661,23 @@ mod spend_source_tests {
             before + 1,
             "an agreeing or absent prediction leaves the counter untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod client_country_tests {
+    use super::PublicationInput;
+
+    #[tokio::test]
+    async fn country_is_request_scoped_and_omitted_from_debug_output() {
+        let input = PublicationInput::with_client_country(Some("US"), async {
+            PublicationInput::new("country-test", "openai", "openai", false, 1)
+        })
+        .await;
+        assert_eq!(input.client_country, Some("US"));
+        assert!(!format!("{input:?}").contains("US"));
+
+        let outside_scope = PublicationInput::new("outside-scope", "openai", "openai", false, 1);
+        assert_eq!(outside_scope.client_country, None);
     }
 }

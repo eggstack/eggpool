@@ -77,7 +77,9 @@ async fn security_event_vocabulary_extension_preserves_existing_aggregates() {
         .expect("version-68 event vocabulary migration applies");
     assert_eq!(
         state.applied_this_run,
-        vec![68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84]
+        vec![
+            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84
+        ]
     );
 
     let event_counts = database
@@ -1321,7 +1323,10 @@ async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
         .run()
         .await
         .expect("the ledger and payment-boundary migrations apply");
-    assert_eq!(state.applied_this_run, vec![75, 76, 77, 78, 79, 80, 81, 82, 83, 84]);
+    assert_eq!(
+        state.applied_this_run,
+        vec![75, 76, 77, 78, 79, 80, 81, 82, 83, 84]
+    );
 
     let preserved = database
         .call(|connection| {

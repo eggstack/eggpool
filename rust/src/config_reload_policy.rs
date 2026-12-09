@@ -909,6 +909,9 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ),
     ("public_site.tagline", ReloadDisposition::RestartRequired),
     ("public_site.terms_url", ReloadDisposition::RestartRequired),
+    // Author attribution changes only the public projection and can be applied
+    // by publishing a reloaded configuration; it is not an authorization fact.
+    ("public_stats.model_authors", ReloadDisposition::Live),
     (
         "readiness_probe.enabled",
         ReloadDisposition::RestartRequired,
@@ -1163,5 +1166,29 @@ fn collect_schema_paths(value: &Value, prefix: &str, paths: &mut Vec<String>) {
         }
         Value::Array(_) => paths.push(prefix.to_owned()),
         _ => paths.push(prefix.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_stats_author_mapping_classifies_as_live() {
+        let old = Config::default();
+        let mut new = old.clone();
+        new.public_stats
+            .model_authors
+            .insert("vendor/model".to_owned(), "OpenAI".to_owned());
+
+        let transition = classify_transition(&old, &new).expect("classify transition");
+        let changes = &transition.diff().changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "public_stats.model_authors");
+        assert_eq!(changes[0].disposition, ReloadDisposition::Live);
+        assert_eq!(
+            disposition_for("public_stats.model_authors"),
+            ReloadDisposition::Live
+        );
     }
 }

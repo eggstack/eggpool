@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn chat_completions(
     State(state): State<AppState>,
     Extension(lease): Extension<Arc<GenerationLease>>,
@@ -8,6 +9,7 @@ pub(super) async fn chat_completions(
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
     Extension(admission): Extension<crate::coordinator::AdmissionContext>,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -19,10 +21,12 @@ pub(super) async fn chat_completions(
         lease,
         principal,
         admission,
+        peer,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn messages(
     State(state): State<AppState>,
     Extension(lease): Extension<Arc<GenerationLease>>,
@@ -31,6 +35,7 @@ pub(super) async fn messages(
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
     Extension(admission): Extension<crate::coordinator::AdmissionContext>,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -42,10 +47,12 @@ pub(super) async fn messages(
         lease,
         principal,
         admission,
+        peer,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn responses(
     State(state): State<AppState>,
     Extension(lease): Extension<Arc<GenerationLease>>,
@@ -54,6 +61,7 @@ pub(super) async fn responses(
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
     Extension(admission): Extension<crate::coordinator::AdmissionContext>,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -65,10 +73,12 @@ pub(super) async fn responses(
         lease,
         principal,
         admission,
+        peer,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn embeddings(
     State(state): State<AppState>,
     Extension(lease): Extension<Arc<GenerationLease>>,
@@ -77,20 +87,25 @@ pub(super) async fn embeddings(
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
     Extension(admission): Extension<crate::coordinator::AdmissionContext>,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
-    match crate::coordinator::execute_embeddings_attributed_with_context(
-        lease.generation().inference(),
-        body,
-        filtered_incoming_headers(&headers),
-        proxy_request_id,
-        Some(principal.request_attribution()),
-        admission,
-    )
-    .await
-    {
+    let country = request_country(peer.as_ref(), &headers, &state.server);
+    let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
+        crate::coordinator::execute_embeddings_attributed_with_context(
+            lease.generation().inference(),
+            body,
+            filtered_incoming_headers(&headers),
+            proxy_request_id,
+            Some(principal.request_attribution()),
+            admission,
+        )
+        .await
+    })
+    .await;
+    match execution {
         Ok(execution) => {
             finish_finite_execution(state, ClientSurface::ChatCompletions, execution).await
         }
@@ -110,6 +125,7 @@ pub(super) async fn embeddings(
 /// retry, or JSON shape reconstruction happens here. The endpoint is
 /// finite-only and shares the stateless Responses contract; stateful
 /// continuation remains rejected.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn responses_compact(
     State(state): State<AppState>,
     Extension(lease): Extension<Arc<GenerationLease>>,
@@ -118,10 +134,23 @@ pub(super) async fn responses_compact(
     >,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
     Extension(admission): Extension<crate::coordinator::AdmissionContext>,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_finite_compact(state, headers, body, lease, principal, admission).await
+    handle_finite_compact(state, headers, body, lease, principal, admission, peer).await
+}
+
+fn request_country(
+    peer: Option<&Extension<eggserve_server::interop::ConnectionInfoExt>>,
+    headers: &HeaderMap,
+    server: &ServerState,
+) -> Option<&'static str> {
+    if !server.deployment_profile.is_operator_public() {
+        return None;
+    }
+    let connection = peer.map(|extension| &extension.0.0);
+    super::auth::request_country(connection, headers, server)
 }
 
 pub(super) async fn handle_finite_compact(
@@ -131,6 +160,7 @@ pub(super) async fn handle_finite_compact(
     lease: Arc<GenerationLease>,
     principal: crate::identity::AuthenticatedPrincipal,
     admission: crate::coordinator::AdmissionContext,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
 ) -> Response {
     let surface = ClientSurface::Responses;
     let session = headers
@@ -139,17 +169,21 @@ pub(super) async fn handle_finite_compact(
         .map(str::to_owned);
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
     let incoming = filtered_incoming_headers(&headers);
-    match crate::coordinator::execute_compact_finite_attributed_with_context(
-        lease.generation().inference(),
-        body,
-        incoming,
-        session,
-        proxy_request_id.clone(),
-        Some(principal.request_attribution()),
-        admission,
-    )
-    .await
-    {
+    let country = request_country(peer.as_ref(), &headers, &state.server);
+    let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
+        crate::coordinator::execute_compact_finite_attributed_with_context(
+            lease.generation().inference(),
+            body,
+            incoming,
+            session,
+            proxy_request_id.clone(),
+            Some(principal.request_attribution()),
+            admission,
+        )
+        .await
+    })
+    .await;
+    match execution {
         Ok((execution, _virtual)) => {
             execution.mark_started();
             let status = execution.response.status;
@@ -190,6 +224,7 @@ pub(super) async fn handle_finite_compact(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_inference(
     state: AppState,
     surface: ClientSurface,
@@ -198,6 +233,7 @@ pub(super) async fn handle_inference(
     lease: Arc<GenerationLease>,
     principal: crate::identity::AuthenticatedPrincipal,
     admission: crate::coordinator::AdmissionContext,
+    peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
 ) -> Response {
     let session = headers
         .get("x-eggpool-route-session")
@@ -205,18 +241,22 @@ pub(super) async fn handle_inference(
         .map(str::to_owned);
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
     let incoming = filtered_incoming_headers(&headers);
-    match crate::coordinator::execute_endpoint_attributed_with_context(
-        lease.generation().inference(),
-        surface,
-        body,
-        incoming,
-        session,
-        proxy_request_id,
-        Some(principal.request_attribution()),
-        admission,
-    )
-    .await
-    {
+    let country = request_country(peer.as_ref(), &headers, &state.server);
+    let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
+        crate::coordinator::execute_endpoint_attributed_with_context(
+            lease.generation().inference(),
+            surface,
+            body,
+            incoming,
+            session,
+            proxy_request_id,
+            Some(principal.request_attribution()),
+            admission,
+        )
+        .await
+    })
+    .await;
+    match execution {
         Ok(crate::coordinator::EndpointExecution::Finite(execution, _)) => {
             finish_finite_execution(state, surface, *execution).await
         }

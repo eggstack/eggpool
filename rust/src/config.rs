@@ -244,6 +244,25 @@ pub struct PublicSiteConfig {
     pub privacy_url: String,
 }
 
+/// Operator-configured authorship facts used only by public statistics.
+///
+/// Missing entries are intentionally unmapped; author names are never
+/// inferred from model ids, providers, or catalogue metadata.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PublicStatsConfig {
+    /// Exact model-id to author-name mappings.
+    pub model_authors: BTreeMap<String, String>,
+}
+
+impl PublicStatsConfig {
+    /// Return the explicitly configured author for an exact model id.
+    #[must_use]
+    pub fn author_for_model(&self, model_id: &str) -> Option<&str> {
+        self.model_authors.get(model_id).map(String::as_str)
+    }
+}
+
 /// Whether a value is exactly a hash followed by six hexadecimal digits.
 pub(crate) fn is_hex_color(value: &str) -> bool {
     value.len() == 7
@@ -327,6 +346,33 @@ fn validate_public_site(site: &PublicSiteConfig) -> Result<(), ConfigError> {
             return Err(ConfigError::validation(format!(
                 "{name} must be empty or an absolute http(s) URL"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the exact model-id and author-name leaves in the public statistics map.
+fn validate_public_stats(stats: &PublicStatsConfig) -> Result<(), ConfigError> {
+    for (model_id, author_name) in &stats.model_authors {
+        if model_id.is_empty()
+            || model_id.trim() != model_id
+            || model_id
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(ConfigError::validation(
+                "public_stats.model_authors model ids must be non-empty and contain no whitespace or control characters",
+            ));
+        }
+        // An author name is a display label, so an internal space is
+        // legitimate; only the edges and control characters are refused.
+        if author_name.is_empty()
+            || author_name.trim() != author_name
+            || author_name.chars().any(|character| character.is_control())
+        {
+            return Err(ConfigError::validation(
+                "public_stats.model_authors author names must be non-empty, carry no leading or trailing whitespace, and contain no control characters",
+            ));
         }
     }
     Ok(())
@@ -2451,6 +2497,7 @@ fn model_router_policies(
 pub struct Config {
     pub deployment: DeploymentConfig,
     pub public_site: PublicSiteConfig,
+    pub public_stats: PublicStatsConfig,
     pub email: EmailConfig,
     pub registration: RegistrationConfig,
     pub billing: BillingConfig,
@@ -2626,6 +2673,7 @@ impl Config {
         // that assumes an ordinary `local` instance.
         self.deployment.resolve(self)?;
         validate_public_site(&self.public_site)?;
+        validate_public_stats(&self.public_stats)?;
         validate_email(&self.email)?;
         validate_registration(&self.registration)?;
         validate_billing(&self.billing)?;
@@ -3703,6 +3751,67 @@ pub fn content_digest(path: &Path) -> Result<String, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_stats_author_map_defaults_empty_and_uses_exact_lookups() {
+        let mut absent: Config = toml::from_str("").expect("parse absent config");
+        absent.validate().expect("absent author map is valid");
+        assert!(absent.public_stats.model_authors.is_empty());
+        assert_eq!(absent.public_stats.author_for_model("missing-model"), None);
+
+        let mut empty: Config =
+            toml::from_str("[public_stats]\nmodel_authors = {}\n").expect("parse empty author map");
+        empty.validate().expect("empty author map is valid");
+        assert!(empty.public_stats.model_authors.is_empty());
+        assert_eq!(empty.public_stats.author_for_model("missing-model"), None);
+
+        let mut populated: Config =
+            toml::from_str("[public_stats.model_authors]\n\"vendor/model-a\" = \"OpenAI\"\n")
+                .expect("parse populated author map");
+        populated.validate().expect("populated author map is valid");
+        assert_eq!(populated.public_stats.model_authors.len(), 1);
+        assert_eq!(
+            populated.public_stats.author_for_model("vendor/model-a"),
+            Some("OpenAI")
+        );
+        assert_eq!(
+            populated.public_stats.author_for_model("vendor/model-b"),
+            None
+        );
+
+        let mut multiword: Config =
+            toml::from_str("[public_stats.model_authors]\n\"vendor/model-c\" = \"OpenAI Inc\"\n")
+                .expect("parse a multiword author name");
+        multiword
+            .validate()
+            .expect("a multiword author name is valid");
+        assert_eq!(
+            multiword.public_stats.author_for_model("vendor/model-c"),
+            Some("OpenAI Inc")
+        );
+    }
+
+    #[test]
+    fn public_stats_author_map_rejects_whitespace_and_control_leaves() {
+        for (model_id, author_name) in [
+            ("", "OpenAI"),
+            (" model", "OpenAI"),
+            ("model id", "OpenAI"),
+            ("model\u{0001}id", "OpenAI"),
+            ("model", ""),
+            ("model", " OpenAI"),
+            ("model", "OpenAI "),
+            ("model", "OpenAI"),
+        ] {
+            let mut config = Config::default();
+            config
+                .public_stats
+                .model_authors
+                .insert(model_id.to_owned(), author_name.to_owned());
+            let error = config.validate().expect_err("invalid author mapping");
+            assert!(error.to_string().contains("public_stats.model_authors"));
+        }
+    }
 
     #[test]
     fn defaults_match_the_current_product_contract() {

@@ -1,13 +1,20 @@
 //! Disclosure-safe public statistics, caching, and per-peer read budgeting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
 use tokio::sync::Mutex;
+use tokio_rusqlite::rusqlite::params_from_iter;
+
+use crate::db::Database;
+use crate::public_latency::{
+    LATENCY_BUCKET_COUNT, LATENCY_RESOLUTION_MS, latency_bucket_upper_bound_ms,
+};
 
 /// Length of the fixed trailing statistics window, in seconds.
 pub const PUBLIC_STATS_WINDOW_SECONDS: u64 = 24 * 60 * 60;
@@ -32,6 +39,12 @@ pub const PUBLIC_MONTH_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// pins it against the query's own limit.
 pub(crate) const PUBLIC_WEEK_SERIES_MODEL_LIMIT: usize = 25;
 
+const PUBLIC_BENCHMARK_MODEL_LIMIT: usize = 25;
+const PUBLIC_BENCHMARK_OVERRIDE_SQL: &str =
+    "SELECT model_id FROM model_info_overrides WHERE hide_benchmark_sources <> 0 AND model_id IN";
+const PUBLIC_BENCHMARK_METADATA_SQL: &str =
+    "SELECT model_id, detail_json FROM model_info_canonical WHERE model_id IN";
+
 /// Maximum reads admitted for one peer during a budget window.
 ///
 /// The page is cache-backed, so sixty reads per minute permits ordinary
@@ -50,6 +63,125 @@ pub const PUBLIC_STATS_BUCKET_LIMIT: usize = 2048;
 pub const PUBLIC_STATS_READ_WINDOW: Duration = Duration::from_secs(60);
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// The closed vocabulary of public trailing statistics periods.
+pub const PUBLIC_PERIODS: [&str; 8] = ["1h", "6h", "12h", "24h", "2d", "7d", "14d", "30d"];
+
+/// A validated, code-owned public statistics period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PublicPeriod {
+    OneHour,
+    SixHours,
+    TwelveHours,
+    Day,
+    TwoDays,
+    Week,
+    TwoWeeks,
+    Month,
+}
+
+/// A refused public statistics period token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicPeriodError {
+    Empty,
+    Malformed,
+    Unknown,
+    OutOfRange,
+}
+
+impl PublicPeriod {
+    /// The stable token used in the query string and cache key.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::OneHour => "1h",
+            Self::SixHours => "6h",
+            Self::TwelveHours => "12h",
+            Self::Day => "24h",
+            Self::TwoDays => "2d",
+            Self::Week => "7d",
+            Self::TwoWeeks => "14d",
+            Self::Month => "30d",
+        }
+    }
+
+    /// Parse a supplied token without coercing refused values to a default.
+    pub fn from_token(token: &str) -> Result<Self, PublicPeriodError> {
+        if token.is_empty() {
+            return Err(PublicPeriodError::Empty);
+        }
+        let bytes = token.as_bytes();
+        if !(2..=4).contains(&bytes.len())
+            || !matches!(bytes.last(), Some(b'h' | b'd'))
+            || bytes[..bytes.len() - 1]
+                .iter()
+                .any(|byte| !byte.is_ascii_digit())
+        {
+            return Err(PublicPeriodError::Malformed);
+        }
+        let count = token[..token.len() - 1]
+            .parse::<u32>()
+            .map_err(|_| PublicPeriodError::Malformed)?;
+        let unit_seconds = match bytes[bytes.len() - 1] {
+            b'h' => 60 * 60,
+            b'd' => 24 * 60 * 60,
+            _ => return Err(PublicPeriodError::Malformed),
+        };
+        if count == 0 || u64::from(count) * unit_seconds > PUBLIC_MONTH_WINDOW_SECONDS {
+            return Err(PublicPeriodError::OutOfRange);
+        }
+        match token {
+            "1h" => Ok(Self::OneHour),
+            "6h" => Ok(Self::SixHours),
+            "12h" => Ok(Self::TwelveHours),
+            "24h" => Ok(Self::Day),
+            "2d" => Ok(Self::TwoDays),
+            "7d" => Ok(Self::Week),
+            "14d" => Ok(Self::TwoWeeks),
+            "30d" => Ok(Self::Month),
+            _ => Err(PublicPeriodError::Unknown),
+        }
+    }
+
+    /// The exact trailing span represented by this period.
+    pub fn span(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::OneHour => 60 * 60,
+            Self::SixHours => 6 * 60 * 60,
+            Self::TwelveHours => 12 * 60 * 60,
+            Self::Day => 24 * 60 * 60,
+            Self::TwoDays => 2 * 24 * 60 * 60,
+            Self::Week => 7 * 24 * 60 * 60,
+            Self::TwoWeeks => 14 * 24 * 60 * 60,
+            Self::Month => 30 * 24 * 60 * 60,
+        })
+    }
+
+    /// Whether the request log, rather than aggregate rollups, answers this period.
+    pub const fn is_request_backed(self) -> bool {
+        matches!(
+            self,
+            Self::OneHour | Self::SixHours | Self::TwelveHours | Self::Day
+        )
+    }
+
+    /// The unchanged no-parameter period shown by the public statistics page.
+    pub const fn default_period() -> Self {
+        Self::Week
+    }
+
+    const fn cache_index(self) -> usize {
+        match self {
+            Self::OneHour => 0,
+            Self::SixHours => 1,
+            Self::TwelveHours => 2,
+            Self::Day => 3,
+            Self::TwoDays => 4,
+            Self::Week => 5,
+            Self::TwoWeeks => 6,
+            Self::Month => 7,
+        }
+    }
+}
 
 /// Aggregate totals safe for the unauthenticated public stats page.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -330,16 +462,298 @@ pub struct PublicMonth {
     pub series: Vec<PublicMonthDay>,
 }
 
+/// The source selected for one caller-chosen period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicPeriodSource {
+    Requests,
+    UsageRollups,
+}
+
+/// The bucket size used by the selected period's series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicPeriodGranularity {
+    Hour,
+    Day,
+}
+
+/// Aggregate totals for one selected public period.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicPeriodTotals {
+    pub requests: i64,
+    pub successes: i64,
+    pub errors: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub avg_latency_ms: f64,
+    pub tokens_per_second: f64,
+    pub distinct_models: i64,
+    /// Exact only for the 24-hour request-backed period; estimated month values live separately.
+    pub p50_ttft_ms: Option<f64>,
+    /// Exact only for the 24-hour request-backed period; estimated month values live separately.
+    pub p99_ttft_ms: Option<f64>,
+    pub cache_read_share_pct: f64,
+}
+
+/// One model row in the selected period, grouped by model identifier alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicPeriodModel {
+    pub model_id: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub avg_latency_ms: f64,
+    pub request_share_pct: f64,
+    pub token_share_pct: f64,
+    /// Exact only for the 24-hour request-backed period.
+    pub p50_ttft_ms: Option<f64>,
+    /// Exact only for the 24-hour request-backed period.
+    pub p99_ttft_ms: Option<f64>,
+}
+
+/// One model's traffic in one hour or day of a selected period.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicPeriodSeriesPoint {
+    pub bucket: String,
+    pub model_id: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+/// Distinct-member count for its separately fixed request-backed window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicMemberCount {
+    pub window_label: &'static str,
+    pub window_seconds: u64,
+    /// Absent when fewer than five distinct members were present.
+    pub distinct_members: Option<i64>,
+    pub withheld: bool,
+    /// Shared-key requests with NULL user_id are excluded from this count.
+    pub shared_key_traffic_excluded: bool,
+}
+
+/// Retention over its separately fixed trailing thirty-day request window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicWeeklyRetention {
+    pub window_label: &'static str,
+    pub window_seconds: u64,
+    pub cohort_days: u32,
+    /// Absent when the cohort contains fewer than five members.
+    pub retention_pct: Option<f64>,
+    /// Absent together with the percentage when the cohort is too small.
+    pub cohort_members: Option<i64>,
+    /// Absent together with the percentage when the cohort is too small.
+    pub retained_members: Option<i64>,
+    pub withheld: bool,
+}
+
+/// A named provider's request share, or the aggregated other-provider row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicProviderShare {
+    pub provider_id: String,
+    pub requests: i64,
+    pub share_pct: f64,
+}
+
+/// A configured model author, with None representing the unmapped bucket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicAuthorShare {
+    pub author: Option<String>,
+    pub requests: i64,
+    pub share_pct: f64,
+}
+
+/// A country request share, including the aggregated other-countries row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicGeographyShare {
+    pub country: String,
+    pub requests: i64,
+    pub share_pct: f64,
+}
+
+/// One third-party benchmark score published for a model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicBenchmark {
+    /// The benchmark's name.
+    pub name: String,
+    /// The score value.
+    pub score: f64,
+    /// The party that produced the score.
+    pub source: String,
+    /// The observation timestamp as stored.
+    pub observed_at: String,
+    /// The human-readable age of the observation.
+    pub observed_age: String,
+}
+
+/// The published benchmark projection for one model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicModelBenchmarks {
+    pub model_id: String,
+    pub benchmarks: Vec<PublicBenchmark>,
+    /// True when the operator hid this model's benchmark sources. The
+    /// `benchmarks` list is then empty and the panel states the empty state.
+    pub sources_hidden: bool,
+}
+
+/// Estimated p50/p99 from the thirty-day aggregate latency histogram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicLatencyPercentiles {
+    pub p50_ms: u64,
+    pub p99_ms: u64,
+    pub resolution_ms: u64,
+}
+
+/// A one-window public statistics projection with its disclosure-family aggregates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicPeriodStats {
+    pub period: PublicPeriod,
+    pub source: PublicPeriodSource,
+    pub window_seconds: u64,
+    pub generated_at: String,
+    pub granularity: PublicPeriodGranularity,
+    pub totals: PublicPeriodTotals,
+    pub models: Vec<PublicPeriodModel>,
+    pub series: Vec<PublicPeriodSeriesPoint>,
+    pub distinct_members: PublicMemberCount,
+    pub weekly_retention: PublicWeeklyRetention,
+    pub provider_shares: Vec<PublicProviderShare>,
+    pub author_shares: Vec<PublicAuthorShare>,
+    pub geography_shares: Vec<PublicGeographyShare>,
+    /// Present only for 30d and only when the histogram contains observations.
+    pub histogram_percentiles: Option<PublicLatencyPercentiles>,
+}
+
 /// A part as a percentage of a whole, rounded to one decimal place.
-///
 /// A zero or negative whole yields zero rather than an undefined ratio, so an
-/// empty week renders as zero instead of as a division error.
+/// empty window renders as zero instead of as a division error.
 pub fn share_pct(part: i64, whole: i64) -> f64 {
     if whole <= 0 || part < 0 {
         return 0.0;
     }
     let pct = part as f64 * 100.0 / whole as f64;
     (pct * 10.0).round() / 10.0
+}
+
+pub(crate) fn project_provider_shares(
+    rows: Vec<(String, i64)>,
+    total_requests: i64,
+) -> Vec<PublicProviderShare> {
+    if total_requests <= 0 {
+        return Vec::new();
+    }
+    let mut other_requests = 0_i64;
+    let mut shares = Vec::with_capacity(rows.len());
+    for (provider_id, requests) in rows {
+        let requests = requests.max(0);
+        if i128::from(requests) * 100 < i128::from(total_requests) {
+            other_requests = other_requests.saturating_add(requests);
+        } else {
+            shares.push(PublicProviderShare {
+                provider_id,
+                requests,
+                share_pct: share_pct(requests, total_requests),
+            });
+        }
+    }
+    if other_requests > 0 {
+        shares.push(PublicProviderShare {
+            provider_id: "Other providers".to_owned(),
+            requests: other_requests,
+            share_pct: share_pct(other_requests, total_requests),
+        });
+    }
+    shares
+}
+
+pub(crate) fn project_author_shares(
+    model_requests: Vec<(String, i64)>,
+    total_requests: i64,
+    model_authors: &BTreeMap<String, String>,
+) -> Vec<PublicAuthorShare> {
+    if total_requests <= 0 {
+        return Vec::new();
+    }
+    let mut requests_by_author = BTreeMap::<Option<String>, i64>::new();
+    for (model_id, requests) in model_requests {
+        let author = model_authors.get(&model_id).cloned();
+        let entry = requests_by_author.entry(author).or_default();
+        *entry = entry.saturating_add(requests.max(0));
+    }
+    requests_by_author
+        .into_iter()
+        .filter(|(_, requests)| *requests > 0)
+        .map(|(author, requests)| PublicAuthorShare {
+            author,
+            requests,
+            share_pct: share_pct(requests, total_requests),
+        })
+        .collect()
+}
+
+pub(crate) fn project_geography_shares(
+    rows: Vec<(String, i64)>,
+    total_requests: i64,
+) -> Vec<PublicGeographyShare> {
+    if total_requests <= 0 {
+        return Vec::new();
+    }
+    let mut other_requests = 0_i64;
+    let mut shares = Vec::with_capacity(rows.len());
+    for (country, requests) in rows {
+        let requests = requests.max(0);
+        if requests < 5 {
+            other_requests = other_requests.saturating_add(requests);
+        } else {
+            shares.push(PublicGeographyShare {
+                country,
+                requests,
+                share_pct: share_pct(requests, total_requests),
+            });
+        }
+    }
+    if other_requests > 0 {
+        shares.push(PublicGeographyShare {
+            country: "Other countries".to_owned(),
+            requests: other_requests,
+            share_pct: share_pct(other_requests, total_requests),
+        });
+    }
+    shares
+}
+
+/// Derive estimated p50 and p99 upper bounds from the code-owned bucket counts.
+#[must_use]
+pub fn latency_histogram_percentiles(
+    buckets: &[i64; LATENCY_BUCKET_COUNT],
+) -> Option<PublicLatencyPercentiles> {
+    let total = buckets
+        .iter()
+        .map(|count| u64::try_from((*count).max(0)).unwrap_or_default())
+        .fold(0_u64, u64::saturating_add);
+    if total == 0 {
+        return None;
+    }
+    let target = |percentile: u64| total.saturating_mul(percentile).saturating_add(99) / 100;
+    let upper_bound = |rank: u64| {
+        let mut cumulative = 0_u64;
+        buckets.iter().enumerate().find_map(|(index, count)| {
+            cumulative =
+                cumulative.saturating_add(u64::try_from((*count).max(0)).unwrap_or_default());
+            (cumulative >= rank).then(|| latency_bucket_upper_bound_ms(index))
+        })
+    };
+    Some(PublicLatencyPercentiles {
+        p50_ms: upper_bound(target(50))?,
+        p99_ms: upper_bound(target(99))?,
+        resolution_ms: LATENCY_RESOLUTION_MS,
+    })
 }
 
 /// Cache reads as a share of input plus cache reads, rounded to one decimal.
@@ -488,9 +902,369 @@ impl SingleFlightCache {
     }
 }
 
+const PERIOD_CACHE_SIZE: usize = PUBLIC_PERIODS.len();
+
+struct PeriodCachedEntry {
+    fetched_at: Instant,
+    stats: Arc<PublicPeriodStats>,
+}
+
+/// One bounded cache slot per member of the closed period vocabulary.
+///
+/// Each slot owns its lock, so a slow refresh for one period neither answers
+/// nor blocks a different period. The fixed array also bounds retained cache
+/// entries to the eight code-owned periods.
+struct PeriodSingleFlightCache {
+    entries: [Mutex<Option<PeriodCachedEntry>>; PERIOD_CACHE_SIZE],
+    refreshes: [AtomicUsize; PERIOD_CACHE_SIZE],
+    ttl: Duration,
+}
+
+impl Default for PeriodSingleFlightCache {
+    fn default() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| Mutex::new(None)),
+            refreshes: std::array::from_fn(|_| AtomicUsize::new(0)),
+            ttl: CACHE_TTL,
+        }
+    }
+}
+
+impl PeriodSingleFlightCache {
+    async fn get_or_refresh<E, F, Fut>(
+        &self,
+        period: PublicPeriod,
+        fetch: F,
+    ) -> Result<Arc<PublicPeriodStats>, E>
+    where
+        E: Send,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<PublicPeriodStats, E>> + Send,
+    {
+        let index = period.cache_index();
+        let mut entry = self.entries[index].lock().await;
+        if let Some(cached) = entry.as_ref()
+            && Instant::now().duration_since(cached.fetched_at) < self.ttl
+        {
+            return Ok(Arc::clone(&cached.stats));
+        }
+
+        self.refreshes[index].fetch_add(1, Ordering::Relaxed);
+        let stats = Arc::new(fetch().await?);
+        *entry = Some(PeriodCachedEntry {
+            fetched_at: Instant::now(),
+            stats: Arc::clone(&stats),
+        });
+        Ok(stats)
+    }
+}
+
 fn process_cache() -> &'static SingleFlightCache {
     static CACHE: OnceLock<SingleFlightCache> = OnceLock::new();
     CACHE.get_or_init(SingleFlightCache::default)
+}
+
+fn process_period_cache() -> &'static PeriodSingleFlightCache {
+    static CACHE: OnceLock<PeriodSingleFlightCache> = OnceLock::new();
+    CACHE.get_or_init(PeriodSingleFlightCache::default)
+}
+
+fn model_id_query(sql_prefix: &str, model_count: usize) -> String {
+    let placeholders = (1..=model_count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{sql_prefix} ({placeholders})")
+}
+
+fn current_epoch_nanos() -> Option<i128> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    i128::from(elapsed.as_secs())
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(elapsed.subsec_nanos()))
+}
+
+fn parse_decimal_component(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || !bytes.iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn parse_observed_timestamp_nanos(value: &str) -> Option<i128> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year = parse_decimal_component(&bytes[0..4])?;
+    let month = parse_decimal_component(&bytes[5..7])?;
+    let day = parse_decimal_component(&bytes[8..10])?;
+    let hour = parse_decimal_component(&bytes[11..13])?;
+    let minute = parse_decimal_component(&bytes[14..16])?;
+    let second = parse_decimal_component(&bytes[17..19])?;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.rem_euclid(4) == 0
+            && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) =>
+        {
+            29
+        }
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let mut cursor = 19;
+    let mut fractional_nanos = 0_i128;
+    if bytes.get(cursor) == Some(&b'.') {
+        cursor += 1;
+        let start = cursor;
+        while bytes.get(cursor).is_some_and(|byte| byte.is_ascii_digit()) {
+            cursor += 1;
+        }
+        let digits = &bytes[start..cursor];
+        if digits.is_empty() {
+            return None;
+        }
+        let used_digits = digits.len().min(9);
+        let fraction = digits
+            .iter()
+            .take(used_digits)
+            .fold(0_i128, |value, digit| {
+                value * 10 + i128::from(*digit - b'0')
+            });
+        fractional_nanos = fraction * 10_i128.pow((9 - used_digits) as u32);
+    }
+
+    let suffix = &bytes[cursor..];
+    let offset_seconds = if suffix.is_empty() || suffix == b"Z" || suffix == b"z" {
+        0
+    } else {
+        let (&sign, offset) = suffix.split_first()?;
+        let direction = match sign {
+            b'+' => 1_i64,
+            b'-' => -1_i64,
+            _ => return None,
+        };
+        let (hours, minutes) = if offset.len() == 5 && offset[2] == b':' {
+            (
+                parse_decimal_component(&offset[0..2])?,
+                parse_decimal_component(&offset[3..5])?,
+            )
+        } else if offset.len() == 4 {
+            (
+                parse_decimal_component(&offset[0..2])?,
+                parse_decimal_component(&offset[2..4])?,
+            )
+        } else {
+            return None;
+        };
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        direction * (hours * 3_600 + minutes * 60)
+    };
+
+    let shifted_year = year - i64::from(month <= 2);
+    let era = if shifted_year >= 0 {
+        shifted_year / 400
+    } else {
+        (shifted_year - 399) / 400
+    };
+    let year_of_era = shifted_year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let local_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let utc_seconds = local_seconds.checked_sub(offset_seconds)?;
+    i128::from(utc_seconds)
+        .checked_mul(1_000_000_000)?
+        .checked_add(fractional_nanos)
+}
+
+fn observed_age(observed_at: &str, now_nanos: Option<i128>) -> Option<String> {
+    let now_nanos = now_nanos?;
+    let observed_nanos = parse_observed_timestamp_nanos(observed_at)?;
+    let elapsed_nanos = now_nanos.checked_sub(observed_nanos)?;
+    if elapsed_nanos < 0 {
+        return None;
+    }
+    let elapsed_seconds = elapsed_nanos / 1_000_000_000;
+    if elapsed_seconds < 60 {
+        return Some("just now".to_owned());
+    }
+    let (count, unit) = if elapsed_seconds < 60 * 60 {
+        (elapsed_seconds / 60, "minute")
+    } else if elapsed_seconds < 24 * 60 * 60 {
+        (elapsed_seconds / (60 * 60), "hour")
+    } else {
+        (elapsed_seconds / (24 * 60 * 60), "day")
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    Some(format!("{count} {unit}{plural} ago"))
+}
+
+fn parse_public_benchmarks(detail_json: &str, now_nanos: Option<i128>) -> Vec<PublicBenchmark> {
+    let Ok(detail) = serde_json::from_str::<Value>(detail_json) else {
+        return Vec::new();
+    };
+    let Some(rows) = detail.get("benchmarks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| row.get("benchmark").and_then(Value::as_str))?
+                .trim();
+            if name.is_empty() {
+                return None;
+            }
+            let score = row
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|score| score.is_finite())?;
+            let source = row.get("source").and_then(Value::as_str)?.trim();
+            if source.is_empty() {
+                return None;
+            }
+            let observed_at = row.get("observed_at").and_then(Value::as_str)?;
+            let observed_age = observed_age(observed_at, now_nanos)?;
+            Some(PublicBenchmark {
+                name: name.to_owned(),
+                score,
+                source: source.to_owned(),
+                observed_at: observed_at.to_owned(),
+                observed_age,
+            })
+        })
+        .collect()
+}
+
+/// Read the published benchmark projection for the given model ids.
+///
+/// The result contains one entry per requested model id, in the order given.
+/// Callers must keep the list within the 25-model leaderboard bound. An
+/// oversized list fails closed without querying either metadata table.
+pub async fn public_benchmarks(
+    database: &Database,
+    model_ids: &[String],
+    hidden_sources: &BTreeSet<String>,
+) -> Vec<PublicModelBenchmarks> {
+    if model_ids.is_empty() {
+        return Vec::new();
+    }
+    let configured_hidden = model_ids
+        .iter()
+        .filter(|model_id| hidden_sources.contains(*model_id))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if model_ids.len() > PUBLIC_BENCHMARK_MODEL_LIMIT {
+        return model_ids
+            .iter()
+            .map(|model_id| PublicModelBenchmarks {
+                model_id: model_id.clone(),
+                benchmarks: Vec::new(),
+                sources_hidden: configured_hidden.contains(model_id),
+            })
+            .collect();
+    }
+
+    let requested_ids = model_ids.to_vec();
+    let configured_hidden_for_query = configured_hidden.clone();
+    let query_result = database
+        .call(move |connection| {
+            let override_sql = model_id_query(PUBLIC_BENCHMARK_OVERRIDE_SQL, requested_ids.len());
+            let stored_hidden = {
+                let mut statement = connection.prepare(&override_sql)?;
+                let rows = statement.query_map(params_from_iter(requested_ids.iter()), |row| {
+                    row.get::<_, String>(0)
+                })?;
+                rows.collect::<Result<BTreeSet<_>, _>>()?
+            };
+            let readable_ids = requested_ids
+                .iter()
+                .filter(|model_id| {
+                    !configured_hidden_for_query.contains(*model_id)
+                        && !stored_hidden.contains(*model_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let metadata = if readable_ids.is_empty() {
+                Vec::new()
+            } else {
+                let metadata_sql =
+                    model_id_query(PUBLIC_BENCHMARK_METADATA_SQL, readable_ids.len());
+                match connection.prepare(&metadata_sql) {
+                    Ok(mut statement) => {
+                        match statement.query_map(params_from_iter(readable_ids.iter()), |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        }) {
+                            Ok(rows) => rows.collect::<Result<Vec<_>, _>>().unwrap_or_default(),
+                            Err(_) => Vec::new(),
+                        }
+                    }
+                    Err(_) => Vec::new(),
+                }
+            };
+            Ok((stored_hidden, metadata))
+        })
+        .await;
+    let (stored_hidden, metadata_rows): (BTreeSet<String>, Vec<(String, String)>) =
+        query_result.unwrap_or_default();
+    let metadata_by_model = metadata_rows.into_iter().collect::<BTreeMap<_, _>>();
+    let now_nanos = current_epoch_nanos();
+
+    model_ids
+        .iter()
+        .map(|model_id| {
+            let sources_hidden =
+                configured_hidden.contains(model_id) || stored_hidden.contains(model_id);
+            let benchmarks = if sources_hidden {
+                Vec::new()
+            } else {
+                metadata_by_model
+                    .get(model_id)
+                    .map(|detail| parse_public_benchmarks(detail, now_nanos))
+                    .unwrap_or_default()
+            };
+            PublicModelBenchmarks {
+                model_id: model_id.clone(),
+                benchmarks,
+                sources_hidden,
+            }
+        })
+        .collect()
+}
+
+/// Read one selected public period through its process-local 60-second single-flight cache.
+pub async fn cached_for_period(
+    database: &crate::db::Database,
+    period: PublicPeriod,
+    model_authors: &BTreeMap<String, String>,
+) -> Result<Arc<PublicPeriodStats>, crate::db::DatabaseError> {
+    let repository = crate::db::UsageRollupRepository::new(database);
+    let model_authors = model_authors.clone();
+    process_period_cache()
+        .get_or_refresh(period, move || async move {
+            repository
+                .public_stats_for_period(period, &model_authors)
+                .await
+        })
+        .await
 }
 
 /// Read public statistics through a process-local 60-second single-flight cache.
@@ -507,9 +1281,14 @@ pub async fn cached(
 mod tests {
     use super::PUBLIC_WEEK_SERIES_MODEL_LIMIT;
     use super::{
-        CACHE_TTL, PUBLIC_STATS_BUCKET_LIMIT, PUBLIC_STATS_READ_LIMIT, PublicModelStat,
-        PublicMonth, PublicStats, PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals,
-        PublicWeek, SingleFlightCache, cache_read_share_pct, change_pct, share_pct,
+        CACHE_TTL, PUBLIC_PERIODS, PUBLIC_STATS_BUCKET_LIMIT, PUBLIC_STATS_READ_LIMIT,
+        PeriodSingleFlightCache, PublicAuthorShare, PublicGeographyShare, PublicMemberCount,
+        PublicModelStat, PublicMonth, PublicPeriod, PublicPeriodError, PublicPeriodGranularity,
+        PublicPeriodSource, PublicPeriodStats, PublicPeriodTotals, PublicStats,
+        PublicStatsReadBudget, PublicStatsReadVerdict, PublicStatsTotals, PublicWeek,
+        PublicWeeklyRetention, SingleFlightCache, cache_read_share_pct, change_pct,
+        latency_histogram_percentiles, project_author_shares, project_geography_shares,
+        project_provider_shares, share_pct,
     };
     use crate::db::repositories::{
         PUBLIC_MONTH_MODELS_SQL, PUBLIC_MONTH_SERIES_SQL, PUBLIC_MONTH_TOTALS_SQL,
@@ -517,8 +1296,10 @@ mod tests {
         PUBLIC_WEEK_MODELS_SQL, PUBLIC_WEEK_PREVIOUS_MODELS_SQL, PUBLIC_WEEK_SERIES_SQL,
         PUBLIC_WEEK_TOTALS_SQL,
     };
+    use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv6Addr};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Barrier;
 
@@ -551,6 +1332,47 @@ mod tests {
             series: Vec::new(),
             week: PublicWeek::default(),
             month: PublicMonth::default(),
+        }
+    }
+
+    fn period_stats_fixture(period: PublicPeriod) -> PublicPeriodStats {
+        PublicPeriodStats {
+            period,
+            source: if period.is_request_backed() {
+                PublicPeriodSource::Requests
+            } else {
+                PublicPeriodSource::UsageRollups
+            },
+            window_seconds: period.span().as_secs(),
+            generated_at: period.token().to_owned(),
+            granularity: if period.is_request_backed() {
+                PublicPeriodGranularity::Hour
+            } else {
+                PublicPeriodGranularity::Day
+            },
+            totals: PublicPeriodTotals::default(),
+            models: Vec::new(),
+            series: Vec::new(),
+            distinct_members: PublicMemberCount {
+                window_label: "24h",
+                window_seconds: super::PUBLIC_STATS_WINDOW_SECONDS,
+                distinct_members: None,
+                withheld: true,
+                shared_key_traffic_excluded: true,
+            },
+            weekly_retention: PublicWeeklyRetention {
+                window_label: "30d",
+                window_seconds: super::PUBLIC_MONTH_WINDOW_SECONDS,
+                cohort_days: 7,
+                retention_pct: None,
+                cohort_members: None,
+                retained_members: None,
+                withheld: true,
+            },
+            provider_shares: Vec::new(),
+            author_shares: Vec::new(),
+            geography_shares: Vec::new(),
+            histogram_percentiles: None,
         }
     }
 
@@ -737,6 +1559,292 @@ mod tests {
             PUBLIC_WEEK_SERIES_MODEL_LIMIT,
             "the per-model rows and the series must cover the same models"
         );
+    }
+
+    #[test]
+    fn period_tokens_are_a_closed_grammar_with_typed_refusals() {
+        let expected = [
+            ("1h", PublicPeriod::OneHour),
+            ("6h", PublicPeriod::SixHours),
+            ("12h", PublicPeriod::TwelveHours),
+            ("24h", PublicPeriod::Day),
+            ("2d", PublicPeriod::TwoDays),
+            ("7d", PublicPeriod::Week),
+            ("14d", PublicPeriod::TwoWeeks),
+            ("30d", PublicPeriod::Month),
+        ];
+        assert_eq!(PUBLIC_PERIODS, expected.map(|(token, _)| token));
+        for (token, period) in expected {
+            assert_eq!(PublicPeriod::from_token(token), Ok(period));
+            assert_eq!(period.token(), token);
+        }
+        assert_eq!(PublicPeriod::default_period(), PublicPeriod::Week);
+        assert_eq!(PublicPeriod::from_token(""), Err(PublicPeriodError::Empty));
+        for token in ["1H", "1", "h", "1234h", "1.5d", "+1d"] {
+            assert_eq!(
+                PublicPeriod::from_token(token),
+                Err(PublicPeriodError::Malformed),
+                "{token:?} is not in the token grammar"
+            );
+        }
+        for token in ["2h", "1d", "3d"] {
+            assert_eq!(
+                PublicPeriod::from_token(token),
+                Err(PublicPeriodError::Unknown)
+            );
+        }
+        for token in ["0h", "0d", "31d"] {
+            assert_eq!(
+                PublicPeriod::from_token(token),
+                Err(PublicPeriodError::OutOfRange)
+            );
+        }
+        assert_eq!(PublicPeriod::OneHour.span().as_secs(), 3_600);
+        assert!(PublicPeriod::Day.is_request_backed());
+        assert!(!PublicPeriod::TwoDays.is_request_backed());
+    }
+
+    #[test]
+    fn histogram_percentiles_use_cumulative_bucket_upper_bounds() {
+        let mut buckets = [0_i64; crate::public_latency::LATENCY_BUCKET_COUNT];
+        buckets[1] = 1;
+        buckets[7] = 1;
+        let percentiles = latency_histogram_percentiles(&buckets).expect("observations exist");
+        assert_eq!(percentiles.p50_ms, 25);
+        assert_eq!(percentiles.p99_ms, 2_000);
+        assert_eq!(
+            percentiles.resolution_ms,
+            crate::public_latency::LATENCY_RESOLUTION_MS
+        );
+        assert_eq!(
+            latency_histogram_percentiles(&[0; crate::public_latency::LATENCY_BUCKET_COUNT]),
+            None
+        );
+        let mut negative_only = [0_i64; crate::public_latency::LATENCY_BUCKET_COUNT];
+        negative_only[0] = -4;
+        assert_eq!(latency_histogram_percentiles(&negative_only), None);
+    }
+
+    #[test]
+    fn share_projections_keep_denominators_and_suppress_small_groups() {
+        let providers = project_provider_shares(
+            vec![
+                ("small".to_owned(), 9),
+                ("one-percent".to_owned(), 10),
+                ("large".to_owned(), 981),
+            ],
+            1_000,
+        );
+        assert_eq!(providers.len(), 3);
+        assert_eq!(providers[0].provider_id, "one-percent");
+        assert_eq!(providers[0].requests, 10);
+        assert_eq!(providers[0].share_pct, 1.0);
+        assert_eq!(providers[1].provider_id, "large");
+        assert_eq!(providers[1].share_pct, 98.1);
+        assert_eq!(providers[2].provider_id, "Other providers");
+        assert_eq!(providers[2].requests, 9);
+        assert_eq!(providers[2].share_pct, 0.9);
+
+        let authors = BTreeMap::from([
+            ("mapped-a".to_owned(), "Author A".to_owned()),
+            ("mapped-b".to_owned(), "Author B".to_owned()),
+        ]);
+        let author_shares = project_author_shares(
+            vec![
+                ("mapped-a".to_owned(), 40),
+                ("mapped-b".to_owned(), 10),
+                ("unmapped".to_owned(), 50),
+            ],
+            100,
+            &authors,
+        );
+        assert_eq!(author_shares.len(), 3);
+        let author_a = author_shares
+            .iter()
+            .find(|share| share.author.as_deref() == Some("Author A"))
+            .expect("mapped author A is retained");
+        assert_eq!(author_a.share_pct, 40.0);
+        let author_b = author_shares
+            .iter()
+            .find(|share| share.author.as_deref() == Some("Author B"))
+            .expect("mapped author B is retained");
+        assert_eq!(author_b.share_pct, 10.0);
+        let unmapped = author_shares
+            .iter()
+            .find(|share| share.author.is_none())
+            .expect("unmapped traffic remains separate");
+        assert_eq!(unmapped.requests, 50);
+
+        let geography =
+            project_geography_shares(vec![("US".to_owned(), 5), ("GB".to_owned(), 4)], 9);
+        assert_eq!(
+            geography,
+            vec![
+                PublicGeographyShare {
+                    country: "US".to_owned(),
+                    requests: 5,
+                    share_pct: 55.6
+                },
+                PublicGeographyShare {
+                    country: "Other countries".to_owned(),
+                    requests: 4,
+                    share_pct: 44.4
+                },
+            ]
+        );
+        let empty: Vec<PublicAuthorShare> = project_author_shares(Vec::new(), 0, &authors);
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn period_cache_isolates_entries_and_single_flights_each_period() {
+        const READERS: usize = 16;
+        let cache = Arc::new(PeriodSingleFlightCache::default());
+        let start = Arc::new(Barrier::new(READERS + 1));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let mut readers = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let cache = Arc::clone(&cache);
+            let start = Arc::clone(&start);
+            let fetches = Arc::clone(&fetches);
+            readers.push(tokio::spawn(async move {
+                start.wait().await;
+                cache
+                    .get_or_refresh(PublicPeriod::Week, move || async move {
+                        fetches.fetch_add(1, Ordering::Relaxed);
+                        Ok::<_, ()>(period_stats_fixture(PublicPeriod::Week))
+                    })
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            start.wait().await;
+            for reader in readers {
+                reader
+                    .await
+                    .expect("cache reader task should join")
+                    .expect("fetch succeeds");
+            }
+        })
+        .await
+        .expect("same-period cache readers finish within the bound");
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            cache.refreshes[PublicPeriod::Week.cache_index()].load(Ordering::Relaxed),
+            1
+        );
+
+        let month = cache
+            .get_or_refresh(PublicPeriod::Month, || async {
+                Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
+            })
+            .await
+            .expect("month refresh succeeds");
+        let week = cache
+            .get_or_refresh::<(), _, _>(PublicPeriod::Week, || async {
+                panic!("fresh week entry must not refresh")
+            })
+            .await
+            .expect("cached week read succeeds");
+        assert_eq!(month.period, PublicPeriod::Month);
+        assert_eq!(week.period, PublicPeriod::Week);
+        assert_eq!(
+            cache.refreshes[PublicPeriod::Month.cache_index()].load(Ordering::Relaxed),
+            1
+        );
+        assert!(!Arc::ptr_eq(&month, &week));
+    }
+
+    #[tokio::test]
+    async fn different_periods_refresh_independently() {
+        let cache = Arc::new(PeriodSingleFlightCache::default());
+        let rendezvous = Arc::new(Barrier::new(2));
+        let left = {
+            let cache = Arc::clone(&cache);
+            let rendezvous = Arc::clone(&rendezvous);
+            tokio::spawn(async move {
+                cache
+                    .get_or_refresh(PublicPeriod::OneHour, move || async move {
+                        rendezvous.wait().await;
+                        Ok::<_, ()>(period_stats_fixture(PublicPeriod::OneHour))
+                    })
+                    .await
+            })
+        };
+        let right = {
+            let cache = Arc::clone(&cache);
+            let rendezvous = Arc::clone(&rendezvous);
+            tokio::spawn(async move {
+                cache
+                    .get_or_refresh(PublicPeriod::Month, move || async move {
+                        rendezvous.wait().await;
+                        Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
+                    })
+                    .await
+            })
+        };
+        let (left, right) = tokio::time::timeout(Duration::from_secs(2), async {
+            (
+                left.await.expect("left joins"),
+                right.await.expect("right joins"),
+            )
+        })
+        .await
+        .expect("different period refreshes must not block each other");
+        assert_eq!(left.expect("left succeeds").period, PublicPeriod::OneHour);
+        assert_eq!(right.expect("right succeeds").period, PublicPeriod::Month);
+    }
+
+    #[tokio::test]
+    async fn period_cache_ttl_and_failed_refresh_leave_the_entry_retryable() {
+        let mut cache = PeriodSingleFlightCache::default();
+        assert_eq!(cache.ttl, CACHE_TTL);
+        let period = PublicPeriod::Week;
+        assert_eq!(
+            cache
+                .get_or_refresh(period, || async { Err::<PublicPeriodStats, _>("failed") })
+                .await,
+            Err("failed")
+        );
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            1
+        );
+        let first = cache
+            .get_or_refresh(period, || async {
+                Ok::<_, &str>(period_stats_fixture(period))
+            })
+            .await
+            .expect("a failed read can be retried");
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            2
+        );
+
+        cache.ttl = Duration::ZERO;
+        assert_eq!(
+            cache
+                .get_or_refresh(period, || async {
+                    Err::<PublicPeriodStats, _>("failed again")
+                })
+                .await,
+            Err("failed again")
+        );
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            3
+        );
+        let second = cache
+            .get_or_refresh(period, || async {
+                Ok::<_, &str>(period_stats_fixture(period))
+            })
+            .await
+            .expect("an expired failed refresh is retried rather than served stale");
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            4
+        );
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
     #[test]
@@ -940,5 +2048,58 @@ mod tests {
         assert_eq!(stats.totals.successes, 2);
         assert_eq!(stats.totals.input_tokens, 170);
         assert_eq!(stats.totals.output_tokens, 70);
+    }
+}
+
+#[cfg(test)]
+mod benchmark_projection_tests {
+    use super::{
+        PUBLIC_BENCHMARK_METADATA_SQL, PUBLIC_BENCHMARK_MODEL_LIMIT, PUBLIC_BENCHMARK_OVERRIDE_SQL,
+        model_id_query, observed_age, parse_observed_timestamp_nanos,
+    };
+
+    #[test]
+    fn benchmark_queries_use_only_bounded_parameterized_model_id_reads() {
+        assert_eq!(PUBLIC_BENCHMARK_MODEL_LIMIT, 25);
+        let override_sql =
+            model_id_query(PUBLIC_BENCHMARK_OVERRIDE_SQL, PUBLIC_BENCHMARK_MODEL_LIMIT);
+        let metadata_sql =
+            model_id_query(PUBLIC_BENCHMARK_METADATA_SQL, PUBLIC_BENCHMARK_MODEL_LIMIT);
+        for sql in [&override_sql, &metadata_sql] {
+            assert_eq!(sql.matches('?').count(), PUBLIC_BENCHMARK_MODEL_LIMIT);
+            assert!(sql.ends_with("?25)"));
+            assert!(!sql.contains("SELECT *"));
+        }
+        assert!(override_sql.starts_with("SELECT model_id FROM model_info_overrides"));
+        assert!(metadata_sql.starts_with("SELECT model_id, detail_json FROM model_info_canonical"));
+        assert!(!metadata_sql.contains("provider_id"));
+        assert!(!metadata_sql.contains("account_id"));
+        assert!(!metadata_sql.contains("cost_microdollars"));
+    }
+
+    #[test]
+    fn benchmark_observation_age_parses_utc_and_offsets_and_rejects_invalid_or_future_values() {
+        let utc = parse_observed_timestamp_nanos("2026-09-01T00:00:00Z")
+            .expect("the UTC observation parses");
+        let offset = parse_observed_timestamp_nanos("2026-09-01T02:00:00+02:00")
+            .expect("the offset observation parses");
+        assert_eq!(utc, offset);
+        assert_eq!(
+            observed_age(
+                "2026-09-01T00:00:00Z",
+                Some(utc + 3 * 60 * 60 * 1_000_000_000)
+            ),
+            Some("3 hours ago".to_owned())
+        );
+        assert_eq!(
+            observed_age("2026-02-30T00:00:00Z", Some(utc)),
+            None,
+            "an invalid calendar date is not publishable"
+        );
+        assert_eq!(
+            observed_age("2026-09-01T00:00:01Z", Some(utc)),
+            None,
+            "a future observation has no computable age"
+        );
     }
 }

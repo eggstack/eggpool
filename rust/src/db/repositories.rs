@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
 use super::{Database, DatabaseError};
+use crate::public_latency::LATENCY_BUCKET_COUNT;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
@@ -2513,6 +2514,222 @@ GROUP BY date(u.bucket_start), u.model_id
 ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
 "#;
 
+/// Public period query over requests. The modifier is always bound after typed parsing.
+pub(crate) const PUBLIC_PERIOD_REQUEST_TOTALS_SQL: &str = r#"
+WITH ttft_ranked AS (
+  SELECT first_byte_ms,
+    ROW_NUMBER() OVER (ORDER BY first_byte_ms) AS rn,
+    COUNT(*) OVER () AS n
+  FROM requests
+  WHERE streamed = 1 AND first_byte_ms IS NOT NULL
+    AND started_at >= datetime('now', ?1)
+    AND started_at < datetime('now')
+), ttft_summary AS (
+  SELECT
+    COALESCE(AVG(CASE WHEN rn IN ((n + 1) / 2, (n + 2) / 2) THEN first_byte_ms END), 0.0) AS p50_ttft_ms,
+    COALESCE(MAX(CASE WHEN rn = (99 * n + 99) / 100 THEN first_byte_ms END), 0.0) AS p99_ttft_ms
+  FROM ttft_ranked
+)
+SELECT datetime('now'), COUNT(*),
+  COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(input_tokens), 0),
+  COALESCE(SUM(output_tokens), 0),
+  COALESCE(SUM(cache_read_tokens), 0),
+  COALESCE(SUM(cache_write_tokens), 0),
+  COALESCE(AVG(upstream_latency_ms), 0.0),
+  COALESCE(ttft_summary.p50_ttft_ms, 0.0),
+  COALESCE(ttft_summary.p99_ttft_ms, 0.0),
+  CASE
+    WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0
+    THEN CAST(SUM(CASE WHEN status != 'pending' THEN COALESCE(output_tokens, 0) ELSE 0 END) AS REAL) * 1000.0
+      / SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END)
+    ELSE 0.0
+  END,
+  COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
+FROM requests CROSS JOIN ttft_summary
+WHERE started_at >= datetime('now', ?1)
+  AND started_at < datetime('now')
+"#;
+
+/// Busiest 25 models in a request-backed selected period, grouped by model alone.
+pub(crate) const PUBLIC_PERIOD_REQUEST_MODELS_SQL: &str = r#"
+WITH model_ttft_ranked AS (
+  SELECT model_id, first_byte_ms,
+    ROW_NUMBER() OVER (PARTITION BY model_id ORDER BY first_byte_ms) AS rn,
+    COUNT(*) OVER (PARTITION BY model_id) AS n
+  FROM requests
+  WHERE streamed = 1 AND first_byte_ms IS NOT NULL
+    AND started_at >= datetime('now', ?1)
+    AND started_at < datetime('now')
+), model_ttft AS (
+  SELECT model_id,
+    COALESCE(AVG(CASE WHEN rn IN ((n + 1) / 2, (n + 2) / 2) THEN first_byte_ms END), 0.0) AS p50_ttft_ms,
+    COALESCE(MAX(CASE WHEN rn = (99 * n + 99) / 100 THEN first_byte_ms END), 0.0) AS p99_ttft_ms
+  FROM model_ttft_ranked
+  GROUP BY model_id
+)
+SELECT r.model_id, COUNT(*),
+  COALESCE(SUM(CASE WHEN r.status = 'error' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(r.input_tokens), 0), COALESCE(SUM(r.output_tokens), 0),
+  COALESCE(SUM(r.cache_read_tokens), 0), COALESCE(SUM(r.cache_write_tokens), 0),
+  COALESCE(AVG(r.upstream_latency_ms), 0.0),
+  COALESCE(model_ttft.p50_ttft_ms, 0.0), COALESCE(model_ttft.p99_ttft_ms, 0.0)
+FROM requests AS r
+LEFT JOIN model_ttft ON model_ttft.model_id = r.model_id
+WHERE r.started_at >= datetime('now', ?1)
+  AND r.started_at < datetime('now')
+  AND r.model_id != '__deprecated__'
+GROUP BY r.model_id
+ORDER BY COUNT(*) DESC
+LIMIT 25
+"#;
+
+/// Hourly request-backed series for the same selected window and busiest models.
+pub(crate) const PUBLIC_PERIOD_REQUEST_SERIES_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id FROM requests
+  WHERE started_at >= datetime('now', ?1)
+    AND started_at < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id ORDER BY COUNT(*) DESC LIMIT 25
+)
+SELECT strftime('%Y-%m-%d %H:00:00', r.started_at), r.model_id, COUNT(*),
+  COALESCE(SUM(CASE WHEN r.status = 'error' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(r.input_tokens), 0), COALESCE(SUM(r.output_tokens), 0)
+FROM requests AS r JOIN top_models ON top_models.model_id = r.model_id
+WHERE r.started_at >= datetime('now', ?1)
+  AND r.started_at < datetime('now')
+GROUP BY strftime('%Y-%m-%d %H:00:00', r.started_at), r.model_id
+ORDER BY strftime('%Y-%m-%d %H:00:00', r.started_at), COUNT(*) DESC
+"#;
+
+/// Public period totals over the aggregate store, with no provider dimension.
+pub(crate) const PUBLIC_PERIOD_ROLLUP_TOTALS_SQL: &str = r#"
+SELECT datetime('now'), COALESCE(SUM(request_count), 0),
+  COALESCE(SUM(request_count), 0) - COALESCE(SUM(error_count), 0),
+  COALESCE(SUM(error_count), 0), COALESCE(SUM(input_tokens), 0),
+  COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+  COALESCE(SUM(cache_write_tokens), 0),
+  CASE WHEN COALESCE(SUM(request_count), 0) > 0
+    THEN CAST(SUM(latency_ms_sum) AS REAL) / SUM(request_count) ELSE 0.0 END,
+  0.0, 0.0,
+  CASE WHEN COALESCE(SUM(latency_ms_sum), 0) > 0
+    THEN CAST(SUM(output_tokens) AS REAL) * 1000.0 / SUM(latency_ms_sum) ELSE 0.0 END,
+  COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', ?1)
+  AND bucket_start < datetime('now')
+"#;
+
+/// Busiest 25 rollup models in a selected period, grouped by model alone.
+pub(crate) const PUBLIC_PERIOD_ROLLUP_MODELS_SQL: &str = r#"
+SELECT model_id, COALESCE(SUM(request_count), 0), COALESCE(SUM(error_count), 0),
+  COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+  COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+  CASE WHEN COALESCE(SUM(request_count), 0) > 0
+    THEN CAST(SUM(latency_ms_sum) AS REAL) / SUM(request_count) ELSE 0.0 END,
+  0.0, 0.0
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', ?1)
+  AND bucket_start < datetime('now')
+  AND model_id != '__deprecated__'
+GROUP BY model_id ORDER BY SUM(request_count) DESC LIMIT 25
+"#;
+
+/// Daily rollup series for the selected period and busiest models.
+pub(crate) const PUBLIC_PERIOD_ROLLUP_SERIES_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id FROM usage_rollups
+  WHERE bucket_start >= datetime('now', ?1)
+    AND bucket_start < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id ORDER BY SUM(request_count) DESC LIMIT 25
+)
+SELECT date(u.bucket_start), u.model_id, COALESCE(SUM(u.request_count), 0),
+  COALESCE(SUM(u.error_count), 0), COALESCE(SUM(u.input_tokens), 0),
+  COALESCE(SUM(u.output_tokens), 0)
+FROM usage_rollups AS u JOIN top_models ON top_models.model_id = u.model_id
+WHERE u.bucket_start >= datetime('now', ?1)
+  AND u.bucket_start < datetime('now')
+GROUP BY date(u.bucket_start), u.model_id
+ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
+"#;
+
+/// The sole public query selecting provider_id; results are aggregate shares only.
+pub(crate) const PUBLIC_PERIOD_PROVIDER_SHARES_SQL: &str = r#"
+SELECT COALESCE(provider_id, 'Unknown provider'), COALESCE(SUM(request_count), 0)
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', ?1)
+  AND bucket_start < datetime('now')
+GROUP BY provider_id ORDER BY SUM(request_count) DESC
+"#;
+
+/// Internal model counts for projection through the injected author map.
+pub(crate) const PUBLIC_PERIOD_REQUEST_AUTHOR_COUNTS_SQL: &str = r#"
+SELECT model_id, COUNT(*) FROM requests
+WHERE started_at >= datetime('now', ?1) AND started_at < datetime('now')
+GROUP BY model_id
+"#;
+
+/// Internal model counts for projection through the injected author map.
+pub(crate) const PUBLIC_PERIOD_ROLLUP_AUTHOR_COUNTS_SQL: &str = r#"
+SELECT model_id, COALESCE(SUM(request_count), 0) FROM usage_rollups
+WHERE bucket_start >= datetime('now', ?1) AND bucket_start < datetime('now')
+GROUP BY model_id
+"#;
+
+/// Geography query; no raw address is read or returned.
+pub(crate) const PUBLIC_PERIOD_GEOGRAPHY_SQL: &str = r#"
+SELECT COALESCE(client_country, 'Unknown country'), COUNT(*)
+FROM requests
+WHERE started_at >= datetime('now', ?1) AND started_at < datetime('now')
+GROUP BY client_country ORDER BY COUNT(*) DESC
+"#;
+
+/// Fixed request-backed unique-member count; NULL shared-key identities are excluded.
+pub(crate) const PUBLIC_STATS_MEMBER_COUNT_SQL: &str = r#"
+SELECT COUNT(DISTINCT user_id) FROM requests
+WHERE started_at >= datetime('now', '-24 hours')
+  AND started_at < datetime('now')
+"#;
+
+/// Fixed thirty-day request-backed cohort retention, returning aggregate counts only.
+pub(crate) const PUBLIC_STATS_WEEKLY_RETENTION_SQL: &str = r#"
+WITH members AS (
+  SELECT user_id, MIN(started_at) AS first_started_at, COUNT(*) AS request_count
+  FROM requests
+  WHERE user_id IS NOT NULL
+    AND started_at >= datetime('now', '-30 days')
+    AND started_at < datetime('now')
+  GROUP BY user_id
+), cohort AS (
+  SELECT request_count FROM members
+  WHERE first_started_at >= datetime('now', '-30 days')
+    AND first_started_at < datetime('now', '-23 days')
+)
+SELECT COUNT(*), COALESCE(SUM(CASE WHEN request_count > 1 THEN 1 ELSE 0 END), 0)
+FROM cohort
+"#;
+
+/// The fixed thirty-day histogram projection; never scans the request log.
+pub(crate) const PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL: &str = r#"
+SELECT COALESCE(SUM(first_byte_ms_bucket_0), 0),
+  COALESCE(SUM(first_byte_ms_bucket_1), 0),
+  COALESCE(SUM(first_byte_ms_bucket_2), 0),
+  COALESCE(SUM(first_byte_ms_bucket_3), 0),
+  COALESCE(SUM(first_byte_ms_bucket_4), 0),
+  COALESCE(SUM(first_byte_ms_bucket_5), 0),
+  COALESCE(SUM(first_byte_ms_bucket_6), 0),
+  COALESCE(SUM(first_byte_ms_bucket_7), 0),
+  COALESCE(SUM(first_byte_ms_bucket_8), 0),
+  COALESCE(SUM(first_byte_ms_bucket_9), 0),
+  COALESCE(SUM(first_byte_ms_bucket_10), 0)
+FROM usage_rollups
+WHERE bucket_start >= datetime('now', '-30 days')
+  AND bucket_start < datetime('now')
+"#;
+
 #[derive(Debug)]
 struct PublicStatsTotalsRow {
     generated_at: String,
@@ -2621,6 +2838,47 @@ struct PublicStatsModelRow {
     avg_latency_ms: f64,
     p50_ttft_ms: f64,
     p99_ttft_ms: f64,
+}
+
+#[derive(Debug)]
+struct PublicPeriodTotalsRow {
+    generated_at: String,
+    requests: i64,
+    successes: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    avg_latency_ms: f64,
+    p50_ttft_ms: f64,
+    p99_ttft_ms: f64,
+    tokens_per_second: f64,
+    distinct_models: i64,
+}
+
+#[derive(Debug)]
+struct PublicPeriodModelRow {
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    avg_latency_ms: f64,
+    p50_ttft_ms: f64,
+    p99_ttft_ms: f64,
+}
+
+#[derive(Debug)]
+struct PublicPeriodSeriesRow {
+    bucket: String,
+    model_id: String,
+    requests: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
 }
 
 impl UsageRollupRepository {
@@ -2964,6 +3222,348 @@ impl UsageRollupRepository {
                             })
                             .collect(),
                     },
+                })
+            })
+            .await
+    }
+
+    /// Read one validated period from its span-selected store and return only its public aggregates.
+    pub async fn public_stats_for_period(
+        &self,
+        period: crate::public_stats::PublicPeriod,
+        model_authors: &BTreeMap<String, String>,
+    ) -> Result<crate::public_stats::PublicPeriodStats, DatabaseError> {
+        let window_modifier = format!("-{} seconds", period.span().as_secs());
+        let model_authors = model_authors.clone();
+        self.database
+            .call(move |connection| {
+                use crate::public_stats::{
+                    PublicMemberCount, PublicPeriodGranularity, PublicPeriodModel,
+                    PublicPeriodSeriesPoint, PublicPeriodSource, PublicPeriodStats,
+                    PublicPeriodTotals, PublicWeeklyRetention, cache_read_share_pct, share_pct,
+                };
+
+                let (
+                    generated_at,
+                    totals,
+                    model_rows,
+                    series_rows,
+                    author_counts,
+                    provider_counts,
+                    histogram_percentiles,
+                ) = if period.is_request_backed() {
+                    let totals = connection.query_row(
+                        PUBLIC_PERIOD_REQUEST_TOTALS_SQL,
+                        params![window_modifier.as_str()],
+                        |row| {
+                            Ok(PublicPeriodTotalsRow {
+                                generated_at: row.get(0)?,
+                                requests: row.get(1)?,
+                                successes: row.get(2)?,
+                                errors: row.get(3)?,
+                                input_tokens: row.get(4)?,
+                                output_tokens: row.get(5)?,
+                                cache_read_tokens: row.get(6)?,
+                                cache_write_tokens: row.get(7)?,
+                                avg_latency_ms: row.get(8)?,
+                                p50_ttft_ms: row.get(9)?,
+                                p99_ttft_ms: row.get(10)?,
+                                tokens_per_second: row.get(11)?,
+                                distinct_models: row.get(12)?,
+                            })
+                        },
+                    )?;
+                    let mut model_statement =
+                        connection.prepare(PUBLIC_PERIOD_REQUEST_MODELS_SQL)?;
+                    let models = model_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok(PublicPeriodModelRow {
+                                model_id: row.get(0)?,
+                                requests: row.get(1)?,
+                                errors: row.get(2)?,
+                                input_tokens: row.get(3)?,
+                                output_tokens: row.get(4)?,
+                                cache_read_tokens: row.get(5)?,
+                                cache_write_tokens: row.get(6)?,
+                                avg_latency_ms: row.get(7)?,
+                                p50_ttft_ms: row.get(8)?,
+                                p99_ttft_ms: row.get(9)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut series_statement =
+                        connection.prepare(PUBLIC_PERIOD_REQUEST_SERIES_SQL)?;
+                    let series = series_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok(PublicPeriodSeriesRow {
+                                bucket: row.get(0)?,
+                                model_id: row.get(1)?,
+                                requests: row.get(2)?,
+                                errors: row.get(3)?,
+                                input_tokens: row.get(4)?,
+                                output_tokens: row.get(5)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut author_statement =
+                        connection.prepare(PUBLIC_PERIOD_REQUEST_AUTHOR_COUNTS_SQL)?;
+                    let authors = author_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let totals_projection = PublicPeriodTotals {
+                        requests: totals.requests,
+                        successes: totals.successes,
+                        errors: totals.errors,
+                        input_tokens: totals.input_tokens,
+                        output_tokens: totals.output_tokens,
+                        cache_read_tokens: totals.cache_read_tokens,
+                        cache_write_tokens: totals.cache_write_tokens,
+                        avg_latency_ms: totals.avg_latency_ms,
+                        tokens_per_second: totals.tokens_per_second,
+                        distinct_models: totals.distinct_models,
+                        p50_ttft_ms: (period == crate::public_stats::PublicPeriod::Day)
+                            .then_some(totals.p50_ttft_ms),
+                        p99_ttft_ms: (period == crate::public_stats::PublicPeriod::Day)
+                            .then_some(totals.p99_ttft_ms),
+                        cache_read_share_pct: cache_read_share_pct(
+                            totals.cache_read_tokens,
+                            totals.input_tokens,
+                        ),
+                    };
+                    (
+                        totals.generated_at,
+                        totals_projection,
+                        models,
+                        series,
+                        authors,
+                        Vec::new(),
+                        None,
+                    )
+                } else {
+                    let totals = connection.query_row(
+                        PUBLIC_PERIOD_ROLLUP_TOTALS_SQL,
+                        params![window_modifier.as_str()],
+                        |row| {
+                            Ok(PublicPeriodTotalsRow {
+                                generated_at: row.get(0)?,
+                                requests: row.get(1)?,
+                                successes: row.get(2)?,
+                                errors: row.get(3)?,
+                                input_tokens: row.get(4)?,
+                                output_tokens: row.get(5)?,
+                                cache_read_tokens: row.get(6)?,
+                                cache_write_tokens: row.get(7)?,
+                                avg_latency_ms: row.get(8)?,
+                                p50_ttft_ms: row.get(9)?,
+                                p99_ttft_ms: row.get(10)?,
+                                tokens_per_second: row.get(11)?,
+                                distinct_models: row.get(12)?,
+                            })
+                        },
+                    )?;
+                    let mut model_statement =
+                        connection.prepare(PUBLIC_PERIOD_ROLLUP_MODELS_SQL)?;
+                    let models = model_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok(PublicPeriodModelRow {
+                                model_id: row.get(0)?,
+                                requests: row.get(1)?,
+                                errors: row.get(2)?,
+                                input_tokens: row.get(3)?,
+                                output_tokens: row.get(4)?,
+                                cache_read_tokens: row.get(5)?,
+                                cache_write_tokens: row.get(6)?,
+                                avg_latency_ms: row.get(7)?,
+                                p50_ttft_ms: row.get(8)?,
+                                p99_ttft_ms: row.get(9)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut series_statement =
+                        connection.prepare(PUBLIC_PERIOD_ROLLUP_SERIES_SQL)?;
+                    let series = series_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok(PublicPeriodSeriesRow {
+                                bucket: row.get(0)?,
+                                model_id: row.get(1)?,
+                                requests: row.get(2)?,
+                                errors: row.get(3)?,
+                                input_tokens: row.get(4)?,
+                                output_tokens: row.get(5)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut author_statement =
+                        connection.prepare(PUBLIC_PERIOD_ROLLUP_AUTHOR_COUNTS_SQL)?;
+                    let authors = author_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut provider_statement =
+                        connection.prepare(PUBLIC_PERIOD_PROVIDER_SHARES_SQL)?;
+                    let providers = provider_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let histogram = if period == crate::public_stats::PublicPeriod::Month {
+                        let buckets = connection.query_row(
+                            PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL,
+                            [],
+                            |row| {
+                                let mut buckets = [0_i64; LATENCY_BUCKET_COUNT];
+                                for (index, bucket) in buckets.iter_mut().enumerate() {
+                                    *bucket = row.get(index)?;
+                                }
+                                Ok(buckets)
+                            },
+                        )?;
+                        crate::public_stats::latency_histogram_percentiles(&buckets)
+                    } else {
+                        None
+                    };
+                    let totals_projection = PublicPeriodTotals {
+                        requests: totals.requests,
+                        successes: totals.successes,
+                        errors: totals.errors,
+                        input_tokens: totals.input_tokens,
+                        output_tokens: totals.output_tokens,
+                        cache_read_tokens: totals.cache_read_tokens,
+                        cache_write_tokens: totals.cache_write_tokens,
+                        avg_latency_ms: totals.avg_latency_ms,
+                        tokens_per_second: totals.tokens_per_second,
+                        distinct_models: totals.distinct_models,
+                        p50_ttft_ms: None,
+                        p99_ttft_ms: None,
+                        cache_read_share_pct: cache_read_share_pct(
+                            totals.cache_read_tokens,
+                            totals.input_tokens,
+                        ),
+                    };
+                    (
+                        totals.generated_at,
+                        totals_projection,
+                        models,
+                        series,
+                        authors,
+                        providers,
+                        histogram,
+                    )
+                };
+
+                let member_count =
+                    connection.query_row(PUBLIC_STATS_MEMBER_COUNT_SQL, [], |row| {
+                        row.get::<_, i64>(0)
+                    })?;
+                let distinct_members = member_count >= 5;
+                let (cohort_members, retained_members) =
+                    connection.query_row(PUBLIC_STATS_WEEKLY_RETENTION_SQL, [], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })?;
+                let retention_available = cohort_members >= 5;
+                // Geography is a request-backed fact: the country is stored on the
+                // request row and the aggregate store carries no country
+                // dimension. The share is therefore published only for a
+                // request-backed period, where the numerator and the
+                // denominator come from the same store and the same window.
+                let geography_rows = if period.is_request_backed() {
+                    let mut geography_statement =
+                        connection.prepare(PUBLIC_PERIOD_GEOGRAPHY_SQL)?;
+                    geography_statement
+                        .query_map(params![window_modifier.as_str()], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                };
+
+                let exact_ttft = period == crate::public_stats::PublicPeriod::Day;
+                let models = model_rows
+                    .into_iter()
+                    .map(|model| {
+                        let tokens = model.input_tokens.saturating_add(model.output_tokens);
+                        PublicPeriodModel {
+                            request_share_pct: share_pct(model.requests, totals.requests),
+                            token_share_pct: share_pct(
+                                tokens,
+                                totals.input_tokens.saturating_add(totals.output_tokens),
+                            ),
+                            p50_ttft_ms: exact_ttft.then_some(model.p50_ttft_ms),
+                            p99_ttft_ms: exact_ttft.then_some(model.p99_ttft_ms),
+                            model_id: model.model_id,
+                            requests: model.requests,
+                            errors: model.errors,
+                            input_tokens: model.input_tokens,
+                            output_tokens: model.output_tokens,
+                            cache_read_tokens: model.cache_read_tokens,
+                            cache_write_tokens: model.cache_write_tokens,
+                            avg_latency_ms: model.avg_latency_ms,
+                        }
+                    })
+                    .collect();
+                let series = series_rows
+                    .into_iter()
+                    .map(|point| PublicPeriodSeriesPoint {
+                        bucket: point.bucket,
+                        model_id: point.model_id,
+                        requests: point.requests,
+                        errors: point.errors,
+                        input_tokens: point.input_tokens,
+                        output_tokens: point.output_tokens,
+                    })
+                    .collect();
+                let author_shares = crate::public_stats::project_author_shares(
+                    author_counts,
+                    totals.requests,
+                    &model_authors,
+                );
+                let provider_shares =
+                    crate::public_stats::project_provider_shares(provider_counts, totals.requests);
+                let geography_shares =
+                    crate::public_stats::project_geography_shares(geography_rows, totals.requests);
+                let weekly_retention = PublicWeeklyRetention {
+                    window_label: "30d",
+                    window_seconds: crate::public_stats::PUBLIC_MONTH_WINDOW_SECONDS,
+                    cohort_days: 7,
+                    retention_pct: retention_available
+                        .then(|| share_pct(retained_members, cohort_members)),
+                    cohort_members: retention_available.then_some(cohort_members),
+                    retained_members: retention_available.then_some(retained_members),
+                    withheld: !retention_available,
+                };
+                Ok(PublicPeriodStats {
+                    period,
+                    source: if period.is_request_backed() {
+                        PublicPeriodSource::Requests
+                    } else {
+                        PublicPeriodSource::UsageRollups
+                    },
+                    window_seconds: period.span().as_secs(),
+                    generated_at,
+                    granularity: if period.is_request_backed() {
+                        PublicPeriodGranularity::Hour
+                    } else {
+                        PublicPeriodGranularity::Day
+                    },
+                    totals,
+                    models,
+                    series,
+                    distinct_members: PublicMemberCount {
+                        window_label: "24h",
+                        window_seconds: crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS,
+                        distinct_members: distinct_members.then_some(member_count),
+                        withheld: !distinct_members,
+                        shared_key_traffic_excluded: true,
+                    },
+                    weekly_retention,
+                    provider_shares,
+                    author_shares,
+                    geography_shares,
+                    histogram_percentiles,
                 })
             })
             .await
@@ -3317,8 +3917,320 @@ fn params_from_names<'a>(names: &'a [&'a str]) -> impl tokio_rusqlite::rusqlite:
 
 #[cfg(test)]
 mod public_stats_repository_tests {
-    use super::{PUBLIC_STATS_TOTALS_SQL, UsageRollupRepository};
+    use super::{
+        PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL, PUBLIC_PERIOD_REQUEST_TOTALS_SQL,
+        PUBLIC_PERIOD_ROLLUP_TOTALS_SQL, PUBLIC_STATS_MEMBER_COUNT_SQL, PUBLIC_STATS_TOTALS_SQL,
+        PUBLIC_STATS_WEEKLY_RETENTION_SQL, UsageRollupRepository,
+    };
     use crate::db::{Database, DatabaseConfig, MigrationRunner};
+    use crate::public_stats::{PublicPeriod, PublicPeriodSource};
+    use std::collections::BTreeMap;
+
+    async fn migrated_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("public-period.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        (directory, database)
+    }
+
+    #[tokio::test]
+    async fn selected_periods_use_their_store_and_preserve_fixed_window_figures() {
+        use tokio_rusqlite::rusqlite::params;
+
+        let (_directory, database) = migrated_database().await;
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO accounts(name, api_key_env, provider_id)
+                     VALUES ('period-account', 'PERIOD_TEST_KEY', 'period-provider')",
+                    [],
+                )?;
+                let account_id = connection.query_row(
+                    "SELECT id FROM accounts WHERE name = 'period-account'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                connection.execute(
+                    "INSERT INTO models(model_id, display_name, provider_id)
+                     VALUES ('period-model', 'Period model', 'period-provider')",
+                    [],
+                )?;
+                connection.execute(
+                    r#"INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms, client_country)
+                     VALUES (?1, 'period-model', 'completed', 10, 4, 10.0,
+                        'request-provider', datetime('now', '-2 hours'), 1, 12, 'US')"#,
+                    params![account_id],
+                )?;
+                connection.execute(
+                    r#"INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms, client_country)
+                     VALUES (?1, 'period-model', 'error', 20, 6, 20.0,
+                        'request-provider', datetime('now', '-2 hours'), 1, 30, 'GB')"#,
+                    params![account_id],
+                )?;
+                connection.execute(
+                    r#"INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms, client_country)
+                     VALUES (?1, 'period-model', 'completed', 2, 1, 5.0,
+                        'request-provider', datetime('now', '-30 minutes'), 1, 8, 'US')"#,
+                    params![account_id],
+                )?;
+
+                for (provider, requests, errors, input, output, cache_read, cache_write, latency, bucket_3, bucket_6) in [
+                    ("provider-a", 990_i64, 90_i64, 10_000_i64, 5_000_i64, 1_000_i64, 200_i64, 99_000_i64, 5_i64, 0_i64),
+                    ("provider-b", 10_i64, 0_i64, 100_i64, 50_i64, 10_i64, 2_i64, 1_000_i64, 0_i64, 5_i64),
+                ] {
+                    connection.execute(
+                        r#"INSERT INTO usage_rollups(
+                            bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                            protocol, streamed, status, request_count, error_count, input_tokens,
+                            output_tokens, cache_read_tokens, cache_write_tokens, latency_ms_sum,
+                            first_byte_ms_sum, first_byte_ms_count, first_byte_ms_bucket_3,
+                            first_byte_ms_bucket_6)
+                         VALUES (datetime('now', '-2 hours'), 300, ?1, 'period-model', ?2,
+                            'openai', 1, 'completed', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, ?10, ?11)"#,
+                        params![provider, account_id, requests, errors, input, output, cache_read, cache_write, latency, bucket_3, bucket_6],
+                    )?;
+                }
+                connection.execute(
+                    r#"INSERT INTO usage_rollups(
+                        bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                        protocol, streamed, status, request_count, error_count, input_tokens,
+                        output_tokens, cache_read_tokens, cache_write_tokens, latency_ms_sum)
+                     VALUES (datetime('now', '-9 days'), 300, 'provider-c', 'month-only-model', ?1,
+                        'openai', 0, 'completed', 1, 0, 7, 9, 4, 2, 10)"#,
+                    params![account_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("the request and rollup fixtures insert");
+
+        let repository = UsageRollupRepository::new(&database);
+        let authors = BTreeMap::new();
+        let fixed = repository
+            .public_stats()
+            .await
+            .expect("fixed snapshot reads");
+        let day = repository
+            .public_stats_for_period(PublicPeriod::Day, &authors)
+            .await
+            .expect("24-hour period reads");
+        assert_eq!(day.source, PublicPeriodSource::Requests);
+        assert_eq!(day.totals.requests, fixed.totals.requests);
+        assert_eq!(day.totals.successes, fixed.totals.successes);
+        assert_eq!(day.totals.errors, fixed.totals.errors);
+        assert_eq!(day.totals.input_tokens, fixed.totals.input_tokens);
+        assert_eq!(day.totals.output_tokens, fixed.totals.output_tokens);
+        assert_eq!(day.totals.avg_latency_ms, fixed.totals.avg_latency_ms);
+        assert_eq!(day.totals.p50_ttft_ms, Some(fixed.totals.p50_ttft_ms));
+        assert_eq!(day.totals.p99_ttft_ms, Some(fixed.totals.p99_ttft_ms));
+        assert_eq!(day.series.len(), fixed.series.len());
+        assert_eq!(day.series[0].bucket, fixed.series[0].hour);
+        assert_eq!(day.series[0].requests, fixed.series[0].requests);
+
+        let one_hour = repository
+            .public_stats_for_period(PublicPeriod::OneHour, &authors)
+            .await
+            .expect("one-hour period reads");
+        assert_eq!(one_hour.source, PublicPeriodSource::Requests);
+        assert_eq!(one_hour.totals.requests, 1);
+
+        let two_days = repository
+            .public_stats_for_period(PublicPeriod::TwoDays, &authors)
+            .await
+            .expect("two-day period reads");
+        assert_eq!(two_days.source, PublicPeriodSource::UsageRollups);
+        assert_eq!(two_days.totals.requests, 1_000);
+        assert_eq!(
+            two_days.granularity,
+            crate::public_stats::PublicPeriodGranularity::Day
+        );
+        assert_eq!(two_days.provider_shares.len(), 2);
+        assert_eq!(two_days.provider_shares[0].provider_id, "provider-a");
+        assert_eq!(two_days.provider_shares[1].provider_id, "provider-b");
+        assert_eq!(two_days.provider_shares[1].share_pct, 1.0);
+
+        let week = repository
+            .public_stats_for_period(PublicPeriod::Week, &authors)
+            .await
+            .expect("week period reads");
+        assert_eq!(week.totals.requests, fixed.week.totals.requests);
+        assert_eq!(week.totals.errors, fixed.week.totals.errors);
+        assert_eq!(week.totals.input_tokens, fixed.week.totals.input_tokens);
+        assert_eq!(week.totals.output_tokens, fixed.week.totals.output_tokens);
+        assert_eq!(week.series.len(), fixed.week.series.len());
+        assert_eq!(week.series[0].bucket, fixed.week.series[0].day);
+        assert_eq!(week.series[0].requests, fixed.week.series[0].requests);
+        assert_eq!(week.totals.p50_ttft_ms, None);
+        assert_eq!(week.totals.p99_ttft_ms, None);
+
+        let month = repository
+            .public_stats_for_period(PublicPeriod::Month, &authors)
+            .await
+            .expect("month period reads");
+        assert_eq!(month.totals.requests, fixed.month.totals.requests);
+        assert_eq!(month.totals.errors, fixed.month.totals.errors);
+        assert_eq!(month.totals.input_tokens, fixed.month.totals.input_tokens);
+        assert_eq!(month.totals.output_tokens, fixed.month.totals.output_tokens);
+        assert_eq!(month.series.len(), fixed.month.series.len());
+        assert_eq!(month.series[0].bucket, fixed.month.series[0].day);
+        assert_eq!(month.series[0].requests, fixed.month.series[0].requests);
+        let histogram = month
+            .histogram_percentiles
+            .expect("aggregate histogram has observations");
+        assert_eq!((histogram.p50_ms, histogram.p99_ms), (100, 1_000));
+        assert_eq!(week.histogram_percentiles, None);
+        assert_eq!(month.totals.p50_ttft_ms, None);
+        assert_eq!(month.totals.p99_ttft_ms, None);
+    }
+
+    #[tokio::test]
+    async fn member_count_and_retention_use_their_fixed_windows_and_withhold_small_cohorts() {
+        use tokio_rusqlite::rusqlite::params;
+
+        let (_directory, database) = migrated_database().await;
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO accounts(name, api_key_env, provider_id)
+                     VALUES ('member-account', 'MEMBER_TEST_KEY', 'member-provider')",
+                    [],
+                )?;
+                let account_id = connection.query_row(
+                    "SELECT id FROM accounts WHERE name = 'member-account'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                connection.execute(
+                    "INSERT INTO models(model_id, display_name, provider_id)
+                     VALUES ('member-model', 'Member model', 'member-provider')",
+                    [],
+                )?;
+                let insert_member =
+                    |member_id: &str,
+                     modifiers: &[&str]|
+                     -> Result<(), tokio_rusqlite::rusqlite::Error> {
+                        connection.execute(
+                        "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                         VALUES (?1, ?1, ?1, 'member', 'test-hash')",
+                        params![member_id],
+                    )?;
+                        for modifier in modifiers {
+                            connection.execute(
+                            "INSERT INTO requests(account_id, model_id, status, user_id, started_at)
+                             VALUES (?1, 'member-model', 'completed', ?2, datetime('now', ?3))",
+                            params![account_id, member_id, modifier],
+                        )?;
+                        }
+                        Ok(())
+                    };
+                for index in 0..4 {
+                    let member_id = format!("stats-member-{index}");
+                    insert_member(&member_id, &["-28 days", "-2 days", "-1 hour"])?;
+                }
+                connection.execute(
+                    "INSERT INTO requests(account_id, model_id, status, started_at)
+                     VALUES (?1, 'member-model', 'completed', datetime('now', '-1 hour'))",
+                    params![account_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("small member/cohort fixture inserts");
+
+        let repository = UsageRollupRepository::new(&database);
+        let authors = BTreeMap::new();
+        let under_threshold = repository
+            .public_stats_for_period(PublicPeriod::OneHour, &authors)
+            .await
+            .expect("one-hour read includes separately fixed disclosures");
+        assert_eq!(under_threshold.distinct_members.window_label, "24h");
+        assert_eq!(
+            under_threshold.distinct_members.window_seconds,
+            24 * 60 * 60
+        );
+        assert_eq!(under_threshold.distinct_members.distinct_members, None);
+        assert!(under_threshold.distinct_members.withheld);
+        assert!(under_threshold.distinct_members.shared_key_traffic_excluded);
+        assert_eq!(under_threshold.weekly_retention.window_label, "30d");
+        assert_eq!(under_threshold.weekly_retention.retention_pct, None);
+        assert_eq!(under_threshold.weekly_retention.cohort_members, None);
+        assert!(under_threshold.weekly_retention.withheld);
+
+        database
+            .call(|connection| {
+                let account_id = connection.query_row(
+                    "SELECT id FROM accounts WHERE name = 'member-account'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                for (member_id, modifiers) in [
+                    ("stats-member-4", vec!["-29 days", "-2 days", "-1 hour"]),
+                    ("stats-member-5", vec!["-25 days"]),
+                ] {
+                    connection.execute(
+                        "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                         VALUES (?1, ?1, ?1, 'member', 'test-hash')",
+                        params![member_id],
+                    )?;
+                    for modifier in modifiers {
+                        connection.execute(
+                            "INSERT INTO requests(account_id, model_id, status, user_id, started_at)
+                             VALUES (?1, 'member-model', 'completed', ?2, datetime('now', ?3))",
+                            params![account_id, member_id, modifier],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .expect("threshold-crossing cohort fixture inserts");
+        let published = repository
+            .public_stats_for_period(PublicPeriod::OneHour, &authors)
+            .await
+            .expect("fixed disclosure windows read");
+        assert_eq!(published.distinct_members.distinct_members, Some(5));
+        assert!(!published.distinct_members.withheld);
+        assert_eq!(published.weekly_retention.cohort_members, Some(6));
+        assert_eq!(published.weekly_retention.retained_members, Some(5));
+        assert_eq!(published.weekly_retention.retention_pct, Some(83.3));
+        assert!(!published.weekly_retention.withheld);
+
+        assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("datetime('now', '-24 hours')"));
+        assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("COUNT(DISTINCT user_id)"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime('now', '-30 days')"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime('now', '-23 days')"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("user_id IS NOT NULL"));
+    }
+
+    #[test]
+    fn rollup_period_and_month_histogram_queries_stay_on_their_bounded_store() {
+        assert!(PUBLIC_PERIOD_REQUEST_TOTALS_SQL.contains("FROM requests"));
+        assert!(PUBLIC_PERIOD_REQUEST_TOTALS_SQL.contains("datetime('now', ?1)"));
+        assert!(PUBLIC_PERIOD_ROLLUP_TOTALS_SQL.contains("FROM usage_rollups"));
+        assert!(PUBLIC_PERIOD_ROLLUP_TOTALS_SQL.contains("datetime('now', ?1)"));
+        assert!(PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("FROM usage_rollups"));
+        assert!(PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("datetime('now', '-30 days')"));
+        assert!(!PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("FROM requests"));
+        assert!(!PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains('?'));
+    }
 
     #[tokio::test]
     async fn public_stats_returns_zero_totals_and_percentiles_when_requests_are_empty() {
