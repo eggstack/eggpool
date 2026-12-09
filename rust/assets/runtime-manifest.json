@@ -5,7 +5,7 @@
       "path": "db/migrations/checksums.json",
       "category": "sqlite-migrations",
       "source": "rust/assets/db/migrations/checksums.json",
-      "sha256": "221b64b6a138fdf06304f2796bff0732522f8e61a06b28fd03f1eae279f3bab2",
+      "sha256": "1d521a054d7acdd555d85b1a9dc47430a99cbf88023f492b87c26c94a147e66e",
       "identity": "exact"
     },
     {
@@ -49,9 +49,16 @@
       "source": "rust/assets/dashboard/manifest.json",
       "sha256": "59e568d414ff444969227e9f53367dfc970b3f1bf1d0f09e0b337b3468acc8e5",
       "identity": "exact"
+    },
+    {
+      "path": "geo/ip_country.deflate",
+      "category": "geolocation",
+      "source": "rust/assets/geo/ip_country.deflate",
+      "sha256": "a1d142ecfce15ab641c81a87519b01f2bb570e3e3e6c160c1a9fd5b435f399d6",
+      "identity": "exact"
     }
   ],
-  "schema_migration_count": 82,
+  "schema_migration_count": 84,
   "schema_change": true,
   "ownership": "Rust build/runtime embeds these assets; source paths are canonical repository inputs",
   "rollback": "restore the source tree from Git history"
