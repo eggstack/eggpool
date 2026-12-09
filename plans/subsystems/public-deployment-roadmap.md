@@ -2199,6 +2199,118 @@ and the script-free surface are unchanged.
 Deferred work: the reference guide's remaining facts, as milestone 32
 records them and now points at by plan.
 
+### Milestone 44 — The statistics documentation the caller-chosen period left stale
+
+Class: polish
+
+Objective: make the two documents that describe the public statistics page
+describe the page as it now is. `docs/deployment.md` still says the page
+publishes three fixed windows, that no window is caller-controlled, that no
+projection selects a provider or a geography, and that the thirty-day view
+carries no percentile; `AGENTS.md` still forbids a caller-chosen window. Both
+statements were true before milestone 35 and are false now, and both contradict
+`docs/api-reference.md` and `CHANGELOG.md`, which were corrected when the
+feature landed.
+
+Dependencies: M035 (hard) — closed, and the milestone whose shipped behaviour
+these documents now misdescribe. ADR-0031 and ADR-0032 are accepted and stand
+unamended, and ADR-0035 qualifies ADR-0032 decision 3; this pass describes
+those decisions rather than making one.
+
+Deliverable boundary: the public-statistics section of `docs/deployment.md`,
+the public-statistics bullet in `AGENTS.md`, the tooling guard that keeps both
+from drifting back, and the registration.
+
+Identifier: `plans/implementation/public-deployment/044-the-statistics-documentation-the-caller-chosen-period-left-stale.md`.
+
+User or operator value: an operator who follows the deployment guide is told
+what the running instance does, and an agent that obeys `AGENTS.md` is not
+forbidden from building the feature the repository already ships.
+
+Exit conditions: both documents name the eight admitted periods, the
+caller-chosen window, the provider share, the geography, and the estimated
+percentile; neither says the window may not be chosen; neither contradicts the
+API reference or the changelog; the new guard fails against a deliberate
+violation of each rule it carries; and no published figure, route, query
+parameter, stored state, or configuration leaf changed.
+
+Deferred work: the other `docs/` pages that describe the statistics surface,
+and a repository-wide statement that the operator-facing documents and the
+agent instruction file agree.
+
+### Milestone 45 — The nine closure records and their evidence
+
+Class: polish
+
+Objective: make the nine closure records of milestones 35 through 43
+verifiable by a reader who has only the repository. Three citations name the
+wrong construct, fifteen name a path the repository does not carry, two
+records contradict themselves about whether the suite ran, and two use a result
+and a severity outside the template's vocabulary. Their dispositions stay
+`closed` and no closed scope is reopened.
+
+Dependencies: M035 to M043 (hard) — closed, and the milestones whose records
+this pass corrects. No decision record is needed: a factual correction to a
+closure record is permitted, and everything else is a corrective plan under the
+same subsystem.
+
+Deliverable boundary: the nine records under `plans/closure/public-deployment/`,
+the tooling guard that checks their citations and paths, and the registration.
+
+Identifier: `plans/implementation/public-deployment/045-the-nine-closure-records-and-their-evidence.md`.
+
+User or operator value: a closure record is a gate, and a gate a reader cannot
+check is a gate that cannot be relied on. After this milestone each of the nine
+records can be followed to the code, the test, and the evidence it claims.
+
+Exit conditions: every citation in the nine records names the construct at the
+cited location; every cited path is inside the repository; the two records tell
+one consistent account of what ran; every result and severity cell uses a
+prescribed value; milestone 38's section 10 names the open cache-staleness
+finding and the milestone that owns it; the nine records keep their twelve
+sections, their single status line, their absent class line, and their
+`closed` dispositions; and the new guard fails against both known-bad
+samples.
+
+Deferred work: the repository-wide citation sweep over every closure record
+outside this milestone's scope, whose findings are not yet known.
+
+### Milestone 46 — The author map and the period cache identity
+
+Class: infrastructure
+
+Objective: make a live-reloadable change to the operator's model-to-author
+mapping reach the published author share on the next request. The mapping is
+classified `Live`, but the period cache's entry carries only the period and
+the database, so a corrected attribution keeps publishing for up to sixty
+seconds with nothing in the record saying it would.
+
+Dependencies: M038 (hard) — closed, and the milestone that shipped the
+mapping. The reload classification is already `Live` and already tested, and
+this milestone keeps it; no decision record is needed.
+
+Deliverable boundary: the period cache's entry identity, the reload path's
+relationship to it, the focused regression test, the tooling guard, and the
+documentation.
+
+Identifier: `plans/implementation/public-deployment/046-the-author-map-and-the-period-cache-identity.md`.
+
+User or operator value: an operator corrects an author name, reloads, and the
+public page is right on the next request rather than a minute later, and the
+author share can be corrected without a restart.
+
+Exit conditions: a changed mapping is a miss and the next read publishes the
+new attribution; an unchanged mapping is still served from the cache; no
+projection computed against an older mapping is served after the change,
+including when a refresh completes afterwards; the per-period single flight,
+the read budget, and the sixty-second lifetime are unchanged; the author
+share's rule, the unmapped bucket, and every other published figure are
+unchanged; and the new guard fails against a deliberate violation.
+
+Deferred work: a repository-wide statement that every live-reloadable
+configuration leaf that feeds a cached projection is part of that projection's
+identity.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -2375,3 +2487,6 @@ invariant in §2 regressed.
 | 41 | closed | `plans/implementation/public-deployment/041-benchmark-scores.md` | `plans/closure/public-deployment/041-status.md` | None. ADR-0032 is accepted and decides whether a third party's score may be published, which source may be credited, and the attribution and freshness rules. Implemented and closed at baseline `585a089f`; the closure is `closed` after the third-party benchmark panel, its attribution, and its per-model hide flag landed. |
 | 42 | closed | `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md` | `plans/closure/public-deployment/042-status.md` | None. ADR-0033 is accepted and decides the route family and its bound, the comparison's form, the sitemap's rule, and the canonical. Implemented and closed at baseline `585a089f`; the closure is `closed` after the bounded per-model and comparison route family and the declared-origin canonical landed. |
 | 43 | closed | `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md` | `plans/closure/public-deployment/043-status.md` | None. ADR-0034 is accepted and decides the measure, the quantiles, the distribution the aggregate store must carry, and the resolution the published figure claims. ADR-0035 qualifies its decision 4: a quantile read from the histogram's open-ended band is published as a lower bound marked as one. Implemented and closed at baseline `585a089f`; the closure is `closed` after the thirty-day time-to-first-token percentile was read from the fixed aggregate histogram. |
+| 44 | ready | `plans/implementation/public-deployment/044-the-statistics-documentation-the-caller-chosen-period-left-stale.md` | — | None. Corrective over M035, which is closed; ADR-0031, ADR-0032, and ADR-0035 stand unamended. Registered at baseline `274193fd`; not yet implemented. |
+| 45 | ready | `plans/implementation/public-deployment/045-the-nine-closure-records-and-their-evidence.md` | — | None. Corrective over M035 through M043, which are closed; no decision record is needed. Registered at baseline `274193fd`; not yet implemented. |
+| 46 | ready | `plans/implementation/public-deployment/046-the-author-map-and-the-period-cache-identity.md` | — | None. Corrective over M038, which is closed; the reload classification stays `Live`. Registered at baseline `274193fd`; not yet implemented. |
