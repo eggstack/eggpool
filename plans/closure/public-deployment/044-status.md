@@ -15,13 +15,13 @@ Repository baseline reviewed: `ad251073` on branch
 
 Implementation commits or pull requests:
 
-- The implementing commit is named in the follow-up commit that records it,
-  because a commit cannot carry its own hash. The change set was created from
-  `ad251073` on branch `feat/routing-exposure-provider-family-correction`. It
-  carries the corrected deployment guide section, the corrected agent
-  instruction bullet, the tooling guard, this closure record, the roadmap rows,
-  and the registry rows. The untracked `artifacts/` tree and `mock.pid` are
-  development artefacts and are not part of the change set.
+- `4b3e2ca4` — the M044 implementation: the corrected deployment guide
+  section, the corrected agent instruction bullet, the tooling guard, this
+  closure record, the roadmap rows, and the registry rows. The change set was
+  created from `9d71cf63` on branch
+  `feat/routing-exposure-provider-family-correction`. The untracked
+  `artifacts/` tree and `mock.pid` are development artefacts and are not
+  part of the change set.
 
 ## 1. Executive finding
 
