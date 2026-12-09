@@ -19,7 +19,14 @@ Implementation commits or pull requests:
 - 22ba1a4c — corrective pass: publishes open-tail quantiles as marked lower bounds, updates the documentation, and keys cached projections by database identity to separate databases.
 
 ## 1. Executive finding
-Milestone 042 is closed. The bounded model route family, fixed comparison, sitemap entries, declared-origin canonical, and closed-profile gate are implemented and covered by router tests. Rebuilt-instance captures now show the per-model page, comparison page, and refused unknown-model page; their served markup and screenshot paths are recorded in section 4.
+Milestone 042 is closed. The bounded model route family, fixed comparison,
+sitemap entries, declared-origin canonical, and closed-profile gate are
+implemented and covered by router tests. A local rebuilt-instance capture
+taken on 2026-12-09 showed the per-model page, comparison page, and refused
+unknown-model page; it was not retained because `artifacts/` is a development
+artefact. Retained router/served-markup assertions are cited in section 2.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 2. Requirement-to-evidence matrix
 
@@ -29,7 +36,9 @@ Milestone 042 is closed. The bounded model route family, fixed comparison, sitem
 | Fix comparison pair server-side, not from query or fragment | rust/src/server/public_site.rs:340-380; rust/tests/public_site_model_pages.rs:284-317 | pass | Query-selected pair produces the same response as the fixed route. |
 | Bound sitemap and canonical to published models and declared origin | rust/src/server/public_site.rs:641-724; rust/tests/public_site_model_pages.rs:337-369 | pass | Up to 25 model URLs plus the comparison; hostile Host header does not alter canonical origin. |
 | Mount no model pages on a closed profile; preserve public vocabulary | rust/src/server/mod.rs:1504-1593; rust/tests/public_site_model_pages.rs:371-383; tests/tooling/test_public_model_pages.py | pass | The local-profile test expects 404 for both route shapes. |
-| Verify markup from a rebuilt live instance | `artifacts/m035-visual/pages/model-glm-5.3-flash.html`; `artifacts/m035-visual/pages/site-models-compare.html`; refused page and captures listed in section 4 | pass | Rebuilt captures show both pages and the refused unknown-model page. |
+| Verify markup from a rebuilt live instance | `rust/tests/public_site_model_pages.rs::model_pages_comparison_and_sitemap_obey_the_public_boundary`; `tests/tooling/test_public_model_pages.py`; local capture taken 2026-12-09, not retained because `artifacts/` is a development artefact | pass | Capture showed the glm-5.3-flash page with three windows, fixed-pair comparison with combined totals, and uniform “Not found” page for an unknown model. |
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 3. Production implementation evidence
 
@@ -57,9 +66,16 @@ Executed in this session: formatting, default and no-default strict Clippy, no-d
 
 ### Live capture
 
-The per-model served markup is `artifacts/m035-visual/pages/model-glm-5.3-flash.html`; desktop and phone captures are `artifacts/m035-visual/shots/model-glm-5.3-flash-1440.png` and `artifacts/m035-visual/shots/model-glm-5.3-flash-390.png`.
-The comparison served markup is `artifacts/m035-visual/pages/site-models-compare.html`; captures are `artifacts/m035-visual/shots/site-models-compare-1440.png` and `artifacts/m035-visual/shots/site-models-compare-390.png`. It carries the heading “Combined totals for the selected models.” The per-model page carries its own three windows.
-The refused unknown-model page is `artifacts/m035-visual/pages/model-no-such-model.html`, with capture `artifacts/m035-visual/shots/model-no-such-model-1440.png`.
+A local rebuilt-instance capture taken on 2026-12-09 showed the
+`glm-5.3-flash` per-model page with its three windows, the comparison page for
+the fixed top two models with “Combined totals for the selected models,” and
+the refused unknown-model page with the uniform “Not found” response. The
+capture and screenshots were not retained because `artifacts/` is a development
+artefact. Retained router/served-markup assertions are in
+`rust/tests/public_site_model_pages.rs::model_pages_comparison_and_sitemap_obey_the_public_boundary`
+and `tests/tooling/test_public_model_pages.py`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 5. Invariant review
 
@@ -81,12 +97,25 @@ The public route gate is profile-aware; unknown model IDs are not reflected; can
 The API reference documents the model routes (docs/api-reference.md:312-324), and CHANGELOG.md:436-443 records the feature. Rebuilt-instance served markup and captures for the per-model, comparison, and refused unknown-model pages are recorded in section 4. No operator procedure or recovery command is added.
 
 ## 10. Unresolved findings
+
+No findings remain outstanding for M042; the evidence-record gap is corrected
+in this pass.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
-| low | Rebuilt-instance captures for the per-model and comparison pages, and the refused unknown-model page, were previously absent from the record. | Router tests established response behavior, but direct live-serving evidence was not recorded. | None remains. The served markup and screenshots listed in section 4 capture both pages and the refused model from the rebuilt seeded instance. |
+| low | The record previously omitted evidence of the per-model page, comparison page, and refused unknown-model response. | Router tests established response behavior, but the record lacked a live capture description. | Corrected here: a local capture taken 2026-12-09 showed the three pages; it was not retained because `artifacts/` is a development artefact. Retained markup assertions are in `rust/tests/public_site_model_pages.rs::model_pages_comparison_and_sitemap_obey_the_public_boundary`. |
 
 ## 11. Roadmap disposition
-Milestone 042 closes. The bounded routes, fixed comparison, sitemap and canonical behavior, and closed-profile gate meet the milestone requirements; the rebuilt-instance captures now document the per-model, comparison, and refused unknown-model pages. Roadmap row 42 reads `closed`, and the implementation plan status is `implemented`.
+Milestone 042 closes. The bounded routes, fixed comparison, sitemap and
+canonical behavior, and closed-profile gate meet the milestone requirements.
+A local capture taken on 2026-12-09 showed the per-model, comparison, and
+refused unknown-model pages; it was not retained because `artifacts/` is a
+development artefact. Retained assertions are cited in section 2. Roadmap row
+42 reads `closed`, and the implementation plan status is `implemented`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 12. Registry updates
 Applied in the same commit as this record:

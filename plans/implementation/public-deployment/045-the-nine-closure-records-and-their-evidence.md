@@ -1,6 +1,6 @@
 # Public deployment Milestone 045 — The nine closure records and their evidence
 
-Status: ready
+Status: implemented
 
 Repository baseline: `274193fd`
 

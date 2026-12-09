@@ -103,10 +103,17 @@ The request peer is processed under the established trust rule, and only a count
 
 ## 10. Unresolved findings
 
+No findings remain outstanding for M040. The request-backed-only geography
+panel is an accepted period boundary and is explicitly unavailable on
+rollup-backed periods; adding country to rollups remains a separate decision
+and migration.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
 | low | Geography is available only for request-backed periods; rollups carry no country dimension. | The public panel is absent on rollup-backed periods, so a visitor cannot compare geography over those spans. | None required for M040: the implementation displays an explicit unavailable note; adding country to rollups requires a separate decision and migration. |
-| None | The low-severity cache-isolation finding recorded earlier is closed: the public statistics period cache now carries the database identity as well as the period, so a projection computed for one database is never served for another. | None outstanding. | None. |
+| low | The period-cache isolation finding was closed: entries carry database identity as well as period. | Two test databases in one process could receive each other's cached read. | Resolved by the corrective commit; `rust/tests/public_site_stats_period.rs::the_period_cache_separates_one_database_from_another` covers isolation. |
 
 ## 11. Roadmap disposition
 

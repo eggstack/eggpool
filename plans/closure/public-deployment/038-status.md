@@ -35,7 +35,9 @@ Milestone 038 is closed. The operator-configured exact model-id to author map, t
 | Unmapped models remain together in one Unmapped models row; shares use the same window | `rust/src/public_stats.rs`; `rust/tests/public_site_stats_period.rs`; `rust/tests/public_site_stats_leaderboard.rs` | pass | Author share includes unmapped traffic; no catalogue or provider inference. |
 | Mapping changes take effect on live reload | `rust/src/config_reload_policy.rs` field disposition and `public_stats_author_mapping_classifies_as_live` test | pass | `public_stats.model_authors` is classified Live. |
 | Public page names the authority and defines the share | `rust/tests/public_site_stats_leaderboard.rs::the_page_states_how_its_figures_are_collected`; `docs/api-reference.md` | pass | Integration test asserts the methodology copy; API docs state operator authority. |
-| Author row, unmapped treatment, and authority visually captured on rebuilt instance | `artifacts/m035-visual/pages/site-stats-period-7d-opentail.html`; `artifacts/m035-visual/pages/site-stats-period-30d-opentail.html`; desktop, phone, and tall captures listed in section 4 | pass | Captures show mapped author shares, Unmapped models, and the operator-set explanation. |
+| Author row, unmapped treatment, and authority visually captured on rebuilt instance | `rust/tests/public_site_stats_period.rs::changed_model_author_mapping_reaches_the_next_public_period_request`; `rust/tests/public_site_stats_leaderboard.rs::the_page_states_how_its_figures_are_collected`; local captures taken 2026-12-09, not retained because `artifacts/` is a development artefact | pass | The captures showed author shares, an Unmapped models row, and the operator-set explanation. |
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 3. Production implementation evidence
 
@@ -63,8 +65,16 @@ Executed in this session: formatting, default and no-default strict Clippy, no-d
 
 ### Live capture
 
-The seven-day served page is `artifacts/m035-visual/pages/site-stats-period-7d-opentail.html` and its tall capture is `artifacts/m035-visual/tall/opentail-7d-1440-tall.png`. The author-share panel publishes UNMAPPED MODELS 67 (14.3%), MOONSHOT AI 114 (24.3%), and ZHIHU AI 288 (61.4%).
-The thirty-day page is `artifacts/m035-visual/pages/site-stats-period-30d-opentail.html`; desktop and phone shots are `artifacts/m035-visual/shots/opentail-30d-1440.png` and `artifacts/m035-visual/shots/opentail-30d-390.png`, with tall captures `artifacts/m035-visual/tall/opentail-30d-1440-tall.png` and `artifacts/m035-visual/tall/opentail-30d-390-tall.png`. Its author-share panel publishes UNMAPPED MODELS 154 (15.0%), MOONSHOT AI 246 (23.9%), and ZHIHU AI 630 (61.2%). The served page states the mapping is operator-set.
+Local captures of the seven-day and thirty-day pages were taken on
+2026-12-09. Both showed the author-share panel, an Unmapped models row, and
+the operator-set mapping explanation. The captures were not retained because
+`artifacts/` is a development artefact. Retained integration evidence is the
+`changed_model_author_mapping_reaches_the_next_public_period_request` test in
+`rust/tests/public_site_stats_period.rs` and the methodology assertion
+`the_page_states_how_its_figures_are_collected` in
+`rust/tests/public_site_stats_leaderboard.rs`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 5. Invariant review
 
@@ -89,13 +99,30 @@ Author names are operator-supplied display labels and are validated for empty/tr
 `docs/api-reference.md` records that the mapping is operator-set and never inferred. The public surface methodology states its authority and window. No database or asset maintenance step is required; operator changes use normal config reload.
 
 ## 10. Unresolved findings
+
+At the M038-reviewed baseline, one finding is open and owned by milestone 46:
+`[public_stats].model_authors` is classified `Live`, while `PeriodCachedEntry` in
+`rust/src/public_stats.rs` carries only the period and database identity. The
+closure disposition remains `closed`; the other findings listed here are closed.
+
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
-| low | The rebuilt-instance capture of the author-share panel, Unmapped models row, and operator-set explanation was previously absent from the record. | The browser-visible presentation for this disclosure lacked direct evidence. | None remains. `artifacts/m035-visual/pages/site-stats-period-7d-opentail.html` and `artifacts/m035-visual/pages/site-stats-period-30d-opentail.html`, with their desktop/phone/tall captures listed in section 4, show the published author-share rows and operator-set explanation. |
-| low | The process-local period and statistics caches were keyed by period rather than database identity. | Two test databases in one process could receive each other's cached read. | None remains. The corrective commit keys every entry by `database.config().path`, treats another database's entry as a miss, and adds `the_period_cache_separates_one_database_from_another`; this is production-neutral because one process serves one database. |
+| low | The closure record omitted the rebuilt-page evidence for the author-share panel and operator-set explanation. | The browser-visible presentation was not independently followable from the record. | Local captures taken 2026-12-09 showed the author shares, Unmapped models row, and operator-set note; not retained because `artifacts/` is a development artefact. Retained integration evidence: `rust/tests/public_site_stats_period.rs` and `rust/tests/public_site_stats_leaderboard.rs`. |
+| low | The process-local period cache was keyed by period rather than database identity (closed). | Two test databases in one process could receive each other's cached read. | Corrected: entries are keyed by `database.config().path`; `the_period_cache_separates_one_database_from_another` covers isolation. |
+| low | At the M038 review baseline, `[public_stats].model_authors` was classified `Live` in `rust/src/config_reload_policy.rs`, but `PeriodCachedEntry` in `rust/src/public_stats.rs` carried only period and database identity. | After a live correction, the operator could see the previous attribution for up to 60 seconds; the record did not disclose this. | Corrective owner: milestone 46, `plans/implementation/public-deployment/046-the-author-map-and-the-period-cache-identity.md`. |
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 11. Roadmap disposition
-Milestone 038 closes: the operator-configured author map, Unmapped models row, and operator-set explanation are implemented, verified, and captured live. The seven- and thirty-day author-share rows are present in the named rebuilt-instance captures. Roadmap row 38 reads `closed`, and the implementation plan status is `implemented`.
+Milestone 038 closes: the operator-configured author map, Unmapped models row,
+and operator-set explanation are implemented and verified. Local seven- and
+thirty-day captures taken on 2026-12-09 showed the author-share rows and
+operator-set explanation; they were not retained because `artifacts/` is a
+development artefact. Retained integration evidence is listed in section 2.
+Roadmap row 38 reads `closed`, and the implementation plan status is
+`implemented`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 12. Registry updates
 Applied in the same commit as this record:

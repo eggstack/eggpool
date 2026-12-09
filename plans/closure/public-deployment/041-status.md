@@ -29,13 +29,21 @@ M041 is closed. Third-party benchmark rows are projected from cached model metad
 | Requirement | Evidence | Result | Notes |
 |---|---|---|---|
 | Attribute third-party scores and show observation age separately from instance traffic | ADR-0032 decision 7; rust/src/server/public_site.rs:2728-2776; docs/api-reference.md:293-298 | pass | The scores have their own panel and source/observed columns. |
-| Hide configured/stored sources and show an empty state for absent metadata | rust/src/public_stats.rs:1170-1257; rust/tests/public_site_benchmarks.rs:153-194 | pass | Both hide controls and the no-score state are covered. |
-| Keep the metadata read bounded and parameterized; do not publish private facts | rust/src/public_stats.rs:42-46, 1170-1225; rust/tests/public_site_benchmarks.rs:78-151, 196-224 | pass | Oversized lists fail closed; sentinel account, credential, cost, error, request, and member fields are absent from the projection. |
-| Do not fetch on the public read path or alter the instance's own traffic figures | rust/src/public_stats.rs:1170-1257; rust/src/server/public_site.rs:265-275, 2285-2307; supplied live-capture brief | pass | The projection reads the local metadata store; scores remain outside traffic totals. |
+| Hide configured/stored sources and show an empty state for absent metadata | rust/src/public_stats.rs:1178-1312; rust/tests/public_site_benchmarks.rs:153-194 | pass | Both hide controls and the no-score state are covered. |
+| Keep the metadata read bounded and parameterized; do not publish private facts | rust/src/public_stats.rs:43-47, 1178-1220; rust/tests/public_site_benchmarks.rs:78-151, 196-224 | pass | Oversized lists fail closed; sentinel account, credential, cost, error, request, and member fields are absent from the projection. |
+| Do not fetch on the public read path or alter the instance's own traffic figures | rust/src/public_stats.rs:1178-1312; rust/src/server/public_site.rs:265-275, 2285-2307; local captures taken 2026-12-09, not retained because the `artifacts/` tree is a development artefact | pass | The projection reads the local metadata store; scores remain outside traffic totals. |
 
 ## 3. Production implementation evidence
 
-The accepted disclosure rule is ADR-0032:195-204. public_benchmarks reads model_info_overrides and model_info_canonical.detail_json for at most 25 requested model IDs, using bound parameters; hidden sources are excluded before metadata is projected. The renderer escapes benchmark text and displays the source and observed age in the separate Benchmark scores panel. See rust/src/public_stats.rs:1170-1257 and rust/src/server/public_site.rs:2728-2776.
+The accepted disclosure rule is `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md:195-204`.
+public_benchmarks reads model_info_overrides and
+model_info_canonical.detail_json for at most 25 requested model IDs, using
+bound parameters; hidden sources are excluded before metadata is projected.
+The renderer escapes benchmark text and displays the source and observed age in
+the separate Benchmark scores panel. See `rust/src/public_stats.rs:1178-1312`
+and `rust/src/server/public_site.rs:2728-2776`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 4. Verification executed
 
@@ -72,11 +80,17 @@ The supplied brief reported the earlier workspace suite at 1,776 tests with 0 fa
 
 ## 5. Invariant review
 
-Third-party claims remain attributed and are not labeled as this instance's measurement; they do not enter traffic aggregates. Operator hide flags suppress scores, the data remains cached/local, and no unbounded model list reaches the metadata queries. Evidence: ADR-0032:195-204; rust/tests/public_site_benchmarks.rs:78-224.
+Third-party claims remain attributed and are not labeled as this instance's
+measurement; they do not enter traffic aggregates. Operator hide flags suppress
+scores, the data remains cached/local, and no unbounded model list reaches the
+metadata queries. Evidence: `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md:195-204`;
+`rust/tests/public_site_benchmarks.rs:78-224`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 6. Failure and recovery review
 
-Missing, malformed, future-dated, or incomplete benchmark fields produce no published row; hidden sources produce no scores. Query failure defaults to an empty projection rather than exposing raw metadata. No new durable state or recovery step was introduced. See rust/src/public_stats.rs:1127-1163, 1195-1257.
+Missing, malformed, future-dated, or incomplete benchmark fields produce no published row; hidden sources produce no scores. Query failure defaults to an empty projection rather than exposing raw metadata. No new durable state or recovery step was introduced. See rust/src/public_stats.rs:1053-1220.
 
 ## 7. Migration and compatibility review
 
@@ -92,9 +106,13 @@ The API reference and changelog describe attributed benchmark publication (docs/
 
 ## 10. Unresolved findings
 
+No findings remain outstanding for M041.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
-| None | The low-severity cache-isolation finding recorded earlier is closed: the public statistics period cache now carries the database identity as well as the period, so a projection computed for one database is never served for another. | None outstanding. | None. |
+| low | The period-cache isolation finding was closed: entries carry database identity as well as period. | Two test databases in one process could receive each other's cached read. | Resolved by the corrective commit; `rust/tests/public_site_stats_period.rs::the_period_cache_separates_one_database_from_another` covers isolation. |
 
 ## 11. Roadmap disposition
 

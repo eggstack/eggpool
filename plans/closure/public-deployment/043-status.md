@@ -21,7 +21,17 @@ Implementation commits or pull requests:
 - 22ba1a4c — corrective pass: publishes open-tail quantiles as marked lower bounds, updates the documentation, and keys cached projections by database identity to separate databases.
 
 ## 1. Executive finding
-Milestone 043 is closed. A quantile whose rank falls in the histogram's open-ended band has no upper bound, so the projection publishes it as a lower bound and marks it as one. The page states the histogram's widest finite band as the resolution and says that resolution does not bound an open-band figure. Accepted ADR-0035 qualifies ADR-0034 decision 4 without rewriting it. The rebuilt thirty-day capture in section 4 shows the published labels, figures, resolution, and explanatory note.
+Milestone 043 is closed. A quantile whose rank falls in the histogram's
+open-ended band has no upper bound, so the projection publishes it as a lower
+bound and marks it as one. The page states the histogram's widest finite band
+as the resolution and says that resolution does not bound an open-band figure.
+Accepted ADR-0035 qualifies ADR-0034 decision 4 without rewriting it. A local
+rebuilt-instance capture taken on 2026-12-09 showed the published labels,
+figures, resolution, and explanatory note; it was not retained because
+`artifacts/` is a development artefact. The retained markup assertion is
+`rust/tests/public_site_stats_period.rs::an_open_ended_quantile_is_published_as_a_lower_bound`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 2. Requirement-to-evidence matrix
 
@@ -31,8 +41,10 @@ Milestone 043 is closed. A quantile whose rank falls in the histogram's open-end
 | Read month from rollups, not the 30-day request log | rust/src/db/repositories.rs:2766-2784; tests/tooling/test_public_stats_latency_histogram.py | pass | Fixed trailing-30-day rollup aggregation is parameter-free. |
 | Write histogram counters atomically with existing rollup counters | rust/src/operations/metrics.rs:448-490 | pass | The upsert and all bucket values run inside one transaction. |
 | Publish an estimate whose resolution bounds it | `rust/src/public_latency.rs::latency_bucket_is_open`; `rust/src/public_stats.rs::PublicQuantileEstimate`; `rust/src/server/public_site.rs::render_period_latency` | pass | Finite-band estimates carry the stated resolution; a quantile in the open band is marked as a lower bound and is not claimed to be bounded by resolution. |
-| Preserve exact day percentiles and keep periods separate | rust/tests/public_site_stats_period.rs:500-624, 809-929 | pass | Day remains request-backed and exact; month uses its separate histogram projection. |
+| Preserve exact day percentiles and keep periods separate | rust/tests/public_site_stats_period.rs:500-635, 1019-1082 | pass | Day remains request-backed and exact; month uses its separate histogram projection. |
 | Empty histogram publishes no percentile and states why | `rust/src/server/public_site.rs::render_period_latency`; `rust/tests/public_site_stats_period.rs` | pass | The renderer states the empty condition; the Rust target covers the empty state. |
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 3. Production implementation evidence
 Migration 0084 adds eleven default-zero columns without changing the existing key. `metrics::flush` binds the histogram in the existing transaction; the month query sums those columns from `usage_rollups`. `latency_bucket_is_open` identifies the histogram's open-ended bucket. The percentile projection returns `PublicQuantileEstimate { ms, lower_bound_only }`; the open-band rank sets `lower_bound_only`, while `PublicLatencyPercentiles` carries the histogram resolution. `render_period_latency` labels estimates and marks an open-band figure “at least,” with a note that the open band has no upper bound and the resolution does not bound that figure. The methodology now defines estimated time to first token as an estimated p50 and p99 from the aggregate histogram, with its widest finite band as resolution and open-band figures as lower bounds. `docs/api-reference.md` and `CHANGELOG.md` state this bounded/lower-bound distinction. See rust/assets/db/migrations/0084_usage_rollup_latency_histogram.sql, rust/src/operations/metrics.rs, rust/src/db/repositories.rs, rust/src/public_latency.rs, rust/src/public_stats.rs, and rust/src/server/public_site.rs.
@@ -59,8 +71,15 @@ Executed in this session: formatting, default and no-default strict Clippy, no-d
 
 ### Live capture
 
-The rebuilt thirty-day page is `artifacts/m035-visual/pages/site-stats-period-30d-opentail.html`; desktop and phone captures are `artifacts/m035-visual/shots/opentail-30d-1440.png` and `artifacts/m035-visual/shots/opentail-30d-390.png`; tall captures are `artifacts/m035-visual/tall/opentail-30d-1440-tall.png` and `artifacts/m035-visual/tall/opentail-30d-390-tall.png`.
-The page publishes `Estimated p50 (ms)` 100, `Estimated p99 (ms, at least)` 10000, and `Histogram resolution (ms)` 5000. It also displays: “A figure marked at least is read from the histogram's open-ended band, which has no upper bound, so the resolution does not bound that figure.”
+A local rebuilt thirty-day capture taken on 2026-12-09 showed `Estimated p50
+(ms)` 100, `Estimated p99 (ms, at least)` 10000, and `Histogram resolution
+(ms)` 5000. It also showed the note that a figure marked “at least” comes from
+the open-ended band, which has no upper bound, and is not bounded by the
+resolution. The capture was not retained because `artifacts/` is a development
+artefact. The in-repository rendered-markup regression is
+`rust/tests/public_site_stats_period.rs::an_open_ended_quantile_is_published_as_a_lower_bound`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 5. Invariant review
 The rollup store remains bounded, additive, and free of per-request observations; the month percentile does not scan requests; exact day values remain separate; the histogram adds no identifying key dimension. The estimate invariant now holds for every rank: finite-band figures are estimates with the stated resolution, while a rank in the open band is explicitly marked lower-bound-only and is not claimed to have an upper bound from resolution. Empty histograms publish no percentile and state why.
@@ -79,13 +98,26 @@ Histogram values are aggregate counters keyed by the pre-existing rollup dimensi
 The API reference and CHANGELOG.md now state the distinction between figures from finite bands and lower-bound-only figures from the open band; the former claim that every published figure is at or below its bound is gone. The methodology names the histogram's widest finite band as its resolution and explains that it does not bound an open-band figure. Accepted ADR-0035 qualifies ADR-0034 decision 4 without rewriting it. No operator recovery action is required.
 
 ## 10. Unresolved findings
+
+No findings remain outstanding for M043; the open-tail publication and cache-
+isolation findings below are closed.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
 | high | A p50 or p99 rank in the open-ended bucket was published as 10,000 ms without stating that it has no upper bound. | Tail figures could be materially understated and falsely described as upper bounds. | Resolved. The publication rule now marks an open-band estimate as a lower bound; `latency_bucket_is_open` and `PublicQuantileEstimate.lower_bound_only` implement the distinction, and the regression test covers an open-band rank. Accepted ADR-0035 qualifies ADR-0034 decision 4 rather than rewriting it; the methodology, API reference, and changelog are consistent. |
 | low | The process-local period and statistics caches were keyed by period rather than database identity. | Two test databases in one process could receive each other's cached read. | Resolved by the corrective commit: every cache entry is keyed by `database.config().path`, a different database is a miss, and `the_period_cache_separates_one_database_from_another` covers the separation. This is production-neutral because one process serves one database. |
 
 ## 11. Roadmap disposition
-Milestone 043 closes. The quantile projection and renderer now distinguish finite-band estimates from open-band lower bounds; the corrected publication rule is covered by regression tests and the rebuilt thirty-day capture. Roadmap row 43 reads `closed`, and the implementation plan status is `implemented`.
+Milestone 043 closes. The quantile projection and renderer distinguish
+finite-band estimates from open-band lower bounds, and regression tests cover
+the corrected publication rule. The local capture taken 2026-12-09 is described
+in section 4; it was not retained because `artifacts/` is a development artefact.
+Roadmap row 43 reads `closed`, and the implementation plan status is
+`implemented`.
+
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
 
 ## 12. Registry updates
 Applied in the same commit as this record:
