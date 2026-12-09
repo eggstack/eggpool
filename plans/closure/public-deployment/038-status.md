@@ -37,7 +37,7 @@ Milestone 038 is closed. The operator-configured exact model-id to author map, t
 | Public page names the authority and defines the share | `rust/tests/public_site_stats_leaderboard.rs::the_page_states_how_its_figures_are_collected`; `docs/api-reference.md` | pass | Integration test asserts the methodology copy; API docs state operator authority. |
 | Author row, unmapped treatment, and authority visually captured on rebuilt instance | `rust/tests/public_site_stats_period.rs::changed_model_author_mapping_reaches_the_next_public_period_request`; `rust/tests/public_site_stats_leaderboard.rs::the_page_states_how_its_figures_are_collected`; local captures taken 2026-12-09, not retained because `artifacts/` is a development artefact | pass | The captures showed author shares, an Unmapped models row, and the operator-set explanation. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 3. Production implementation evidence
 
@@ -74,7 +74,7 @@ the operator-set mapping explanation. The captures were not retained because
 `the_page_states_how_its_figures_are_collected` in
 `rust/tests/public_site_stats_leaderboard.rs`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 5. Invariant review
 
@@ -111,7 +111,7 @@ closure disposition remains `closed`; the other findings listed here are closed.
 | low | The process-local period cache was keyed by period rather than database identity (closed). | Two test databases in one process could receive each other's cached read. | Corrected: entries are keyed by `database.config().path`; `the_period_cache_separates_one_database_from_another` covers isolation. |
 | low | At the M038 review baseline, `[public_stats].model_authors` was classified `Live` in `rust/src/config_reload_policy.rs`, but `PeriodCachedEntry` in `rust/src/public_stats.rs` carried only period and database identity. | After a live correction, the operator could see the previous attribution for up to 60 seconds; the record did not disclose this. | Corrective owner: milestone 46, `plans/implementation/public-deployment/046-the-author-map-and-the-period-cache-identity.md`. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 11. Roadmap disposition
 Milestone 038 closes: the operator-configured author map, Unmapped models row,
@@ -122,7 +122,7 @@ development artefact. Retained integration evidence is listed in section 2.
 Roadmap row 38 reads `closed`, and the implementation plan status is
 `implemented`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 12. Registry updates
 Applied in the same commit as this record:

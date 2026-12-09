@@ -108,7 +108,7 @@ panel is an accepted period boundary and is explicitly unavailable on
 rollup-backed periods; adding country to rollups remains a separate decision
 and migration.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|

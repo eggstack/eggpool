@@ -15,8 +15,7 @@ Repository baseline reviewed: `b1aad57b` on branch
 
 Implementation commits or pull requests:
 
-- The implementing commit is named in the follow-up commit that records it,
-  because a commit cannot carry its own hash. The change set carries the nine
+- `f1f09751` — the implementing commit. The change set carries the nine
   corrected records, the tooling guard, this closure record, the roadmap rows,
   and the registry rows. The untracked `artifacts/` tree and `mock.pid` are
   development artefacts and are not part of the change set.

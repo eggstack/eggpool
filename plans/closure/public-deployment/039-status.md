@@ -103,7 +103,7 @@ ADR-0032 records the refusal and explicitly leaves session boundary, currency, u
 
 No findings remain outstanding for M039.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|

@@ -26,7 +26,7 @@ taken on 2026-12-09 showed the per-model page, comparison page, and refused
 unknown-model page; it was not retained because `artifacts/` is a development
 artefact. Retained router/served-markup assertions are cited in section 2.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 2. Requirement-to-evidence matrix
 
@@ -38,7 +38,7 @@ Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was 
 | Mount no model pages on a closed profile; preserve public vocabulary | rust/src/server/mod.rs:1504-1593; rust/tests/public_site_model_pages.rs:371-383; tests/tooling/test_public_model_pages.py | pass | The local-profile test expects 404 for both route shapes. |
 | Verify markup from a rebuilt live instance | `rust/tests/public_site_model_pages.rs::model_pages_comparison_and_sitemap_obey_the_public_boundary`; `tests/tooling/test_public_model_pages.py`; local capture taken 2026-12-09, not retained because `artifacts/` is a development artefact | pass | Capture showed the glm-5.3-flash page with three windows, fixed-pair comparison with combined totals, and uniform “Not found” page for an unknown model. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 3. Production implementation evidence
 
@@ -75,7 +75,7 @@ artefact. Retained router/served-markup assertions are in
 `rust/tests/public_site_model_pages.rs::model_pages_comparison_and_sitemap_obey_the_public_boundary`
 and `tests/tooling/test_public_model_pages.py`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 5. Invariant review
 
@@ -101,7 +101,7 @@ The API reference documents the model routes (docs/api-reference.md:312-324), an
 No findings remain outstanding for M042; the evidence-record gap is corrected
 in this pass.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
@@ -115,7 +115,7 @@ refused unknown-model pages; it was not retained because `artifacts/` is a
 development artefact. Retained assertions are cited in section 2. Roadmap row
 42 reads `closed`, and the implementation plan status is `implemented`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 12. Registry updates
 Applied in the same commit as this record:

@@ -43,7 +43,7 @@ The renderer escapes benchmark text and displays the source and observed age in
 the separate Benchmark scores panel. See `rust/src/public_stats.rs:1178-1312`
 and `rust/src/server/public_site.rs:2728-2776`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 4. Verification executed
 
@@ -86,7 +86,7 @@ scores, the data remains cached/local, and no unbounded model list reaches the
 metadata queries. Evidence: `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md:195-204`;
 `rust/tests/public_site_benchmarks.rs:78-224`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 6. Failure and recovery review
 
@@ -108,7 +108,7 @@ The API reference and changelog describe attributed benchmark publication (docs/
 
 No findings remain outstanding for M041.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|

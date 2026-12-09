@@ -37,13 +37,13 @@ Both member-derived figures are implemented as fixed, bounded request-backed pro
 | Define retention from a fixed trailing 30-day window, with the first seven days as cohort; count a return within the same window and withhold below five cohort members. | rust/src/db/repositories.rs:2749-2760,3545-3549; rust/tests/public_site_stats_period.rs:638-720 | pass | The threshold fixture checks cohort 6, retained 5, 83.3 percent. |
 | Preserve a disclosure boundary with no member identifier, email, credential, or per-member row in the public response. | plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md, decision 1-2; tests/tooling/test_public_stats_disclosure_family.py:57-107; docs/api-reference.md:267-275 | pass | The public page reports only aggregate values and the withheld reason. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 3. Production implementation evidence
 
 rust/src/db/repositories.rs defines the fixed request-backed member query at line 2742 and the fixed 30-day retention query at line 2749; the materialization applies the five-member boundary at lines 3540-3549. rust/src/server/public_site.rs renders the count and retention values or their withheld states at lines 2498-2523. rust/tests/public_site_stats_period.rs:638-720 exercises below-threshold withholding and the threshold-crossing values. The API reference describes the shared-key exclusion and both windows at docs/api-reference.md:267-275; CHANGELOG.md:397-405 records the disclosure contract.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 4. Verification executed
 
@@ -107,7 +107,7 @@ inherited shared-brief results are distinguished above.
 - `uv run pytest tests/tooling/ -q --tb=short --maxfail=1` reported 429 passed and 1 skipped.
 - `uv run python scripts/validate_release_docs.py` reported `status: pass`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 5. Invariant review
 
@@ -118,7 +118,7 @@ Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was 
 | Retention uses one fixed 30-day window and a first-seven-day cohort, never caller-selected state. | PUBLIC_STATS_WEEKLY_RETENTION_SQL at rust/src/db/repositories.rs:2749 onward; ADR-0032 decision 2; fixed-window tooling guard at tests/tooling/test_public_stats_disclosure_family.py:108-158. |
 | No member id, email, credential, or per-member row reaches the public response. | The only public SQL queries naming user_id are the member count and retention queries, guarded at tests/tooling/test_public_stats_disclosure_family.py:57-107; API disclosure text at docs/api-reference.md:267-275. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 6. Failure and recovery review
 
@@ -128,7 +128,7 @@ The public read path is read-only. Insufficient traffic is represented as withhe
 
 No migration is required: the projections use the existing requests.started_at and requests.user_id columns. Existing public figures remain unchanged. The member count remains fixed at 24 hours, and retention remains fixed at 30 days; neither is widened by the selectable period control. Section 4 records the full serial workspace suite as a first-hand closure-session run: 1,780 tests, 0 failures, and 2 ignored across 117 test binaries.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 8. Security review
 
@@ -138,7 +138,7 @@ The member count excludes NULL identities, and both member-derived outputs use a
 
 The API reference states the distinct-member count, shared-key exclusion, retention cohort and threshold at docs/api-reference.md:267-275. CHANGELOG.md:397-405 records the feature. Section 4 records `uv run python scripts/validate_release_docs.py` as a first-hand closure-session run with `status: pass`. No new operator command, scheduled job, setting, or operational recovery step is introduced.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 10. Unresolved findings
 
@@ -149,7 +149,7 @@ Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was 
 Nothing remains outstanding for M036. The cache-isolation finding is closed by the
 corrective pass recorded in the commit list.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 11. Roadmap disposition
 

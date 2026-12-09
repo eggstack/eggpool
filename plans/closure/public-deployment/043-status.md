@@ -31,7 +31,7 @@ figures, resolution, and explanatory note; it was not retained because
 `artifacts/` is a development artefact. The retained markup assertion is
 `rust/tests/public_site_stats_period.rs::an_open_ended_quantile_is_published_as_a_lower_bound`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 2. Requirement-to-evidence matrix
 
@@ -44,7 +44,7 @@ Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was 
 | Preserve exact day percentiles and keep periods separate | rust/tests/public_site_stats_period.rs:500-635, 1019-1082 | pass | Day remains request-backed and exact; month uses its separate histogram projection. |
 | Empty histogram publishes no percentile and states why | `rust/src/server/public_site.rs::render_period_latency`; `rust/tests/public_site_stats_period.rs` | pass | The renderer states the empty condition; the Rust target covers the empty state. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 3. Production implementation evidence
 Migration 0084 adds eleven default-zero columns without changing the existing key. `metrics::flush` binds the histogram in the existing transaction; the month query sums those columns from `usage_rollups`. `latency_bucket_is_open` identifies the histogram's open-ended bucket. The percentile projection returns `PublicQuantileEstimate { ms, lower_bound_only }`; the open-band rank sets `lower_bound_only`, while `PublicLatencyPercentiles` carries the histogram resolution. `render_period_latency` labels estimates and marks an open-band figure “at least,” with a note that the open band has no upper bound and the resolution does not bound that figure. The methodology now defines estimated time to first token as an estimated p50 and p99 from the aggregate histogram, with its widest finite band as resolution and open-band figures as lower bounds. `docs/api-reference.md` and `CHANGELOG.md` state this bounded/lower-bound distinction. See rust/assets/db/migrations/0084_usage_rollup_latency_histogram.sql, rust/src/operations/metrics.rs, rust/src/db/repositories.rs, rust/src/public_latency.rs, rust/src/public_stats.rs, and rust/src/server/public_site.rs.
@@ -79,7 +79,7 @@ resolution. The capture was not retained because `artifacts/` is a development
 artefact. The in-repository rendered-markup regression is
 `rust/tests/public_site_stats_period.rs::an_open_ended_quantile_is_published_as_a_lower_bound`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 5. Invariant review
 The rollup store remains bounded, additive, and free of per-request observations; the month percentile does not scan requests; exact day values remain separate; the histogram adds no identifying key dimension. The estimate invariant now holds for every rank: finite-band figures are estimates with the stated resolution, while a rank in the open band is explicitly marked lower-bound-only and is not claimed to have an upper bound from resolution. Empty histograms publish no percentile and state why.
@@ -102,7 +102,7 @@ The API reference and CHANGELOG.md now state the distinction between figures fro
 No findings remain outstanding for M043; the open-tail publication and cache-
 isolation findings below are closed.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
@@ -117,7 +117,7 @@ in section 4; it was not retained because `artifacts/` is a development artefact
 Roadmap row 43 reads `closed`, and the implementation plan status is
 `implemented`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 12. Registry updates
 Applied in the same commit as this record:

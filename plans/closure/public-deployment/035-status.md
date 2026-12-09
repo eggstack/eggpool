@@ -39,7 +39,7 @@ The bounded caller-selected period capability is implemented as a native GET con
 | Preserve the existing 24-hour, week, and month projections; report token change against the immediately preceding equal-length window for each selected period. | rust/src/db/repositories.rs:3288-3292,3352-3358,3454-3465,3568-3579; rust/src/public_stats.rs:1551-1563; rust/tests/public_site_stats_period.rs:500-635 | pass | The selected span defines an adjacent prior window; legacy 24-hour/week/month projections are checked by the integration test. |
 | Keep the interaction native and script-free; publish geography only for request-backed periods. | rust/tests/public_site_stats_interaction.rs:283-378,526-547; rust/src/server/public_site.rs:2300-2302; rust/src/db/repositories.rs:3550-3565; tests/tooling/test_public_stats_disclosure_family.py:111-123 | pass | The page uses native controls without a program; geography is loaded and rendered only for request-backed periods. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 3. Production implementation evidence
 
@@ -105,7 +105,7 @@ inherited shared-brief results are distinguished above.
 - `uv run pytest tests/tooling/ -q --tb=short --maxfail=1` reported 429 passed and 1 skipped.
 - `uv run python scripts/validate_release_docs.py` reported `status: pass`.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 5. Invariant review
 
@@ -116,7 +116,7 @@ Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was 
 | Existing figures and the no-script public interaction remain intact. | Legacy-equivalence assertions at rust/tests/public_site_stats_period.rs:500-635; native-control and no-program assertions at rust/tests/public_site_stats_interaction.rs:283-378,541-564. |
 | Request cost remains bounded by the per-peer budget and period cache. | rust/src/public_stats.rs:54,968,1313; tests/tooling/test_public_stats_periods.py:176-203. |
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 6. Failure and recovery review
 
@@ -126,7 +126,7 @@ A malformed, unknown, duplicated, or refused period returns 400 before a project
 
 The period selector requires no schema migration or configuration leaf. Existing links with no period keep the 7d default, while the selected 24h/week/month totals are checked against the legacy projections at rust/tests/public_site_stats_period.rs:500-635. Longer windows read existing rollups; the request-backed 24-hour p50/p99 remain exact. Section 4 records the full serial workspace suite as a first-hand closure-session run: 1,780 tests, 0 failures, and 2 ignored across 117 test binaries.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 8. Security review
 
@@ -136,7 +136,7 @@ The query model denies unknown fields, the parser accepts only the fixed token s
 
 The API reference documents the statistics figures and period selection; CHANGELOG.md:384-395 records the new period selector. Section 4 records `uv run python scripts/validate_release_docs.py` as a first-hand closure-session run with `status: pass`. No operator command, configuration setting, or restart procedure is added for period selection.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 10. Unresolved findings
 
@@ -146,7 +146,7 @@ Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was 
 
 Nothing remains outstanding.
 
-Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `AMENDMENT-PENDING`.
+Amended by milestone 45 on 2026-12-09 for factual accuracy; this correction was made in commit `f1f09751`.
 
 ## 11. Roadmap disposition
 
