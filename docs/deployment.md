@@ -160,7 +160,10 @@ The map is applied in the projection and is never written into the model catalog
 store, so correcting a mapping reshapes the published figures without a migration. A model
 without a mapping contributes to a single *Unmapped models* row; EggPool never assigns an author
 by inference from a model id, a provider, or catalogue metadata. The leaf is live-reloadable: it
-changes only the public projection and carries no authorization fact.
+changes only the public projection and carries no authorization fact. A corrected mapping reaches
+the published author share on the next public statistics request: the mapping is part of the
+cached projection's identity, so a changed mapping is a cache miss rather than a stale answer,
+while an unchanged mapping keeps its cached projection and its sixty-second lifetime.
 
 Visitors reach the documentation through the landing-page hero buttons and its always-present
 Documentation and topic cards, and through the Documentation and Troubleshooting footer links on

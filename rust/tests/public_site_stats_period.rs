@@ -23,7 +23,7 @@ use eggpool::{
     providers::ProviderClientPool,
     public_site,
     public_site_content::{StateUpdate, write_state},
-    public_stats::{PublicPeriod, PublicPeriodModel},
+    public_stats::{PublicPeriod, PublicPeriodModel, cached_for_period},
     quota::QuotaEstimator,
     routing::{EligibilityPolicy, RoutingRouter},
     runtime_lifecycle::{RuntimeGeneration, RuntimeManager},
@@ -803,6 +803,81 @@ async fn member_geography_and_provider_thresholds_remain_disclosure_safe() {
         response.body
     );
     assert!(!response.body.contains("83.3%%"), "{}", response.body);
+}
+
+#[tokio::test]
+async fn unchanged_model_author_mapping_reuses_the_cached_period_projection() {
+    let (_directory, database) = database().await;
+    insert_projection_data(&database).await;
+    let authors = BTreeMap::from([("period-alpha".to_owned(), "Stable Author".to_owned())]);
+
+    let first = cached_for_period(&database, PublicPeriod::Week, &authors)
+        .await
+        .expect("the first weekly projection is available");
+    let same = cached_for_period(&database, PublicPeriod::Week, &authors)
+        .await
+        .expect("the unchanged mapping reuses the weekly projection");
+
+    assert!(Arc::ptr_eq(&first, &same));
+    let author_share = first
+        .author_shares
+        .iter()
+        .find(|share| share.author.as_deref() == Some("Stable Author"))
+        .expect("the cached projection retains the mapped author");
+    assert!(author_share.requests > 0);
+}
+
+#[tokio::test]
+async fn changed_model_author_mapping_reaches_the_next_public_period_request() {
+    let (_directory, database) = database().await;
+    insert_projection_data(&database).await;
+    let mut old_config = public_config();
+    old_config
+        .public_stats
+        .model_authors
+        .insert("period-alpha".to_owned(), "Original Map Author".to_owned());
+    let old_app = stats_router(database.clone(), old_config.clone()).await;
+
+    let old = get(
+        &old_app,
+        "/site/stats?period=7d",
+        SocketAddr::from(([198, 51, 100, 81], 8080)),
+    )
+    .await;
+    assert_eq!(old.status, 200, "{}", old.body);
+    assert!(old.body.contains("Original Map Author"), "{}", old.body);
+
+    let unchanged = get(
+        &old_app,
+        "/site/stats?period=7d",
+        SocketAddr::from(([198, 51, 100, 82], 8080)),
+    )
+    .await;
+    assert_eq!(unchanged.status, 200, "{}", unchanged.body);
+    assert!(unchanged.body.contains("Original Map Author"));
+
+    old_config
+        .public_stats
+        .model_authors
+        .insert("period-alpha".to_owned(), "Corrected Map Author".to_owned());
+    let new_app = stats_router(database, old_config).await;
+    let corrected = get(
+        &new_app,
+        "/site/stats?period=7d",
+        SocketAddr::from(([198, 51, 100, 83], 8080)),
+    )
+    .await;
+    assert_eq!(corrected.status, 200, "{}", corrected.body);
+    assert!(
+        corrected.body.contains("Corrected Map Author"),
+        "{}",
+        corrected.body
+    );
+    assert!(
+        !corrected.body.contains("Original Map Author"),
+        "{}",
+        corrected.body
+    );
 }
 
 #[tokio::test]

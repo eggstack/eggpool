@@ -190,7 +190,9 @@ def test_period_cache_and_read_budget_remain_separate_and_bounded() -> None:
         source, "pub async fn cached_for_period(", "/// Read public statistics"
     )
     assert "process_period_cache()" in cached
-    assert ".get_or_refresh(period," in cached
+    assert re.search(r"\.get_or_refresh\(\s*period,", cached), (
+        "the period cache must be read through the period's own slot"
+    )
 
     assert re.search(r"pub const PUBLIC_STATS_READ_LIMIT:\s*u32 = 60;", source)
     assert re.search(

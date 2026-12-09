@@ -952,6 +952,11 @@ struct PeriodCachedEntry {
     /// production. It keeps two databases in one process - two test
     /// instances - from answering each other's read.
     database: String,
+    /// The operator mapping used to derive this projection's author shares.
+    ///
+    /// This stays on the entry, not the period slot: a reader that waited for
+    /// an older refresh rechecks the completed entry under its own mapping.
+    model_authors: Arc<BTreeMap<String, String>>,
     stats: Arc<PublicPeriodStats>,
 }
 
@@ -981,6 +986,7 @@ impl PeriodSingleFlightCache {
         &self,
         period: PublicPeriod,
         database: &str,
+        model_authors: Arc<BTreeMap<String, String>>,
         fetch: F,
     ) -> Result<Arc<PublicPeriodStats>, E>
     where
@@ -990,8 +996,11 @@ impl PeriodSingleFlightCache {
     {
         let index = period.cache_index();
         let mut entry = self.entries[index].lock().await;
+        // The slot lock spans fetch; checking the exact mapping after acquiring
+        // it makes an older in-flight refresh a miss for a caller with a new map.
         if let Some(cached) = entry.as_ref()
             && cached.database == database
+            && cached.model_authors.as_ref() == model_authors.as_ref()
             && Instant::now().duration_since(cached.fetched_at) < self.ttl
         {
             return Ok(Arc::clone(&cached.stats));
@@ -1002,6 +1011,7 @@ impl PeriodSingleFlightCache {
         *entry = Some(PeriodCachedEntry {
             fetched_at: Instant::now(),
             database: database.to_owned(),
+            model_authors: Arc::clone(&model_authors),
             stats: Arc::clone(&stats),
         });
         Ok(stats)
@@ -1306,14 +1316,19 @@ pub async fn cached_for_period(
     model_authors: &BTreeMap<String, String>,
 ) -> Result<Arc<PublicPeriodStats>, crate::db::DatabaseError> {
     let repository = crate::db::UsageRollupRepository::new(database);
-    let model_authors = model_authors.clone();
+    let model_authors = Arc::new(model_authors.clone());
     let database_identity = database.config().path.clone();
     process_period_cache()
-        .get_or_refresh(period, &database_identity, move || async move {
-            repository
-                .public_stats_for_period(period, &model_authors)
-                .await
-        })
+        .get_or_refresh(
+            period,
+            &database_identity,
+            Arc::clone(&model_authors),
+            move || async move {
+                repository
+                    .public_stats_for_period(period, &model_authors)
+                    .await
+            },
+        )
         .await
 }
 
@@ -1354,7 +1369,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::sync::Barrier;
+    use tokio::sync::{Barrier, oneshot};
 
     /// The model bound a published series query carries.
     ///
@@ -1777,10 +1792,15 @@ mod tests {
             readers.push(tokio::spawn(async move {
                 start.wait().await;
                 cache
-                    .get_or_refresh(PublicPeriod::Week, "test-database", move || async move {
-                        fetches.fetch_add(1, Ordering::Relaxed);
-                        Ok::<_, ()>(period_stats_fixture(PublicPeriod::Week))
-                    })
+                    .get_or_refresh(
+                        PublicPeriod::Week,
+                        "test-database",
+                        Arc::new(BTreeMap::new()),
+                        move || async move {
+                            fetches.fetch_add(1, Ordering::Relaxed);
+                            Ok::<_, ()>(period_stats_fixture(PublicPeriod::Week))
+                        },
+                    )
                     .await
             }));
         }
@@ -1802,15 +1822,21 @@ mod tests {
         );
 
         let month = cache
-            .get_or_refresh(PublicPeriod::Month, "test-database", || async {
-                Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
-            })
+            .get_or_refresh(
+                PublicPeriod::Month,
+                "test-database",
+                Arc::new(BTreeMap::new()),
+                || async { Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month)) },
+            )
             .await
             .expect("month refresh succeeds");
         let week = cache
-            .get_or_refresh::<(), _, _>(PublicPeriod::Week, "test-database", || async {
-                panic!("fresh week entry must not refresh")
-            })
+            .get_or_refresh::<(), _, _>(
+                PublicPeriod::Week,
+                "test-database",
+                Arc::new(BTreeMap::new()),
+                || async { panic!("fresh week entry must not refresh") },
+            )
             .await
             .expect("cached week read succeeds");
         assert_eq!(month.period, PublicPeriod::Month);
@@ -1823,6 +1849,235 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn period_cache_reuses_unchanged_mapping_and_refreshes_changed_mapping() {
+        let cache = PeriodSingleFlightCache::default();
+        let period = PublicPeriod::Week;
+        let authors = Arc::new(BTreeMap::from([(
+            "model-a".to_owned(),
+            "Original Author".to_owned(),
+        )]));
+        let first = cache
+            .get_or_refresh(period, "test-database", Arc::clone(&authors), || async {
+                let mut stats = period_stats_fixture(period);
+                stats.generated_at = "original mapping".to_owned();
+                Ok::<_, ()>(stats)
+            })
+            .await
+            .expect("first mapping refresh succeeds");
+        let same = cache
+            .get_or_refresh::<(), _, _>(
+                period,
+                "test-database",
+                Arc::new(BTreeMap::from([(
+                    "model-a".to_owned(),
+                    "Original Author".to_owned(),
+                )])),
+                || async { panic!("an unchanged mapping must reuse its entry") },
+            )
+            .await
+            .expect("unchanged mapping is a cache hit");
+        assert!(Arc::ptr_eq(&first, &same));
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            1,
+            "an unchanged mapping must not trigger a second refresh"
+        );
+
+        let changed = cache
+            .get_or_refresh(
+                period,
+                "test-database",
+                Arc::new(BTreeMap::from([(
+                    "model-a".to_owned(),
+                    "Corrected Author".to_owned(),
+                )])),
+                || async {
+                    let mut stats = period_stats_fixture(period);
+                    stats.generated_at = "corrected mapping".to_owned();
+                    Ok::<_, ()>(stats)
+                },
+            )
+            .await
+            .expect("changed mapping refresh succeeds");
+        assert_eq!(changed.generated_at, "corrected mapping");
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn mapping_change_during_in_flight_refresh_rechecks_the_completed_entry() {
+        let cache = Arc::new(PeriodSingleFlightCache::default());
+        let period = PublicPeriod::Week;
+        let old_authors = Arc::new(BTreeMap::from([(
+            "model-a".to_owned(),
+            "Old Author".to_owned(),
+        )]));
+        let new_authors = Arc::new(BTreeMap::from([(
+            "model-a".to_owned(),
+            "New Author".to_owned(),
+        )]));
+        let (refresh_started_tx, refresh_started_rx) = oneshot::channel();
+        let (release_refresh_tx, release_refresh_rx) = oneshot::channel();
+        let old_reader = {
+            let cache = Arc::clone(&cache);
+            let old_authors = Arc::clone(&old_authors);
+            tokio::spawn(async move {
+                cache
+                    .get_or_refresh(period, "test-database", old_authors, move || async move {
+                        refresh_started_tx
+                            .send(())
+                            .expect("the test is waiting for the refresh boundary");
+                        release_refresh_rx
+                            .await
+                            .expect("the test releases the old refresh");
+                        let mut stats = period_stats_fixture(period);
+                        stats.generated_at = "old mapping".to_owned();
+                        Ok::<_, ()>(stats)
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), refresh_started_rx)
+            .await
+            .expect("old mapping refresh starts within the bound")
+            .expect("old refresh start signal is sent");
+
+        let (new_reader_started_tx, new_reader_started_rx) = oneshot::channel();
+        let new_reader = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                new_reader_started_tx
+                    .send(())
+                    .expect("the test waits for the new reader to reach the cache");
+                cache
+                    .get_or_refresh(period, "test-database", new_authors, || async {
+                        let mut stats = period_stats_fixture(period);
+                        stats.generated_at = "new mapping".to_owned();
+                        Ok::<_, ()>(stats)
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), new_reader_started_rx)
+            .await
+            .expect("new mapping reader reaches the cache within the bound")
+            .expect("new reader start signal is sent");
+        // The new reader continues directly to the locked slot and waits there
+        // before this task resumes and releases the old mapping's refresh.
+        release_refresh_tx
+            .send(())
+            .expect("the old refresh is still waiting to be released");
+
+        let (old, new) = tokio::time::timeout(Duration::from_secs(2), async {
+            (
+                old_reader.await.expect("old reader joins"),
+                new_reader.await.expect("new reader joins"),
+            )
+        })
+        .await
+        .expect("both mapping reads finish within the bound");
+        assert_eq!(
+            old.expect("old mapping refresh succeeds").generated_at,
+            "old mapping"
+        );
+        assert_eq!(
+            new.expect("new mapping refresh succeeds").generated_at,
+            "new mapping"
+        );
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            2,
+            "the reader waiting behind the old refresh must refresh under its mapping"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_old_mapping_refresh_does_not_serve_its_cached_entry_to_new_mapping() {
+        let period = PublicPeriod::Week;
+        let old_authors = Arc::new(BTreeMap::from([(
+            "model-a".to_owned(),
+            "Old Author".to_owned(),
+        )]));
+        let mut cache = PeriodSingleFlightCache::default();
+        let old = cache
+            .get_or_refresh(
+                period,
+                "test-database",
+                Arc::clone(&old_authors),
+                || async {
+                    let mut stats = period_stats_fixture(period);
+                    stats.generated_at = "old cached mapping".to_owned();
+                    Ok::<_, ()>(stats)
+                },
+            )
+            .await
+            .expect("old mapping is cached");
+        assert_eq!(old.generated_at, "old cached mapping");
+        cache.ttl = Duration::ZERO;
+        let cache = Arc::new(cache);
+        let (refresh_started_tx, refresh_started_rx) = oneshot::channel();
+        let (release_refresh_tx, release_refresh_rx) = oneshot::channel();
+        let old_refresh = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                cache
+                    .get_or_refresh(period, "test-database", old_authors, move || async move {
+                        refresh_started_tx
+                            .send(())
+                            .expect("the test is waiting for the failing refresh");
+                        release_refresh_rx
+                            .await
+                            .expect("the test releases the failing refresh");
+                        Err::<PublicPeriodStats, _>("old mapping refresh failed")
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), refresh_started_rx)
+            .await
+            .expect("old mapping refresh starts within the bound")
+            .expect("old refresh start signal is sent");
+        let new_authors = Arc::new(BTreeMap::from([(
+            "model-a".to_owned(),
+            "New Author".to_owned(),
+        )]));
+        release_refresh_tx
+            .send(())
+            .expect("the old refresh is still waiting to be released");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), old_refresh)
+                .await
+                .expect("failed old refresh finishes within the bound")
+                .expect("old refresh task joins"),
+            Err("old mapping refresh failed")
+        );
+
+        // Restore the normal lifetime while retaining the old entry left by
+        // the failed refresh; only mapping identity should make it a miss.
+        let mut cache = Arc::try_unwrap(cache)
+            .ok()
+            .expect("no cache readers remain after the failed refresh");
+        cache.ttl = CACHE_TTL;
+        let cache = Arc::new(cache);
+        let new = cache
+            .get_or_refresh(period, "test-database", new_authors, || async {
+                let mut stats = period_stats_fixture(period);
+                stats.generated_at = "new mapping".to_owned();
+                Ok::<_, ()>(stats)
+            })
+            .await
+            .expect("new mapping refresh succeeds rather than serving the old entry");
+        assert_eq!(new.generated_at, "new mapping");
+        assert_eq!(
+            cache.refreshes[period.cache_index()].load(Ordering::Relaxed),
+            3
+        );
+    }
+
+    #[tokio::test]
     async fn different_periods_refresh_independently() {
         let cache = Arc::new(PeriodSingleFlightCache::default());
         let rendezvous = Arc::new(Barrier::new(2));
@@ -1831,10 +2086,15 @@ mod tests {
             let rendezvous = Arc::clone(&rendezvous);
             tokio::spawn(async move {
                 cache
-                    .get_or_refresh(PublicPeriod::OneHour, "test-database", move || async move {
-                        rendezvous.wait().await;
-                        Ok::<_, ()>(period_stats_fixture(PublicPeriod::OneHour))
-                    })
+                    .get_or_refresh(
+                        PublicPeriod::OneHour,
+                        "test-database",
+                        Arc::new(BTreeMap::new()),
+                        move || async move {
+                            rendezvous.wait().await;
+                            Ok::<_, ()>(period_stats_fixture(PublicPeriod::OneHour))
+                        },
+                    )
                     .await
             })
         };
@@ -1843,10 +2103,15 @@ mod tests {
             let rendezvous = Arc::clone(&rendezvous);
             tokio::spawn(async move {
                 cache
-                    .get_or_refresh(PublicPeriod::Month, "test-database", move || async move {
-                        rendezvous.wait().await;
-                        Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
-                    })
+                    .get_or_refresh(
+                        PublicPeriod::Month,
+                        "test-database",
+                        Arc::new(BTreeMap::new()),
+                        move || async move {
+                            rendezvous.wait().await;
+                            Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
+                        },
+                    )
                     .await
             })
         };
@@ -1869,9 +2134,12 @@ mod tests {
         let period = PublicPeriod::Week;
         assert_eq!(
             cache
-                .get_or_refresh(period, "test-database", || async {
-                    Err::<PublicPeriodStats, _>("failed")
-                })
+                .get_or_refresh(
+                    period,
+                    "test-database",
+                    Arc::new(BTreeMap::new()),
+                    || async { Err::<PublicPeriodStats, _>("failed") }
+                )
                 .await,
             Err("failed")
         );
@@ -1880,9 +2148,12 @@ mod tests {
             1
         );
         let first = cache
-            .get_or_refresh(period, "test-database", || async {
-                Ok::<_, &str>(period_stats_fixture(period))
-            })
+            .get_or_refresh(
+                period,
+                "test-database",
+                Arc::new(BTreeMap::new()),
+                || async { Ok::<_, &str>(period_stats_fixture(period)) },
+            )
             .await
             .expect("a failed read can be retried");
         assert_eq!(
@@ -1893,9 +2164,12 @@ mod tests {
         cache.ttl = Duration::ZERO;
         assert_eq!(
             cache
-                .get_or_refresh(period, "test-database", || async {
-                    Err::<PublicPeriodStats, _>("failed again")
-                })
+                .get_or_refresh(
+                    period,
+                    "test-database",
+                    Arc::new(BTreeMap::new()),
+                    || async { Err::<PublicPeriodStats, _>("failed again") }
+                )
                 .await,
             Err("failed again")
         );
@@ -1904,9 +2178,12 @@ mod tests {
             3
         );
         let second = cache
-            .get_or_refresh(period, "test-database", || async {
-                Ok::<_, &str>(period_stats_fixture(period))
-            })
+            .get_or_refresh(
+                period,
+                "test-database",
+                Arc::new(BTreeMap::new()),
+                || async { Ok::<_, &str>(period_stats_fixture(period)) },
+            )
             .await
             .expect("an expired failed refresh is retried rather than served stale");
         assert_eq!(
@@ -1937,15 +2214,21 @@ mod tests {
     async fn the_period_cache_separates_one_database_from_another() {
         let cache = PeriodSingleFlightCache::default();
         let first = cache
-            .get_or_refresh(PublicPeriod::Month, "database-one", || async {
-                Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month))
-            })
+            .get_or_refresh(
+                PublicPeriod::Month,
+                "database-one",
+                Arc::new(BTreeMap::new()),
+                || async { Ok::<_, ()>(period_stats_fixture(PublicPeriod::Month)) },
+            )
             .await
             .expect("the first refresh succeeds");
         let same = cache
-            .get_or_refresh(PublicPeriod::Month, "database-one", || async {
-                Ok::<_, &str>(period_stats_fixture(PublicPeriod::Month))
-            })
+            .get_or_refresh(
+                PublicPeriod::Month,
+                "database-one",
+                Arc::new(BTreeMap::new()),
+                || async { Ok::<_, &str>(period_stats_fixture(PublicPeriod::Month)) },
+            )
             .await
             .expect("the same database is answered from the cache");
         assert_eq!(first, same);
@@ -1956,9 +2239,12 @@ mod tests {
         );
 
         let other = cache
-            .get_or_refresh(PublicPeriod::Month, "database-two", || async {
-                Ok::<_, &str>(period_stats_fixture(PublicPeriod::Month))
-            })
+            .get_or_refresh(
+                PublicPeriod::Month,
+                "database-two",
+                Arc::new(BTreeMap::new()),
+                || async { Ok::<_, &str>(period_stats_fixture(PublicPeriod::Month)) },
+            )
             .await
             .expect("another database refreshes rather than reusing the entry");
         assert_eq!(

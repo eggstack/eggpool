@@ -497,6 +497,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two fixed windows, their labels, their sources, the read budget, the cache,
   and the disclosure boundary are unchanged.
 
+- **A live author-map correction now appears on the next public statistics request.**
+  The period projection cache carries the exact model-to-author mapping used to
+  compute each entry, so a changed mapping misses the prior projection even when
+  its refresh finishes after the change. Unchanged mappings still reuse their
+  cache entry; the 60-second lifetime, per-period single flight, and bounded
+  period slots are unchanged.
+
 - **A replayed plan grant could report success for a different amount.** The plan-grant
   handler dropped the confirmation's amount before the idempotency lookup, so a replay
   carrying the same payment reference with a different amount was answered as a replay
