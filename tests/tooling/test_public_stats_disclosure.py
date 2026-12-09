@@ -1,4 +1,8 @@
-"""Guard the anonymous public stats disclosure boundary and fixed window."""
+"""Guard the legacy 24-hour disclosure projection under ADR-0031's period model.
+
+ADR-0031 preserves these fixed compatibility queries; the new validated period
+query family and its narrow disclosure exceptions are guarded separately.
+"""
 
 import re
 from pathlib import Path
@@ -45,7 +49,8 @@ def _projection_violations(sql: str) -> list[str]:
     ]
 
 
-def test_public_stats_projection_is_disclosure_safe_and_fixed_window() -> None:
+def test_legacy_day_projection_stays_bounded_and_disclosure_safe() -> None:
+    """Preserve the legacy 24-hour query; period-aware reads use new SQL."""
     repository_source = REPOSITORIES.read_text(encoding="utf-8")
     totals_sql = _sql_constant(
         repository_source, "PUBLIC_STATS_TOTALS_SQL", REPOSITORIES
@@ -201,12 +206,11 @@ def test_public_stats_projection_omits_the_deprecated_bucket() -> None:
     ), "the guard must detect a distinct-model count that includes the bucket"
 
 
-def test_public_stats_series_is_a_fixed_window_projection() -> None:
-    """The hourly series aggregates the same fixed window as the totals.
+def test_legacy_day_series_stays_bounded_and_disclosure_safe() -> None:
+    """The compatibility series remains the fixed trailing 24-hour chart.
 
-    The chart is published from the same disclosure-safe projection as the
-    totals and the per-model rows, so it can never widen the scan, carry a
-    caller-selected period, or name a disclosure-sensitive column.
+    The ADR-0031 period-aware series is guarded separately and binds its
+    validated, code-owned span rather than changing this legacy query.
     """
     repository_source = REPOSITORIES.read_text(encoding="utf-8")
     series_sql = _sql_constant(
