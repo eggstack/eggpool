@@ -509,6 +509,14 @@ pub struct PublicPeriodModel {
     pub avg_latency_ms: f64,
     pub request_share_pct: f64,
     pub token_share_pct: f64,
+    /// The tokens of this model in the window one period earlier.
+    ///
+    /// A model with no traffic in the preceding window has no change to
+    /// report, so the figure is absent rather than a percentage of zero.
+    pub token_change_pct: Option<f64>,
+    /// Cache reads as a share of the input plus cache-read tokens of the
+    /// model, in percent.
+    pub cache_read_share_pct: f64,
     /// Exact only for the 24-hour request-backed period.
     pub p50_ttft_ms: Option<f64>,
     /// Exact only for the 24-hour request-backed period.

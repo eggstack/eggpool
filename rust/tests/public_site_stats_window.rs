@@ -1,12 +1,10 @@
 //! Public-deployment M033: the trailing thirty-day window behind one control.
 //!
-//! The public statistics projection is cached per process, so a served page
-//! in one test binary always shows the first projection that binary read.
-//! The three windows therefore need their own test target: this file is
-//! that target, and it proves the served markup carries the window control
-//! with its three options, the month's own figures under their own window,
-//! the month's chart and its aligned table, and no operator-identifying
-//! fact.
+//! The public statistics projection is cached per process and period, so a
+//! served page in one test binary always shows the first projection read for
+//! that period. This target uses unique M033 model ids and values; it proves
+//! the native period control, month-specific figures and aligned chart text,
+//! and privacy across the 24-hour, seven-day, and thirty-day periods.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -279,128 +277,229 @@ async fn insert_model_traffic(database: &Database) {
                     ],
                 )?;
             }
+            connection.execute(
+                "INSERT INTO requests(
+                    account_id, model_id, status, input_tokens, output_tokens,
+                    cost_microdollars, upstream_latency_ms, provider_id, started_at,
+                    streamed, first_byte_ms, error_message, upstream_request_id,
+                    proxy_request_id)
+                 VALUES (?1, 'm033-probe-alpha', 'error', 77, 0, 876543210987,
+                    44.0, 'm033-secret-provider', datetime('now', '-2 hours'), 1, 19,
+                    'm033-secret-error-text', 'm033-secret-upstream-request-id',
+                    'm033-secret-proxy-request-id')",
+                params![account_id],
+            )?;
             Ok(())
         })
         .await
         .expect("the model traffic is inserted");
 }
 
-/// The statistics page of a three-model month.
-async fn stats_page() -> String {
-    let (_directory, database) = database().await;
+/// Build the statistics application around the three-model fixture.
+async fn stats_app() -> (tempfile::TempDir, axum::Router) {
+    let (directory, database) = database().await;
     insert_model_traffic(&database).await;
     write_state(&database, "m033-admin", &stats_state())
         .await
         .expect("the stats switch is enabled");
     let app = build_router(app_state(public_config(), database).await);
-    let (status, body) = get(&app, "/site/stats").await;
+    (directory, app)
+}
+
+/// The selected-period statistics page.
+async fn stats_page(path: &str) -> String {
+    let (_directory, app) = stats_app().await;
+    let (status, body) = get(&app, path).await;
     assert_eq!(status, 200, "{body}");
     body
 }
 
-/// The markup of the month's own panel.
-fn month_panel(body: &str) -> String {
-    let marker = r#"class="site-window-panel site-window-panel-month""#;
-    let start = body.find(marker).expect("the month panel renders");
-    body[start..].to_owned()
-}
-
 #[tokio::test]
 async fn the_control_offers_the_three_windows_and_checks_the_week() {
-    let body = stats_page().await;
+    let body = stats_page("/site/stats").await;
 
-    assert!(
-        body.contains(r#"type="radio" name="site-stats-window""#),
-        "the control is one radio group with a real name: {body}"
-    );
-    for window in ["day", "week", "month"] {
-        assert!(
-            body.contains(&format!(r#"id="site-stats-window-{window}"#)),
-            "the control offers the {window} window: {body}"
-        );
-        assert!(
-            body.contains(&format!(
-                r#"class="site-window-label" for="site-stats-window-{window}""#
-            )),
-            "the {window} option carries a bound label: {body}"
-        );
-    }
-    // The week is the window on screen by default, and the control carries
-    // no parameter that could move it.
-    assert!(
-        body.contains(r#"id="site-stats-window-week" class="site-window-choice" checked"#),
-        "the week is the default view: {body}"
-    );
-    assert!(
-        body.contains(r#"role="group" aria-labelledby="site-window-control-title""#),
-        "the group carries a name: {body}"
+    let start = body
+        .find(r#"<form class="site-period-control""#)
+        .expect("the native period form is present");
+    let (form, _) = body[start..]
+        .split_once("</form>")
+        .expect("the period form closes");
+    let control = format!("{form}</form>");
+    assert_eq!(
+        control,
+        r#"<form class="site-period-control" method="get" action="/site/stats"><label for="site-stats-period">Period</label><select id="site-stats-period" name="period"><option value="1h">Last 1 hour</option><option value="6h">Last 6 hours</option><option value="12h">Last 12 hours</option><option value="24h">Last 24 hours</option><option value="2d">Last 2 days</option><option value="7d" selected>Last 7 days</option><option value="14d">Last 14 days</option><option value="30d">Last 30 days</option></select><button class="site-period-submit" type="submit">Show period</button></form>"#,
+        "the GET control offers only the eight period tokens and selects the default week"
     );
 }
 
 #[tokio::test]
 async fn the_month_publishes_its_own_figures_under_its_own_window() {
-    let body = stats_page().await;
-    let month = month_panel(&body);
+    let month = stats_page("/site/stats?period=30d").await;
 
     assert!(
-        month.contains(r#"<h2>Last 30 days</h2>"#),
-        "the month carries its own heading: {month}"
-    );
-    assert!(
-        month.contains(r#"<h2>By model, last 30 days</h2>"#),
-        "the month's rows carry their own window: {month}"
-    );
-    // The month's totals are its own: one thousand four hundred and fifty
-    // requests, fifty-five errors, and four thousand eight hundred tokens.
-    assert!(
         month.contains(
-            "Over the trailing 30 days this instance served 1,450 requests across 3 models, with 55 errors."
+            "Traffic covers the last 30 days from flushed usage aggregates and is grouped by day."
         ),
+        "the month states its own aggregate source and daily grouping: {month}"
+    );
+    assert!(
+        month.contains("Over the trailing 30 days this instance served 1,450 requests across 3 models, with 55 errors."),
         "the month states its own totals: {month}"
     );
     assert!(
-        month.contains(r#"<h2>Traffic by day, last 30 days</h2>"#),
-        "the month carries its own traffic chart: {month}"
+        month.contains(r#"<h2>Traffic totals for the last 30 days</h2>"#),
+        "the totals are headed as the selected month: {month}"
     );
-    // The busiest model's tokens are its input plus its output tokens over
-    // the month: three thousand six hundred.
+    assert!(
+        month.contains(r#"<div class="site-metric"><dt>Input tokens</dt><dd>3,200</dd></div>"#)
+            && month
+                .contains(r#"<div class="site-metric"><dt>Output tokens</dt><dd>1,600</dd></div>"#),
+        "the month publishes its own token totals: {month}"
+    );
+    assert!(
+        month.contains(r#"<h2>By model, last 30 days</h2>"#),
+        "the model rows carry the selected month: {month}"
+    );
+    for model in ["m033-probe-alpha", "m033-probe-beta", "m033-probe-gamma"] {
+        assert!(
+            month.contains(model),
+            "the month's own model rows include {model}: {month}"
+        );
+    }
+    assert!(
+        month.contains(r#"<h2>Traffic by day</h2>"#),
+        "the month carries its own daily traffic section: {month}"
+    );
     assert!(
         month.contains(r#"<td>3,600</td>"#),
-        "the month publishes the model's own tokens: {month}"
+        "the busiest model publishes its month-only tokens: {month}"
     );
-    // The month publishes no change against a preceding period, because
-    // the change belongs to the published week.
     assert!(
-        !month.contains("<th>Token change</th>"),
-        "the month publishes no change column: {month}"
+        !month.contains("Over the trailing 7 days this instance served")
+            && !month.contains("Traffic covers the last 7 days")
+            && !month.contains("Traffic covers the last 24 hours")
+            && !month.contains(r#"<h2>Traffic totals for the last 7 days</h2>"#),
+        "other periods are not blended into the selected month: {month}"
+    );
+    assert!(
+        month.contains("<th scope=\"col\">Token change</th>"),
+        "the monthly model table carries its token-change field: {month}"
     );
 }
 
 #[tokio::test]
 async fn the_months_chart_and_table_agree_and_carry_the_figures_as_text() {
-    let body = stats_page().await;
-    let month = month_panel(&body);
-
-    // The month's series covers four daily buckets.
-    for index in 0..4 {
-        assert!(
-            month.contains(&format!(r#"class="site-chart-col site-chart-col-{index}""#)),
-            "the month's chart carries the column for bucket {index}: {month}"
-        );
-        assert!(
-            month.contains(&format!(r#"class="site-aligned-row-{index}""#)),
-            "the month's table carries the row for bucket {index}: {month}"
-        );
-    }
+    let body = stats_page("/site/stats?period=30d").await;
+    let traffic = body
+        .split(r#"<section class="site-card site-traffic site-period-panel">"#)
+        .nth(1)
+        .and_then(|section| section.split("</section>").next())
+        .expect("the selected period's traffic section is present");
     assert!(
-        month.contains(r#"<caption class="site-caption">Requests by day and model."#),
-        "the month's table names its metric: {month}"
+        traffic.contains(r#"<h2>Traffic by day</h2>"#),
+        "the month uses daily traffic buckets: {traffic}"
     );
+
+    let metrics = [
+        (
+            "requests",
+            "Requests",
+            [
+                ["100", "0", "0", "100"],
+                ["200", "0", "0", "200"],
+                ["300", "150", "0", "450"],
+                ["400", "200", "100", "700"],
+            ],
+        ),
+        (
+            "errors",
+            "Errors",
+            [
+                ["5", "0", "0", "5"],
+                ["10", "0", "0", "10"],
+                ["15", "0", "0", "15"],
+                ["20", "0", "5", "25"],
+            ],
+        ),
+        (
+            "input",
+            "Input tokens",
+            [
+                ["200", "0", "0", "200"],
+                ["400", "0", "0", "400"],
+                ["800", "300", "0", "1,100"],
+                ["1,000", "400", "100", "1,500"],
+            ],
+        ),
+        (
+            "output",
+            "Output tokens",
+            [
+                ["100", "0", "0", "100"],
+                ["200", "0", "0", "200"],
+                ["400", "150", "0", "550"],
+                ["500", "200", "50", "750"],
+            ],
+        ),
+    ];
+    for (metric_index, (metric, label, buckets)) in metrics.iter().enumerate() {
+        let marker = format!(
+            r#"<div class="site-panel site-panel-{metric}" id="site-stats-panel-{metric}">"#
+        );
+        let start = traffic
+            .find(&marker)
+            .unwrap_or_else(|| panic!("the {metric} panel is present: {traffic}"));
+        let remainder = &traffic[start..];
+        let end = if let Some((next_metric, _, _)) = metrics.get(metric_index + 1) {
+            let next = format!(
+                r#"<div class="site-panel site-panel-{next_metric}" id="site-stats-panel-{next_metric}">"#
+            );
+            remainder
+                .find(&next)
+                .expect("the next metric panel follows")
+        } else {
+            remainder.len()
+        };
+        let panel = &remainder[..end];
+        assert!(panel.contains("<svg class=\"site-chart\""));
+        assert!(
+            panel.contains(&format!(
+                r#"<caption class="site-caption">{label} by day and model."#
+            )),
+            "the {metric} chart has an aligned text table: {panel}"
+        );
+        for (index, values) in buckets.iter().enumerate() {
+            assert!(
+                panel.contains(&format!(r#"class="site-chart-col site-chart-col-{index}""#)),
+                "the {metric} chart carries bucket {index}: {panel}"
+            );
+            let row_marker = format!(r#"<tr class="site-aligned-row-{index}">"#);
+            let row_start = panel
+                .find(&row_marker)
+                .unwrap_or_else(|| panic!("the {metric} table carries bucket {index}: {panel}"));
+            let row_tail = &panel[row_start..];
+            let row_end = row_tail.find("</tr>").expect("the aligned row closes") + "</tr>".len();
+            let row = &row_tail[..row_end];
+            for value in &values[..3] {
+                assert!(
+                    row.contains(&format!("<td>{value}</td>")),
+                    "the {metric} table carries model value {value} for bucket {index}: {row}"
+                );
+            }
+            assert!(
+                row.contains(&format!(
+                    r#"<td class="site-aligned-total">{}</td>"#,
+                    values[3]
+                )),
+                "the {metric} table carries the plotted total for bucket {index}: {row}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
 async fn the_cross_highlight_covers_every_bucket_the_month_can_produce() {
-    let body = stats_page().await;
+    let body = stats_page("/site/stats").await;
 
     // The bound is derived from the month window constant: a thirty-day
     // window that begins late in a date and ends early in another touches
@@ -420,15 +519,49 @@ async fn the_cross_highlight_covers_every_bucket_the_month_can_produce() {
 
 #[tokio::test]
 async fn the_three_windows_publish_no_operator_identifying_fact() {
-    let body = stats_page().await;
-    for secret in [
-        "m033-secret-provider",
+    let (_directory, app) = stats_app().await;
+    let day = get(&app, "/site/stats?period=24h").await;
+    let week = get(&app, "/site/stats?period=7d").await;
+    let month = get(&app, "/site/stats?period=30d").await;
+
+    for (period, (status, body)) in [("24h", &day), ("7d", &week), ("30d", &month)] {
+        assert_eq!(*status, 200, "period {period}: {body}");
+    }
+    let private_facts = [
         "m033-account-name",
         "M033_PROBE_KEY",
+        "m033-secret-error-text",
+        "m033-secret-upstream-request-id",
+        "m033-secret-proxy-request-id",
+        "876543210987",
+        "cost",
+    ];
+    for (period, (_, body)) in [("24h", &day), ("7d", &week), ("30d", &month)] {
+        for secret in private_facts {
+            assert!(
+                !body
+                    .to_ascii_lowercase()
+                    .contains(&secret.to_ascii_lowercase()),
+                "period {period} must not publish {secret}: {body}"
+            );
+        }
+    }
+    assert!(
+        !day.1.contains("m033-secret-provider"),
+        "the request-backed day has no provider-share section: {}",
+        day.1
+    );
+    for (period, body, heading) in [
+        ("7d", &week.1, "Provider share, the last 7 days"),
+        ("30d", &month.1, "Provider share, the last 30 days"),
     ] {
         assert!(
-            !body.contains(secret),
-            "the page must not publish {secret}: {body}"
+            body.contains(heading),
+            "period {period} publishes provider shares: {body}"
+        );
+        assert!(
+            body.contains(r#"<th scope="row">m033-secret-provider</th>"#),
+            "period {period} publishes the provider id only as a share: {body}"
         );
     }
 }

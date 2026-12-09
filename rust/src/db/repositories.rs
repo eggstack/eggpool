@@ -2637,6 +2637,57 @@ WHERE bucket_start >= datetime('now', ?1)
 GROUP BY model_id ORDER BY SUM(request_count) DESC LIMIT 25
 "#;
 
+/// The per-model tokens in the window one period before the selected one.
+///
+/// It reads the same aggregate store over the window of the same length
+/// immediately before the published one, and it is bounded by the same
+/// busiest-model set the published rows carry, so the comparison a model is
+/// given is against a figure of the same model in the same bounded set. The
+/// window is fixed by the selected period and accepts no request parameter.
+pub(crate) const PUBLIC_PERIOD_ROLLUP_PREVIOUS_MODELS_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id
+  FROM usage_rollups
+  WHERE bucket_start >= datetime('now', ?1)
+    AND bucket_start < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id
+  ORDER BY SUM(request_count) DESC
+  LIMIT 25
+)
+SELECT u.model_id,
+  COALESCE(SUM(u.input_tokens), 0),
+  COALESCE(SUM(u.output_tokens), 0)
+FROM usage_rollups AS u
+JOIN top_models ON top_models.model_id = u.model_id
+WHERE u.bucket_start >= datetime('now', ?2)
+  AND u.bucket_start < datetime('now', ?1)
+GROUP BY u.model_id
+"#;
+
+/// The per-model tokens in the window one period before the selected one,
+/// read from the request log.
+///
+/// It answers the same comparison as the aggregate variant, over the same
+/// bounded model set, and it never reaches a provider, an account, a
+/// member, or a cost column.
+pub(crate) const PUBLIC_PERIOD_REQUEST_PREVIOUS_MODELS_SQL: &str = r#"
+WITH top_models AS (
+  SELECT model_id FROM requests
+  WHERE started_at >= datetime('now', ?1)
+    AND started_at < datetime('now')
+    AND model_id != '__deprecated__'
+  GROUP BY model_id ORDER BY COUNT(*) DESC LIMIT 25
+)
+SELECT r.model_id,
+  COALESCE(SUM(r.input_tokens), 0),
+  COALESCE(SUM(r.output_tokens), 0)
+FROM requests AS r JOIN top_models ON top_models.model_id = r.model_id
+WHERE r.started_at >= datetime('now', ?2)
+  AND r.started_at < datetime('now', ?1)
+GROUP BY r.model_id
+"#;
+
 /// Daily rollup series for the selected period and busiest models.
 pub(crate) const PUBLIC_PERIOD_ROLLUP_SERIES_SQL: &str = r#"
 WITH top_models AS (
@@ -3234,6 +3285,11 @@ impl UsageRollupRepository {
         model_authors: &BTreeMap<String, String>,
     ) -> Result<crate::public_stats::PublicPeriodStats, DatabaseError> {
         let window_modifier = format!("-{} seconds", period.span().as_secs());
+        // The preceding window has the same length and ends where the
+        // published one begins, so the comparison a model is given is
+        // against the window immediately before it.
+        let previous_window_modifier =
+            format!("-{} seconds", period.span().as_secs().saturating_mul(2));
         let model_authors = model_authors.clone();
         self.database
             .call(move |connection| {
@@ -3250,6 +3306,7 @@ impl UsageRollupRepository {
                     series_rows,
                     author_counts,
                     provider_counts,
+                    previous_models,
                     histogram_percentiles,
                 ) = if period.is_request_backed() {
                     let totals = connection.query_row(
@@ -3290,6 +3347,18 @@ impl UsageRollupRepository {
                                 p99_ttft_ms: row.get(9)?,
                             })
                         })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut previous_statement =
+                        connection.prepare(PUBLIC_PERIOD_REQUEST_PREVIOUS_MODELS_SQL)?;
+                    let previous_models = previous_statement
+                        .query_map(
+                            params![window_modifier.as_str(), previous_window_modifier.as_str()],
+                            |row| {
+                                let input: i64 = row.get(1)?;
+                                let output: i64 = row.get(2)?;
+                                Ok((row.get::<_, String>(0)?, input.saturating_add(output)))
+                            },
+                        )?
                         .collect::<Result<Vec<_>, _>>()?;
                     let mut series_statement =
                         connection.prepare(PUBLIC_PERIOD_REQUEST_SERIES_SQL)?;
@@ -3339,6 +3408,7 @@ impl UsageRollupRepository {
                         series,
                         authors,
                         Vec::new(),
+                        previous_models,
                         None,
                     )
                 } else {
@@ -3380,6 +3450,18 @@ impl UsageRollupRepository {
                                 p99_ttft_ms: row.get(9)?,
                             })
                         })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut previous_statement =
+                        connection.prepare(PUBLIC_PERIOD_ROLLUP_PREVIOUS_MODELS_SQL)?;
+                    let previous_models = previous_statement
+                        .query_map(
+                            params![window_modifier.as_str(), previous_window_modifier.as_str()],
+                            |row| {
+                                let input: i64 = row.get(1)?;
+                                let output: i64 = row.get(2)?;
+                                Ok((row.get::<_, String>(0)?, input.saturating_add(output)))
+                            },
+                        )?
                         .collect::<Result<Vec<_>, _>>()?;
                     let mut series_statement =
                         connection.prepare(PUBLIC_PERIOD_ROLLUP_SERIES_SQL)?;
@@ -3450,6 +3532,7 @@ impl UsageRollupRepository {
                         series,
                         authors,
                         providers,
+                        previous_models,
                         histogram,
                     )
                 };
@@ -3482,12 +3565,22 @@ impl UsageRollupRepository {
                 };
 
                 let exact_ttft = period == crate::public_stats::PublicPeriod::Day;
+                let previous_tokens: BTreeMap<String, i64> = previous_models.into_iter().collect();
                 let models = model_rows
                     .into_iter()
                     .map(|model| {
                         let tokens = model.input_tokens.saturating_add(model.output_tokens);
+                        let previous = previous_tokens
+                            .get(&model.model_id)
+                            .copied()
+                            .unwrap_or_default();
                         PublicPeriodModel {
                             request_share_pct: share_pct(model.requests, totals.requests),
+                            token_change_pct: crate::public_stats::change_pct(tokens, previous),
+                            cache_read_share_pct: cache_read_share_pct(
+                                model.cache_read_tokens,
+                                model.input_tokens,
+                            ),
                             token_share_pct: share_pct(
                                 tokens,
                                 totals.input_tokens.saturating_add(totals.output_tokens),

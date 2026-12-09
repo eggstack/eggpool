@@ -340,14 +340,17 @@ pub const DOC_TOPICS: [DocTopic; 6] = [
             DocSection {
                 heading: "Public statistics and pricing",
                 blocks: &[DocBlock::Facts(&[
-                    ("Statistics window", "A fixed trailing 24-hour window."),
+                    (
+                        "Statistics window",
+                        "A trailing period the visitor selects from a fixed set.",
+                    ),
                     (
                         "Statistics switch",
                         "Off by default; an operator must turn publication on.",
                     ),
                     (
                         "Published figures",
-                        "Aggregate totals plus per-model rows containing model id, requests, errors, and latency.",
+                        "Aggregate totals, per-model rows, and the disclosed member, provider, geography, author, and benchmark figures.",
                     ),
                     (
                         "Never published",

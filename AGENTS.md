@@ -37,7 +37,10 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   `model_policy.rs` + `routing_policy.rs` + `personal_upstream.rs` on-prem user access, `providers/` transport,
   `commercial_plan.rs` durable commercial plan bundles,
   `theme.rs` the shared console theme system and the derived public palette,
-  `public_site.rs` public-site branding snapshot, `public_site_content.rs`
+  `public_latency.rs` the fixed first-token latency histogram both the
+  aggregate writer and the public reader share, `public_geo.rs` the bundled
+  country-granularity address index the ingress capture reads, `public_site.rs`
+  public-site branding snapshot, `public_site_content.rs`
   stored public-site content and the plan listing flag, `public_site_markdown.rs`
   the code-owned Markdown subset the operator's own pages are rendered from,
   `public_site_docs.rs`

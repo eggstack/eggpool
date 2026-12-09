@@ -491,10 +491,11 @@ pub fn default_page(slug: &str) -> Option<EffectivePage> {
         ),
         "stats" => (
             "Service statistics",
-            "Totals and per-model latency for the last 24 hours.",
+            "Totals and per-model latency for a period you choose.",
             "These figures describe the whole instance. They name the models in \
-             use and how quickly they answer. They never name an upstream \
-             provider, an account, or a member.",
+             use and how quickly they answer. They publish a share of requests \
+             per upstream provider, and they never name an account, a credential, \
+             or a member.",
         ),
         "pricing" => (
             "Plans and pricing",

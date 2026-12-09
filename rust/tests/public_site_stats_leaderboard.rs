@@ -253,6 +253,18 @@ async fn insert_model_traffic(database: &Database) {
                     params![model, account_id, requests, errors, input, output],
                 )?;
             }
+            connection.execute(
+                "INSERT INTO requests(
+                    account_id, model_id, status, input_tokens, output_tokens,
+                    cost_microdollars, upstream_latency_ms, provider_id, started_at,
+                    streamed, first_byte_ms, error_message, upstream_request_id,
+                    proxy_request_id)
+                 VALUES (?1, 'm031-probe-alpha', 'error', 77, 0, 987654321,
+                    44.0, 'm031-secret-provider', datetime('now', '-2 days'), 1, 19,
+                    'm031-secret-error-text', 'm031-secret-upstream-request-id',
+                    'm031-secret-proxy-request-id')",
+                params![account_id],
+            )?;
             Ok(())
         })
         .await
@@ -332,13 +344,13 @@ async fn each_model_publishes_its_own_cache_and_latency_figures() {
 
     // The rows publish the same figures as text, beside the request share.
     for heading in [
-        "<th>Rank</th>",
-        "<th>Tokens</th>",
-        "<th>Token share</th>",
-        "<th>Cache reads</th>",
-        "<th>Cache writes</th>",
-        "<th>Cache read share</th>",
-        "<th>Average latency (ms)</th>",
+        "<th scope=\"col\">Rank</th>",
+        "<th scope=\"col\">Tokens</th>",
+        "<th scope=\"col\">Token share</th>",
+        "<th scope=\"col\">Cache reads</th>",
+        "<th scope=\"col\">Cache writes</th>",
+        "<th scope=\"col\">Cache read share</th>",
+        "<th scope=\"col\">Average latency (ms)</th>",
     ] {
         assert!(
             body.contains(heading),
@@ -381,7 +393,7 @@ async fn the_leaderboard_publishes_the_change_against_the_preceding_week() {
         "the page states the period of the comparison: {body}"
     );
     assert!(
-        body.contains("<th>Token change</th>"),
+        body.contains("<th scope=\"col\">Token change</th>"),
         "the rows carry the change beside the share: {body}"
     );
 }
@@ -394,29 +406,115 @@ async fn the_page_states_how_its_figures_are_collected() {
         body.contains(r#"<h2>Methodology</h2>"#),
         "the page carries the methodology: {body}"
     );
-    for definition in [
-        "Input tokens plus output tokens, as the provider reported them, with cache reads and cache writes published beside the figure.",
-        "Cache reads divided by input tokens plus cache reads.",
-        "A model&#x27;s tokens divided by the tokens of its window.",
-        "Three fixed windows: the trailing thirty days and the trailing seven days from flushed aggregates, and the trailing twenty-four hours from the request log",
-    ] {
+    let methodology = body
+        .split(r#"<section class="site-card site-methodology">"#)
+        .nth(1)
+        .and_then(|section| section.split("</section>").next())
+        .expect("the methodology block is present");
+    let definitions = [
+        (
+            "Selected traffic",
+            "Totals, models, the traffic series, and the author shares cover the period the visitor selected and the store that period answers.",
+        ),
+        (
+            "Request totals",
+            "Requests, successes, and errors count the traffic in the selected period.",
+        ),
+        (
+            "Token totals",
+            "Input, output, cache-read, and cache-write tokens are the selected period&#x27;s own counters.",
+        ),
+        (
+            "Cache read share",
+            "Cache read share is cache-read tokens over input tokens plus cache-read tokens.",
+        ),
+        (
+            "Average latency",
+            "Average latency is the selected period&#x27;s mean upstream latency in milliseconds.",
+        ),
+        (
+            "Tokens per second",
+            "Tokens per second is the selected period&#x27;s output tokens over its summed upstream latency.",
+        ),
+        (
+            "Exact time to first token",
+            "The twenty-four-hour period publishes the exact p50 and p99 computed from the request log.",
+        ),
+        (
+            "Estimated time to first token",
+            "The thirty-day period publishes an estimated p50 and p99 read from the aggregate histogram, with the histogram&#x27;s widest finite band as its resolution.",
+        ),
+        (
+            "Token change",
+            "The token change is the model&#x27;s tokens against the same window one period earlier, and a model with no earlier traffic carries no change.",
+        ),
+        (
+            "Distinct members",
+            "Distinct members count the members in the trailing twenty-four-hour request window, and a window with fewer than five carries no number.",
+        ),
+        (
+            "Weekly retention",
+            "Weekly retention is the share of the thirty-day cohort that returned inside that same window, and a cohort below five carries no number.",
+        ),
+        (
+            "Provider share",
+            "Provider share is each provider&#x27;s share of the period&#x27;s requests, and providers below one percent are grouped as other providers.",
+        ),
+        (
+            "Author share",
+            "Author share is the mapped models&#x27; share of the period&#x27;s requests, unmapped models stay in one unmapped row, and the mapping is operator-set.",
+        ),
+        (
+            "Geography",
+            "Geography is each country&#x27;s share of the period&#x27;s requests, and countries below five requests are grouped as other countries.",
+        ),
+        (
+            "Benchmarks",
+            "Benchmark observations include their recorded age and are shown in a separate model panel.",
+        ),
+        (
+            "Coverage",
+            "Charts and aligned tables cover at most the busiest models of the period, and the table&#x27;s Total is the sum of the displayed series.",
+        ),
+    ];
+    for (figure, definition) in definitions {
+        let row = format!(r#"<tr><th scope="row">{figure}</th><td>{definition}</td></tr>"#);
         assert!(
-            body.contains(definition),
-            "the methodology defines the figure: {definition}: {body}"
+            methodology.contains(&row),
+            "the methodology defines {figure} in one sentence: {methodology}"
         );
     }
+    assert_eq!(
+        methodology.matches(r#"<th scope="row">"#).count(),
+        definitions.len(),
+        "the methodology has one row for each of the sixteen published figures"
+    );
 }
 
 #[tokio::test]
 async fn the_model_figures_carry_no_operator_identifying_fact() {
     let body = leaderboard_page().await;
+    assert!(
+        body.contains("Provider share, the last 7 days"),
+        "the provider-share table is published for the week: {body}"
+    );
+    assert!(
+        body.contains(r#"<th scope="row">m031-secret-provider</th>"#),
+        "the provider id is published as a share: {body}"
+    );
     for secret in [
-        "m031-secret-provider",
         "m031-account-name",
         "M031_PROBE_KEY",
+        "m031-secret-error-text",
+        "m031-secret-upstream-request-id",
+        "m031-secret-proxy-request-id",
+        "987654321",
+        "cost",
     ] {
         assert!(
-            !body.contains(secret),
+            !body
+                .to_ascii_lowercase()
+                .contains(&secret.to_ascii_lowercase()),
             "the page must not publish {secret}: {body}"
         );
     }

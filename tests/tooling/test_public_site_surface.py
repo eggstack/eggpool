@@ -340,9 +340,10 @@ def test_public_stats_page_guards_the_cached_projection_with_the_stored_switch()
         )
 
     body = _function_body(source, "site_stats", SURFACE)
-    cached = re.search(r"public_stats::cached\s*\(", body)
+    cached = re.search(r"public_stats::cached_for_period\s*\(", body)
     assert cached is not None, (
-        f"{SURFACE.relative_to(ROOT)} site_stats must read the public stats cache"
+        f"{SURFACE.relative_to(ROOT)} site_stats must read "
+        "the selected-period stats cache"
     )
 
     # This source-shape check assumes the stored flag is tested in an if branch
@@ -358,15 +359,17 @@ def test_public_stats_page_guards_the_cached_projection_with_the_stored_switch()
             continue
         branch = body[opening + 1 : closing]
         is_negated = re.search(r"!\s*[\s\S]*\bstats_enabled\b", condition) is not None
-        if not is_negated and re.search(r"public_stats::cached\s*\(", branch):
+        if not is_negated and re.search(
+            r"public_stats::cached_for_period\s*\(", branch
+        ):
             guarded = True
             break
         if is_negated and re.search(r"\breturn\b", branch) and cached.start() > closing:
             guarded = True
             break
     assert guarded, (
-        f"{SURFACE.relative_to(ROOT)} site_stats must guard public_stats::cached "
-        "with the stored stats_enabled flag"
+        f"{SURFACE.relative_to(ROOT)} site_stats must guard "
+        "public_stats::cached_for_period with the stored stats_enabled flag"
     )
 
 

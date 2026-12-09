@@ -168,7 +168,10 @@ accounting actions `/account/billing/overflow`, `/account/billing/spend-order`,
 the operator payment boundary at `/payments/credit` (a machine route mounted
 only when `[payments]` carries a grant credential); operator-public surface at
 `/site`, `/site/stats`, `/site/pricing`, `/site/about`, `/site/faq`,
-`/site/terms`, `/site/privacy`, `/site/quickstart`, the operator's own
+`/site/terms`, `/site/privacy`, `/site/quickstart`, the bounded public model
+family at `/site/models/{model_id}` (exactly one segment, only for a model the
+trailing-week leaderboard publishes) and `/site/models/compare` (the two
+busiest published models, server-chosen), the operator's own
 Markdown pages at `/site/pages/{slug}` (exactly one slug-shaped segment),
 the code-owned documentation section at `/site/docs`, `/site/docs/quickstart`,
 `/site/docs/api`,

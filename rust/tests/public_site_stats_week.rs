@@ -273,16 +273,21 @@ async fn the_cross_highlight_covers_the_newest_day_of_an_eight_day_week() {
             "the chart carries the column for bucket {index}: {body}"
         );
     }
-    // The month's own table carries rows of its own, so the week is
-    // checked inside its own panel.
+    assert!(
+        body.contains(r#"<option value="7d" selected>Last 7 days</option>"#),
+        "the week is the default period: {body}"
+    );
+    // The selected period owns one traffic section, whose chart buckets and
+    // aligned rows are the week checked above.
     let week_panel = body
-        .split(r#"class="site-window-panel site-window-panel-week""#)
+        .split(r#"<section class="site-card site-traffic site-period-panel">"#)
         .nth(1)
-        .and_then(|rest| {
-            rest.split(r#"class="site-window-panel site-window-panel-day""#)
-                .next()
-        })
-        .expect("the week panel is on the page");
+        .and_then(|rest| rest.split("</section>").next())
+        .expect("the default week traffic section is on the page");
+    assert!(
+        week_panel.contains("<h2>Traffic by day</h2>"),
+        "the default week traffic section is grouped by day: {week_panel}"
+    );
     assert!(
         !week_panel.contains(r#"site-aligned-row-8"#),
         "a 168-hour week cannot produce a ninth daily bucket: {week_panel}"

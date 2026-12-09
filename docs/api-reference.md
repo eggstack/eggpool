@@ -120,7 +120,9 @@ profile does not mount them.
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/site` | Public home page |
-| `GET` | `/site/stats` | Public statistics when enabled; answers `429` when the per-IP read budget is exhausted |
+| `GET` | `/site/stats` | Public statistics with a closed caller-selected period; invalid supplied periods answer `400`, and the per-IP read budget answers `429` when exhausted |
+| `GET` | `/site/models/{model_id}` | Published per-model figures; the model must be in both the trailing-week leaderboard and current catalogue |
+| `GET` | `/site/models/compare` | Comparison of the two busiest published trailing-week models; the server chooses the pair, with no query parameter |
 | `GET` | `/site/pricing` | Public pricing: published plan offers and the active tariff's per-model rates |
 | `GET` | `/site/about` | Public about page |
 | `GET` | `/site/faq` | Public frequently asked questions |
@@ -200,9 +202,10 @@ renders. Every stored color is a seed for the same readability derivation used f
 colors: readable choices are emitted unchanged, while a seed that would ship unreadable is
 adjusted against the surfaces where its role is used. The appearance is read from stored
 state per public-page request, so a save takes effect on the next request without a restart
-or a new configuration leaf. The landing page does not publish statistics; the existing `/site/stats` page
-publishes three fixed windows — a rollup-backed month, a rollup-backed week, and a
-request-backed day, described below — behind the unchanged per-peer read budget.
+or a new configuration leaf. The landing page does not publish statistics. `/site/stats` presents one
+visitor-selected trailing period from a closed, code-owned list, with the default
+`7d`, alongside disclosure panels whose own windows are stated below. The route
+remains behind the unchanged per-peer read budget.
 
 ### Public pricing
 
@@ -225,63 +228,99 @@ restart. There is no configuration leaf for a price and no second store.
 
 ### Public statistics
 
-`/site/stats` publishes three fixed windows and never blends them.
+`/site/stats` shows one trailing period, selected by the visitor, plus disclosure
+panels whose own windows are stated. A native `<select>` in a plain GET form
+submits `?period=<token>`. The token grammar is a decimal count of one to three
+digits followed by lowercase `h` or `d`. The supported range is from `1h`
+through `30d`, and the only accepted values are `1h`, `6h`, `12h`, `24h`,
+`2d`, `7d`, `14d`, and `30d`. Without a `period` parameter the page uses the
+trailing `7d` default. A supplied empty, malformed, unknown, or out-of-range
+token is refused with HTTP `400`, publishes no figure, and is never replaced
+with the default. The period is the only caller-controlled input: no other
+query parameter changes a window, a granularity, or the series bound.
 
-**Last 7 days** is aggregated from `usage_rollups`, summing away every key dimension except the
-model: request and error counts, input, output, cache-read, and cache-write tokens, a cache read
-share, output tokens per second, the distinct-model count, a daily series, and at most 25
-per-model rows each with its share of the week. The aggregate store keeps sums and counts, so it
-carries no distribution; it is flushed periodically, which the freshness line states.
+The period span alone chooses the traffic store and series granularity.
+Periods up to and including 24 hours (`1h`, `6h`, `12h`, `24h`) read request
+rows and use an hourly series. Longer periods (`2d`, `7d`, `14d`, `30d`) read
+flushed aggregates and use a daily series. The traffic projection carries
+request and error counts, input, output, cache-read and cache-write tokens,
+cache-read share, output tokens per second, the distinct-model count, and up
+to 25 busiest-model rows for the selected period. Per-model rows retain input
+and output token totals and their share of the window, cache-read and
+cache-write counts, cache-read share, and mean upstream latency; the ranked
+leaderboard repeats those values above the full table, and the methodology
+explains each figure's window and source. The trailing `7d` view also keeps its
+fixed comparison with the preceding seven days; a model with no traffic in
+that comparison period has no change figure. The aggregate-backed view states
+its freshness because its rows are flushed periodically. The cache is keyed by
+period; its sixty-second lifetime and single-flight refresh are unchanged, as
+is the read budget of sixty admissions per peer IP in sixty seconds.
 
-**Last 30 days** is the same projection over a longer fixed span: the same counters, summed
-away the same way, bounded by the same busiest-model set, with a daily series of its own. It
-carries no percentile, because the aggregate store keeps a sum rather than a distribution.
+The cache-read share is cache-read tokens divided by input tokens plus
+cache-read tokens, and is never called a hit rate. The native metric radio
+group still chooses among requests, errors, input tokens, and output tokens
+for the chart; it changes no URL state and does not select a period. The
+chart's aligned table carries every published figure as text, and its pointer
+and keyboard-focus details and cross-highlighting change emphasis, not content.
 
-**Last 24 hours** stays request-backed and keeps the facts the aggregate store cannot supply:
-success and error counts, average latency, and the median and 99th-percentile time to first
-token, plus per-model rows carrying those percentiles.
+**Unique members.** This panel covers the trailing 24 hours and counts
+distinct member identities. Requests without a member identity, including
+shared-key traffic, are excluded, and the page states that exclusion. When
+fewer than five distinct members are present, the number is withheld with the
+privacy reason; member rows and identities are not published.
 
-No window is caller-controlled — there is no period, granularity, or share parameter — and
-no projection selects a provider, an account, a cost, a request identity, or a geography.
-The cache read share is cache-read tokens divided by input tokens plus cache-read tokens, and it
-is never called a hit rate, because providers disagree about whether an input count already
-includes a cache read.
+**Weekly retention.** This panel covers the trailing 30 days, with a cohort
+drawn from the first seven days. It states the cohort size and the full
+window; retention means a cohort member makes a later request in the same
+30-day window. A cohort smaller than five members is withheld with the reason.
 
-**The week is explorable.** A metric control chooses which published metric the daily chart
-measures - requests, errors, input tokens, or output tokens - and it is a native radio group:
-the four options carry a real name, an id, and a bound label, and the stylesheet shows exactly
-the checked panel. The control carries no parameter, no fragment, and no server-side state, so
-the page reads no query string and the three windows stay fixed. Each bucket of the chart reveals
-its own figures on a pointer hover or on a keyboard focus, a table beside the chart carries
-every published figure as text with the chart's buckets as rows and the chart's series as
-columns, the per-model leaderboard carries a share bar beside each published percentage, and
-hovering a table column or a legend entry emphasises that series in the chart. The page still
-loads nothing and runs nothing: no script, no third-party asset, and no client-side request.
+**Provider share.** This panel covers the selected period only for
+aggregate-backed periods (`2d`, `7d`, `14d`, and `30d`) and measures each
+provider's share of that period's requests. A provider below one percent is
+grouped into one *Other providers* row; exactly one percent may be named.
 
-**The three windows are chosen without a program.** A window control chooses which of the three
-published windows is on screen — the trailing day, the trailing week, or the trailing month — and
-it is a native radio group like the metric control: the options carry a real name, an id, and a
-bound label, the stylesheet shows exactly the checked panel, and the week is the view on screen
-by default. The control carries no parameter, no fragment, and no server-side state, so it
-chooses between three published windows rather than choosing a period, and no request can move
-a window's span.
+**Author share.** This panel covers the selected period. The operator's
+`[public_stats].model_authors` mapping assigns authors to models; it is applied
+when the page is rendered, never inferred from an identifier, provider, or
+catalogue metadata. Models without a mapping contribute to exactly one
+*Unmapped models* row.
 
-**Each model publishes its own figures.** Every model of the published week carries its own
-tokens - input plus output - and its share of the window's tokens, its cache-read and
-cache-write counters, its cache read share, and its mean upstream latency, taken from the
-counters the aggregate store already keeps and the week projection was already allowed to
-select. A ranked leaderboard repeats those figures above the complete rows, so a reader sees
-the shape of the traffic before the table, and a methodology block on the same page states what
-each published figure means and where it comes from, in one sentence each. The cache counters are published beside
-the token figure rather than inside it, because providers disagree about whether an input count
-already contains a cache read.
+**Geography.** This panel covers the selected period only for request-backed
+periods (`1h`, `6h`, `12h`, and `24h`) and publishes country granularity
+only. A country with fewer than five requests in the period is grouped into
+one *Other countries* row.
 
-**The change against the preceding week.** Each model also carries the change in its token
-volume against the same seven-day window one period earlier, read from the same aggregate store
-over a fixed window that no request can move. A model with no traffic in the preceding period
-carries no change rather than a percentage of zero. The three published windows stay in force:
-the comparison is a figure of the published week rather than a fourth window, and no visitor can
-choose a period, a granularity, or a bound.
+**Benchmark scores.** Scores appear in their own panel, separate from traffic
+figures. Each published score names the party that produced it and states the
+observation's age; the page says a third party's evaluation is not a
+measurement of this instance's traffic. A model whose operator hid its
+benchmark sources publishes no score.
+
+**Time to first token.** When `24h` is selected, the request-backed window
+publishes exact p50 and p99. When `30d` is selected, the aggregate-backed
+window publishes estimated p50 and p99 from the flushed latency histogram;
+the page states the histogram's widest finite bucket, 5,000 ms, as its
+resolution and that the true value is at or below the published bound. These percentiles have separate
+headings and are never blended. Other periods publish neither percentile. A
+thirty-day histogram with no observations publishes neither percentile and
+names the absence as the reason.
+
+The page remains server-rendered and runs no program: no script, third-party
+asset, web font, or client-side request. The public content security policy
+is unchanged.
+
+### Public model pages
+
+`GET /site/models/{model_id}` serves a model page only when the model is in
+both the published trailing-week leaderboard and the current catalogue. An
+unknown identifier receives the same uniform not-found response as any other
+unknown path and is never reflected into the page.
+
+`GET /site/models/compare` compares the two busiest models in the published
+trailing-week leaderboard. The server chooses the pair; the route takes no
+query parameter, and a visitor cannot select a different pair. Both routes
+are mounted only under an operator-public deployment profile and reuse
+published model figures with their window labels and disclosure limits.
 
 ## Stats & Diagnostics
 

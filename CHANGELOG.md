@@ -381,6 +381,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controls. Reverting an override deletes the row and restores the inherited
   value. An installation with no policy rows behaves exactly as before.
 
+- **The public statistics page accepts a bounded, caller-chosen period.** A
+  visitor selects one trailing window from the code-owned set `1h`, `6h`,
+  `12h`, `24h`, `2d`, `7d`, `14d`, or `30d` using a native select in a plain
+  GET form. With no `period` parameter the page uses `7d`; an empty, malformed,
+  unknown, or out-of-range value returns `400`, publishes no figure, and is
+  never coerced to the default. Periods through 24 hours use request rows and
+  an hourly series, while longer periods use flushed aggregates and a daily
+  series, chosen by span alone. The period is the only caller-controlled input
+  on this page. The cache is keyed by period, with its sixty-second lifetime
+  and single-flight refresh unchanged; the per-peer budget remains sixty
+  admissions per sixty seconds, the busiest-model bound remains 25, and the
+  page still runs no program or loads a script, third-party asset, or web font.
+
+- **The public statistics page publishes bounded disclosure panels.** The
+  unique-member count covers the trailing 24 hours, excludes shared-key
+  traffic without a member identity, and is withheld with a reason below five
+  distinct members. Weekly retention covers a trailing 30-day window whose
+  cohort is its first seven days; it states the cohort size and window and
+  counts cohort members who make a later request in that same window. It is
+  withheld below five cohort members. Provider share covers the selected
+  period only for `2d`, `7d`, `14d`, and `30d`; providers below one percent
+  of requests join *Other providers*, while exactly one percent may be named.
+  Geography covers selected request-backed periods only, at country
+  granularity, with countries below five requests joined as *Other countries*.
+  Author share uses mapped models for the selected period, with unmapped models
+  in one *Unmapped models* row. The provider identifier is selected by exactly
+  one query and member identity by exactly two. No cost-per-session figure is
+  published.
+
+- **Public author attribution is operator-configured, never inferred.** The
+  `[public_stats].model_authors` configuration mapping assigns a model to an
+  author and is applied when the page is rendered. A missing mapping stays in
+  *Unmapped models*; an author is never derived from a model identifier,
+  provider, or catalogue metadata. The mapping changes attribution only and
+  does not expand what traffic the public page publishes.
+
+- **The public statistics page distinguishes exact and estimated first-token
+  percentiles.** The request-backed trailing 24-hour window keeps exact p50 and
+  p99 time-to-first-token. The trailing 30-day window reports estimated p50 and
+  p99 from the flushed histogram, states its widest finite bucket (5,000 ms)
+  as the resolution, and says the true value is at or below the published bound. The two windows
+  have separate headings and are never blended; an empty thirty-day histogram
+  produces neither percentile and names the absence as the reason. The
+  aggregate distribution does not change the request-backed exact result.
+
+- **Third-party benchmark scores have a separate public panel.** Each score
+  names its producing party and the age of its observation, and the page states
+  that a third party's evaluation is not a measurement of this instance's
+  traffic. Scores do not appear inside traffic figures, and a model whose
+  operator hid benchmark sources publishes none. The page's read budget and
+  script-free surface remain unchanged.
+
+- **The public site serves bounded model and comparison pages.**
+  `GET /site/models/{model_id}` is available only for a model in both the
+  published trailing-week leaderboard and the current catalogue; an unknown
+  identifier receives the uniform not-found response and is not reflected.
+  `GET /site/models/compare` compares the two busiest published trailing-week
+  models, with the pair chosen by the server and no query parameter to select
+  another pair. Both routes exist only under an operator-public deployment
+  profile and reuse the existing disclosure limits.
+
 ### Changed
 
 - **The public statistics page's methodology says it in one sentence each.**

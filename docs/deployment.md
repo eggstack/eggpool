@@ -135,6 +135,33 @@ same seven-day window one period earlier. The figures come from the aggregates t
 already keeps, the comparison is a fixed window no visitor can move, and the page states what
 each published figure means.
 
+The public statistics page can also publish a country-granularity geographic breakdown of the
+window's traffic. The country is resolved at the write path, never on the public read path: the
+request's client address is mapped through a bundled, repository-owned address-to-country index
+(`rust/assets/geo/ip_country.deflate`, whose source, licence, and byte format are recorded in
+`rust/assets/geo/PROVENANCE.md`), and only the resulting two-letter country code is stored on
+the request row. No raw address is stored, and the public page makes no network call. The
+address is resolved under exactly the throttle's trust rule: a forwarded address is believed only
+when the socket peer is one of the literal addresses listed in `[security].trusted_proxies`;
+otherwise the socket address is used. A country with fewer than five requests in the window is
+aggregated into a single *Other countries* row, so a small country never becomes a public fact
+about a visitor. Country capture runs only under an operator-public deployment profile, so a
+closed instance stores no country at all.
+
+The mapping from model to author behind the public author share is operator knowledge, so it is
+configured rather than inferred. The leaf is a map from an exact model id to an author name:
+
+```toml
+[public_stats]
+model_authors = { "glm-5.3-flash" = "Zhipu AI", "kimi-k3" = "Moonshot AI" }
+```
+
+The map is applied in the projection and is never written into the model catalogue or another
+store, so correcting a mapping reshapes the published figures without a migration. A model
+without a mapping contributes to a single *Unmapped models* row; EggPool never assigns an author
+by inference from a model id, a provider, or catalogue metadata. The leaf is live-reloadable: it
+changes only the public projection and carries no authorization fact.
+
 Visitors reach the documentation through the landing-page hero buttons and its always-present
 Documentation and topic cards, and through the Documentation and Troubleshooting footer links on
 non-registration pages. The top navigation continues to list only enabled stored public pages.

@@ -18,8 +18,8 @@ mod registration;
 use crate::server::public_site::{
     site_about, site_docs_api, site_docs_clients, site_docs_index, site_docs_limits,
     site_docs_models, site_docs_quickstart, site_docs_troubleshooting, site_faq, site_favicon,
-    site_front_door, site_landing, site_logo, site_markdown_page, site_pricing, site_privacy,
-    site_quickstart, site_robots, site_sitemap, site_stats, site_terms,
+    site_front_door, site_landing, site_logo, site_markdown_page, site_model, site_model_compare,
+    site_pricing, site_privacy, site_quickstart, site_robots, site_sitemap, site_stats, site_terms,
 };
 use crate::server::registration::{
     site_invite_page, site_invite_submit, site_recover_page, site_recover_submit,
@@ -1587,6 +1587,8 @@ pub fn build_router(state: AppState) -> Router {
         router = router
             .route("/site", get(site_landing))
             .route("/site/stats", get(site_stats))
+            .route("/site/models/compare", get(site_model_compare))
+            .route("/site/models/{model_id}", get(site_model))
             .route("/site/pricing", get(site_pricing))
             .route("/site/about", get(site_about))
             .route("/site/faq", get(site_faq))

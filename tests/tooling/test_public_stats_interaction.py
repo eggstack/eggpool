@@ -1,12 +1,8 @@
-"""Guard the script-free interaction on the public statistics page.
+"""Guard the script-free period and metric interactions on the stats page.
 
-ADR-0028 makes the public statistics page explorable without a program: a
-native radio group chooses the metric, the stylesheet switches the panels,
-a per-bucket group carries a spoken description, and every published figure
-is also readable as text in a table aligned with the chart. These checks
-keep the interaction script-free, keep every class the statistics markup
-uses styled, keep the control on its own rules rather than on a program,
-and keep the new rules bound to the palette the theme already projects.
+ADR-0031 replaces the fixed-window radio selector with a native GET period
+form; ADR-0028's four-metric radio group, chart/table interaction, palette,
+and no-program boundary remain in force.
 """
 
 import re
@@ -20,9 +16,6 @@ REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
 
 # The metrics the control offers, in the order it offers them.
 METRICS = ("requests", "errors", "input", "output")
-
-# The windows the window control offers, in the order it offers them.
-WINDOWS = ("day", "week", "month")
 
 # The section the control and its panels live in.
 TRAFFIC_CLASS = "site-traffic"
@@ -69,6 +62,14 @@ def _statistics_markup() -> str:
     return source[start:end]
 
 
+def _model_table_markup() -> str:
+    """The Rust that renders the selected period's model table."""
+    source = SURFACE.read_text(encoding="utf-8")
+    start = source.index("fn render_period_models(")
+    end = source.index("fn render_period_benchmarks(")
+    return source[start:end]
+
+
 def _media_block(css: str, marker: str) -> str:
     """The balanced body of one media rule."""
     start = css.index(marker) + len(marker)
@@ -88,46 +89,35 @@ def _names_a_class(css: str, token: str) -> bool:
     return re.search(r"\." + re.escape(token) + r"(?![-\w])", css) is not None
 
 
-def test_the_window_control_is_a_native_radio_group_over_three_windows() -> None:
-    """The control is markup the browser already understands."""
-    surface = SURFACE.read_text(encoding="utf-8")
-    assert 'type="radio" name="site-stats-window"' in surface, (
-        "the window control must be one radio group with a real name"
+def test_the_period_control_is_a_native_get_form_over_the_closed_vocabulary() -> None:
+    """ADR-0031 replaces the three fixed-window radios with a period select."""
+    source = SURFACE.read_text(encoding="utf-8")
+    start = source.index("fn render_period_control(")
+    end = source.index("fn period_name(", start)
+    control = source[start:end]
+    assert 'method="get" action="/site/stats"' in control
+    assert '<select id="site-stats-period" name="period">' in control
+    assert "for token in crate::public_stats::PUBLIC_PERIODS" in control, (
+        "the options must come from the code-owned vocabulary"
     )
-    assert 'class="site-window-choice"' in surface, (
-        "the window control's options must carry the class the stylesheet binds"
-    )
-    assert '<label class="site-window-label" for="site-stats-window-' in surface, (
-        "every window option must carry a label bound to it"
-    )
-    # The options are listed as (id, label, checked) triples, so each
-    # window id is a literal the renderer binds into the radio's id and its
-    # label.
-    for window in WINDOWS:
-        assert re.search(rf'\("{window}",\s*"Last ', surface), (
-            f"the control must offer the {window} window"
-        )
-    assert 'id="site-stats-window-{id}"' in surface, (
-        "every window option must carry an id the stylesheet can bind to"
-    )
-    # The control carries no parameter, so no request can move a window.
-    assert "site-stats-window=" not in surface, (
-        "the window control must not carry a query parameter"
-    )
+    assert 'type="submit"' in control
+    assert 'name="site-stats-window"' not in control
 
 
-def test_the_stylesheet_shows_exactly_the_checked_window() -> None:
-    """One window is on screen at a time, and it is the checked one."""
+def test_the_selected_period_is_server_state_not_a_css_panel_toggle() -> None:
+    """ADR-0031 replaces three CSS window panels with a selected GET token."""
+    source = SURFACE.read_text(encoding="utf-8")
+    start = source.index("fn render_period_control(")
+    end = source.index("fn period_name(", start)
+    control = source[start:end]
+    assert "if token == period.token()" in control
+    assert '" selected"' in control, (
+        "the server must mark the requested token as the native select value"
+    )
     css = _stylesheet()
-    assert ".site-window-panel{display:none" in css, (
-        "an unselected window must be hidden"
+    assert not re.search(r":has\([^)]*site-stats-period", css), (
+        "period selection must not become CSS-only view state"
     )
-    for window in WINDOWS:
-        rule = (
-            f".site-window:has(#site-stats-window-{window}:checked) "
-            f".site-window-panel-{window}{{display:block}}"
-        )
-        assert rule in css, f"the {window} window must follow its own option"
 
 
 def test_the_metric_control_is_a_native_radio_group_with_a_bound_label() -> None:
@@ -180,16 +170,27 @@ def test_the_stylesheet_shows_exactly_the_checked_panel() -> None:
 
 
 def test_the_control_meets_the_target_floor_and_shows_its_focus() -> None:
-    """A control nobody can hit or see focused is not a control."""
+    """The select, submit button, and metric controls remain accessible targets."""
     css = _stylesheet()
+    metric_label = css.split(".site-metric-label{", 1)[-1].split("}", 1)[0]
+    assert "min-height:44px" in metric_label, (
+        "the metric labels must meet the forty-four pixel target floor"
+    )
+    period_control = css.split(".site-period-control select,.site-period-submit{", 1)[
+        -1
+    ].split("}", 1)[0]
+    assert "min-height:44px" in period_control, (
+        "the period select and submit button must meet the forty-four pixel floor"
+    )
     assert (
-        "min-height:44px" in css.split(".site-metric-label{", 1)[-1].split("}", 1)[0]
-    ), "the control's labels must meet the forty-four pixel target floor"
+        ".site-period-control :focus-visible{outline:2px solid var(--site-accent)"
+        in css
+    ), "the period control must have a visible palette-bound focus style"
     assert ".site-metric-choice:checked+.site-metric-label" in css, (
-        "the selected option must look selected"
+        "the selected metric must look selected"
     )
     assert ".site-metric-choice:focus-visible+.site-metric-label" in css, (
-        "the focused option must carry the focus ring"
+        "the focused metric must carry the focus ring"
     )
 
 
@@ -294,44 +295,45 @@ def _max_week_buckets() -> int:
     return -(-hours // 24) + 1
 
 
-def test_the_cross_highlight_covers_every_bucket_the_week_can_produce() -> None:
-    """A bucket with no rule emphasises no row."""
+def test_the_cross_highlight_covers_the_default_week_buckets() -> None:
+    """ADR-0031 keeps the 7d default while rendering one selected period panel."""
     css = _stylesheet()
     rules = re.findall(
-        r"\.site-panel:has\(\.site-chart-col-(\d+):hover\)\s*\.site-aligned-row-(\d+)",
-        css,
-    )
-    assert rules, "the chart-to-table cross-highlight must carry rules"
-    mapping = {int(column): int(row) for column, row in rules}
-    for column, row in sorted(mapping.items()):
-        assert column == row, (
-            f"chart column {column} must map to the row at the same index, not {row}"
-        )
-    expected = set(range(_max_week_buckets()))
-    assert set(mapping) == expected, (
-        f"the cross-highlight must cover the bucket indices {sorted(expected)}, "
-        f"not {sorted(mapping)}"
-    )
-
-
-def test_the_cross_highlight_covers_every_bucket_the_month_can_produce() -> None:
-    """A bucket with no rule emphasises no row."""
-    css = _stylesheet()
-    rules = re.findall(
-        r"\.site-window-panel-month:has\(\.site-chart-col-(\d+):hover\)\s*"
+        r"\.site-period-panel:has\(\.site-chart-col-(\d+):is\(:hover,:focus\)\)\s*"
         r"\.site-aligned-row-(\d+)",
         css,
     )
-    assert rules, "the month's cross-highlight must carry rules"
+    assert rules, "the selected-period chart-to-table cross-highlight must carry rules"
     mapping = {int(column): int(row) for column, row in rules}
     for column, row in sorted(mapping.items()):
         assert column == row, (
-            f"month chart column {column} must map to the row at the same "
-            f"index, not {row}"
+            f"chart bucket {column} must map to the row at the same index, not {row}"
+        )
+    expected = set(range(_max_week_buckets()))
+    assert expected <= set(mapping), (
+        f"the period-wide selector must cover default 7d buckets {sorted(expected)}"
+    )
+
+
+def test_the_cross_highlight_covers_every_bucket_the_longest_period_can_produce() -> (
+    None
+):
+    """ADR-0031's 30d maximum must fit the shared period-panel selector rules."""
+    css = _stylesheet()
+    rules = re.findall(
+        r"\.site-period-panel:has\(\.site-chart-col-(\d+):is\(:hover,:focus\)\)\s*"
+        r"\.site-aligned-row-(\d+)",
+        css,
+    )
+    assert rules, "the longest period's cross-highlight must carry rules"
+    mapping = {int(column): int(row) for column, row in rules}
+    for column, row in sorted(mapping.items()):
+        assert column == row, (
+            f"chart bucket {column} must map to the row at the same index, not {row}"
         )
     expected = set(range(_max_month_buckets()))
     assert set(mapping) == expected, (
-        f"the month's cross-highlight must cover the bucket indices "
+        "the shared selector must cover all longest-period bucket indices "
         f"{sorted(expected)}, not {sorted(mapping)}"
     )
 
@@ -368,30 +370,34 @@ def test_the_caption_states_the_model_bound_the_series_query_carries() -> None:
     )
 
 
-def test_the_leaderboard_publishes_each_models_own_figures() -> None:
-    """A model publishes its own volume, its own cache share, its own latency."""
+def test_the_selected_period_table_publishes_each_models_own_figures() -> None:
+    """ADR-0031 replaces three simultaneous leaderboards with one period table."""
     markup = _statistics_markup()
-    assert "site-leaderboard-section" in markup, "the page must carry the leaderboard"
-    assert "site-leaderboard-rank" in markup, "a card must carry its rank"
-    assert "site-leaderboard-tokens" in markup, "a card must carry its tokens"
-    assert "site-leaderboard-facts" in markup, (
-        "a card must carry its cache share and its mean latency"
+    assert "site-model-table" in markup, "the selected period must have a model table"
+    assert "for (index, model) in stats.models.iter().enumerate()" in markup, (
+        "the table must publish each model from the selected-period projection"
     )
     for heading in (
-        "<th>Rank</th>",
-        "<th>Tokens</th>",
-        "<th>Token share</th>",
-        "<th>Cache reads</th>",
-        "<th>Cache writes</th>",
-        "<th>Cache read share</th>",
-        "<th>Average latency (ms)</th>",
+        'scope="col">Rank</th>',
+        'scope="col">Model</th>',
+        'scope="col">Requests</th>',
+        'scope="col">Request share</th>',
+        'scope="col">Errors</th>',
+        'scope="col">Input tokens</th>',
+        'scope="col">Output tokens</th>',
+        'scope="col">Token share</th>',
+        'scope="col">Cache reads</th>',
+        'scope="col">Cache writes</th>',
+        'scope="col">Average latency (ms)</th>',
     ):
         assert heading in markup, f"the model rows must carry {heading}"
-    # The card repeats the row's figures, so the two cannot drift apart. The
-    # card and the rows of both rollup-backed windows publish the same
-    # share, so those three cannot drift apart either.
-    assert markup.count("render_share_bar(model.token_share_pct)") == 3, (
-        "the card and both windows' rows must publish the same token share"
+    # The leaderboard repeats the share above the rows on purpose, so the
+    # count is scoped to the table: one share bar per model row.
+    assert (
+        _model_table_markup().count("render_share_bar(model.token_share_pct)") == 1
+    ), "the selected period table must render each model's own token share once"
+    assert "stats.period == crate::public_stats::PublicPeriod::Day" in markup, (
+        "only the exact 24-hour period may add the request-backed p50/p99 columns"
     )
 
 
@@ -413,23 +419,36 @@ def test_the_week_projection_carries_the_figures_the_models_publish() -> None:
         )
 
 
-def test_the_methodology_states_every_published_figure() -> None:
-    """A reader must be able to find what a figure means on the page."""
+def test_the_methodology_defines_every_published_figure_group() -> None:
+    """ADR-0031 and ADR-0034 require every published figure to be defined."""
     markup = _statistics_markup()
     assert "site-methodology" in markup, "the page must carry the methodology"
-    for figure in (
-        "Windows",
-        "Updates",
-        "Requests",
-        "Errors",
-        "Tokens",
-        "Cache read share",
-        "Token share",
-        "Average latency",
-        "Change against the preceding week",
-        "Model coverage",
-    ):
-        assert f'"{figure}"' in markup, f"the methodology must define {figure}"
+    definitions = _methodology_definitions()
+    figures = {figure for figure, _ in definitions}
+    for figure in PUBLISHED_FIGURE_GROUPS:
+        assert figure in figures, f"the methodology must include its {figure} group"
+
+
+# The figure groups the public statistics page publishes. Each one is a
+# published figure, and each one is defined in the methodology block.
+PUBLISHED_FIGURE_GROUPS = (
+    "Selected traffic",
+    "Request totals",
+    "Token totals",
+    "Cache read share",
+    "Average latency",
+    "Tokens per second",
+    "Exact time to first token",
+    "Estimated time to first token",
+    "Token change",
+    "Distinct members",
+    "Weekly retention",
+    "Provider share",
+    "Author share",
+    "Geography",
+    "Benchmarks",
+    "Coverage",
+)
 
 
 def _methodology_definitions() -> list[tuple[str, str]]:
@@ -442,11 +461,16 @@ def _methodology_definitions() -> list[tuple[str, str]]:
     return pairs
 
 
-def test_every_methodology_definition_is_one_sentence() -> None:
-    """A definition says what the figure is, and stops there."""
+def test_landed_methodology_group_definitions_are_one_sentence() -> None:
+    """Each published figure group is defined in one sentence at most."""
     definitions = _methodology_definitions()
-    assert len(definitions) == 10, (
-        "the methodology must define every published figure exactly once"
+    figures = [figure for figure, _ in definitions]
+    assert len(definitions) == len(PUBLISHED_FIGURE_GROUPS), (
+        f"the methodology renderer must emit one definition per published figure "
+        f"group: expected {len(PUBLISHED_FIGURE_GROUPS)}, found {len(definitions)}"
+    )
+    assert len(set(figures)) == len(definitions), (
+        "each methodology figure group must be defined exactly once"
     )
     for figure, definition in definitions:
         sentences = [

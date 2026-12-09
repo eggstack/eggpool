@@ -298,18 +298,37 @@ async fn the_metric_control_is_a_native_radio_group_over_the_published_metrics()
             "every option carries a bound label: {body}"
         );
     }
-    // The page carries two control groups: the window control over the
-    // three fixed windows, and this control over the four published
-    // metrics.
     assert_eq!(
-        body.matches(r#"name="site-stats-window""#).count(),
-        3,
-        "the window control carries its three options: {body}"
+        body.matches(r#"<form class="site-period-control" method="get" action="/site/stats">"#)
+            .count(),
+        1,
+        "the period control is one plain GET form: {body}"
+    );
+    assert_eq!(
+        body.matches(r#"<select id="site-stats-period" name="period">"#)
+            .count(),
+        1,
+        "the form carries one native period select: {body}"
+    );
+    for period in ["1h", "6h", "12h", "24h", "2d", "7d", "14d", "30d"] {
+        assert!(
+            body.contains(&format!(r#"<option value="{period}""#)),
+            "the period select offers {period}: {body}"
+        );
+    }
+    assert!(
+        body.contains(r#"<option value="7d" selected>Last 7 days</option>"#),
+        "the default period is seven days: {body}"
+    );
+    assert_eq!(
+        body.matches(r#"name="site-stats-metric""#).count(),
+        4,
+        "the metric group contains exactly its four native radio options: {body}"
     );
     assert_eq!(
         body.matches(r#"type="radio""#).count(),
-        7,
-        "the page carries the window control's three options and the metric control's four: {body}"
+        4,
+        "the only radios are the four published metrics: {body}"
     );
     assert!(
         body.contains(r#"id="site-stats-metric-requests" class="site-metric-choice" checked"#),
@@ -330,23 +349,34 @@ async fn the_control_switches_the_panels_without_a_parameter() {
             "the control has a panel for {metric}: {body}"
         );
     }
-    // A parameter would be caller-controlled state on an unauthenticated
-    // page, so the server must ignore one entirely.
+    assert!(
+        body.contains(r#"id="site-stats-metric-requests" class="site-metric-choice" checked"#),
+        "the default checked metric is the request count: {body}"
+    );
+    assert!(
+        !body.contains("metric=") && !body.contains("window="),
+        "the served page echoes neither metric nor window query state: {body}"
+    );
+
+    // The metric view still cannot be caller-controlled. The landing page
+    // accepts only the period query field, so an unknown field is refused.
     let (_directory, database) = database().await;
     insert_traffic(&database).await;
     write_state(&database, "m029-admin", &stats_state())
         .await
         .expect("the stats switch is enabled");
     let app = build_router(app_state(public_config(), database).await);
-    let (status, _headers, asked) = get(&app, "/site/stats?metric=errors&window=day").await;
-    assert_eq!(status, 200, "{asked}");
+    let (status, _headers, refused) = get(&app, "/site/stats?metric=errors").await;
+    assert_eq!(status, 400, "{refused}");
     assert!(
-        !asked.contains("metric=errors") && !asked.contains("window=day"),
-        "the page echoes no parameter: {asked}"
+        refused.contains("The period was not understood; choose one of the listed periods."),
+        "the refused field explains the allowed query: {refused}"
     );
     assert!(
-        asked.contains(r#"id="site-stats-metric-requests" class="site-metric-choice" checked"#),
-        "the asked parameter does not choose a view: {asked}"
+        !refused.contains(r#"<p class="site-summary">"#)
+            && !refused.contains(r#"<dl class="site-metrics">"#)
+            && !refused.contains(r#"<section class="site-card site-traffic site-period-panel">"#),
+        "the refused query publishes no figures: {refused}"
     );
 }
 
@@ -428,27 +458,51 @@ async fn a_chart_segment_carries_the_class_the_cross_highlight_negates() {
 
 #[tokio::test]
 async fn the_day_window_keeps_its_own_chart_and_gains_no_control() {
-    let body = stats_page().await;
+    let (_directory, database) = database().await;
+    insert_traffic(&database).await;
+    write_state(&database, "m029-admin", &stats_state())
+        .await
+        .expect("the stats switch is enabled");
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats?period=24h").await;
+    assert_eq!(status, 200, "{body}");
     assert!(
-        body.contains(r#"role="img" aria-label="Requests per hour over the trailing 24 hours""#),
-        "the day keeps its own chart: {body}"
+        body.contains(
+            r#"<section class="site-card site-traffic site-period-panel"><h2>Traffic by hour</h2>"#
+        ),
+        "the 24-hour period renders its own hourly traffic section: {body}"
     );
-    // The week is the explorable window; the day stays a summary, so it
-    // carries no focusable bucket and no second control.
-    let (week, day) = body
-        .split_once("Traffic by hour")
-        .expect("the day traffic section renders");
-    // The day is measured alone: the section that carries its chart ends
-    // with the section, and the month's panel follows it.
-    let day = day.split("</section>").next().unwrap_or(day);
+    assert!(
+        body.contains(r#"role="group" aria-label="Requests per hour over the last 24 hours""#),
+        "the hourly chart carries the selected period's own label: {body}"
+    );
+    assert!(
+        body.contains(r#"<option value="24h" selected>Last 24 hours</option>"#),
+        "the period control keeps the 24-hour selection: {body}"
+    );
     assert_eq!(
-        week.matches(r#"tabindex="0""#).count(),
+        body.matches(r#"<form class="site-period-control" method="get" action="/site/stats">"#)
+            .count(),
+        1,
+        "the page carries one period control: {body}"
+    );
+    assert_eq!(
+        body.matches(r#"<div class="site-metric-control-options" role="group" aria-labelledby="site-metric-control-title">"#).count(),
+        1,
+        "the page carries one metric radio group: {body}"
+    );
+    assert_eq!(
+        body.matches(r#"type="radio""#).count(),
         4,
-        "each metric panel carries one focusable bucket: {week}"
+        "the metric group has only its four options and no second control: {body}"
     );
     assert!(
-        !day.contains(r#"tabindex="0""#),
-        "the day chart is not a run of tab stops: {day}"
+        body.contains(r#"<div class="site-metric"><dt>Exact p50 time to first token (ms)</dt><dd>16</dd></div>"#),
+        "the 24-hour totals publish the exact median from the request log: {body}"
+    );
+    assert!(
+        body.contains(r#"<div class="site-metric"><dt>Exact p99 time to first token (ms)</dt><dd>19</dd></div>"#),
+        "the 24-hour totals publish the exact 99th percentile from the request log: {body}"
     );
 }
 

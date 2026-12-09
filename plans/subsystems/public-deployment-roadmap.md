@@ -1798,12 +1798,12 @@ page can answer a question about a period no trailing window covers.
 Dependencies: M031 and M033 (hard) — the published figures and the window
 control this milestone replaces are published there, and both are closed.
 ADR-0024 decision 8, ADR-0028 decision 3, ADR-0030 decisions 2 and 3, and
-ADR-0017 decision 6 forbid exactly what this milestone proposes. A new ADR
-(the next global number) is a hard dependency: it must decide the period
-vocabulary, the bounds and the validation of a chosen period, the cache key
-and read budget it implies, the cost of a period no index answers, and the
-degradation for an out-of-range period. The milestone is blocked until that
-record is accepted.
+ADR-0017 decision 6 forbid exactly what this milestone proposes.
+ADR-0031 is accepted and governs this choice: it defines the closed period
+vocabulary and bounds, validates each supplied token before querying, selects
+the store and granularity by span, and keys the cache by period. It keeps the
+read budget unchanged and exact percentiles exclusive to 24h. No new decision
+is outstanding.
 
 Deliverable boundary: the period parameter and its parser, the window
 binding in the projection queries in `rust/src/public_stats.rs` and
@@ -1845,11 +1845,11 @@ published window, and what share of a cohort came back in a later window.
 Dependencies: M031 (hard) — the published figures and the methodology block
 these two definitions join are published there, and it is closed. ADR-0029
 decision 7 keeps both figures out, and ADR-0017 decision 5 keeps the
-projection free of member identity. A new ADR (the next global number) is a
-hard dependency: it must decide whether a member-derived count may be
-published at all, the minimum denominator below which no count is published,
-the cohort and the retention window, and the aggregate that carries the
-member key. The milestone is blocked until that record is accepted.
+projection free of member identity.
+ADR-0032 decisions 1 and 2 are accepted and govern these figures: unique
+members are counted over the request-backed 24-hour window with a five-member
+minimum; retention uses the first-seven-day cohort within the fixed 30-day
+request-backed window and the same minimum. No new decision is outstanding.
 
 Deliverable boundary: the member-keyed aggregate and its flush if the
 accepted ADR requires one, the distinct-member count and the retention
@@ -1891,12 +1891,11 @@ models, as a share of the window.
 Dependencies: M031 (hard) — the published figures and the store this share is
 read from are published there, and it is closed. ADR-0024 decision 2 sums the
 provider dimension away on purpose and ADR-0017 decision 5 keeps the
-projection grouped by model alone. A new ADR (the next global number) is a
-hard dependency: it must decide whether a provider may be named on the
-public surface, which provider dimension may be published, what the share is
-measured over, and the rule that keeps a share from re-identifying an
-account or a single upstream. The milestone is blocked until that record is
-accepted.
+projection grouped by model alone.
+ADR-0032 decision 3 is accepted and governs the share: it is the percentage
+of requests in the week and month windows, grouped by provider. Shares below
+one percent are grouped as *Other providers*; no model-level provider or
+account-level fact is published. No new decision is outstanding.
 
 Deliverable boundary: the provider grouping query in
 `rust/src/db/repositories.rs`, the panel and its one-sentence definition in
@@ -1936,11 +1935,11 @@ the window, over a mapping the instance owns.
 Dependencies: M031 (hard) — the published figures and the store this share is
 read from are published there, and it is closed. ADR-0029 decision 7 keeps
 market share by author out, and ADR-0017 decision 5 keeps the projection
-grouped by model alone. A new ADR (the next global number) is a hard
-dependency: it must decide where the model-to-author mapping comes from and
-who owns it, what counts as an author, whether an author may be named, and
-how an unmapped model is presented. The milestone is blocked until that
-record is accepted.
+grouped by model alone.
+ADR-0032 decision 4 is accepted and governs the share: the model-id-to-
+author map is operator-configured in `[public_stats].model_authors`, unmapped
+traffic stays in an *Unmapped models* row, and the page states the mapping is
+operator-set. No new decision is outstanding.
 
 Deliverable boundary: the mapping in the shape the accepted ADR chose, the
 author grouping query in `rust/src/db/repositories.rs`, the panel and its
@@ -1979,12 +1978,12 @@ per-model and per-window figures the page already publishes.
 Dependencies: M031 (hard) — the published figures and the methodology block
 this definition joins are published there, and it is closed. ADR-0024
 decision 2 forbids the cost column, ADR-0017 decision 5 keeps the projection
-free of cost, and ADR-0029 decision 7 keeps the figure out. A new ADR (the
-next global number) is a hard dependency: it must decide whether cost may be
-published at all, what an inference session is, which cost is published, the
-currency and the unit, and the suppression rule that keeps a small session's
-cost from being a pricing signal. The milestone is blocked until that record
-is accepted.
+free of cost, and ADR-0029 decision 7 keeps the figure out.
+ADR-0032 decision 5 is accepted and closes this item by refusing any
+cost-per-session figure. Because nothing is published, it deliberately does
+not decide a session boundary, currency, unit, suppression rule, or rounding
+rule; the reference figure is not reproduced. No new decision is
+outstanding.
 
 Deliverable boundary: the session derivation and the cost projection, the
 panel and its one-sentence definition in `rust/src/server/public_site.rs`,
@@ -2022,12 +2021,12 @@ as a share of the window, at the granularity the accepted ADR admits.
 Dependencies: M031 (hard) — the published figures and the store this share is
 read from are published there, and it is closed. ADR-0024 decision 2 forbids
 the geography-bearing dimensions, and ADR-0017 decision 5 keeps the
-projection free of geography. A new ADR (the next global number) is a hard
-dependency: it must decide whether geography may be published, at what
-granularity, where the geolocation source comes from and who licenses it,
-what the ingress change may record and under what trust rule, and the
-minimum traffic a region needs before it is published. The milestone is
-blocked until that record is accepted.
+projection free of geography.
+ADR-0032 decision 6 is accepted and governs the share: it is country-only,
+uses the bundled address-to-country asset at write time, stores no raw
+address, applies the configured trusted-proxy rule, and groups countries
+below five requests in the window as *Other countries*. No new decision is
+outstanding.
 
 Deliverable boundary: the ingress change that records a client address, the
 geolocation source and the derivation, the region-keyed aggregate if the
@@ -2065,13 +2064,11 @@ instance already collects for it, credited to the party that produced them.
 Dependencies: M031 (hard) — the published figures and the model rows the
 score sits beside are published there, and it is closed. ADR-0029 decision 7
 keeps benchmark scores out, and ADR-0017 decision 5 holds that the
-interaction publishes no column the projection does not already select. A new
-ADR (the next global number) is a hard dependency: it must decide whether a
-third party's score may be published on an unauthenticated surface, which
-source may be credited, whether the score is a claim or a measurement, the
-freshness statement a cached third-party figure needs, and the attribution
-the source's terms require. The milestone is blocked until that record is
-accepted.
+interaction publishes no column the projection does not already select.
+ADR-0032 decision 7 is accepted and governs the scores: cached third-party
+metadata is shown with its source and observation age in a separate panel,
+not as a traffic measurement; hidden sources produce no score, and missing
+metadata is an empty state. No new decision is outstanding.
 
 Deliverable boundary: the read from the model-info store, the panel and its
 one-sentence definition in `rust/src/server/public_site.rs`, the guards, and
@@ -2110,13 +2107,12 @@ Dependencies: M031 and M033 (hard) — the per-model figures and the window
 control these pages sit beside are published there, and both are closed.
 ADR-0025 fixes the discovery artefacts and the one declared origin, ADR-0024
 decision 8 forbids a query parameter that changes a bound, and ADR-0028
-decision 2 refuses a view state in the URL on this surface. A new ADR (the
-next global number) is a hard dependency: it must decide the route family
-and its bound, how a comparison names two models without putting
-caller-controlled state on the surface, what the sitemap may list given
-that a model set is unbounded, and the canonical rule for a path outside the
-stored page vocabulary. The milestone is blocked until that record is
-accepted.
+decision 2 refuses a view state in the URL on this surface.
+ADR-0033 is accepted and governs these pages: model pages are bounded to
+the trailing-week leaderboard of at most twenty-five models; the fixed
+`/site/models/compare` route selects its two busiest models server-side; the
+sitemap lists only that set, and canonicals use the declared origin. No new
+decision is outstanding.
 
 Deliverable boundary: the route family and the profile-gated predicate in
 `rust/src/server/middleware.rs`, the per-model and comparison handlers in
@@ -2158,13 +2154,11 @@ Dependencies: M031 and M033 (hard) — the published figures and the third
 window this figure joins are published there, and both are closed. ADR-0024
 decision 3 kept the day on the request-backed queries because the aggregate
 store carries sums rather than a distribution, and ADR-0030 decision 1
-publishes the month from that store. A new ADR (the next global number) is a
-hard dependency: it must decide which measure the percentile is over, which
-quantiles are published, the distribution the aggregate store must carry and
-how its buckets merge, whether the published percentile is an exact figure or
-an estimate, and whether the day's exact percentiles and the month's
-estimated percentiles may share one presentation. The milestone is blocked
-until that record is accepted.
+publishes the month from that store.
+ADR-0034 is accepted and governs the month percentile: it publishes p50 and
+p99 time-to-first-token from a fixed aggregate histogram as upper-bound
+estimates with stated resolution, keeps the exact day separate, and does not
+scan thirty days of request logs. No new decision is outstanding.
 
 Deliverable boundary: the additive migration and the histogram the accepted
 ADR specifies, the flush write, the quantile read in

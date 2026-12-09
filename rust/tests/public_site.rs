@@ -657,7 +657,11 @@ fn every_public_site_leaf_is_restart_required() {
         disposition_for("registration.invitations_enabled"),
         ReloadDisposition::RestartRequired
     );
-    assert_eq!(field_dispositions().len(), 198);
+    assert_eq!(field_dispositions().len(), 199);
+    assert_eq!(
+        disposition_for("public_stats.model_authors"),
+        ReloadDisposition::Live
+    );
     assert_eq!(
         disposition_for("dashboard.themes_dir"),
         ReloadDisposition::Live
@@ -819,39 +823,50 @@ async fn a_request_outside_the_day_window_populates_the_week_and_leaves_day_tota
         .expect("the stats switch is enabled");
 
     let app = build_router(app_state(public_config(), database).await);
-    let (status, _headers, body) = get(&app, "/site/stats").await;
-    assert_eq!(status, 200, "{body}");
+    let (week_status, _headers, week_body) = get(&app, "/site/stats").await;
+    assert_eq!(week_status, 200, "{week_body}");
     assert!(
-        body.contains("By model, last 7 days"),
-        "the week renders: {body}"
+        week_body.contains("By model, last 7 days") && week_body.contains("m015-probe-model"),
+        "the default week publishes the probe model: {week_body}"
     );
-    assert!(
-        body.contains("m015-probe-model"),
-        "the week series is populated: {body}"
-    );
-    assert!(
-        body.contains("Traffic by day"),
-        "the week series chart renders: {body}"
-    );
-    assert!(
-        body.contains(r#"<rect class="site-chart-seg-"#),
-        "the week chart carries the rollup data: {body}"
-    );
-    let day_metrics = body
-        .split("<h2>Last 24 hours</h2>")
+    let week_totals = week_body
+        .split("<h2>Traffic totals for the last 7 days</h2>")
         .nth(1)
         .and_then(|after_heading| after_heading.split("</section>").next())
-        .expect("the day totals section renders");
+        .expect("the week totals section renders");
+    assert!(
+        week_totals.contains("<dt>Requests</dt><dd>4</dd>")
+            && week_totals.contains("<dt>Input tokens</dt><dd>100</dd>")
+            && week_totals.contains("<dt>Output tokens</dt><dd>200</dd>"),
+        "the week totals include the probe rollup: {week_totals}"
+    );
+    assert!(
+        week_body.contains("Traffic by day"),
+        "the week series chart renders: {week_body}"
+    );
+    assert!(
+        week_body.contains(r#"<rect class="site-chart-seg-"#),
+        "the week chart carries the rollup data: {week_body}"
+    );
+
+    let (day_status, _headers, day_body) = get(&app, "/site/stats?period=24h").await;
+    assert_eq!(day_status, 200, "{day_body}");
+    let day_metrics = day_body
+        .split("<h2>Traffic totals for the last 24 hours</h2>")
+        .nth(1)
+        .and_then(|after_heading| after_heading.split("</section>").next())
+        .expect("the selected day totals section renders");
     assert!(
         day_metrics.contains("<dt>Requests</dt><dd>0</dd>")
             && day_metrics.contains("<dt>Input tokens</dt><dd>0</dd>")
-            && day_metrics.contains("<dt>p50 time to first token (ms)</dt><dd>0</dd>")
-            && day_metrics.contains("<dt>p99 time to first token (ms)</dt><dd>0</dd>"),
-        "the request outside the 24-hour window leaves day totals and percentiles at zero: {day_metrics}"
+            && day_metrics.contains("<dt>Output tokens</dt><dd>0</dd>")
+            && day_metrics.contains("<dt>Exact p50 time to first token (ms)</dt><dd>0</dd>")
+            && day_metrics.contains("<dt>Exact p99 time to first token (ms)</dt><dd>0</dd>"),
+        "the request outside the 24-hour window leaves day totals empty: {day_metrics}"
     );
     assert!(
-        !body.contains("Statistics are temporarily unavailable"),
-        "empty day totals are not a database failure: {body}"
+        !day_body.contains("Statistics are temporarily unavailable"),
+        "empty day totals are not a database failure: {day_body}"
     );
 }
 
@@ -1085,8 +1100,8 @@ async fn the_stats_page_publishes_the_model_and_no_operator_identifying_fact() {
     let app = build_router(app_state(public_config(), database).await);
     let (status, _headers, body) = get(&app, "/site/stats").await;
     assert_eq!(status, 200, "{body}");
-    // The week publishes the model and its aggregate counters, while the
-    // older request is outside the day window and contributes no day totals.
+    // The selected week publishes the model and its aggregate counters. The
+    // provider id is public only as an aggregate share, not as request detail.
     assert!(
         body.contains("m015-probe-model"),
         "the weekly model is public information: {body}"
@@ -1096,10 +1111,19 @@ async fn the_stats_page_publishes_the_model_and_no_operator_identifying_fact() {
             && body.contains("<dt>Output tokens</dt><dd>200</dd>"),
         "the rollup token totals are published: {body}"
     );
+    let provider_shares = body
+        .split("<h2>Provider share, the last 7 days</h2>")
+        .nth(1)
+        .and_then(|after_heading| after_heading.split("</section>").next())
+        .expect("the provider-share section renders");
+    assert!(
+        provider_shares.contains(r#"<th scope="row">m015-secret-provider</th><td>4</td>"#)
+            && provider_shares.contains(r#"<span class="site-share-value">100.0%</span>"#),
+        "the provider id is published only as its aggregate share: {provider_shares}"
+    );
     // Everything else the probe row carries is operator-identifying or
     // private, and none of it may reach an anonymous reader.
     for forbidden in [
-        "m015-secret-provider",
         "m015-account-name",
         "m015-secret-error-text",
         "m015-secret-upstream-request",

@@ -29,6 +29,7 @@ REGISTRATION_PATHS = (
     "/site/reset",
     "/site/invite",
 )
+PUBLIC_MODEL_ROUTE_PATHS = ("/site/models/compare", "/site/models/{model_id}")
 NON_REGISTRATION_SITE_PATHS = {
     "/site",
     "/site/pricing",
@@ -45,6 +46,9 @@ NON_REGISTRATION_SITE_PATHS = {
     "/site/docs/models",
     "/site/docs/limits",
     "/site/docs/troubleshooting",
+    # Public model pages do not issue registration credentials. The dynamic
+    # model route is stored here in its Axum route-template form.
+    *PUBLIC_MODEL_ROUTE_PATHS,
     # The two discovery documents are public-site paths that issue no
     # credential, so they are not registration routes.
     "/site/robots.txt",
@@ -208,6 +212,12 @@ def _has_literal_registration_audit_actor(source: str) -> bool:
 def test_registration_routes_match_the_public_site_predicate() -> None:
     server = _read(SERVER_MOD)
     route_paths = re.findall(r'\.route\(\s*"(/site(?:/[^"]*)?)"', server)
+    model_routes = {path for path in route_paths if path.startswith("/site/models/")}
+    assert model_routes == set(PUBLIC_MODEL_ROUTE_PATHS), (
+        f"{SERVER_MOD.relative_to(ROOT)} must census the comparison and "
+        "single-model routes; "
+        f"found {sorted(model_routes)}"
+    )
     mounted = _registration_site_paths(route_paths)
     expected_count = len(REGISTRATION_PATHS)
     assert len(mounted) == expected_count, (

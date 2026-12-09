@@ -1,9 +1,9 @@
-"""Guard the two published statistics windows and the store behind each.
+"""Guard the selected public statistics period and its bounded stores.
 
-ADR-0024 gives the public statistics page a rollup-backed week beside a
-request-backed day. The week must not become a raw request scan, the day must
-keep the percentiles it publishes, and neither window may become
-caller-controlled.
+ADR-0031 replaces the fixed-window-only control with one validated period
+parameter from a code-owned vocabulary. The request log remains the source
+for spans through 24 hours; longer spans use rollups, and the existing exact
+day percentiles remain request-backed.
 """
 
 import re
@@ -74,31 +74,58 @@ def test_the_day_keeps_the_percentiles_it_publishes() -> None:
     assert "datetime('now', '-24 hours')" in totals, "the day stays 24 hours"
 
 
-def test_neither_window_is_caller_controlled() -> None:
-    """The page reads no query parameter, so a visitor cannot widen a window."""
+def test_only_the_validated_period_is_caller_controlled() -> None:
+    """ADR-0031 replaces fixed windows with one strict period query field."""
     source = SURFACE.read_text(encoding="utf-8")
-    handler = source.split("pub(in crate::server) async fn site_stats(", 1)[1]
-    handler = handler.split("\n}\n", 1)[0]
-    for forbidden in ("Query<", "query_string", "period", "granularity", "window="):
-        assert forbidden not in handler, (
-            f"the public statistics handler must not read {forbidden}"
-        )
+    query_type = re.search(
+        r"#\[serde\(deny_unknown_fields\)\]\s*"
+        r"struct PublicStatsPeriodQuery\s*\{(?P<fields>[^}]*)\}",
+        source,
+        re.DOTALL,
+    )
+    assert query_type is not None, "the public query must reject unknown fields"
+    fields = re.findall(r"\b([a-z_]+)\s*:", query_type.group("fields"))
+    assert fields == ["period"], "period must be the only caller-controlled field"
+
+    parser_start = source.index("fn requested_public_stats_period(")
+    parser_end = source.index("/// The public statistics page.", parser_start)
+    parser = source[parser_start:parser_end]
+    assert "Query::<PublicStatsPeriodQuery>::try_from_uri(uri)" in parser
+    assert "PublicPeriod::from_token(&token)" in parser, (
+        "a supplied token must pass the closed period parser"
+    )
+    assert (
+        "None => Ok(crate::public_stats::PublicPeriod::default_period())" in parser
+    ), "an absent period must retain the 7d default"
+
+    handler_start = source.index("pub(in crate::server) async fn site_stats(")
+    handler_end = source.index("\n}\n\n/// A public page for one model", handler_start)
+    handler = source[handler_start:handler_end]
+    assert "requested_public_stats_period(&uri)" in handler
+    assert "cached_for_period(" in handler, "the selected period must reach the cache"
+    assert handler.index("StatusCode::BAD_REQUEST") < handler.index(
+        "cached_for_period("
+    ), "a refused period must return 400 before any statistics read"
 
 
-def test_the_page_publishes_two_labelled_windows() -> None:
-    """Both windows are named, and the week is never blended into the day."""
+def test_the_page_labels_the_selected_period_and_its_source() -> None:
+    """ADR-0031 replaces simultaneous fixed windows with one labelled period."""
     source = SURFACE.read_text(encoding="utf-8")
-    for label in (
-        "Last {} days",
-        "Traffic by day",
-        "By model, last 7 days",
-        "Cache read share",
-        "By model, last 24 hours",
-    ):
-        assert label in source, f"the page must publish {label}"
-    # The freshness line separates the flushed week from the counted day.
-    assert "flushed periodically" in source, (
-        "the page must say the week is built from flushed aggregates"
+    render_start = source.index("fn render_stats(")
+    render_end = source.index("fn rounded_milliseconds(", render_start)
+    renderer = source[render_start:render_end]
+    assert "render_stats_freshness(stats)" in renderer
+    assert "render_period_control(stats.period)" in renderer
+    assert "render_period_totals(stats)" in renderer
+
+    freshness_start = source.index("fn render_stats_freshness(")
+    freshness_end = source.index("fn render_period_totals(", freshness_start)
+    freshness = source[freshness_start:freshness_end]
+    assert "Traffic covers {} from {} and is grouped by {}." in freshness
+    assert "period_name(stats.period)" in freshness
+    assert "stats.source" in freshness and "stats.granularity" in freshness
+    assert "flushed usage aggregates" in freshness, (
+        "aggregate-backed periods must identify their source"
     )
 
 
@@ -118,17 +145,18 @@ def test_the_cache_share_denominator_is_defined_once() -> None:
     )
 
 
-def test_no_statistics_window_configuration_leaf_exists() -> None:
-    """The windows are code-owned constants, not operator configuration."""
+def test_no_statistics_period_configuration_leaf_exists() -> None:
+    """ADR-0031 keeps the selectable period vocabulary code-owned."""
     config = CONFIG.read_text(encoding="utf-8")
     for leaf in (
         "public_stats_window",
+        "public_stats_period",
         "public_stats_days",
         "public_week_window",
         "stats_window_days",
     ):
         assert leaf not in config, f"no {leaf} leaf may be added"
     stats = PUBLIC_STATS.read_text(encoding="utf-8")
-    assert "pub const PUBLIC_WEEK_WINDOW_SECONDS" in stats, (
-        "the week length is a code-owned constant"
+    assert "pub const PUBLIC_PERIODS: [&str; 8]" in stats, (
+        "the eight selectable periods must be code-owned"
     )

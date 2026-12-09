@@ -437,7 +437,20 @@ fn is_public_site_path(path: &str) -> bool {
         // segment matches the slug grammar. A prefix rule would make every
         // future /site route public by accident, which is what ADR-0019
         // decision 8 refused.
+        || path == "/site/models/compare"
+        || is_public_model_page_path(path)
         || is_public_markdown_page_path(path)
+}
+
+/// Whether a path names one bounded public model page.
+///
+/// The remainder is exactly one encoded path segment. The fixed `compare`
+/// route is reserved above and is not a per-model identifier.
+fn is_public_model_page_path(path: &str) -> bool {
+    let Some(model_id) = path.strip_prefix("/site/models/") else {
+        return false;
+    };
+    !model_id.is_empty() && !model_id.contains('/') && model_id != "compare"
 }
 
 /// Whether a path names one operator-authored Markdown page.
@@ -1093,9 +1106,10 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeploymentProfile, effective_principal_rate, fixed_key, is_public_site_path,
-        is_unconditionally_public, legacy_server_key_allowed, personal_credential_allowed,
-        provided_api_key, requires_auth, sign_in_handoff_applies, verify_api_key,
+        DeploymentProfile, effective_principal_rate, fixed_key, is_public_model_page_path,
+        is_public_site_path, is_unconditionally_public, legacy_server_key_allowed,
+        personal_credential_allowed, provided_api_key, requires_auth, sign_in_handoff_applies,
+        verify_api_key,
     };
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -1375,7 +1389,25 @@ mod tests {
             );
         }
         for path in [
+            "/site/models/alpha",
+            "/site/models/m042-probe%20alpha",
+            "/site/models/compare",
+        ] {
+            assert!(is_public_site_path(path), "{path} is a public path");
+            assert!(
+                !is_unconditionally_public(path),
+                "{path} is not unconditionally public"
+            );
+        }
+        assert!(is_public_model_page_path("/site/models/alpha"));
+        assert!(!is_public_model_page_path("/site/models/compare"));
+        for path in [
             "/site/docs/unknown",
+            "/site/models/",
+            "/site/models/a/b",
+            "/site/models/compare/extra",
+            "/site/modelsindex",
+            "/site/models-foo",
             "/site/docs/",
             "/site/docs/quickstart/extra",
             "/site/docsindex",

@@ -32,11 +32,13 @@ pub const LATENCY_BUCKET_UPPER_BOUNDS_MS: [u64; LATENCY_BUCKET_COUNT] = [
     u64::MAX,
 ];
 
-/// The widest finite bucket, in milliseconds.
+/// The width of the widest finite band, in milliseconds.
 ///
 /// It bounds the error of a published percentile: the reported figure is a
-/// bucket's upper bound, so the true value lies at or below it and within
-/// one bucket width.
+/// band's upper bound, so the true value lies at or below it and within one
+/// band width. A quantile whose observation falls in the open-ended band
+/// above the last finite boundary is published as that band's lower edge, so
+/// its figure is a floor rather than a ceiling.
 pub const LATENCY_RESOLUTION_MS: u64 = 5_000;
 
 /// The bucket an observation of `first_byte_ms` belongs to.
@@ -56,6 +58,8 @@ pub fn latency_bucket_index(first_byte_ms: u64) -> usize {
 ///
 /// The open-ended bucket reports the last finite boundary, because it has no
 /// upper bound of its own and a reader needs a number to compare against.
+/// That number is the band's lower edge rather than a ceiling, so a quantile
+/// in that band is published as a floor.
 #[must_use]
 pub fn latency_bucket_upper_bound_ms(index: usize) -> u64 {
     let upper = LATENCY_BUCKET_UPPER_BOUNDS_MS[index.min(LATENCY_BUCKET_COUNT - 1)];

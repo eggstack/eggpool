@@ -41,7 +41,8 @@ RAISED_SELECTORS = (
 # leaderboard's token count and its change are metrics and its rank is an
 # index label, so the model leaderboard names the same stack for them. The
 # window control's title names the same stack as the metric control's title,
-# because both label a control rather than headline it.
+# because both label a control rather than headline it. The period control's
+# label is that same control label, so it names the same stack.
 MONO_SELECTORS = (
     ".site-brand",
     ".site-button",
@@ -56,6 +57,7 @@ MONO_SELECTORS = (
     ".site-leaderboard-tokens",
     ".site-metric",
     ".site-nav a",
+    ".site-period-control label",
     ".site-pipeline-index",
     ".site-plan-price",
     ".site-rate-bound",
