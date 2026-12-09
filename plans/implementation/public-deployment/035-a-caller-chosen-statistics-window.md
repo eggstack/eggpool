@@ -1,8 +1,8 @@
 # Public Deployment Milestone 035 — A caller-chosen statistics window
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -20,7 +20,7 @@ Applicable ADRs:
 - `plans/adrs/ADR-0030-the-public-statistics-page-publishes-three-windows-behind-one-control.md` (accepted; decisions 2 and 3 keep three labelled fixed windows and a control that carries no parameter — this milestone qualifies both)
 - `plans/adrs/ADR-0028-the-public-statistics-page-is-interactive-without-script.md` (accepted; decision 3 keeps the two fixed windows in force — this milestone qualifies it)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 6 keeps the window not caller-controlled, so no request can widen the scan — this milestone qualifies it)
-- A new ADR (the next global number) is a hard dependency. It must decide the period vocabulary a visitor may name, the bounds and the validation of a chosen period, the cache key and the read budget a chosen period implies, the cost of a period no store can answer from an index, and the degradation for an out-of-range or unanswerable period. Stop before implementation if the ADR is not accepted.
+- `plans/adrs/ADR-0031-a-caller-chosen-statistics-window.md` (accepted; it decides the period vocabulary a visitor may name, the bounds and the validation of a chosen period, the cache key and the read budget a chosen period implies, the cost of a period no store can answer from an index, and the degradation for an out-of-range or unanswerable period)
 
 Primary class: capability
 

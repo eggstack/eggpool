@@ -1,8 +1,8 @@
 # Public Deployment Milestone 039 — Cost per session
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -20,8 +20,8 @@ Applicable ADRs:
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 7 keeps cost per session out until it has a store, a boundary, or an external supply)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 5 selects no cost and groups by model alone — this milestone qualifies it)
 - `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md` (accepted; the settlement record and the one-way reconciliation rule bound what cost may be shown and what it may never be used for)
-- A new ADR (the next global number) is a hard dependency. It must decide whether cost may be published at all, what an inference session is, which cost is published (the operator's charged cost, the upstream cost, or a derived average), the currency and the unit, and the rounding and the suppression rule that keeps a small session's cost from being a pricing signal. Stop before implementation if the ADR is not accepted.
-- The roadmap's deferred family may share one disclosure record: this plan states the decisions the disclosure family needs, and the first record accepted for that family is the one the sibling plans cite rather than opening a second one.
+- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; it decides whether cost may be published at all, and it refuses the figure, so no session boundary, currency, unit, or rounding rule is decided)
+- ADR-0032 is the accepted record for the deferred disclosure family, so this plan and its siblings cite one record rather than opening a second one.
 
 Primary class: capability
 

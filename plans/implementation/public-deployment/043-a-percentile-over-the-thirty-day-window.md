@@ -1,8 +1,8 @@
 # Public Deployment Milestone 043 — A percentile over the thirty-day window
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -19,7 +19,7 @@ Applicable ADRs:
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (accepted; decision 2 fixes what the week projection selects, and decision 3 keeps the day on the request-backed queries because the aggregate store carries sums rather than a distribution — this milestone qualifies decision 2)
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 6 deferred the thirty-day window, and its decision 7 keeps a percentile out)
 - `plans/adrs/ADR-0030-the-public-statistics-page-publishes-three-windows-behind-one-control.md` (accepted; decision 1 publishes the month from the aggregate store and decision 2 keeps the windows labelled and never blended — this milestone qualifies decision 1)
-- A new ADR (the next global number) is a hard dependency. It must decide which measure the percentile is over, which quantiles are published, the distribution the aggregate store must carry (its buckets, their bounds, and how they are merged), whether the published percentile is an exact figure or an estimate and how the page says so, and whether the day window's exact percentiles and the month's estimated percentiles may share one presentation. Stop before implementation if the ADR is not accepted.
+- `plans/adrs/ADR-0034-a-latency-distribution-for-the-thirty-day-window.md` (accepted; it decides which measure the percentile is over, which quantiles are published, the distribution the aggregate store must carry (its buckets, their bounds, and how they are merged), whether the published percentile is an exact figure or an estimate and how the page says so, and whether the day window's exact percentiles and the month's estimated percentiles may share one presentation)
 
 Primary class: capability
 

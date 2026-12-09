@@ -1,8 +1,8 @@
 # Public Deployment Milestone 037 — Market share by provider
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -19,8 +19,8 @@ Applicable ADRs:
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (accepted; decision 2 sums the provider dimension away on purpose and forbids `provider_id` in the week projection — this milestone qualifies it)
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 7 keeps market share by provider out until it has a store, a boundary, or an external supply)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 5 groups by model alone and selects no provider id — this milestone qualifies it)
-- A new ADR (the next global number) is a hard dependency. It must decide whether a provider may be named on the public surface, which provider dimension may be published (the provider that served the most traffic, the provider that served each model, or a share of tokens), what the share is measured over, and the disclosure rule that keeps a share from re-identifying an account or a single upstream. Stop before implementation if the ADR is not accepted.
-- The roadmap's deferred family may share one disclosure record: this plan states the decisions the disclosure family needs, and the first record accepted for that family is the one the sibling plans cite rather than opening a second one.
+- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; it decides whether a provider may be named, which provider dimension may be published, what the share is measured over, and the disclosure rule that keeps a share from re-identifying an account or a single upstream)
+- ADR-0032 is the accepted record for the deferred disclosure family, so this plan and its siblings cite one record rather than opening a second one.
 
 Primary class: capability
 

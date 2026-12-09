@@ -1,8 +1,8 @@
 # Public Deployment Milestone 040 — A geographic breakdown
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -19,8 +19,8 @@ Applicable ADRs:
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (accepted; decision 2 forbids the geography-bearing dimensions in the public projection)
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 7 keeps a geographic breakdown out until it has a store, a boundary, or an external supply)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 5 selects no geography and groups by model alone — this milestone qualifies it)
-- A new ADR (the next global number) is a hard dependency. It must decide whether geography may be published at all, at what granularity (country, region, or city), where the geolocation source comes from and who licenses it, what the ingress change may record and under what trust rule, and the minimum traffic a region needs before it is published. Stop before implementation if the ADR is not accepted.
-- The roadmap's deferred family may share one disclosure record: this plan states the decisions the disclosure family needs, and the first record accepted for that family is the one the sibling plans cite rather than opening a second one.
+- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; it decides whether geography may be published, at what granularity, where the geolocation source comes from and who licenses it, what the ingress change may record and under what trust rule, and the minimum traffic a country needs before it is published)
+- ADR-0032 is the accepted record for the deferred disclosure family, so this plan and its siblings cite one record rather than opening a second one.
 
 Primary class: capability
 

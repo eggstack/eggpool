@@ -358,18 +358,18 @@ envelope and needs its own decision.
 - M031 → M036 to M043 (hard): the published figures and the store they are
   read from; every deferred milestone publishes beside the figures M031
   established.
-- the disclosure record → M036 to M041 (decision, outstanding): each fact
-  needs a decision no existing record makes, so the milestone is blocked
-  until one is accepted; the family may share a single record.
-- the period record → M035 (decision, outstanding): a caller-chosen period
-  qualifies ADR-0024 decision 8, ADR-0028 decision 3, ADR-0030 decision 3,
-  and ADR-0017 decision 6.
-- the route record → M042 (decision, outstanding): a route family and a
-  comparison form qualify ADR-0025, ADR-0024 decision 8, and ADR-0028
-  decision 2.
-- the distribution record → M043 (decision, outstanding): a quantile needs a
-  distribution the aggregate store does not carry, and the record fixes the
-  buckets and the resolution the published figure claims.
+- ADR-0032 → M036 to M041 (decision, accepted): the record decides each
+  fact's boundary in one place, so the family shares it rather than opening
+  a second record.
+- ADR-0031 → M035 (decision, accepted): the record qualifies ADR-0024
+  decision 8, ADR-0028 decision 3, ADR-0030 decision 3, and ADR-0017
+  decision 6 for a caller-chosen period.
+- ADR-0033 → M042 (decision, accepted): the record qualifies ADR-0025,
+  ADR-0024 decision 8, and ADR-0028 decision 2 for a route family and a
+  comparison form.
+- ADR-0034 → M043 (decision, accepted): the record fixes the buckets, the
+  merge rule, and the resolution the published figure claims for the
+  distribution the aggregate store now carries.
 
 ## 7. Milestones
 
@@ -1669,8 +1669,8 @@ measurement; and per-model and comparison pages, whose store side the rollup
 already carries and whose route side `is_public_site_path` lists one exact
 literal at a time.
 
-Each of those facts is now registered as a milestone of its own, and every
-one of them is blocked on the decision it needs rather than on code: M035 (a
+Each of those facts is now registered as a milestone of its own, and each
+one is active on the decision it needed rather than on code: M035 (a
 caller-chosen period) at
 `plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md`,
 M036 (unique users and weekly-retention) at
@@ -1689,9 +1689,11 @@ geographic breakdown) at
 `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md`,
 and M043 (a percentile over the thirty-day window) at
 `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md`.
-The six disclosure milestones M036 to M041 may share one accepted decision
-record; M035 and M042 need one each, because a period a caller may name and
-a route family are different kinds of decision.
+ADR-0032 is the accepted record for the six disclosure milestones M036 to
+M041, and ADR-0031, ADR-0033, and ADR-0034 are the accepted records for
+M035, M042, and M043 respectively, because a period a caller may name, a
+route family, and an aggregate distribution are different kinds of
+decision.
 
 ### Milestone 33 — The trailing thirty-day window
 
@@ -2361,12 +2363,12 @@ invariant in §2 regressed.
 | 32 | closed | `plans/implementation/public-deployment/032-a-fixed-preceding-period-and-the-change-against-it.md` | `plans/closure/public-deployment/032-status.md` | None. Hard dependency M031 is closed, and ADR-0029 is accepted. Implemented and closed at baseline `545de6c1`; the closure is `closed` after the fixed preceding period and the change against it landed, with the served markup captured live against a model that has a change and a model that has none. |
 | 33 | closed | `plans/implementation/public-deployment/033-the-trailing-thirty-day-window.md` | `plans/closure/public-deployment/033-status.md` | None. Hard dependencies M031 and M032 are closed, and ADR-0030 is accepted. Implemented and closed at baseline `6dcbbb86`; the closure is `closed` after the third fixed window, the window control, and the cross-highlight's derived bucket bound landed, with the served markup captured live. |
 | 34 | closed | `plans/implementation/public-deployment/034-the-methodology-in-one-sentence-each.md` | `plans/closure/public-deployment/034-status.md` | None. Hard dependencies M031 and M033 are closed, and ADR-0029 decision 4 is the contract the copy keeps. Implemented and closed at baseline `4399fcd3`; the closure is `closed` after every methodology definition became one sentence at most and a tooling guard pinned the rule, with the served markup captured live. |
-| 35 | blocked | `plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md` | — | Hard: an accepted ADR for the period a visitor may name, its bounds, its validation, its cache key, and its read cost. |
-| 36 | blocked | `plans/implementation/public-deployment/036-unique-users-and-weekly-retention.md` | — | Hard: an accepted ADR for whether a member-derived count may be published, the minimum denominator, the cohort, and the member-keyed aggregate. |
-| 37 | blocked | `plans/implementation/public-deployment/037-market-share-by-provider.md` | — | Hard: an accepted ADR for whether a provider may be named, which provider dimension is published, and the disclosure rule. |
-| 38 | blocked | `plans/implementation/public-deployment/038-market-share-by-model-author.md` | — | Hard: an accepted ADR for where the model-to-author mapping comes from, who owns it, and whether an author may be named. |
-| 39 | blocked | `plans/implementation/public-deployment/039-cost-per-session.md` | — | Hard: an accepted ADR for whether cost may be published, what an inference session is, and the suppression rule. |
-| 40 | blocked | `plans/implementation/public-deployment/040-a-geographic-breakdown.md` | — | Hard: an accepted ADR for whether geography may be published, at what granularity, from what source, and under what ingress trust rule. |
-| 41 | blocked | `plans/implementation/public-deployment/041-benchmark-scores.md` | — | Hard: an accepted ADR for whether a third party's score may be published, which source may be credited, and the attribution and freshness rules. |
-| 42 | blocked | `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md` | — | Hard: an accepted ADR for the route family and its bound, the comparison's form, the sitemap's rule, and the canonical. |
-| 43 | blocked | `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md` | — | Hard: an accepted ADR for the measure, the quantiles, the distribution the aggregate store must carry, and the resolution the published figure claims. |
+| 35 | active | `plans/implementation/public-deployment/035-a-caller-chosen-statistics-window.md` | — | None. ADR-0031 is accepted and decides the period a visitor may name, its bounds, its validation, its cache key, and its read cost. |
+| 36 | active | `plans/implementation/public-deployment/036-unique-users-and-weekly-retention.md` | — | None. ADR-0032 is accepted and decides whether a member-derived count may be published, the minimum denominator, the cohort, and the member-keyed aggregate. |
+| 37 | active | `plans/implementation/public-deployment/037-market-share-by-provider.md` | — | None. ADR-0032 is accepted and decides whether a provider may be named, which provider dimension is published, and the disclosure rule. |
+| 38 | active | `plans/implementation/public-deployment/038-market-share-by-model-author.md` | — | None. ADR-0032 is accepted and decides where the model-to-author mapping comes from, who owns it, and whether an author may be named. |
+| 39 | active | `plans/implementation/public-deployment/039-cost-per-session.md` | — | None. ADR-0032 is accepted and refuses the figure, so no cost, session boundary, currency, unit, or rounding rule is decided. |
+| 40 | active | `plans/implementation/public-deployment/040-a-geographic-breakdown.md` | — | None. ADR-0032 is accepted and decides whether geography may be published, at what granularity, from what source, and under what ingress trust rule. |
+| 41 | active | `plans/implementation/public-deployment/041-benchmark-scores.md` | — | None. ADR-0032 is accepted and decides whether a third party's score may be published, which source may be credited, and the attribution and freshness rules. |
+| 42 | active | `plans/implementation/public-deployment/042-per-model-and-comparison-pages.md` | — | None. ADR-0033 is accepted and decides the route family and its bound, the comparison's form, the sitemap's rule, and the canonical. |
+| 43 | active | `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md` | — | None. ADR-0034 is accepted and decides the measure, the quantiles, the distribution the aggregate store must carry, and the resolution the published figure claims. |

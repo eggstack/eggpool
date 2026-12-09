@@ -1,8 +1,8 @@
 # Public Deployment Milestone 042 — Per-model and comparison pages
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -20,7 +20,7 @@ Applicable ADRs:
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (accepted; decision 8 forbids a query parameter that changes a window or a bound — this milestone qualifies it for the comparison's model pair)
 - `plans/adrs/ADR-0028-the-public-statistics-page-is-interactive-without-script.md` (accepted; decision 2 refuses a view state in the URL on this surface)
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 4 keeps the methodology block defining every published figure, and decision 7 keeps per-model and comparison pages out)
-- A new ADR (the next global number) is a hard dependency. It must decide the route family the per-model pages occupy and its bound, how a comparison names the two models it compares without putting caller-controlled state on the surface, what the sitemap may list given that a model set is unbounded, and the canonical and social rule for a path outside the stored page vocabulary. Stop before implementation if the ADR is not accepted.
+- `plans/adrs/ADR-0033-the-public-model-and-comparison-pages.md` (accepted; it decides the route family the per-model pages occupy and its bound, how a comparison names the two models it compares without putting caller-controlled state on the surface, what the sitemap may list given that a model set is unbounded, and the canonical and social rule for a path outside the stored page vocabulary)
 
 Primary class: capability
 

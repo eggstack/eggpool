@@ -1,8 +1,8 @@
 # Public Deployment Milestone 036 — Unique users and weekly retention
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -19,8 +19,8 @@ Applicable ADRs:
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 7 keeps unique users and weekly retention out until each has a store, a boundary, or an external supply)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 5 groups by model alone and selects no request identity, and decision 6 keeps the window not caller-controlled — this milestone qualifies both)
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (accepted; decision 2 forbids a member dimension in the week projection, and decision 8 forbids a query parameter that changes a window)
-- A new ADR (the next global number) is a hard dependency. It must decide whether a member-derived count may be published at all, the minimum denominator below which no count is published, the definition and the cohort of a retention figure, the aggregate that carries the member key, and the retention window. Stop before implementation if the ADR is not accepted.
-- The roadmap's deferred family may share one disclosure record: this plan states the decisions the disclosure family needs, and the first record accepted for that family is the one the sibling plans cite rather than opening a second one.
+- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; it decides whether a member-derived count may be published at all, the minimum denominator below which no count is published, the definition and the cohort of a retention figure, the aggregate that carries the member key, and the retention window)
+- ADR-0032 is the accepted record for the deferred disclosure family, so this plan and its siblings cite one record rather than opening a second one.
 
 Primary class: capability
 

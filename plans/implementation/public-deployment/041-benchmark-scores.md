@@ -1,8 +1,8 @@
 # Public Deployment Milestone 041 — Benchmark scores
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -19,8 +19,8 @@ Applicable ADRs:
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 7 keeps benchmark scores out until they have a store, a boundary, or an external supply)
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (accepted; decision 2 fixes what the public projection selects and how it groups)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 5 selects nothing the projection does not already select — this milestone qualifies it)
-- A new ADR (the next global number) is a hard dependency. It must decide whether a third party's score may be published on an unauthenticated surface, which source may be credited, whether the score is a claim or a measurement, the freshness statement a cached third-party figure needs, the attribution the source's terms require, and the rule that keeps a third party's claim beside this instance's own measurement without the two being read as the same kind of fact. Stop before implementation if the ADR is not accepted.
-- The roadmap's deferred family may share one disclosure record: this plan states the decisions the disclosure family needs, and the first record accepted for that family is the one the sibling plans cite rather than opening a second one.
+- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; it decides whether a third party's score may be published, which source may be credited, the attribution and freshness rules, and the rule that keeps a third party's claim beside this instance's own measurement)
+- ADR-0032 is the accepted record for the deferred disclosure family, so this plan and its siblings cite one record rather than opening a second one.
 
 Primary class: capability
 

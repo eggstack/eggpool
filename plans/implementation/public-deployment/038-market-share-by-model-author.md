@@ -1,8 +1,8 @@
 # Public Deployment Milestone 038 — Market share by model author
 
-Status: blocked
+Status: active
 
-Repository baseline: `aeafcb06`
+Repository baseline: `585a089f`
 
 Source roadmap:
 
@@ -19,8 +19,8 @@ Applicable ADRs:
 - `plans/adrs/ADR-0029-the-public-statistics-page-publishes-each-models-own-figures.md` (accepted; decision 7 keeps market share by model author out until it has a store, a boundary, or an external supply)
 - `plans/adrs/ADR-0024-public-statistics-two-windows-rollup-week-and-request-day.md` (accepted; decision 2 fixes the public projection's grouping and forbids the provider, account, and cost columns)
 - `plans/adrs/ADR-0017-console-editable-public-site-and-public-stats-disclosure.md` (accepted; decision 5 groups by model alone and selects no provider id — this milestone qualifies it)
-- A new ADR (the next global number) is a hard dependency. It must decide where the model-to-author mapping comes from and who owns it, what counts as an author, whether an author may be named on the public surface, how an unmapped model is presented, and whether the mapping is operator-stored, operator-configured, or a bundled curated asset. Stop before implementation if the ADR is not accepted.
-- The roadmap's deferred family may share one disclosure record: this plan states the decisions the disclosure family needs, and the first record accepted for that family is the one the sibling plans cite rather than opening a second one.
+- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; it decides where the model-to-author mapping comes from and who owns it, what counts as an author, whether an author may be named on the public surface, how an unmapped model is presented, and that the mapping is operator-configured rather than stored or bundled)
+- ADR-0032 is the accepted record for the deferred disclosure family, so this plan and its siblings cite one record rather than opening a second one.
 
 Primary class: capability
 
