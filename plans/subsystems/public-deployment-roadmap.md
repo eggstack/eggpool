@@ -2287,7 +2287,12 @@ seconds with nothing in the record saying it would.
 
 Dependencies: M038 (hard) — closed, and the milestone that shipped the
 mapping. The reload classification is already `Live` and already tested, and
-this milestone keeps it; no decision record is needed.
+this milestone keeps it. No newer decision record is required: the cache keeps
+its slot structure, so ADR-0031 decision 5 stands unamended, and ADR-0032 decision 4
+already states that correcting a mapping reshapes published figures, so the
+milestone conforms to it rather than qualifying it. A shape that could only
+reach the behaviour by widening the key would qualify ADR-0031 decision 5 and
+is a stop condition rather than a workaround.
 
 Deliverable boundary: the period cache's entry identity, the reload path's
 relationship to it, the focused regression test, the tooling guard, and the
@@ -2302,10 +2307,11 @@ author share can be corrected without a restart.
 Exit conditions: a changed mapping is a miss and the next read publishes the
 new attribution; an unchanged mapping is still served from the cache; no
 projection computed against an older mapping is served after the change,
-including when a refresh completes afterwards; the per-period single flight,
-the read budget, and the sixty-second lifetime are unchanged; the author
-share's rule, the unmapped bucket, and every other published figure are
-unchanged; and the new guard fails against a deliberate violation.
+including when a refresh completes afterwards; the cache's key, its bounded
+slot count, the per-period single flight, the read budget, and the
+sixty-second lifetime are unchanged; the author share's rule, the unmapped
+bucket, and every other published figure are unchanged; and the new guard
+fails against a deliberate violation and against a key-widening sample.
 
 Deferred work: a repository-wide statement that every live-reloadable
 configuration leaf that feeds a cached projection is part of that projection's
@@ -2489,4 +2495,4 @@ invariant in §2 regressed.
 | 43 | closed | `plans/implementation/public-deployment/043-a-percentile-over-the-thirty-day-window.md` | `plans/closure/public-deployment/043-status.md` | None. ADR-0034 is accepted and decides the measure, the quantiles, the distribution the aggregate store must carry, and the resolution the published figure claims. ADR-0035 qualifies its decision 4: a quantile read from the histogram's open-ended band is published as a lower bound marked as one. Implemented and closed at baseline `585a089f`; the closure is `closed` after the thirty-day time-to-first-token percentile was read from the fixed aggregate histogram. |
 | 44 | ready | `plans/implementation/public-deployment/044-the-statistics-documentation-the-caller-chosen-period-left-stale.md` | — | None. Corrective over M035, which is closed; ADR-0031, ADR-0032, and ADR-0035 stand unamended. Registered at baseline `274193fd`; not yet implemented. |
 | 45 | ready | `plans/implementation/public-deployment/045-the-nine-closure-records-and-their-evidence.md` | — | None. Corrective over M035 through M043, which are closed; no decision record is needed. Registered at baseline `274193fd`; not yet implemented. |
-| 46 | ready | `plans/implementation/public-deployment/046-the-author-map-and-the-period-cache-identity.md` | — | None. Corrective over M038, which is closed; the reload classification stays `Live`. Registered at baseline `274193fd`; not yet implemented. |
+| 46 | ready | `plans/implementation/public-deployment/046-the-author-map-and-the-period-cache-identity.md` | — | None. Corrective over M038, which is closed; the reload classification stays `Live`, and ADR-0031 and ADR-0032 stand unamended, because the cache keeps its key and the mapping's identity rides inside the entry. Registered at baseline `274193fd`; not yet implemented. |

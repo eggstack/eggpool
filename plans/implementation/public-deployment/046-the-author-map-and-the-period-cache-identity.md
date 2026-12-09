@@ -21,8 +21,8 @@ Long-term requirements:
 
 Applicable ADRs:
 
-- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; decision 4 makes the model-to-author mapping operator-configured and applied in the projection, and this milestone changes nothing about what the mapping is)
-- `plans/adrs/ADR-0031-a-caller-chosen-statistics-window.md` (accepted; it decides that the period cache is keyed by the period, and this milestone keeps that key and adds the mapping's identity beside it)
+- `plans/adrs/ADR-0032-the-public-statistics-disclosure-family.md` (accepted; decision 4 makes the mapping operator-configured and applied in the projection, so correcting a mapping reshapes published figures without a migration. This milestone conforms to it: it changes when a correction reaches the page, not what the mapping is)
+- `plans/adrs/ADR-0031-a-caller-chosen-statistics-window.md` (accepted; decision 5 keys the period cache by the period and leaves the lifetime, the single flight, and the degradation unchanged. This milestone keeps that structure and the bounded slot count, and carries the mapping's identity inside the entry, so decision 5 stands unamended)
 
 Primary class: infrastructure
 
@@ -47,9 +47,18 @@ changes.
 Milestone 38 is closed and its mapping is shipped. The reload classification is
 already `Live` and its test already asserts it. The gap is that the cached
 projection's identity does not include the mapping, so the classification is
-true of the configuration and false of the page. Nothing is outstanding and no
-decision is needed: the observable requirement follows from the classification
-the repository already made.
+true of the configuration and false of the page.
+
+Nothing is outstanding, and no newer decision record is required. The
+determination is written here so that it is auditable rather than assumed.
+ADR-0031 decision 5 keeps its structure, because the slot is still selected by
+the period alone and the mapping's identity rides inside the entry as one more
+hit-test comparison. ADR-0032 decision 4 already states that correcting a
+mapping reshapes published figures, so this milestone conforms to that decision
+rather than qualifying it. The observable requirement follows from the
+classification the repository already made, and the one implementation shape
+that could reach it by changing the selection rather than the entry is a stop
+condition in section 14 rather than a workaround.
 
 ## 3. Current implementation evidence
 
@@ -62,9 +71,18 @@ the repository already made.
 - `rust/src/public_stats.rs:947-956` — `PeriodCachedEntry` carries
   `fetched_at`, the `database` identity, and the `stats`. The mapping is
   not part of the entry's identity.
-- `rust/src/public_stats.rs:1303-1320` — `cached_for_period` keys the cache on
-  `(period, database)`, and passes the mapping into the refresh closure. A
-  cached entry computed against an earlier mapping is served unchanged.
+- `rust/src/public_stats.rs:945` and `:963-964` — the period cache is a fixed
+  array of one slot per member of the closed vocabulary,
+  `entries: [Mutex<Option<PeriodCachedEntry>>; PERIOD_CACHE_SIZE]`. The slot
+  is selected by the period alone, so no mapping can grow the slot count.
+- `rust/src/public_stats.rs:991` and `:994-995` — the lookup selects the slot
+  by `period.cache_index()`, and its hit test is a conjunction: the entry's
+  database matches and the entry is within its lifetime. A mapping identity
+  joins that conjunction as one more comparison.
+- `rust/src/public_stats.rs:1303-1320` — `cached_for_period` selects the slot
+  by the period, passes the database identity, and passes the mapping into the
+  refresh closure. A cached entry computed against an earlier mapping is
+  served unchanged.
 - `rust/src/server/public_site.rs:232-237` — the request path reads the
   current generation's configuration on every request and hands the fresh
   mapping to `cached_for_period`, so the fresh mapping is available and is
@@ -82,6 +100,11 @@ the repository already made.
   keeps its per-period single flight, and keeps the read budget that bounds
   repeated reads. The sixty-second lifetime continues to bound how often the
   aggregate and request stores are read.
+- The period cache keeps its slot structure. The slot is selected by the
+  period alone, the database identity stays a hit-test conjunct beside the
+  lifetime, and the mapping's identity is an attribute of an entry, never a
+  component of the selection. The bounded slot count ADR-0031 decision 5
+  records does not grow.
 - A request whose mapping is unchanged is still served from the cache. The
   single flight and the read budget keep their meaning, and the cache does not
   become a per-request re-read.
@@ -130,6 +153,10 @@ digest of it; the requirement is that two different mappings can never be
 answered by the same entry, and that an unchanged mapping is answered by the
 existing entry.
 
+The identity is carried by the entry and never by the slot selection. The
+slot is still chosen by the period alone, so the cache keeps one slot per
+period token, and a refresh for one period still never answers another.
+
 **The stale-refresh race.** A refresh that started before the mapping changed
 must not repopulate the cache with a projection built from the old mapping. The
 entry's identity check is what makes the race harmless: the stale entry does
@@ -151,8 +178,14 @@ observable boundary rather than on a sleep.
 
 **The guard.** A tooling guard asserts that the period cache's entry carries an
 identity for the mapping, or that the reload path invalidates the period cache,
-and that the reload classification and the cache agree. The guard is shown
-failing against a deliberate violation.
+and that the reload classification and the cache agree. It also asserts that
+the slot count cannot grow with the mapping: the guard reads
+`rust/src/public_stats.rs`, finds the period cache's slot array, the entry
+type, and the hit test, and fails when the slot array is replaced by a map
+keyed by more than the period, when the entry loses the mapping identity it
+must carry, or when the hit test stops comparing that identity. The guard is
+shown failing against a deliberate violation, and a key-widening sample is
+one of the known-bad samples it must fail against.
 
 **The documentation.** `docs/deployment.md` already states that the leaf is
 live-reloadable. This milestone keeps that statement true rather than softening
@@ -243,7 +276,9 @@ operator changes nothing behaves exactly as before.
   under an unchanged mapping served from the cache without a second refresh.
 - Concurrency — a refresh in flight across the change, showing that no
   projection computed against the old mapping is served afterwards.
-- Guard — the new tooling guard, shown failing against a deliberate violation.
+- Guard — the new tooling guard, shown failing against a deliberate violation
+  and against a sample that replaces the fixed per-period slot array with a
+  map keyed by more than the period.
 - Regression — the existing statistics targets unchanged and passing:
   `rust/tests/public_site_stats_period.rs`,
   `rust/tests/public_site_stats_leaderboard.rs`, and the reload-policy tests.
@@ -296,10 +331,13 @@ Stop and report rather than improvise when: the fix can only be made by
 removing the live classification from the reload policy, which would trade a
 stale figure for an operator restart and is a different decision than this
 milestone makes; the identity can only be carried by widening the cache into a
-per-mapping structure that defeats the bounded slot count; the read budget or
-the cache lifetime would have to change to deliver the behaviour; or the work
-would extend into the author projection, the mapping's validation, or the
-legacy statistics cache.
+per-mapping structure or by replacing the fixed per-period slot array with a
+map keyed by more than the period, either of which defeats the bounded slot
+count and would qualify ADR-0031 decision 5, in which case a newer decision
+record is drafted before the work continues; the
+read budget or the cache lifetime would have to change to deliver the
+behaviour; or the work would extend into the author projection, the mapping's
+validation, or the legacy statistics cache.
 
 ## 15. Closure evidence required
 
@@ -311,6 +349,9 @@ legacy statistics cache.
 - The guard's output, and the known-bad sample it is shown failing against.
 - The shape the implementer chose, and the reasoning that closes the
   stale-refresh race.
+- The conformance statement: that the cache's key is unchanged, that ADR-0031
+  and ADR-0032 stand unamended, and that the bounded slot count, the
+  sixty-second lifetime, the single flight, and the read budget are unchanged.
 - The statement that no published figure, threshold, disclosure rule, route,
   stored state, or configuration leaf changed.
 
@@ -318,6 +359,11 @@ legacy statistics cache.
 
 - This milestone changes cache identity, not cache behaviour. The read budget,
   the single flight, and the sixty-second lifetime stay exactly as they are.
+- The decision-record question is settled and recorded in section 2: no newer
+  record is required, because the cache keeps its slot structure and the
+  mapping's identity rides inside the entry. An implementation that cannot
+  honour that stops rather than widening the selection, and a newer record is
+  drafted first.
 - The load-bearing requirement is the stale-refresh race. A fix that only
   invalidates from the reload path is incomplete unless it shows that an
   in-flight refresh cannot land afterwards and be served.
