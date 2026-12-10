@@ -15,10 +15,13 @@ Repository baseline reviewed: `526bc67d` on branch
 
 Implementation commits or pull requests:
 
-- Uncommitted change set at baseline `526bc67d`. This closure record, the
-  roadmap rows, and the registry rows are applied in the commit that carries
-  them. The untracked `artifacts/` tree and `mock.pid` are development
-  artefacts and are not part of the change set.
+- `1e201b7b` — the implementation commit for the M047 to M053 line: it
+  carried the declared offering, its bound, the routing owner's servable accessor, the console editor, and the read-only command, together with the other six milestones of the line, this
+  closure record, the roadmap rows, the registry rows, and the
+  documentation. The change set was created from `526bc67d` on branch
+  `feat/routing-exposure-provider-family-correction`. The untracked
+  `artifacts/` tree and `mock.pid` are development artefacts and are not
+  part of the change set.
 
 ## 1. Executive finding
 
