@@ -468,7 +468,7 @@ async fn the_day_window_keeps_its_own_chart_and_gains_no_control() {
     assert_eq!(status, 200, "{body}");
     assert!(
         body.contains(
-            r#"<section class="site-card site-traffic site-period-panel"><h2>Traffic by hour</h2>"#
+            r#"<section class="site-card site-traffic site-period-panel"><div class="site-section-head"><h2>Traffic by hour</h2>"#
         ),
         "the 24-hour period renders its own hourly traffic section: {body}"
     );

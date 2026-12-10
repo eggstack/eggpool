@@ -2237,6 +2237,37 @@ impl Default for ModelInfoSourcesConfig {
         }
     }
 }
+impl ModelInfoSourcesConfig {
+    /// Enabled external model-info sources that have no fetcher in this build.
+    pub fn enabled_external_sources(&self) -> Vec<&'static str> {
+        [
+            ("openrouter", self.openrouter.enabled),
+            ("artificial_analysis", self.artificial_analysis.enabled),
+            ("huggingface", self.huggingface.enabled),
+        ]
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect()
+    }
+
+    /// A truthful, secret-free notice for sources configured but not fetched.
+    pub fn external_source_notice(&self) -> Option<String> {
+        let enabled = self.enabled_external_sources();
+        if enabled.is_empty() {
+            return None;
+        }
+        let source_word = if enabled.len() == 1 {
+            "source"
+        } else {
+            "sources"
+        };
+        let verb = if enabled.len() == 1 { "has" } else { "have" };
+        Some(format!(
+            "Enabled external model-info {source_word} ({}) {verb} no fetcher in this build and will publish nothing.",
+            enabled.join(", ")
+        ))
+    }
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ModelInfoAliasConfig {
@@ -4293,6 +4324,38 @@ mod tests {
         disabled
             .validate()
             .expect("false switches do not start execution");
+    }
+
+    #[test]
+    fn inert_external_model_info_notice_is_secret_free_and_ignores_disabled_sources() {
+        let mut config = Config::default();
+        config.model_info.sources.openrouter.api_key = Some("secret-sentinel".to_owned());
+        let notice = config
+            .model_info
+            .sources
+            .external_source_notice()
+            .expect("default enabled external source is reported");
+        assert!(notice.contains("openrouter"));
+        assert!(notice.contains("no fetcher in this build"));
+        assert!(notice.contains("publish nothing"));
+        assert!(!notice.contains("secret-sentinel"));
+        assert!(!notice.contains("provider_catalog"));
+
+        config.model_info.sources.openrouter.enabled = false;
+        assert!(config.model_info.sources.external_source_notice().is_none());
+        config.model_info.sources.artificial_analysis.enabled = true;
+        let notice = config
+            .model_info
+            .sources
+            .external_source_notice()
+            .expect("enabled artificial-analysis source is reported");
+        assert!(notice.contains("artificial_analysis"));
+        assert!(!notice.contains("openrouter"));
+        assert!(!notice.contains("secret-sentinel"));
+
+        config.model_info.sources.artificial_analysis.enabled = false;
+        config.model_info.sources.huggingface.enabled = false;
+        assert!(config.model_info.sources.external_source_notice().is_none());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_rusqlite::{OptionalExtension, rusqlite::params};
 
 use crate::{
@@ -328,9 +328,22 @@ pub async fn explain_accounts(
 }
 
 pub async fn refresh_model_info_from_catalog(
-    _config: &Config,
+    config: &Config,
     database: &Database,
 ) -> Result<(usize, usize), DatabaseError> {
+    let configured_display_names = config
+        .model_info
+        .overrides
+        .iter()
+        .filter_map(|(model_id, override_)| {
+            override_
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| (model_id.clone(), name.to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
     let rows: Vec<(String, Option<String>, String, String, String)> = database.call(|connection| {
         let mut statement = connection.prepare("SELECT model_id, display_name, protocol, capabilities, source_metadata FROM models WHERE model_id != '__deprecated__' ORDER BY model_id LIMIT ?1")?;
         statement.query_map([i64::from(MAX_OPERATOR_ROWS)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?.collect()
@@ -338,19 +351,139 @@ pub async fn refresh_model_info_from_catalog(
     let (created, updated) = database.with_transaction(move |connection| {
         let mut created = 0;
         let mut updated = 0;
-        for (model_id, display_name, protocol, capabilities, source_metadata) in rows {
-            let mut detail = object_from_text(&capabilities);
+        for (model_id, catalog_display_name, protocol, capabilities, source_metadata) in rows {
+            let existing: Option<(String, String)> = connection
+                .query_row(
+                    "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id = ?1",
+                    [&model_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let is_new = existing.is_none();
+            let (mut detail, mut provenance) = existing
+                .map(|(detail, provenance)| (object_from_text(&detail), object_from_text(&provenance)))
+                .unwrap_or_default();
+            let mut provider_fields = source_provenance_fields(&provenance, "provider_catalog");
+            let operator_fields = source_provenance_fields(&provenance, "operator");
+            let capabilities = object_from_text(&capabilities);
             let source = object_from_text(&source_metadata);
-            if !source.is_empty() { detail.insert("source_metadata".into(), Value::Object(source.clone())); }
-            detail.insert("protocol".into(), Value::String(protocol));
-            if let Some(display_name) = display_name { detail.insert("display_name".into(), Value::String(display_name)); }
+
+            for (key, value) in capabilities {
+                if provenance_field_source(&operator_fields, &key) == Some("operator") {
+                    provider_fields.remove(&key);
+                    continue;
+                }
+                detail.insert(key.clone(), value);
+                provider_fields.insert(key, json!({"source":"provider_catalog"}));
+            }
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "protocol",
+                Some(Value::String(protocol)),
+            );
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "source_metadata",
+                Some(Value::Object(source.clone())),
+            );
+
+            let database_display_name: Option<String> = connection
+                .query_row(
+                    "SELECT display_name FROM model_info_overrides WHERE model_id = ?1",
+                    [&model_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty());
+            let declared_display_name = database_display_name
+                .or_else(|| configured_display_names.get(&model_id).cloned());
+            if let Some(display_name) = declared_display_name {
+                detail.insert("display_name".into(), Value::String(display_name));
+                provider_fields.remove("display_name");
+            } else if provenance_field_source(&operator_fields, "display_name") == Some("operator") {
+                provider_fields.remove("display_name");
+            } else {
+                set_catalog_fact(
+                    &mut detail,
+                    &mut provider_fields,
+                    &operator_fields,
+                    "display_name",
+                    catalog_display_name.map(Value::String),
+                );
+            }
+
+            let input_modalities = source
+                .get(crate::public_model_facts::INPUT_MODALITIES_KEY)
+                .filter(|value| !value.is_null())
+                .cloned();
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                crate::public_model_facts::INPUT_MODALITIES_KEY,
+                input_modalities,
+            );
+            let license = source
+                .get("license")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| Value::String(value.to_owned()));
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "license",
+                license,
+            );
+            let created_at = source
+                .get("created_at")
+                .or_else(|| source.get("created"))
+                .filter(|value| !value.is_null())
+                .cloned();
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "first_listed_at",
+                created_at,
+            );
+
+            let sources = provenance
+                .entry("sources")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !sources.is_object() {
+                *sources = Value::Object(serde_json::Map::new());
+            }
+            let sources = sources.as_object_mut().expect("sources object created");
+            let provider_catalog = sources
+                .entry("provider_catalog")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !provider_catalog.is_object() {
+                *provider_catalog = Value::Object(serde_json::Map::new());
+            }
+            let provider_catalog = provider_catalog
+                .as_object_mut()
+                .expect("provider catalog object created");
+            provider_catalog.insert(
+                "source".into(),
+                Value::String("provider_catalog".into()),
+            );
+            provider_catalog.insert("fields".into(), Value::Object(provider_fields));
+
             let detail_json = serde_json::to_string(&Value::Object(detail)).unwrap_or_else(|_| "{}".into());
-            let provenance = json!({"sources": {"provider_catalog": {"source": "provider_catalog"}}}).to_string();
-            let changed = connection.execute(
+            let provenance_json = serde_json::to_string(&Value::Object(provenance)).unwrap_or_else(|_| "{}".into());
+            connection.execute(
                 "INSERT INTO model_info_canonical (model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at) VALUES (?1,'fresh',?2,?3,?4,'{}',0,datetime('now'),datetime('now'),datetime('now'),datetime('now','+1 day')) ON CONFLICT(model_id) DO UPDATE SET status='fresh',summary=excluded.summary,detail_json=excluded.detail_json,provenance_json=excluded.provenance_json,last_seen_at=excluded.last_seen_at,last_refreshed_at=excluded.last_refreshed_at,next_refresh_at=excluded.next_refresh_at",
-                params![model_id, format!("Provider catalog model {model_id}"), detail_json, provenance],
+                params![model_id, format!("Provider catalog model {model_id}"), detail_json, provenance_json],
             )?;
-            if changed == 1 { created += 1; } else { updated += 1; }
+            if is_new { created += 1; } else { updated += 1; }
         }
         Ok((created, updated))
     }).await?;
@@ -1067,6 +1200,45 @@ fn object_from_text(text: &str) -> serde_json::Map<String, Value> {
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
+}
+fn source_provenance_fields(provenance: &Map<String, Value>, source: &str) -> Map<String, Value> {
+    provenance
+        .get("sources")
+        .and_then(Value::as_object)
+        .and_then(|sources| sources.get(source))
+        .and_then(Value::as_object)
+        .and_then(|entry| entry.get("fields"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+fn provenance_field_source<'a>(fields: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
+    fields
+        .get(field)
+        .and_then(Value::as_object)
+        .and_then(|fact| fact.get("source"))
+        .and_then(Value::as_str)
+}
+fn set_catalog_fact(
+    detail: &mut Map<String, Value>,
+    catalog_fields: &mut Map<String, Value>,
+    operator_fields: &Map<String, Value>,
+    key: &str,
+    value: Option<Value>,
+) {
+    if provenance_field_source(operator_fields, key) == Some("operator") {
+        catalog_fields.remove(key);
+        return;
+    }
+    if let Some(value) = value {
+        detail.insert(key.to_owned(), value);
+        catalog_fields.insert(key.to_owned(), json!({"source":"provider_catalog"}));
+    } else {
+        if provenance_field_source(catalog_fields, key) == Some("provider_catalog") {
+            detail.remove(key);
+        }
+        catalog_fields.remove(key);
+    }
 }
 fn period_modifier(period: &str) -> &'static str {
     match period {

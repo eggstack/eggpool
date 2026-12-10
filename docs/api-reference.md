@@ -121,8 +121,9 @@ profile does not mount them.
 |--------|------|-------------|
 | `GET` | `/site` | Public home page |
 | `GET` | `/site/stats` | Public statistics with a closed caller-selected period; invalid supplied periods answer `400`, and the per-IP read budget answers `429` when exhausted |
-| `GET` | `/site/models/{model_id}` | Published per-model figures; the model must be in both the trailing-week leaderboard and current catalogue |
-| `GET` | `/site/models/compare` | Comparison of the two busiest published trailing-week models; the server chooses the pair, with no query parameter |
+| `GET` | `/site/models` | Public directory of the models this instance publishes; the operator's declared offering intersected with the models the instance can serve |
+| `GET` | `/site/models/{model_id}` | Published per-model page; the model must be in the operator's declared offering and currently servable, and it has a page even when it carried no traffic |
+| `GET` | `/site/models/compare` | Comparison of two published models; the visitor chooses the pair from two bounded selects, the default pair is the first two published, and the canonical is the unfiltered path |
 | `GET` | `/site/pricing` | Public pricing: published plan offers and the active tariff's per-model rates |
 | `GET` | `/site/about` | Public about page |
 | `GET` | `/site/faq` | Public frequently asked questions |
@@ -314,15 +315,25 @@ is unchanged.
 
 ### Public model pages
 
-`GET /site/models/{model_id}` serves a model page only when the model is in
-both the published trailing-week leaderboard and the current catalogue. An
-unknown identifier receives the same uniform not-found response as any other
-unknown path and is never reflected into the page.
+`GET /site/models` lists the models this instance publishes, in the operator's
+declared order, with a compact fact line. The published set is the operator's
+declared offering intersected with the models the instance can actually serve;
+it is never derived from the catalogue, from discovery, or from traffic, so an
+empty declaration publishes nothing and the directory renders its empty state.
 
-`GET /site/models/compare` compares the two busiest models in the published
-trailing-week leaderboard. The server chooses the pair; the route takes no
-query parameter, and a visitor cannot select a different pair. Both routes
-are mounted only under an operator-public deployment profile and reuse
+`GET /site/models/{model_id}` serves a model page only when the model is in
+that published set. A published model that carried no traffic still has a
+page, and the page states that the window carried no traffic rather than
+showing zeroes. An unknown identifier receives the same uniform not-found
+response as any other unknown path and is never reflected into the page.
+
+`GET /site/models/compare` compares two published models. The page carries two
+bounded selects over the published vocabulary; the visitor chooses the pair,
+and the default pair is the first two published models in the operator's order.
+A pair naming a model the instance does not publish falls back to the default
+and is never reflected. The comparison's only caller-controlled input is that
+bounded pair, and the canonical is the unfiltered path. All three routes are
+mounted only under an operator-public deployment profile, and they reuse
 published model figures with their window labels and disclosure limits.
 
 ## Stats & Diagnostics

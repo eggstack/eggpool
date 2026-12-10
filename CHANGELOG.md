@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An operator can declare which models this instance offers to everyone.** The public
+  model offering is stored, ordered operator state, bounded at one hundred models, edited in the
+  console at `/admin/site/offering` and read with `eggpool models offering`. The published set is
+  the declaration intersected with the models the instance can actually serve, and it is never
+  derived from the catalogue, from discovery, or from traffic. Publication is not access: a
+  published model is described on the public site, a model the operator does not publish stays
+  callable, and admission, authorization, routing, discovery, and `/v1/models` are unchanged. An
+  empty declaration publishes nothing, and a declared model the instance cannot currently serve is
+  named as withheld rather than dropped.
+- **Every published model carries a fact sheet that says what each fact is.** Each fact states
+  its class — a measurement this instance took, an operator declaration, an upstream catalogue
+  fact, an operator's author map, or a third-party claim — and a fact that is unknown stays
+  unknown: it is never published as zero, and a missing fact is absent rather than empty. The
+  limits follow one fixed precedence, the price join distinguishes *Not priced* from *Free*, and
+  the benchmark join is bounded to the page's own identifiers.
+- **The public site gains a model directory and a page for every published model.** `/site/models`
+  lists what the operator publishes in the operator's order, and each published model has a page
+  of its own. A published model that carried no traffic still has a page, and the page says that
+  the window carried no traffic rather than publishing zeroes. The directory and its pages are
+  derived from the offering projection, never from the trailing-week leaderboard, and an
+  unpublished identifier receives the uniform not-found response and is never reflected.
+- **A visitor chooses the pair on the comparison page.** `/site/models/compare` carries two
+  bounded selects over the published vocabulary, and the default pair is the first two published
+  models in the operator's order. A pair naming a model the instance does not publish falls back
+  to the default and is never reflected, the pair is the page's only caller-controlled input, and
+  the canonical stays the unfiltered path.
+- **An operator can supply the facts about a model, and the configuration stops promising a
+  fetcher.** Benchmark rows, per-model facts, and the hidden benchmark sources are written
+  through one audited service, from the console and from the command line, and a benchmark row is
+  validated by the public reader's own rules so a written row is a published row. The catalogue
+  refresh merges rather than replaces, so an operator's facts and their provenance survive it.
+  This build has no external model-info engine: an enabled external source publishes nothing, and
+  the configuration example and the startup check now say so instead of describing a fetcher that
+  does not exist.
 - **The public statistics page publishes a third window.** The trailing thirty days
   joins the trailing week and the trailing day as a fixed, labelled window of its
   own, read from the same aggregate store over a parameter-free span and grouped by
@@ -448,6 +482,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The public model pages, the comparison, and the statistics page read like the
+  reference guide.** A model page now leads with the way back to the directory, the
+  model's name, and its author; a fact's value leads its row, its label stays a
+  label, and its class and definition stay quiet beside it; an unknown value is set
+  apart from a published one, while a model this instance does not price is not
+  published as an unknown model. The metric tiles read as one strip divided by
+  hairlines rather than four isolated boxes, the statistics page leads with a
+  display title and a dated freshness stamp, and its sections sit beside one
+  another instead of inside a card that nested them. The fact, benchmark, and
+  directory tables scroll inside their card on a phone rather than crushing a
+  column. A note reads at the reading measure rather than the card's width, and a
+  column label reads as one word: the table scrolls rather than breaking a label
+  in two. No published figure, window, section, route, query, palette role, font,
+  or program changed, and the surface stays script-free.
+- **The public statistics page and the model pages are drawn in the reference
+  guide's graphical language.** The statistics page's traffic chart now draws
+  dense columns whose bucket labels sit across the top of the plot, on a
+  vertical scale chosen so the columns fill it, with the series legend read
+  as a row of chips. The model page publishes the model's own daily traffic
+  as a smooth area over a raw daily strip on a dashed baseline, with the days
+  along the bottom and an aligned table of the same figures beside it; a model
+  whose published window holds no daily row states that instead of drawing an
+  empty chart. The statistics, model, directory, and comparison pages now
+  separate their sections with a hairline and head each one with a title and
+  one sentence over a dotted rule. No published figure, window, section,
+  route, query, palette role, font, or program changed, and the surface stays
+  script-free.
 - **The public statistics page's methodology says it in one sentence each.**
   The methodology block still defines every published figure, but each definition
   is now a single sentence: the windows say which stores they read and that no

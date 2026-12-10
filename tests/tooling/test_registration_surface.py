@@ -29,7 +29,11 @@ REGISTRATION_PATHS = (
     "/site/reset",
     "/site/invite",
 )
-PUBLIC_MODEL_ROUTE_PATHS = ("/site/models/compare", "/site/models/{model_id}")
+PUBLIC_MODEL_ROUTE_PATHS = (
+    "/site/models",
+    "/site/models/compare",
+    "/site/models/{model_id}",
+)
 NON_REGISTRATION_SITE_PATHS = {
     "/site",
     "/site/pricing",
@@ -212,10 +216,14 @@ def _has_literal_registration_audit_actor(source: str) -> bool:
 def test_registration_routes_match_the_public_site_predicate() -> None:
     server = _read(SERVER_MOD)
     route_paths = re.findall(r'\.route\(\s*"(/site(?:/[^"]*)?)"', server)
-    model_routes = {path for path in route_paths if path.startswith("/site/models/")}
+    model_routes = {
+        path
+        for path in route_paths
+        if path == "/site/models" or path.startswith("/site/models/")
+    }
     assert model_routes == set(PUBLIC_MODEL_ROUTE_PATHS), (
-        f"{SERVER_MOD.relative_to(ROOT)} must census the comparison and "
-        "single-model routes; "
+        f"{SERVER_MOD.relative_to(ROOT)} must census the directory, "
+        "comparison, and single-model routes; "
         f"found {sorted(model_routes)}"
     )
     mounted = _registration_site_paths(route_paths)

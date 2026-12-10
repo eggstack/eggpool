@@ -117,6 +117,8 @@ mod assets;
 mod billing;
 mod format;
 mod invitations;
+mod model_facts;
+mod offering;
 mod render;
 mod response;
 mod routes;
@@ -129,6 +131,7 @@ use api::{
     normalize_period, normalized_bucket, normalized_group_by,
 };
 use format::*;
+use render::OfferingModel;
 // The public-site renderer reuses the dashboard's escaping and HTML response
 // helpers instead of owning a second copy of either.
 use crate::theme::*;
@@ -137,9 +140,10 @@ use render::{
     DASHBOARD_TABLE_OPEN, USAGE_ROW_CAP, UserAdminFacts, dashboard_page_with_body,
     dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
     render_dashboard_page_body, render_invitations_admin, render_member_upstream,
-    render_model_detail, render_my_usage, render_overview, render_plans_admin,
-    render_profiles_admin, render_routing_policy, render_site_admin, render_site_page_editor,
-    render_site_pages_admin, render_usage_admin, render_users_admin, summary_json,
+    render_model_detail, render_my_usage, render_offering_admin, render_overview,
+    render_plans_admin, render_profiles_admin, render_routing_policy, render_site_admin,
+    render_site_page_editor, render_site_pages_admin, render_usage_admin, render_users_admin,
+    summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
@@ -176,6 +180,8 @@ pub(super) use billing::{
     retry_billing_settlement, set_billing_tariff, set_member_overflow, set_member_spend_preference,
 };
 pub(super) use invitations::{create_invitation, invitations_page, revoke_invitation};
+pub(super) use model_facts::set_model_facts;
+pub(super) use offering::{offering_page, set_offering};
 pub(super) use response::{apply_html_security_headers, degraded, json_response};
 pub(super) use routes::{
     accounts_page, bandwidth_page, cache_page, events_page, latency_page, model_detail_page,

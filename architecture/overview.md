@@ -169,9 +169,10 @@ the operator payment boundary at `/payments/credit` (a machine route mounted
 only when `[payments]` carries a grant credential); operator-public surface at
 `/site`, `/site/stats`, `/site/pricing`, `/site/about`, `/site/faq`,
 `/site/terms`, `/site/privacy`, `/site/quickstart`, the bounded public model
-family at `/site/models/{model_id}` (exactly one segment, only for a model the
-trailing-week leaderboard publishes) and `/site/models/compare` (the two
-busiest published models, server-chosen), the operator's own
+family at `/site/models` (the directory of the models this instance
+publishes), `/site/models/{model_id}` (exactly one segment, only for a model
+the operator's offering declares and this instance can serve) and
+`/site/models/compare` (two published models, visitor-chosen), the operator's own
 Markdown pages at `/site/pages/{slug}` (exactly one slug-shaped segment),
 the code-owned documentation section at `/site/docs`, `/site/docs/quickstart`,
 `/site/docs/api`,
@@ -191,13 +192,14 @@ who is; a closed profile keeps the console there), `/accounts`,
 `/routing/policy`, `/traces`, `/runtime`, `/cache`, `/users`, `/profiles`,
 `/admin/plans`, `/admin/audit`, `/admin/registration`, `/admin/invitations`,
 `/admin/billing`, `/admin/site`, `/admin/site/pages`,
-`/admin/site/pages/edit`, `/api/admin/audit/export`;
+`/admin/site/pages/edit`, `/admin/site/offering`, `/api/admin/audit/export`;
 admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/users/password`, `/admin/users/token`, `/admin/users/revoke-tokens`,
 `/admin/users/profile`, `/admin/users/override`, `/admin/users/plan`,
 `/admin/users/plan/remove`,
 `/admin/users/override/remove`, `/admin/users/budget`,
-`/admin/site/state`, `/admin/site/page`, `/admin/site/pages/save`,
+`/admin/models/facts`, `/admin/site/state`, `/admin/site/page`,
+`/admin/site/pages/save`,
 `/admin/site/pages/delete`, `/admin/site/pages/preview`,
 `/admin/invitations/create`,
 `/admin/invitations/revoke`, `/admin/plans/listing`,
@@ -398,7 +400,7 @@ is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
 Migrations (`rust/assets/db/migrations/`,
-currently v1–v84 with `checksums.json`) are embedded and immutable; commit or
+currently v1–v85 with `checksums.json`) are embedded and immutable; commit or
 ownership ambiguity fails closed; startup reconciliation repairs only covered
 states. Repositories accept no unbounded diagnostic content and never store
 credentials, prompts, raw bodies, or cache keys.
@@ -654,7 +656,7 @@ Deep dives: [Core](deep-dive-core.md), [Deployment](deep-dive-deployment.md).
 | Config, reload policy, reload | `rust/src/config.rs`, `rust/src/config_reload_policy.rs`, `rust/src/reload.rs`, `rust/build.rs`, `rust/build_support.rs` | [Core](deep-dive-core.md), [Control](deep-dive-control.md), [Runtime](deep-dive-runtime.md) |
 | HTTP adapters | `rust/src/server/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Dashboard](deep-dive-dashboard.md), [Runtime](deep-dive-runtime.md) |
 | On-prem user access | `rust/src/identity.rs`, `rust/src/web_session.rs`, `rust/src/model_policy.rs`, `rust/src/user_budget.rs`, `rust/src/instance_budget.rs`, `rust/src/personal_upstream.rs`, `rust/src/server/auth.rs`, `rust/src/server/dashboard/admin.rs` | [On-prem user access](deep-dive-on-prem-user-access.md) |
-| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot and embedded `SITE_CSS` pixel design system, including the script-free statistics interaction rules), `rust/src/public_site_content.rs` (operator-stored content and appearance on `public_site_state`, migration v80, plus the provider-free plan-offer and tariff-rate projections), `rust/src/theme.rs` (shared console theme, the code-owned public default palette, and the derived public palette), `rust/src/server/public_site.rs` (the `/site` route group, including the two code-owned discovery documents, the fallback icon, and the interactive statistics renderer: the window radio group over the three published windows, the metric radio group, the panels they switch, the chart-aligned table, the share bars, the model leaderboard, and the methodology block), `rust/src/public_site_docs.rs` (the six code-owned documentation topics and the origin token their examples carry), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, invitations via migration v81, tokens, throttles), `rust/src/server/registration.rs` (registration and invitation routes), `rust/src/server/dashboard/invitations.rs` (operator invitation actions) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
+| Public deployment surface | `rust/src/deployment.rs` (profile vocabulary and prerequisites), `rust/src/public_site.rs` (branding snapshot and embedded `SITE_CSS` pixel design system, including the script-free statistics interaction rules), `rust/src/public_site_content.rs` (operator-stored content and appearance on `public_site_state`, migration v80, plus the provider-free plan-offer and tariff-rate projections), `rust/src/theme.rs` (shared console theme, the code-owned public default palette, and the derived public palette), `rust/src/server/public_site.rs` (the `/site` route group, including the two code-owned discovery documents, the fallback icon, the page head the model pages, the directory, the comparison, and the statistics page lead with, the fact tables' label and value roles, the connected metric strip, the dated freshness stamp, the reading measure a note keeps, the flat sections and the section heads the statistics, model, directory, and comparison pages render through, the statistics chart's dense traffic columns with their labels across the top and chip legend, the model page's own daily area chart over its raw strip and the aligned table of the same figures, and the interactive statistics renderer: the window radio group over the three published windows, the metric radio group, the panels they switch, the chart-aligned table, the share bars, the model leaderboard, and the methodology block), `rust/src/public_site_docs.rs` (the six code-owned documentation topics and the origin token their examples carry), `rust/src/public_offering.rs` (the operator's stored, ordered, bounded offering and its published projection), `rust/src/public_model_facts.rs` (the pure fact sheet, its classes, and its limits precedence), `rust/src/operations/model_info_facts.rs` (the operator's audited per-model fact supply), `rust/src/server/dashboard/offering.rs` and `rust/src/server/dashboard/model_facts.rs` (the two console editors), `rust/src/email.rs` (the SMTP mail boundary), `rust/src/registration.rs` (pending registrations, invitations via migration v81, tokens, throttles), `rust/src/server/registration.rs` (registration and invitation routes), `rust/src/server/dashboard/invitations.rs` (operator invitation actions) | [Routing](deep-dive-routing.md), [Dashboard](deep-dive-dashboard.md), [On-prem user access](deep-dive-on-prem-user-access.md) |
 | Billing settlement and prepaid ledger | `rust/src/billing/` (tariff, settlement, delivery, contract, ledger, payments), `rust/src/coordinator/publication.rs` (the admission snapshot and the admission split), `rust/src/coordinator/finalization.rs` (the durable settlement insert and the ledger debit), `rust/src/server/payments.rs` (the operator credit route) | [Billing settlement](deep-dive-billing.md), [the payment boundary](../docs/payment-boundary.md) |
 | Admission | `rust/src/request/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Transcoder](deep-dive-transcoder.md) |
 | Coordinator finite/streaming | `rust/src/coordinator/`, `rust/src/coordinator/streaming/` | [Request lifecycle](deep-dive-request-lifecycle.md), [Retry](deep-dive-retry.md) |

@@ -94,6 +94,9 @@ pub async fn run(cli: Cli) -> Result<(), BootstrapError> {
         Some(Command::Models(crate::cli::ModelsCommand::Refresh)) => {
             models_refresh(&config_path).await?
         }
+        Some(Command::Models(crate::cli::ModelsCommand::Offering { json })) => {
+            models_offering(&config_path, json).await?
+        }
         Some(Command::Modelinfo(command)) => modelinfo(&config_path, command).await?,
         Some(Command::Stats(command)) => stats(&config_path, command).await?,
         Some(Command::Audit(crate::cli::AuditCommand::Export(args))) => {
@@ -1600,6 +1603,102 @@ async fn models_refresh(path: &Path) -> Result<(), BootstrapError> {
     Ok(())
 }
 
+/// Read the declared public model offering and its published set.
+///
+/// The command is read-only: it names the declaration, the published set, and
+/// the declared models this instance cannot currently serve. The published
+/// set comes from the routing owner's own servable projection, read from the
+/// durable catalog and policy, so the command and the public pages agree.
+async fn models_offering(path: &Path, json: bool) -> Result<(), BootstrapError> {
+    let config = config::Config::from_toml(path)?;
+    let database = open_operational_database(&config, false).await?;
+    let result = offering_listing(&config, &database).await;
+    let close = database.close().await;
+    let listing = result.map_err(|error| command_error(EXIT_VALIDATION, error))?;
+    close.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&listing).unwrap_or_else(|_| "{}".to_owned())
+        );
+    } else {
+        print_offering_human(&listing);
+    }
+    Ok(())
+}
+
+/// The read-only offering listing, as one secret-free JSON object.
+async fn offering_listing(
+    config: &config::Config,
+    database: &crate::db::Database,
+) -> Result<Value, String> {
+    let known_providers: std::collections::BTreeSet<String> =
+        config.providers.keys().cloned().collect();
+    let policy = crate::routing_policy::RoutingPolicyService::new(database.clone())
+        .snapshot()
+        .await
+        .map_err(|error| error.to_string())?;
+    let pairs = crate::db::repositories::CatalogRepository::new(database)
+        .list_provider_models()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|row| (row.model_id, row.provider_id))
+        .collect::<Vec<_>>();
+    let servable =
+        crate::coordinator::servable_model_ids_from_pairs(&policy, &known_providers, &pairs, None);
+    let offering = crate::public_offering::read_published(database, &servable)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({
+        "declared": offering.declared_model_ids,
+        "published": offering.published_model_ids,
+        "disagreements": offering.disagreements,
+        "declared_count": offering.declared_model_ids.len(),
+        "published_count": offering.published_model_ids.len(),
+        "disagreement_count": offering.disagreements.len(),
+        "limit": crate::public_offering::PUBLIC_OFFERING_MODEL_LIMIT,
+    }))
+}
+
+/// The human-readable shape of the offering listing.
+fn print_offering_human(value: &Value) {
+    let declared = value["declared"].as_array().cloned().unwrap_or_default();
+    let published = value["published"].as_array().cloned().unwrap_or_default();
+    let disagreements = value["disagreements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if declared.is_empty() {
+        println!("No model is declared. The public site publishes no model.");
+        return;
+    }
+    println!("Declared models ({}):", declared.len());
+    for (index, model_id) in declared.iter().enumerate() {
+        let model_id = model_id.as_str().unwrap_or_default();
+        let state = if published.iter().any(|row| row.as_str() == Some(model_id)) {
+            "published"
+        } else {
+            "not currently served"
+        };
+        println!("  {:>3}. {}  ({state})", index + 1, model_id);
+    }
+    println!(
+        "\nPublished: {} of {} declared. Disagreements: {}.",
+        value["published_count"].as_u64().unwrap_or_default(),
+        value["declared_count"].as_u64().unwrap_or_default(),
+        value["disagreement_count"].as_u64().unwrap_or_default(),
+    );
+    for model_id in &disagreements {
+        println!(
+            "  declared but not served: {}",
+            model_id.as_str().unwrap_or_default()
+        );
+    }
+}
+
+const MODEL_INFO_CLI_ACTOR: &str = "local-cli";
+
 async fn modelinfo(
     path: &Path,
     command: crate::cli::ModelInfoCommand,
@@ -1612,6 +1711,17 @@ async fn modelinfo(
         crate::operations::operator::validate_model_info_status(status)
             .map_err(|error| command_error(EXIT_VALIDATION, error))?;
     }
+    let json_output = match &command {
+        crate::cli::ModelInfoCommand::Benchmark(args) => match &args.command {
+            crate::cli::ModelInfoBenchmarkCommand::Set { json, .. }
+            | crate::cli::ModelInfoBenchmarkCommand::Clear { json, .. } => *json,
+        },
+        crate::cli::ModelInfoCommand::Fact(args) => match &args.command {
+            crate::cli::ModelInfoFactCommand::Set { json, .. } => *json,
+        },
+        crate::cli::ModelInfoCommand::HideBenchmarks { json, .. } => *json,
+        _ => false,
+    };
     let database = open_operational_database(&config, false).await?;
     let result: Result<(&str, Value), String> = async {
         match command {
@@ -1659,6 +1769,102 @@ async fn modelinfo(
                 json!({"scanned": scanned, "upgraded": upgraded, "skipped": skipped, "errors": errors}),
             ))
         }
+        crate::cli::ModelInfoCommand::Benchmark(args) => match args.command {
+            crate::cli::ModelInfoBenchmarkCommand::Set {
+                model_id,
+                name,
+                score,
+                source,
+                observed_at,
+                ..
+            } => {
+                crate::operations::model_info_facts::set_benchmark(
+                    &database,
+                    MODEL_INFO_CLI_ACTOR,
+                    &model_id,
+                    crate::operations::model_info_facts::BenchmarkInput {
+                        name,
+                        score,
+                        source,
+                        observed_at,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok((
+                    "benchmark-set",
+                    modelinfo_benchmark_set_result(&model_id),
+                ))
+            }
+            crate::cli::ModelInfoBenchmarkCommand::Clear {
+                model_id,
+                name,
+                source,
+                ..
+            } => {
+                let removed = crate::operations::model_info_facts::clear_benchmarks(
+                    &database,
+                    MODEL_INFO_CLI_ACTOR,
+                    &model_id,
+                    name.as_deref(),
+                    source.as_deref(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok((
+                    "benchmark-clear",
+                    modelinfo_benchmark_clear_result(&model_id, removed),
+                ))
+            }
+        },
+        crate::cli::ModelInfoCommand::Fact(args) => match args.command {
+            crate::cli::ModelInfoFactCommand::Set {
+                model_id,
+                family,
+                license,
+                display_name,
+                operator_note,
+                ..
+            } => {
+                let mut fields = Vec::new();
+                if family.is_some() { fields.push("family"); }
+                if license.is_some() { fields.push("license"); }
+                if display_name.is_some() { fields.push("display_name"); }
+                if operator_note.is_some() { fields.push("operator_note"); }
+                crate::operations::model_info_facts::set_facts(
+                    &database,
+                    MODEL_INFO_CLI_ACTOR,
+                    &model_id,
+                    &crate::operations::model_info_facts::ModelFactsUpdate {
+                        family,
+                        license,
+                        display_name,
+                        operator_note,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok((
+                    "fact-set",
+                    modelinfo_fact_set_result(&model_id, &fields),
+                ))
+            }
+        },
+        crate::cli::ModelInfoCommand::HideBenchmarks { model_id, hidden, .. } => {
+            crate::operations::model_info_facts::set_hide_benchmark_sources(
+                &database,
+                MODEL_INFO_CLI_ACTOR,
+                &model_id,
+                hidden,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok((
+                "hide-benchmarks",
+                modelinfo_benchmarks_hidden_result(&model_id, hidden),
+            ))
+        }
         }
     }
     .await;
@@ -1666,10 +1872,15 @@ async fn modelinfo(
     let result = result;
     close.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
     let (kind, value) = result.map_err(|error| command_error(EXIT_VALIDATION, error))?;
-    if kind == "aliases" && value.as_array().is_some_and(Vec::is_empty) {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value)
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?
+        );
+    } else if kind == "aliases" && value.as_array().is_some_and(Vec::is_empty) {
         return Err(command_error(EXIT_VALIDATION, "no aliases found"));
-    }
-    if kind == "model_info" && value.as_array().is_some_and(Vec::is_empty) {
+    } else if kind == "model_info" && value.as_array().is_some_and(Vec::is_empty) {
         println!("No model-info rows found.");
     } else if kind == "model_info" && value.is_null() {
         return Err(command_error(EXIT_VALIDATION, "model-info row not found"));
@@ -1677,6 +1888,43 @@ async fn modelinfo(
         print_modelinfo_human(kind, &value);
     }
     Ok(())
+}
+
+fn modelinfo_benchmark_set_result(model_id: &str) -> Value {
+    json!({"ok":true,"action":"benchmark.set","model_id":model_id})
+}
+
+fn modelinfo_benchmark_clear_result(model_id: &str, removed: usize) -> Value {
+    json!({"ok":true,"action":"benchmark.clear","model_id":model_id,"removed":removed})
+}
+
+fn modelinfo_fact_set_result(model_id: &str, fields: &[&str]) -> Value {
+    json!({"ok":true,"action":"fact.set","model_id":model_id,"fields":fields})
+}
+
+fn modelinfo_benchmarks_hidden_result(model_id: &str, hidden: bool) -> Value {
+    json!({"ok":true,"action":"hide-benchmarks","model_id":model_id,"hidden":hidden})
+}
+
+fn modelinfo_mutation_human(kind: &str, value: &Value) -> String {
+    let model_id = value["model_id"].as_str().unwrap_or_default();
+    match kind {
+        "benchmark-set" => format!("Benchmark observation saved for model {model_id}."),
+        "benchmark-clear" => format!(
+            "Removed {} benchmark observation(s) from model {model_id}.",
+            value["removed"].as_u64().unwrap_or_default()
+        ),
+        "fact-set" => format!("Operator-supplied model facts updated for {model_id}."),
+        "hide-benchmarks" => {
+            let visibility = if value["hidden"].as_bool().unwrap_or(false) {
+                "hidden"
+            } else {
+                "visible"
+            };
+            format!("Benchmark sources are {visibility} for model {model_id}.")
+        }
+        _ => String::new(),
+    }
 }
 
 fn print_modelinfo_human(kind: &str, value: &Value) {
@@ -1751,6 +1999,9 @@ fn print_modelinfo_human(kind: &str, value: &Value) {
             println!("  Skipped: {}", value["skipped"]);
             println!("  Errors: {}", value["errors"]);
             println!("Done.");
+        }
+        "benchmark-set" | "benchmark-clear" | "fact-set" | "hide-benchmarks" => {
+            println!("{}", modelinfo_mutation_human(kind, value));
         }
         _ => println!("{value}"),
     }
@@ -2776,6 +3027,20 @@ fn warn_public_listener_posture(config: &config::Config) {
     }
 }
 
+fn warn_inert_external_model_info_sources(config: &config::Config) {
+    if let Some(notice) = config.model_info.sources.external_source_notice() {
+        eprintln!("{notice}");
+    }
+}
+
+fn model_info_sources_check_line(config: &config::Config) -> String {
+    config
+        .model_info
+        .sources
+        .external_source_notice()
+        .unwrap_or_else(|| "No inert external model-info sources enabled.".to_owned())
+}
+
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
@@ -2843,8 +3108,9 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let billing_mode = billing_config_line(&config);
     let accounting_mode = accounting_config_line(&config);
     let payments_mode = payments_config_line(&config);
+    let model_info_sources = model_info_sources_check_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
         config.server.host,
@@ -3348,6 +3614,7 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
         // Detached startup launches this same foreground server path with
         // `--verbose`, so the warning is written once to the server log.
         warn_public_listener_posture(&config);
+        warn_inert_external_model_info_sources(&config);
         crate::server::run_with_digest(config, digest, Some(path.to_path_buf()))
             .await
             .map_err(server_error)
@@ -4492,6 +4759,54 @@ mod tests {
     };
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn modelinfo_mutation_presentation_is_secret_free_and_stable() {
+        assert_eq!(
+            super::modelinfo_benchmark_set_result("model-a"),
+            json!({"ok":true,"action":"benchmark.set","model_id":"model-a"})
+        );
+        assert_eq!(
+            super::modelinfo_benchmark_clear_result("model-a", 2),
+            json!({"ok":true,"action":"benchmark.clear","model_id":"model-a","removed":2})
+        );
+        assert_eq!(
+            super::modelinfo_fact_set_result("model-a", &["family", "license"]),
+            json!({"ok":true,"action":"fact.set","model_id":"model-a","fields":["family","license"]})
+        );
+        assert_eq!(
+            super::modelinfo_benchmarks_hidden_result("model-a", true),
+            json!({"ok":true,"action":"hide-benchmarks","model_id":"model-a","hidden":true})
+        );
+        let human = super::modelinfo_mutation_human(
+            "fact-set",
+            &json!({"model_id":"model-a","fields":["operator_note"],"note":"secret-sentinel"}),
+        );
+        assert_eq!(human, "Operator-supplied model facts updated for model-a.");
+        assert!(!human.contains("secret-sentinel"));
+        assert_eq!(
+            super::modelinfo_mutation_human(
+                "hide-benchmarks",
+                &json!({"model_id":"model-a","hidden":false}),
+            ),
+            "Benchmark sources are visible for model model-a."
+        );
+    }
+
+    #[test]
+    fn check_config_model_info_line_names_only_enabled_inert_sources() {
+        let mut config = crate::config::Config::default();
+        let enabled = super::model_info_sources_check_line(&config);
+        assert!(enabled.contains("openrouter"));
+        assert!(enabled.contains("no fetcher"));
+        config.model_info.sources.openrouter.api_key = Some("secret-sentinel".to_owned());
+        assert!(!super::model_info_sources_check_line(&config).contains("secret-sentinel"));
+        config.model_info.sources.openrouter.enabled = false;
+        assert_eq!(
+            super::model_info_sources_check_line(&config),
+            "No inert external model-info sources enabled."
+        );
+    }
 
     #[test]
     fn listener_posture_classifies_bind_scopes_and_warning_eligibility() {

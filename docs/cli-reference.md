@@ -35,6 +35,10 @@ Command list verified against `eggpool help` (0.8.3).
 | `eggpool modelinfo refresh` | Trigger model-info source refresh |
 | `eggpool modelinfo aliases` | Show model aliases |
 | `eggpool modelinfo repair` | Repair legacy canonical model-info detail blocks |
+| `eggpool modelinfo fact set <model id> <key> <value>` | Record one operator-supplied fact for a model, with its provenance; audited |
+| `eggpool modelinfo benchmark set <model id> <name> <score> <source>` | Record one operator-supplied benchmark row; validated with the public reader's own rules, at most 32 rows per model |
+| `eggpool modelinfo benchmark clear <model id>` | Remove every operator-supplied benchmark row for a model; audited |
+| `eggpool modelinfo hide-benchmarks <source>` | Hide one benchmark source from the published pages without deleting its rows; audited |
 
 ## Stats & insight
 

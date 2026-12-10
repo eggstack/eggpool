@@ -454,14 +454,13 @@ ttl_seconds = 86400
 # max_entries = 4096  # bound the in-memory catalog cache; oldest entries evict first
 
 # ─── Model Information ────────────────────────────────────────────────
-# The model_info subsystem provides a persistent metadata sidecar for
-# all known models. OpenRouter is the default catalog source; additional
-# enrichment providers (Artificial Analysis, Hugging Face) augment
-# metadata with display names, context limits, benchmarks, and pipeline
-# tags. Manual overrides and alias expansion are also supported.
+# The model_info subsystem stores catalog facts and operator-supplied model
+# facts. This build has no fetcher for the external OpenRouter, Artificial
+# Analysis, or Hugging Face model-info sources; an enabled source publishes
+# nothing from it. No external model-info enrichment runs at startup or later.
 # [model_info]
 # enabled = true                   # metadata sidecar (default: true)
-# startup_refresh = true           # bounded external pass during startup
+# startup_refresh = true           # retained compatibility setting; no external fetcher exists
 # include_in_models_endpoint = true  # compact fields in /v1/models (default: true)
 # known_ttl_s = 86400               # refresh TTL for known/fresh rows
 # partial_ttl_s = 259200           # TTL for partially-known models (3 days)
@@ -470,30 +469,23 @@ ttl_seconds = 86400
 # sparse_new_accelerated_days = 7   # sparse acceleration window
 # conflict_ttl_s = 7200             # retry TTL for conflicting rows
 # max_models_per_cycle = 50         # bound per startup/catalog tick
-# Recurring opportunities come from [models].refresh_interval_s. The
-# model-info next_refresh_at/status TTLs and source TTL/cooldown state decide
-# whether external work is due at each opportunity. If models.refresh_interval_s
-# = 0, only the bounded startup pass runs automatically; use the manual
-# refresh endpoint or restart for later enrichment.
+# Provider-catalog details refresh only as part of the existing catalog path.
+# The external-source TTL and priority settings below do not cause a fetch.
 #
 # [model_info.sources.openrouter]
-# enabled = true                   # source used when model_info is enabled
-# priority = 100                   # higher = preferred when multiple sources agree
-# ttl_seconds = 86400              # how long to cache the OpenRouter /models catalog
-# # api_key = "..."                # optional; only needed for higher rate limits
+# enabled = true                   # default is enabled, but this build has no fetcher
+# priority = 100
+# ttl_seconds = 86400
 #
 # [model_info.sources.artificial_analysis]
-# enabled = false                  # Artificial Analysis benchmark source (default: disabled)
+# enabled = false                  # default: disabled; no fetcher exists in this build
 # priority = 200
 # ttl_seconds = 86400
-# api_key = "..."                  # required; use an AA Data API key
-#                                   # (sent as x-api-key)
 #
 # [model_info.sources.huggingface]
-# enabled = false                  # Hugging Face model card metadata (default: disabled)
+# enabled = false                  # default: disabled; no fetcher exists in this build
 # priority = 300
 # ttl_seconds = 86400
-# # api_key = "..."                # optional; unauthenticated has 60 req/min
 #
 # ─── Manual Overrides ─────────────────────────────────────────────────
 # Override canonical fields for specific models. Overrides take

@@ -1,6 +1,6 @@
 # Public Deployment Roadmap
 
-Status: closing
+Status: active
 
 Long-term references:
 
@@ -370,6 +370,21 @@ envelope and needs its own decision.
 - ADR-0034 → M043 (decision, accepted): the record fixes the buckets, the
   merge rule, and the resolution the published figure claims for the
   distribution the aggregate store now carries.
+- ADR-0036 → M047 to M050 (decision, accepted): the record decides the
+  declared offering, the published set, the directory, the fact classes, and
+  the visitor-selected pair, and it qualifies ADR-0033's leaderboard bound,
+  ADR-0024 decision 8, ADR-0028 decision 2, ADR-0029 decision 7, and
+  ADR-0017 decision 5 for this work.
+- M047 → M048 (hard): a fact sheet is published for a model the offering
+  declares, so the declaration must exist first.
+- M047 and M048 → M049 (hard): the directory and the pages consume the
+  published set and the fact sheet.
+- M049 → M050 (hard): the comparison's vocabulary is the published set the
+  directory lists.
+- M048 → M051 (soft): the fact sheet consumes whatever the store holds, so the
+  supply can land before or after it; neither gates the other's closure.
+- M041 → M051 (soft): the benchmark store, its projection, and its panel are
+  the consumer and the renderer the supply writes for.
 
 ## 7. Milestones
 
@@ -2317,6 +2332,286 @@ Deferred work: a repository-wide statement that every live-reloadable
 configuration leaf that feeds a cached projection is part of that projection's
 identity.
 
+### Milestone 47 — The declared public model offering
+
+Class: capability
+
+Objective: let the operator declare, durably and in one place, which of the
+models this instance serves are published to visitors, and expose that
+declaration as one bounded projection. Publication today is a side effect of
+the trailing-week leaderboard and catalog membership, so an operator can neither
+keep an internally routed model out of the public site nor describe a newly
+offered model before its first request.
+
+Dependencies: ADR-0036 (hard) — accepted, and the record this milestone
+implements. M042 (soft) — its page family stays mounted and keeps its bounded
+segment rule; only the set that populates it changes when M049 lands. No other
+registered plan declares M047.
+
+Deliverable boundary: one additive migration and the offering table; one module
+owning the declaration, its bound, its order, its validation, and the
+published-set projection; one servable accessor on the routing side beside
+`qualified_model_ids`; the console editor with its bootstrap action and its
+disagreement display; a read-only CLI; the non-derivation guard; the
+registration.
+
+Identifier: `plans/implementation/public-deployment/047-the-declared-public-model-offering.md`.
+
+User or operator value: an operator can state which models the instance offers,
+and a visitor can be told the same thing; a model routed internally can stay
+unpublished, and a newly offered model can be described before its first
+request.
+
+Exit conditions: an operator can declare, order, and inspect the offering from
+the console and read it from the CLI; the published set is the declaration
+intersected with the servable projection; an empty declaration publishes
+nothing; a declared model with every pair disabled is omitted and reported; an
+undeclared served model is not published; the bound refuses an over-limit write
+with a typed error; `/v1/models`, discovery, admission, and routing are
+unchanged; the mutation is administrator-fenced, CSRF-checked, and audited; and
+a tooling guard fails against a catalog-derived eligibility.
+
+Deferred work: the directory and the pages (M049), the facts (M048), and the
+comparison (M050).
+
+### Milestone 48 — The model fact sheet and its provenance
+
+Class: capability
+
+Objective: produce one projection of the facts a reader needs in order to
+compare a published model — display name, author, context and output limits
+with their source, known inputs, first-seen time, published price, and
+benchmark rows when the store holds any — with each fact stating which kind of
+fact it is, and unknown published as unknown rather than as zero.
+
+Dependencies: M047 (hard) — a fact sheet is published for a declared model, so
+the declaration exists first. ADR-0036 and ADR-0032 are accepted; M041 and
+M021 are closed and own the benchmark store and the rate projection the
+projection reads.
+
+Deliverable boundary: one facts module; the fact-class vocabulary; limits
+precedence and source labels; modalities derived only from facts the catalog
+holds; the first-seen fact; the price join; the benchmark join bounded to the
+page's or the pair's identifiers; the one-sentence definitions the pages and
+the comparison share; the directory's compact list form. No new store, no new
+cache, and no new fact class.
+
+Identifier: `plans/implementation/public-deployment/048-the-model-fact-sheet-and-its-provenance.md`.
+
+User or operator value: a reader can tell what a model is and what it costs
+from its own page, and can tell a measurement from an operator decision from a
+third party's claim.
+
+Exit conditions: every fact renders with its class and its one-sentence
+definition; a fact the instance does not hold renders as unknown; a zero price
+and an absent price are distinct; a benchmark row renders with its attribution
+and age and obeys the operator's hide flag; the author on the page equals the
+author the share attributes; the list form issues a fixed number of reads
+independent of the number of published models; and no account, provider,
+credential, cost-to-serve, member, or request fact is published.
+
+Deferred work: any producer for the store (M051), per-model unique users,
+retention, geography, cost, and session facts, and a console preview of the
+public fact sheet.
+
+### Milestone 49 — The model directory and the pages it lists
+
+Class: capability
+
+Objective: make the published offering browsable — a directory at
+`/site/models` listing every published model in the operator's order with a
+compact fact line, and one page per published model that states its facts and
+its own figures, including a model that has carried no traffic yet.
+
+Dependencies: M047 and M048 (hard) — the published set and the fact sheet.
+ADR-0036 is accepted and qualifies ADR-0033 decision 1 and the leaderboard
+bound of decision 4; ADR-0033 decisions 2, 5, and 6 stay in force. M042 is
+soft: the route family and its bounded segment rule stay, and the set that
+populates them changes.
+
+Deliverable boundary: the exact `/site/models` public literal and its
+handler; the directory renderer with its empty state; the per-model render
+path that covers a model with no traffic; the navigation entry; the sitemap
+set and its bound; the read accounting. No period parameter, no pagination, and
+no new store.
+
+Identifier: `plans/implementation/public-deployment/049-the-model-directory-and-its-pages.md`.
+
+User or operator value: a potential user can find the models the operator
+offers and read each one's page, including a model nobody has called yet.
+
+Exit conditions: the directory lists every published model in the operator's
+order and states the publication rule; every published model has a page and no
+unpublished model has one; a page for a model without traffic states the empty
+window rather than a zero; the sitemap lists the directory, the published
+pages, and the comparison only when at least two models are published; an
+unpublished identifier answers with the uniform unknown-model response and is
+not reflected; the directory's read count is fixed; and the profile gate, the
+bounded segment rule, the read budget, the cache, the script-free policy, and
+the one declared origin are unchanged.
+
+Deferred work: a directory that renders when statistics are disabled,
+pagination beyond the offering bound, and the comparison control (M050).
+
+### Milestone 50 — A comparison the visitor may choose
+
+Class: capability
+
+Objective: let a visitor compare any two published models through two bounded
+controls over the published vocabulary and a server-selected default, on one
+script-free page at the existing `/site/models/compare` path.
+
+Dependencies: M049 (hard) — the published set the control lists. ADR-0036 is
+accepted and qualifies ADR-0033 decision 3 and ADR-0024 decision 8 for the
+pair, in the shape ADR-0031 established for the period.
+
+Deliverable boundary: the two selects and the form; the pair resolution rule
+with its deterministic default; the fact rows beside the week figures already
+rendered; the canonical rule; the read accounting; the tests. No period on the
+comparison, no more than two models, no free text.
+
+Identifier: `plans/implementation/public-deployment/050-a-comparison-the-visitor-may-choose.md`.
+
+User or operator value: someone weighing two models can put them side by side
+instead of accepting the pair the instance happened to choose.
+
+Exit conditions: a visitor can choose any two published models; an absent,
+unknown, repeated, or unpublished identifier renders the deterministic default
+and is not reflected; the canonical and the social tags name the unfiltered
+path and the sitemap lists it once; fewer than two published models answers
+404; the page is script-free and carries a definition for every row; and the
+read count is fixed and within the existing budget.
+
+Deferred work: a period selector on the comparison, a comparison of more than
+two models, and a ranking table.
+
+### Milestone 51 — The model facts the instance supplies
+
+Class: infrastructure, with an operator-visible write path
+
+Objective: give the model-info store a producer for the facts the public pages
+need and the repository never writes — benchmark observations and the
+operator's per-model facts — and make the catalog refresh preserve them.
+Today the store, its readers, and its renderers exist and nothing writes the
+rows, so every benchmark panel is structurally empty. The milestone supplies
+those facts from the operator and from the provider raw row the catalog already
+persists, and adds no external fetch, no source client, and no scheduler.
+
+Dependencies: ADR-0032 and ADR-0036 are accepted. M041 is closed and owns the
+store, the projection, and the panel; M048 is soft because the fact sheet reads
+whatever the store holds. No hard dependency, so the milestone can land before
+or after M048 without gating it.
+
+Deliverable boundary: one operator service over the detail object and the
+override row; benchmark set and clear with the public reader's validation; the
+per-model facts the console reads; the hide flag; the merge-preserving catalog
+refresh; the provider projection of modalities, license, and a listing
+timestamp; the truthful notice for an enabled external source; the CLI commands
+and the console form. No migration, no new column, and no external source.
+
+Identifier: `plans/implementation/public-deployment/051-the-model-facts-the-instance-supplies.md`.
+
+User or operator value: an operator can supply the facts the pages need without
+editing a database, a refresh stops destroying them, and a benchmark panel
+stops being structurally empty.
+
+Exit conditions: an operator can set, replace, and clear a benchmark row, set
+per-model facts, and hide a model's sources from the CLI and the console; a
+written row publishes with its attribution and age and a hidden model publishes
+the empty state; a catalog refresh preserves every operator-supplied fact; a
+provider row that carries modalities, a license, or a creation timestamp
+publishes those facts under a catalog class and nothing is inferred; an enabled
+external source produces a secret-free notice that it publishes nothing in this
+build; and no external fetch, new public query, or new disclosure class is
+added.
+
+Deferred work: the external enrichment engine the deep dive describes, which
+does not exist in `rust/src` and which the legacy flat plan 161 assumed; the
+limits backfill defect in `repair_model_info`, whose extraction keys do not
+match what the persistence path writes; and an author or release-date source.
+
+### Milestone 52 — The reference-aligned public surface
+
+Class: polish
+
+Objective: bring the model directory, the model pages, the comparison, and the
+public statistics page into the visual language the reference guide shows —
+a way back to the index, a display title, a fact sheet whose values lead, a
+metric strip, and a dated freshness stamp — without publishing a fact that is
+not already published.
+
+Dependencies: none hard. ADR-0022, ADR-0026, and ADR-0036 are accepted, and
+M047 to M051 are closed, so the pages this milestone restyles exist, publish
+their figures, and carry their definitions.
+
+Deliverable boundary: the page head on the four pages; the fact tables'
+label, value, class, and definition roles; the metric strip; the unknown
+value; the freshness stamp; the width floors for the new tables; the reading
+measure for a note; the whole column label. No figure, window, section, route,
+query, palette role, font, or program.
+
+Identifier: `plans/implementation/public-deployment/052-the-reference-aligned-public-surface.md`.
+
+User or operator value: a reader finds the model's name, its facts, and its
+figures at a glance instead of reading them out of a dense table, and the
+statistics page reads as the reference's model-data page.
+
+Exit conditions: the model page, the directory, the comparison, and the
+statistics page each lead with a display title, and the model page states the
+way back and the published identifier; a fact's value leads its row and its
+label is a label; the metric tiles read as one strip and no published figure
+wraps inside a tile; an unknown value is set apart and an unpriced model is
+not published as an unknown one; the statistics page's sections are peer
+cards and its freshness stamp carries the generated moment; the fact tables
+scroll on a phone rather than squeezing; a note reads at the reading measure
+and a column label is never split in two; and no new fact, window, route,
+query, palette role, or program is added.
+
+Deferred work: the reference guide's per-model unique users, retention, cost,
+session, and geography facts, which ADR-0036 decision 10 defers, and a
+per-model chart, which needs a series read the page does not make today.
+
+### Milestone 53 — The reference-aligned charts and sections
+
+Class: polish
+
+Objective: draw the public statistics page and the model pages in the
+reference guide's graphical language, and make the model's own daily traffic
+visible as a chart.
+
+Dependencies: none hard. ADR-0022, ADR-0026, ADR-0028, ADR-0029, and ADR-0036
+are accepted, and M047 to M052 are closed, so the pages this milestone
+redraws exist, publish their figures, and carry their definitions. M052's
+deferred per-model chart is taken up here.
+
+Deliverable boundary: the statistics page's dense traffic columns with the
+period's labels across the top and a chip legend; the model page's own daily
+area chart over a raw bar strip with the days along the bottom; the aligned
+table of the same figures; the flat section treatment and the section head
+on the statistics, model, directory, and comparison pages. No figure, window,
+route, query, palette role, font, or program.
+
+Identifier: `plans/implementation/public-deployment/053-the-reference-aligned-charts-and-sections.md`.
+
+User or operator value: the statistics page and the model pages read as the
+reference's data pages, so a reader sees the shape of a model's own traffic
+at a glance instead of reading a table of numbers.
+
+Exit conditions: the statistics chart draws dense columns whose labels sit
+across the top of the plot on a tight vertical scale; the model page
+publishes the model's own daily traffic as an area over a raw strip with the
+days along the bottom and an aligned table of the same figures; a model with
+no published daily row states the empty state instead of drawing an empty
+chart; the four pages separate their sections with a hairline and head each
+section with a title and one sentence over a dotted rule; every published
+figure remains available as text; and no client program, palette role, or
+published figure is added.
+
+Deferred work: the reference guide's per-model unique users, retention, cost,
+session, and geography facts, which ADR-0036 decision 10 defers, and the
+guide's tile grids and watermark numerals, which this surface's type system
+does not reproduce.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -2435,6 +2730,16 @@ focused-target index in the development skill). Scale claims cite
   M010's three interfaces are implemented against that record. They are
   unqualified, so a balance is credited only by an authenticated operator
   confirmation and no operator has confirmed one yet.
+- **Publication is not admission.** An operator can publish a model a
+  user is not entitled to call, and can route a model internally without
+  publishing it. The console states the first, the directory states the second,
+  and no refusal path reads the offering, so a publication mistake can never
+  become an outage.
+- **The fact supply is operator-entered.** Benchmark rows and per-model facts
+  come from the operator until an external engine exists; the configuration's
+  external model-info sources are inert and say so at startup. A page must
+  never present an absent score as a zero, and the directory must not imply a
+  benchmark the instance does not hold.
 
 ## 11. Completion definition
 
@@ -2496,3 +2801,10 @@ invariant in §2 regressed.
 | 44 | closed | `plans/implementation/public-deployment/044-the-statistics-documentation-the-caller-chosen-period-left-stale.md` | `plans/closure/public-deployment/044-status.md` | None. Corrective over M035, which is closed; ADR-0031, ADR-0032, and ADR-0035 stand unamended. Implemented and closed at baseline `274193fd`; the closure is `closed` after the deployment guide and the agent instruction file described the shipped page and a tooling guard kept both from drifting back. |
 | 45 | closed | `plans/implementation/public-deployment/045-the-nine-closure-records-and-their-evidence.md` | `plans/closure/public-deployment/045-status.md` | None. Corrective over M035 through M043, which are closed; no decision record is needed. Implemented and closed at baseline `274193fd`; the closure is `closed` after the nine records' citations, paths, execution accounts, and vocabulary were corrected and a tooling guard checked every record's evidence. |
 | 46 | closed | `plans/implementation/public-deployment/046-the-author-map-and-the-period-cache-identity.md` | `plans/closure/public-deployment/046-status.md` | None. Corrective over M038, which is closed; the reload classification stays `Live`, and ADR-0031 and ADR-0032 stand unamended, because the cache keeps its key and the mapping's identity rides inside the entry. Implemented and closed at baseline `274193fd`; the closure is `closed` after the operator's model-to-author mapping became part of the period projection's identity. |
+| 47 | closed | `plans/implementation/public-deployment/047-the-declared-public-model-offering.md` | `plans/closure/public-deployment/047-status.md` | None. ADR-0036 is accepted; one additive migration; a console editor with a bootstrap action and a read-only CLI; publication only, so admission, routing, discovery, and `/v1/models` are unchanged. Implemented and closed at baseline `526bc67d`: the stored declaration, the routing owner's servable accessor, the console editor, and the read-only CLI landed. |
+| 48 | closed | `plans/implementation/public-deployment/048-the-model-fact-sheet-and-its-provenance.md` | `plans/closure/public-deployment/048-status.md` | None. Hard dependency M047 is closed and ADR-0036 is accepted; ADR-0032 decisions 3-5 supply the author, attribution, and freshness rules; no new store and no new cache. Implemented and closed at baseline `526bc67d`: the pure fact module, its five classes, the limits precedence, the price join, and the benchmark join landed. |
+| 49 | closed | `plans/implementation/public-deployment/049-the-model-directory-and-its-pages.md` | `plans/closure/public-deployment/049-status.md` | None. Hard dependencies M047 and M048 are closed; ADR-0036 qualifies ADR-0033 decision 1 and the leaderboard bound of decision 4; the route family and its bounded segment rule stay. Implemented and closed at baseline `526bc67d`: the directory, a page for every published model, the navigation entry, and the sitemap bounded by the offering landed. |
+| 50 | closed | `plans/implementation/public-deployment/050-a-comparison-the-visitor-may-choose.md` | `plans/closure/public-deployment/050-status.md` | None. Hard dependency M049 is closed; ADR-0036 qualifies ADR-0033 decision 3 and ADR-0024 decision 8 for the pair, in the shape ADR-0031 established for the period. Implemented and closed at baseline `526bc67d`: two bounded selects over the published vocabulary, the server-selected default pair, and the unfiltered canonical landed. |
+| 51 | closed | `plans/implementation/public-deployment/051-the-model-facts-the-instance-supplies.md` | `plans/closure/public-deployment/051-status.md` | None. No hard dependency; ADR-0032 and ADR-0036 are accepted and M041 is closed. The external enrichment engine stays deferred, and the legacy flat plan 161's premise is superseded. Implemented and closed at baseline `526bc67d`: the audited fact-supply service, the merge-preserving refresh, the command-line surface, and the truthful configuration notice landed. |
+| 52 | closed | `plans/implementation/public-deployment/052-the-reference-aligned-public-surface.md` | `plans/closure/public-deployment/052-status.md` | None. No hard dependency; ADR-0022, ADR-0026, and ADR-0036 are accepted and M047 to M051 are closed. A polish pass over closed scope: no figure, window, section, route, query, palette role, or program changed. Implemented and closed at baseline `526bc67d`: the page head, the fact tables' roles, the connected metric strip, the unknown value, the freshness stamp, the phone-width floors, the reading measure, and the whole column label landed. |
+| 53 | closed | `plans/implementation/public-deployment/053-the-reference-aligned-charts-and-sections.md` | `plans/closure/public-deployment/053-status.md` | None. No hard dependency; ADR-0022, ADR-0026, ADR-0028, ADR-0029, and ADR-0036 are accepted and M047 to M052 are closed. A polish pass over closed scope: no published figure, window, section, route, query, palette role, font, or program changed. Implemented and closed at baseline `526bc67d`: the dense traffic columns with their labels across the top, the chip legend, the model page's own daily area chart over its raw strip, the aligned table of the same figures, and the flat sections with their section heads landed. |

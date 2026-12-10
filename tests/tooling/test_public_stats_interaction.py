@@ -55,9 +55,16 @@ def _stylesheet() -> str:
 
 
 def _statistics_markup() -> str:
-    """The Rust that renders the statistics page."""
+    """The Rust that renders the statistics page.
+
+    The page's body is rendered in pieces: the lead carries the freshness
+    stamp, the period control, and the summary, and the published sections
+    follow as peers. The window therefore starts at the lead and runs to
+    the shared rounding helper, which is where the statistics renderers
+    end.
+    """
     source = SURFACE.read_text(encoding="utf-8")
-    start = source.index("fn render_stats(")
+    start = source.index("fn render_stats_lead(")
     end = source.index("fn rounded_milliseconds(")
     return source[start:end]
 
@@ -358,12 +365,18 @@ def test_the_caption_states_the_model_bound_the_series_query_carries() -> None:
         f"{sorted(limits)}"
     )
 
-    caption = re.search(r'<caption class="site-caption">(.*?)</caption>', surface)
+    # The surface carries more than one caption now: the model page's own
+    # daily table is captioned too. The caption this guard is about is the
+    # one that states the model coverage, so it is found by its words rather
+    # than by its position in the file.
+    caption = re.search(
+        r'<caption class="site-caption">(.*?busiest models.*?)</caption>', surface
+    )
     assert caption, "the aligned table must carry a caption"
     assert "{} busiest models" in caption.group(1), (
         "the caption must state the model coverage its figures carry"
     )
-    start = surface.index('<caption class="')
+    start = caption.start()
     block = surface[start : surface.index(");", start)]
     assert "PUBLIC_WEEK_SERIES_MODEL_LIMIT" in block, (
         "the caption must be built from the named constant, not from a literal"

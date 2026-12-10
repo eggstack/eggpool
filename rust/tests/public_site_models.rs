@@ -1,0 +1,756 @@
+//! Public-deployment M049 and M050: the model directory, the model pages,
+//! and the visitor-selected comparison.
+//!
+//! The published set is the operator's declaration intersected with the
+//! models this instance can serve. It is never derived from the catalog, from
+//! discovery, or from traffic. These tests cover the empty directory, the
+//! declared rows and their order, the page of a published model, the uniform
+//! unknown-model response, the comparison default and its fallback rule, and
+//! the sitemap.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use axum::body::Body;
+use eggpool::{
+    Config,
+    accounts::{AccountRegistry, CredentialStore},
+    catalog::ModelCatalogCache,
+    config::{AccountConfig, ProviderConfig, ProviderStaticModelConfig},
+    coordinator::{
+        AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator,
+        InferenceState, PublicationService, RetryPolicy, StreamingCoordinator, WireResolver,
+        WireResolverConfig,
+    },
+    db::{Database, DatabaseConfig, MigrationRunner},
+    providers::ProviderClientPool,
+    public_offering,
+    quota::QuotaEstimator,
+    routing::{EligibilityPolicy, RoutingRouter},
+    runtime_lifecycle::{RuntimeGeneration, RuntimeManager},
+    server::{AppState, build_router},
+    wire::WireRuntime,
+};
+use serde_json::json;
+use tempfile::tempdir;
+use tokio_rusqlite::rusqlite::params;
+use tower::ServiceExt;
+
+const MODEL_A: &str = "model-a";
+const MODEL_B: &str = "model-b";
+const PROVIDER: &str = "vendor";
+
+async fn database() -> (tempfile::TempDir, Database) {
+    let directory = tempdir().expect("temporary directory");
+    let database = Database::open(DatabaseConfig {
+        path: directory
+            .path()
+            .join("eggpool.sqlite3")
+            .to_string_lossy()
+            .into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("schema migrates");
+    (directory, database)
+}
+
+/// A configuration whose deployment profile selects the public surface and
+/// whose provider serves two static models.
+fn public_config() -> Config {
+    let mut config = Config::default();
+    config.deployment.profile = "public-invited".to_owned();
+    config.server.api_key = Some("test-server-key-12345678".into());
+    config.dashboard.enabled = true;
+    config.public_site.brand_name = "Acme Gateway".to_owned();
+    config.public_site.tagline = "One gateway, many upstreams.".to_owned();
+    config.public_site.intro = "A single endpoint in front of several upstreams.".to_owned();
+    config.registration.base_url = "https://gateway.example.test".to_owned();
+
+    let account = AccountConfig {
+        name: "test-account".to_owned(),
+        api_key: Some("test-account-key-12345678".into()),
+        enabled: true,
+        redistribution_approved: true,
+        weight: 1.0,
+        ..AccountConfig::default()
+    };
+
+    let provider = ProviderConfig {
+        id: PROVIDER.to_owned(),
+        base_url: "http://127.0.0.1:11999/v1".to_owned(),
+        protocols: vec!["openai".to_owned()],
+        accounts: vec![account],
+        static_models: vec![
+            ProviderStaticModelConfig {
+                id: MODEL_A.to_owned(),
+                display_name: Some("Model A".to_owned()),
+                protocol: Some("openai".to_owned()),
+                max_context_tokens: Some(1_000_000),
+                max_output_tokens: Some(64_000),
+                ..ProviderStaticModelConfig::default()
+            },
+            ProviderStaticModelConfig {
+                id: MODEL_B.to_owned(),
+                display_name: Some("Model B".to_owned()),
+                protocol: Some("openai".to_owned()),
+                max_context_tokens: Some(524_288),
+                max_output_tokens: Some(32_000),
+                ..ProviderStaticModelConfig::default()
+            },
+        ],
+        ..ProviderConfig::default()
+    };
+    config.providers.insert(PROVIDER.to_owned(), provider);
+    config
+}
+
+/// An inference state whose catalog holds the two static models.
+fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> {
+    let registry = AccountRegistry::from_config(
+        config,
+        &[eggpool::db::repositories::Account {
+            id: 1,
+            name: "test-account".to_owned(),
+            api_key_env: String::new(),
+            enabled: true,
+            weight: 1.0,
+            provider_id: PROVIDER.to_owned(),
+        }],
+        &CredentialStore::from_config(config),
+    )
+    .expect("registry");
+    let mut catalog = ModelCatalogCache::default();
+    catalog.set_config(config);
+    catalog
+        .seed_static_models(config)
+        .expect("static models seed");
+    let router = RoutingRouter::new(
+        registry,
+        catalog,
+        QuotaEstimator::new(Vec::<eggpool::quota::AccountQuota>::new()),
+        None,
+        EligibilityPolicy::default(),
+    );
+    let clients = ProviderClientPool::from_config(config).expect("client pool");
+    let wire = WireRuntime::embedded().expect("wire runtime");
+    let attempts = AttemptBuilder::new(clients, wire.clone());
+    let publication = PublicationService::new(database.clone());
+    let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database.clone()));
+    let providers = config.providers.clone();
+    let retry_policy = RetryPolicy::default();
+    let finite = FiniteCoordinator::new(
+        router.clone(),
+        publication.clone(),
+        attempts.clone(),
+        wire.clone(),
+        WireResolver::new(WireResolverConfig::default()),
+        BTreeMap::new(),
+        providers.clone(),
+        CredentialStore::default(),
+        supervisor.clone(),
+        retry_policy,
+    );
+    let streaming = StreamingCoordinator::new(
+        router.clone(),
+        publication,
+        attempts,
+        wire,
+        WireResolver::new(WireResolverConfig::default()),
+        BTreeMap::new(),
+        providers,
+        CredentialStore::default(),
+        supervisor,
+        retry_policy,
+    );
+    Arc::new(InferenceState::from_parts(
+        finite,
+        streaming,
+        config
+            .compile_model_router_registry()
+            .expect("router registry"),
+        Arc::new(eggpool::model_router::ModelRouterAffinity::new()),
+        BTreeSet::from([PROVIDER.to_owned()]),
+        10 * 1024 * 1024,
+        router,
+    ))
+}
+
+/// Build the application state around a generation carrying the branding.
+async fn app_state(config: Config, database: Database) -> AppState {
+    let inference = inference_state(&database, &config);
+    let branding = eggpool::public_site::resolve(&config, config.deployment_profile())
+        .expect("branding resolves");
+    let clients = ProviderClientPool::from_config(&config).expect("client pool");
+    let generation = RuntimeGeneration::from_inference(
+        1,
+        config.clone(),
+        "public-site-models-test".to_owned(),
+        inference,
+        clients,
+        Arc::new(branding),
+    );
+    let manager = Arc::new(RuntimeManager::new(generation));
+    AppState::from_runtime(config, database, manager)
+}
+
+async fn get(app: &axum::Router, path: &str) -> (u16, String) {
+    let request = axum::http::Request::builder()
+        .uri(path)
+        .body(Body::empty())
+        .expect("request builds");
+    let response = app.clone().oneshot(request).await.expect("router responds");
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body reads");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Record the durable catalog rows the offering validates against.
+async fn insert_catalog_rows(database: &Database, model_ids: &[&str]) {
+    let model_ids = model_ids
+        .iter()
+        .map(|model_id| (*model_id).to_owned())
+        .collect::<Vec<String>>();
+    database
+        .call(move |connection| {
+            for model_id in &model_ids {
+                connection.execute(
+                    "INSERT INTO models (model_id, display_name) VALUES (?1, ?1)",
+                    [model_id],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("catalog rows insert");
+}
+
+/// Publish the public statistics, so the model pages show their windows.
+///
+/// The operator's statistics switch governs the traffic figures, not the
+/// offering: a published model has a page either way.
+async fn publish_statistics(database: &Database) {
+    eggpool::public_site_content::write_state(
+        database,
+        "operator",
+        &eggpool::public_site_content::StateUpdate {
+            stats_enabled: true,
+            currency_label: None,
+            brand_name: None,
+            tagline: None,
+            intro: None,
+            pricing_copy: None,
+            primary_color: None,
+            accent_color: None,
+            terms_url: None,
+            privacy_url: None,
+            theme: None,
+            page_color: None,
+            surface_color: None,
+            surface_alt_color: None,
+            text_color: None,
+            muted_color: None,
+            border_color: None,
+        },
+    )
+    .await
+    .expect("public statistics are published");
+}
+
+/// Store one third-party benchmark row for a model.
+///
+/// The row is what the model-info store holds; the public surface reads it
+/// with its attribution and its observation age.
+async fn insert_benchmark(database: &Database, model_id: &str, name: &str, score: f64) {
+    let model_id = model_id.to_owned();
+    let detail = json!({
+        "benchmarks": [
+            {
+                "name": name,
+                "score": score,
+                "source": "Benchmark Lab",
+                "observed_at": "2026-01-01T00:00:00Z",
+            }
+        ]
+    })
+    .to_string();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO model_info_canonical (model_id, status, detail_json)
+                 VALUES (?1, 'known', ?2)",
+                params![model_id, detail],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("benchmark fixture inserts");
+}
+
+/// Hide a model's benchmark sources, as the operator's hide flag does.
+async fn hide_benchmark_sources(database: &Database, model_id: &str) {
+    let model_id = model_id.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO model_info_overrides (model_id, hide_benchmark_sources)
+                 VALUES (?1, 1)",
+                params![model_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("hide flag inserts");
+}
+
+/// The value cell of one fact row.
+fn fact_value<'a>(body: &'a str, label: &str) -> &'a str {
+    let row = format!("<tr><th scope=\"row\">{label}</th><td>");
+    let start = body
+        .find(&row)
+        .unwrap_or_else(|| panic!("the {label} fact row is rendered"))
+        + row.len();
+    body[start..]
+        .split("</td>")
+        .next()
+        .unwrap_or_else(|| panic!("the {label} fact value ends"))
+}
+
+#[tokio::test]
+async fn the_directory_publishes_nothing_before_the_operator_declares() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, body) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("publishes no models yet"), "{body}");
+    assert!(!body.contains(MODEL_A), "{body}");
+}
+
+#[tokio::test]
+async fn a_declared_model_is_listed_and_has_a_page() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    publish_statistics(&database).await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(MODEL_A), "{body}");
+    assert!(!body.contains(MODEL_B), "{body}");
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Model facts"), "{body}");
+    assert!(body.contains("1M"), "{body}");
+    assert!(body.contains("carried no traffic in this window"), "{body}");
+}
+
+#[tokio::test]
+async fn an_unpublished_model_answers_with_the_unknown_model_response() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-b").await;
+    assert_eq!(status, 404, "{body}");
+    assert!(!body.contains(MODEL_B), "{body}");
+}
+
+#[tokio::test]
+async fn the_comparison_defaults_to_the_first_two_published_models() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(MODEL_A), "{body}");
+    assert!(body.contains(MODEL_B), "{body}");
+    assert!(body.contains("name=\"model_a\""), "{body}");
+    assert!(body.contains("name=\"model_b\""), "{body}");
+}
+
+#[tokio::test]
+async fn an_unknown_pair_falls_back_to_the_default_and_is_not_reflected() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/compare?model_a=probe").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("probe"), "{body}");
+    assert!(body.contains(MODEL_A), "{body}");
+    assert!(body.contains(MODEL_B), "{body}");
+}
+
+#[tokio::test]
+async fn the_fact_sheet_and_the_benchmark_table_read_the_same_rows() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    insert_benchmark(&database, MODEL_A, "Leaderboard", 42.5).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    let value = fact_value(&body, "Benchmarks");
+    assert!(
+        value.starts_with("Leaderboard 42.5"),
+        "the benchmark fact is {value}"
+    );
+    assert!(
+        value.contains("Benchmark Lab"),
+        "the benchmark fact carries its attribution: {value}"
+    );
+    assert!(
+        body.contains("Leaderboard"),
+        "the benchmark table carries the same row: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_hidden_model_publishes_no_score_and_states_the_empty_state() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    insert_benchmark(&database, MODEL_A, "Leaderboard", 42.5).await;
+    hide_benchmark_sources(&database, MODEL_A).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("Benchmark sources are hidden by the operator"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("Benchmark Lab"),
+        "no score is published: {body}"
+    );
+}
+
+#[tokio::test]
+async fn the_comparison_names_the_model_of_each_benchmark_row() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    insert_benchmark(&database, MODEL_A, "Leaderboard", 42.5).await;
+    insert_benchmark(&database, MODEL_B, "Leaderboard", 71.25).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{body}");
+    // The two models publish the same benchmark, so every row names the
+    // model it belongs to.
+    assert!(body.contains("<td>model-a</td>"), "{body}");
+    assert!(body.contains("<td>model-b</td>"), "{body}");
+    assert!(body.contains("<td>42.5</td>"), "{body}");
+    assert!(body.contains("<td>71.25</td>"), "{body}");
+}
+
+#[tokio::test]
+async fn the_sitemap_lists_the_directory_and_the_published_pages() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    publish_statistics(&database).await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("/site/models"), "{body}");
+    assert!(body.contains("/site/models/model-a"), "{body}");
+    assert!(!body.contains("/site/models/model-b"), "{body}");
+}
+
+#[tokio::test]
+async fn the_model_page_leads_with_its_name_and_the_way_back() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    // The reference guide leads with the model's name and says where the
+    // reader came from; the published identifier stays on the page as the
+    // crumb, because it is the identifier an API caller uses.
+    assert!(body.contains(r#"<nav class="site-crumbs""#), "{body}");
+    assert!(body.contains(MODEL_A), "{body}");
+    assert!(body.contains(r#"<h1 class="site-display">"#), "{body}");
+    assert!(
+        body.contains(r#"<div class="site-table-wrap site-facts site-fact-table">"#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_fact_reads_as_an_unknown_value() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    // The author map holds no author for this model, so the fact is unknown
+    // rather than empty, and the type says so as well as the word does.
+    assert!(
+        body.contains(r#"<em class="site-unknown">Unknown</em>"#),
+        "{body}"
+    );
+}
+
+/// Record a model's own daily traffic in the aggregate store.
+///
+/// The rows are the daily series the public month projection reads, so the
+/// model page's own chart has figures to draw. Each row is a day offset, a
+/// request count, an input-token count, and an output-token count.
+async fn insert_daily_traffic(database: &Database, model_id: &str, days: &[(&str, i64, i64, i64)]) {
+    let model_id = model_id.to_owned();
+    let rows = days
+        .iter()
+        .map(|(offset, requests, input, output)| ((*offset).to_owned(), *requests, *input, *output))
+        .collect::<Vec<(String, i64, i64, i64)>>();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT OR IGNORE INTO accounts(name, api_key_env, provider_id)
+                 VALUES ('test-account', 'TEST_ACCOUNT_KEY', ?1)",
+                params![PROVIDER],
+            )?;
+            let account_id = connection.query_row(
+                "SELECT id FROM accounts WHERE name = 'test-account'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            for (offset, requests, input, output) in &rows {
+                connection.execute(
+                    "INSERT INTO usage_rollups(
+                        bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                        protocol, streamed, status, request_count, error_count,
+                        input_tokens, output_tokens, cache_read_tokens,
+                        cache_write_tokens, latency_ms_sum, first_byte_ms_sum,
+                        first_byte_ms_count)
+                     VALUES (datetime('now', ?1), 300, ?5, ?2, ?3, 'openai', 1,
+                        'completed', ?4, 0, ?6, ?7, 0, 0, 1000, 0, 0)",
+                    params![
+                        offset, model_id, account_id, requests, PROVIDER, input, output
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("daily traffic inserts");
+}
+
+#[tokio::test]
+async fn the_model_page_draws_its_own_daily_traffic() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    publish_statistics(&database).await;
+    insert_daily_traffic(
+        &database,
+        MODEL_A,
+        &[("-2 days", 100, 1_200, 300), ("-3 days", 50, 600, 100)],
+    )
+    .await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    // The reference draws a single series as an area over the daily values,
+    // with the raw values repeated beneath it, and the days along the
+    // bottom. The chart is server-rendered and the surface still runs no
+    // program.
+    assert!(
+        body.contains(r#"<section class="site-card site-model-traffic">"#),
+        "{body}"
+    );
+    assert!(body.contains("<h2>Traffic by day</h2>"), "{body}");
+    assert!(
+        body.contains(r#"<linearGradient id="site-area-model-a""#),
+        "{body}"
+    );
+    assert!(body.contains(r#"class="site-chart-series""#), "{body}");
+    assert!(body.contains(r#"class="site-chart-bar""#), "{body}");
+    assert!(body.contains(r#"class="site-chart-series-dot""#), "{body}");
+    // Every figure the chart draws is also readable as text, so the chart is
+    // never the only copy of a number.
+    assert!(
+        body.contains(r#"<div class="site-table-wrap site-aligned">"#),
+        "{body}"
+    );
+    assert!(body.contains("<td>1,500</td>"), "{body}");
+    assert!(body.contains("<td>700</td>"), "{body}");
+    // The methodology states what the daily figures are.
+    assert!(
+        body.contains("<th scope=\"row\">Traffic by day</th>"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_with_one_published_day_still_draws_a_valid_chart() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    publish_statistics(&database).await;
+    insert_daily_traffic(&database, MODEL_A, &[("-2 days", 100, 1_200, 300)]).await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    // A model the window holds for one day only is one point. The chart
+    // still draws a path, and the path data is never empty, so the drawing
+    // is a valid path rather than a broken one.
+    let chart = body
+        .split(r#"class="site-chart site-model-chart""#)
+        .nth(1)
+        .and_then(|rest| rest.split("</svg>").next())
+        .expect("the model page carries its daily chart");
+    assert!(
+        !chart.contains(r#"d="""#),
+        "no path in the chart may carry empty path data: {chart}"
+    );
+    assert!(
+        chart.contains(r#"class="site-chart-series" d="M"#),
+        "the series path starts with a move: {chart}"
+    );
+    assert!(
+        chart.contains(r#"class="site-chart-series-dot""#),
+        "the single published day is marked: {chart}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_without_published_daily_traffic_states_the_empty_state() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    publish_statistics(&database).await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    // An absent row is not a zero: the section states the empty state
+    // instead of drawing an empty chart.
+    assert!(
+        body.contains("This instance publishes no daily traffic for this model."),
+        "{body}"
+    );
+    assert!(!body.contains(r#"class="site-chart-series""#), "{body}");
+}
+
+#[tokio::test]
+async fn the_model_pages_carry_flat_sections_and_a_head_row() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    // The reference separates its sections with a hairline instead of
+    // nesting each one in a card, and heads each section with its title
+    // and one sentence over a dotted rule.
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#"<div class="site-sections">"#), "{body}");
+    assert!(
+        body.contains(r#"<div class="site-section-head"><h2>Model facts</h2></div>"#),
+        "{body}"
+    );
+
+    let (status, body) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#"<div class="site-sections">"#), "{body}");
+
+    let (status, body) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#"<div class="site-sections">"#), "{body}");
+}
+
+#[tokio::test]
+async fn the_directory_and_the_comparison_lead_with_a_display_title() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(r#"<h1 class="site-display">Models</h1>"#),
+        "{body}"
+    );
+
+    let (status, body) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(r#"<h1 class="site-display">Model comparison</h1>"#),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"class="site-table-wrap site-facts site-compare-facts""#),
+        "{body}"
+    );
+}

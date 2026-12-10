@@ -126,7 +126,9 @@ fn inference_state(
             .compile_model_router_registry()
             .expect("model-router registry"),
         Arc::new(eggpool::model_router::ModelRouterAffinity::default()),
-        BTreeSet::new(),
+        // The provider is a known one, so the routing owner can answer
+        // the servable projection the offering is published against.
+        BTreeSet::from(["m042-secret-provider".to_owned()]),
         10 * 1024 * 1024,
         router,
     ))
@@ -259,6 +261,14 @@ async fn model_pages_comparison_and_sitemap_obey_the_public_boundary() {
     write_state(&database, "m042-test-admin", &stats_state())
         .await
         .expect("the stats switch is enabled");
+    // The published set is the operator's declaration intersected with the
+    // models this instance can serve, so the page family is declared here
+    // rather than derived from the traffic.
+    for model_id in model_ids.iter().take(25) {
+        eggpool::public_offering::add_model(&database, "m042-test-admin", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
 
     let app = build_router(app_state(public_config(), database.clone(), &model_ids).await);
     let alpha_path = format!("/site/models/{}", encode_segment(&model_ids[0]));
@@ -314,8 +324,16 @@ async fn model_pages_comparison_and_sitemap_obey_the_public_boundary() {
     assert!(compare.contains(&model_ids[0]), "{compare}");
     assert!(compare.contains(&model_ids[1]), "{compare}");
     assert!(
-        !compare.contains(&model_ids[2]),
-        "only the top two are compared: {compare}"
+        compare.contains(&format!("<th scope=\"col\">{}</th>", model_ids[0])),
+        "the compared pair is named: {compare}"
+    );
+    assert!(
+        compare.contains(&format!("<th scope=\"col\">{}</th>", model_ids[1])),
+        "the compared pair is named: {compare}"
+    );
+    assert!(
+        compare.contains(&model_ids[2]),
+        "the control offers the published vocabulary: {compare}"
     );
     assert!(compare.contains("Combined totals for the selected models"));
     assert!(compare.contains("https://gateway.example.test/site/models/compare"));

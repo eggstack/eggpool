@@ -83,6 +83,7 @@
     "0081_member_invitations.sql": "853261c4bfdd611880807d88135ba19442a0ba310a6eeae3eeadbbde0eed83fc",
     "0082_public_site_markdown_pages.sql": "8e22da7e81251a083bcf0493cd77c0f00b2a0575d1a4c85951034fb90b92c729",
     "0083_request_client_country.sql": "d931322fbd3862750aec500c879b9ca1e60b15407e2785935799940805f474ff",
-    "0084_usage_rollup_latency_histogram.sql": "63c26fb75bc7b88febf086cc4d3092d95c2c5c1fddee446fa37cd17d6a35e693"
+    "0084_usage_rollup_latency_histogram.sql": "63c26fb75bc7b88febf086cc4d3092d95c2c5c1fddee446fa37cd17d6a35e693",
+    "0085_public_model_offering.sql": "318591b48da508fa8dc25b23251f740d2aadcdbae8a8463270f192f9232dd27d"
   }
 }

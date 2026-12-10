@@ -261,7 +261,7 @@ fn model_detail_uses_canonical_info_and_escapes_values() {
             "huggingface_metadata": {"downloads": 10, "tags": ["safe", "<tag>"]}
         }
     });
-    let html = super::render_model_detail("model", Some(&info), &[]);
+    let html = super::render_model_detail("model", Some(&info), &[], None);
     assert!(html.contains("&lt;script&gt;bad()&lt;/script&gt;"));
     assert!(!html.contains("<script>bad()</script>"));
     assert!(html.contains("32,000"));
@@ -302,7 +302,7 @@ fn model_detail_observations_render_only_compact_metadata() {
         "raw_hash": "DO_NOT_RENDER_HASH"
     })];
     let info = serde_json::json!({"status": "partial", "summary": "summary", "detail": {}});
-    let html = super::render_model_detail("model", Some(&info), &observations);
+    let html = super::render_model_detail("model", Some(&info), &observations, None);
     assert!(html.contains("&lt;catalog&gt;"));
     assert!(!html.contains("DO_NOT_RENDER"));
     assert!(html.contains("Observations"));

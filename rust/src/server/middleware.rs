@@ -437,6 +437,7 @@ fn is_public_site_path(path: &str) -> bool {
         // segment matches the slug grammar. A prefix rule would make every
         // future /site route public by accident, which is what ADR-0019
         // decision 8 refused.
+        || path == "/site/models"
         || path == "/site/models/compare"
         || is_public_model_page_path(path)
         || is_public_markdown_page_path(path)

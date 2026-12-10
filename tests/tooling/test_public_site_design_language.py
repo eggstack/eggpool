@@ -42,14 +42,26 @@ RAISED_SELECTORS = (
 # index label, so the model leaderboard names the same stack for them. The
 # window control's title names the same stack as the metric control's title,
 # because both label a control rather than headline it. The period control's
-# label is that same control label, so it names the same stack.
+# label is that same control label, so it names the same stack. A fact
+# sheet's label column and its value column are the metric table's label and
+# value, so they name the same stack, and a benchmark score is a metric for
+# the same reason. The breadcrumb above a page's title is navigation, so it
+# names the same stack too.
 MONO_SELECTORS = (
+    ".site-benchmark-table td:nth-child(2)",
     ".site-brand",
     ".site-button",
     ".site-chart",
     ".site-code",
+    ".site-compare-benchmarks td:nth-child(3)",
+    ".site-compare-facts td:nth-child(2)",
+    ".site-compare-facts td:nth-child(3)",
+    ".site-compare-facts th[scope=row]",
+    ".site-crumbs",
     ".site-docs-nav-title",
     ".site-eyebrow",
+    ".site-fact-table td:nth-child(2)",
+    ".site-fact-table th[scope=row]",
     ".site-footer-brand",
     ".site-footer-heading",
     ".site-leaderboard-change",

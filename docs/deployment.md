@@ -349,6 +349,83 @@ is an edge concern: terminate TLS and route the apex to `/site` in the proxy you
 EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
 the edge.
 
+### The declared public model offering
+
+Under an operator-public deployment profile, the operator declares which models this instance
+offers to everyone. The declaration is stored state, ordered, and bounded at one hundred models.
+It is edited in the console at `/admin/site/offering`, which adds, removes, and reorders declared
+models and offers one action that publishes every model the instance can currently serve, and it
+is read from the command line with `eggpool models offering`.
+
+The published set is the declaration intersected with the models the instance can serve, and
+nothing else. It is never derived from the catalogue, from discovery, or from traffic, so an
+instance that serves a hundred models publishes only the ones the operator named. A declared
+model the instance cannot currently serve is withheld from the public pages and named in a
+disagreement list rather than dropped. An empty declaration publishes nothing: the directory
+renders its empty state and the sitemap lists no model page. The declaration survives a restart,
+and an upgraded instance publishes nothing until the operator declares a model.
+
+Publication is not access. A published model is described on the public site; it is callable only
+by the users already entitled to call it, and a model the operator does not publish stays callable
+exactly as before. The declaration changes nothing about admission, authorization, routing,
+discovery, or `/v1/models`.
+
+### The published model directory and its pages
+
+`/site/models` lists every published model in the operator's order, with a compact fact line, and
+every listed model has a page of its own. A published model that carried no traffic still has a
+page: the page says so rather than publishing zeroes, and each window states that the model
+carried no traffic in it. An identifier the operator did not publish receives the same uniform
+not-found response as any other unknown path and is never reflected into the page.
+
+Every published fact states its class, so a reader can tell an operator declaration from an
+upstream catalogue fact, from a third-party claim, and from a measurement this instance took
+itself. A fact that is unknown stays unknown: it is never published as zero, and a missing fact is
+absent rather than empty. The limits follow one fixed precedence, the price and benchmark joins
+are fixed, and a model with no published price reads *Not priced* rather than a guessed figure.
+
+A model's fact sheet and its benchmark panel are published from one set of rows, so the sheet
+never denies a score the page shows. A model whose benchmark sources the operator hid publishes
+no score, and the panel says that the sources are hidden rather than showing a zero.
+
+### Comparing two published models
+
+`/site/models/compare` compares two published models. The page carries two bounded selects over
+the published vocabulary: the visitor chooses the pair, and the default pair is the first two
+published models in the operator's order. A pair naming a model the instance does not publish
+falls back to the default and is never reflected into the page. The comparison's only
+caller-controlled input is that bounded pair, and the canonical is the unfiltered path, so a
+selected pair never becomes a separately indexed address. Each compared benchmark row names the
+model it belongs to, because the two models may publish the same benchmark. The page runs no
+program.
+
+## Model information
+
+EggPool keeps a per-model information record: the facts about a model, where each fact came from,
+and the benchmark rows an operator has published for it. The record's producer is the operator
+path, not a fetcher: this build has no external model-info engine, so an enabled external source
+publishes nothing at all, and the configuration and the startup check say so instead of promising
+a source that stays empty.
+
+An operator supplies facts in the console on the model's detail page, and from the command line:
+
+```bash
+eggpool modelinfo fact set <model id> <key> <value>
+eggpool modelinfo benchmark set <model id> <name> <score> <source>
+eggpool modelinfo benchmark clear <model id>
+eggpool modelinfo hide-benchmarks <source>
+```
+
+Every write is audited and bounded: at most thirty-two benchmark rows per model, and a benchmark
+row is written only through the same validation the public reader applies, so a written row is a
+published row. Hiding a benchmark source removes that source's rows from the published pages
+without deleting them.
+
+A catalogue refresh updates the catalogue's own facts and merges rather than replaces, so an
+operator's facts and their provenance survive it. The refresh publishes the provider row's input
+modalities, licence, and listing time, and it never publishes a release date, an author, or a
+knowledge cutoff that no source states.
+
 ## Email, self-registration, and invitations
 
 An operator-public instance has two member-intake arms, and it may offer either

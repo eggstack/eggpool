@@ -105,8 +105,10 @@ pub(in crate::server) async fn models_page(
 
 pub(in crate::server) async fn model_detail_page(
     State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
     AxumPath(model_id): AxumPath<String>,
     Query(query): Query<PeriodQuery>,
+    headers: HeaderMap,
 ) -> Response {
     let model_id = model_id.trim_start_matches('/');
     let period = match normalize_period(query.period.as_deref()) {
@@ -127,7 +129,19 @@ pub(in crate::server) async fn model_detail_page(
         crate::operations::operator::list_compact_model_observations(&state.database, model_id)
             .await
             .unwrap_or_default();
-    let body = render_model_detail(model_id, model_info.as_ref(), &observations);
+    // The operator's facts form is offered to an administrator only, and
+    // it carries the session's own request token.
+    let facts_form = super::admin::admin_only(&session).then(|| {
+        crate::web_session::csrf_cookie_value(&headers)
+            .filter(|token| crate::web_session::verify_csrf(&session, token))
+            .unwrap_or_default()
+    });
+    let body = render_model_detail(
+        model_id,
+        model_info.as_ref(),
+        &observations,
+        facts_form.as_deref(),
+    );
     let title_model_id = model_info
         .as_ref()
         .and_then(|info| info["detail"]["display_name"].as_str())

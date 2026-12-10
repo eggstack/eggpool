@@ -674,6 +674,23 @@ impl InferenceState {
         )
     }
 
+    /// Distinct plain model ids with at least one enabled, known provider pair.
+    ///
+    /// This uses the same routing-policy and optional authorization snapshot as
+    /// the qualified discovery projection, without changing discovery itself.
+    pub fn servable_model_ids(
+        &self,
+        policy: &crate::routing_policy::RoutingPolicySnapshot,
+        authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+    ) -> Vec<String> {
+        servable_model_ids_from_pairs(
+            policy,
+            &self.known_providers,
+            &self.router.catalog_snapshot().provider_model_keys,
+            authorization,
+        )
+    }
+
     pub fn max_body_bytes(&self) -> usize {
         self.max_body_bytes
     }
@@ -1940,23 +1957,54 @@ fn qualified_model_ids(
 ) -> Vec<String> {
     let mut models = Vec::new();
     // The catalog producer emits `(model_id, provider_id)`; see
-    // `ModelCatalogCache::provider_model_key_pairs`. Do not swap this
-    // destructure: the pre-existing status aggregation reads the same order.
+    // `ModelCatalogCache::provider_model_key_pairs`. Keep this tuple order.
     for (model_id, provider_id) in pairs {
-        if !known_providers.contains(provider_id) {
-            continue;
+        if provider_model_pair_is_eligible(
+            model_id,
+            provider_id,
+            policy,
+            known_providers,
+            authorization,
+        ) {
+            models.push(format!("{model_id}/{provider_id}"));
         }
-        if !policy.model_enabled(provider_id, model_id) {
-            continue;
-        }
-        if let Some(authorization) = authorization
-            && !authorization.allows(model_id, Some(provider_id))
-        {
-            continue;
-        }
-        models.push(format!("{model_id}/{provider_id}"));
     }
     models
+}
+
+pub(crate) fn servable_model_ids_from_pairs(
+    policy: &crate::routing_policy::RoutingPolicySnapshot,
+    known_providers: &BTreeSet<String>,
+    pairs: &[(String, String)],
+    authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+) -> Vec<String> {
+    pairs
+        .iter()
+        .filter(|(model_id, provider_id)| {
+            provider_model_pair_is_eligible(
+                model_id,
+                provider_id,
+                policy,
+                known_providers,
+                authorization,
+            )
+        })
+        .map(|(model_id, _)| model_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn provider_model_pair_is_eligible(
+    model_id: &str,
+    provider_id: &str,
+    policy: &crate::routing_policy::RoutingPolicySnapshot,
+    known_providers: &BTreeSet<String>,
+    authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+) -> bool {
+    known_providers.contains(provider_id)
+        && policy.model_enabled(provider_id, model_id)
+        && authorization.is_none_or(|snapshot| snapshot.allows(model_id, Some(provider_id)))
 }
 
 /// Compile all immutable provider wire candidates before allocating the
@@ -2116,6 +2164,26 @@ mod routing_policy_projection_tests {
                 .expect("the fixture seeds one provider model");
         }
         cache.snapshot().provider_model_keys
+    }
+
+    #[test]
+    fn servable_projection_returns_unique_plain_ids_from_enabled_known_pairs() {
+        let pairs = catalog_pairs(&[
+            ("account-a", "provider-a", "model-a"),
+            ("account-b", "provider-b", "model-a"),
+            ("account-c", "provider-a", "model-b"),
+            ("account-d", "provider-c", "model-c"),
+        ]);
+        let policy = crate::routing_policy::RoutingPolicySnapshot::from_rows(policy_rows(&[(
+            "provider-a",
+            "model-b",
+        )]));
+        let known = BTreeSet::from(["provider-a".to_owned(), "provider-b".to_owned()]);
+        assert_eq!(
+            servable_model_ids_from_pairs(&policy, &known, &pairs, None),
+            vec!["model-a".to_owned()],
+            "multiple enabled pairs deduplicate, disabled pairs and unknown providers drop"
+        );
     }
 
     #[test]

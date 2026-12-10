@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_rusqlite::rusqlite::params_from_iter;
 
@@ -1173,6 +1173,42 @@ fn observed_age(observed_at: &str, now_nanos: Option<i128>) -> Option<String> {
     };
     let plural = if count == 1 { "" } else { "s" };
     Some(format!("{count} {unit}{plural} ago"))
+}
+
+/// Validate one benchmark observation with the public reader's own rules.
+///
+/// The public reader is the authority on what a publishable row is, so a
+/// writer calls this instead of duplicating the rules: the row is rendered
+/// through `parse_public_benchmarks` and rejected when that reader would
+/// drop it. A row the writer accepts is therefore a row the page publishes.
+pub(crate) fn validate_public_benchmark_row(
+    name: &str,
+    score: f64,
+    source: &str,
+    observed_at: &str,
+) -> Result<(), String> {
+    if !score.is_finite() {
+        return Err("benchmark score must be a finite number".to_owned());
+    }
+    if name.trim().is_empty() {
+        return Err("benchmark name must not be empty".to_owned());
+    }
+    if source.trim().is_empty() {
+        return Err("benchmark source must not be empty".to_owned());
+    }
+    let row = json!({
+        "name": name.trim(),
+        "score": score,
+        "source": source.trim(),
+        "observed_at": observed_at,
+    });
+    let envelope = json!({ "benchmarks": [row] });
+    let serialized = serde_json::to_string(&envelope)
+        .map_err(|error| format!("benchmark row is not serializable: {error}"))?;
+    if parse_public_benchmarks(&serialized, current_epoch_nanos()).is_empty() {
+        return Err("benchmark row is not publishable".to_owned());
+    }
+    Ok(())
 }
 
 fn parse_public_benchmarks(detail_json: &str, now_nanos: Option<i128>) -> Vec<PublicBenchmark> {

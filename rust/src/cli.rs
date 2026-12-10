@@ -657,6 +657,11 @@ pub enum DbCommand {
 #[derive(Debug, Subcommand)]
 pub enum ModelsCommand {
     Refresh,
+    /// Read the declared public model offering and its published set.
+    Offering {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -680,6 +685,76 @@ pub enum ModelInfoCommand {
     },
     Show {
         model_id: String,
+    },
+    /// Set or clear attributed third-party benchmark observations.
+    Benchmark(ModelInfoBenchmarkArgs),
+    /// Set operator-supplied facts for a catalog model.
+    Fact(ModelInfoFactArgs),
+    /// Choose whether public benchmark sources are hidden for one model.
+    HideBenchmarks {
+        model_id: String,
+        /// Whether benchmark sources are hidden (true or false).
+        #[arg(long, action = ArgAction::Set)]
+        hidden: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ModelInfoBenchmarkArgs {
+    #[command(subcommand)]
+    pub command: ModelInfoBenchmarkCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelInfoBenchmarkCommand {
+    Set {
+        model_id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        score: f64,
+        #[arg(long)]
+        source: String,
+        #[arg(long = "observed-at")]
+        observed_at: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Clear {
+        model_id: String,
+        /// Benchmark name; pair with --source to clear exactly one row.
+        #[arg(long)]
+        name: Option<String>,
+        /// Benchmark source; pair with --name to clear exactly one row.
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ModelInfoFactArgs {
+    #[command(subcommand)]
+    pub command: ModelInfoFactCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelInfoFactCommand {
+    Set {
+        model_id: String,
+        #[arg(long)]
+        family: Option<String>,
+        #[arg(long)]
+        license: Option<String>,
+        #[arg(long = "display-name")]
+        display_name: Option<String>,
+        #[arg(long = "operator-note")]
+        operator_note: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 

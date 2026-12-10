@@ -247,6 +247,7 @@ pub(in crate::server::dashboard) fn render_model_detail(
     model_id: &str,
     model_info: Option<&Value>,
     observations: &[Value],
+    facts_form: Option<&str>,
 ) -> String {
     let Some(info) = model_info else {
         return format!(
@@ -256,7 +257,44 @@ pub(in crate::server::dashboard) fn render_model_detail(
     };
     let mut body = render_model_info_detail(model_id, info);
     body.push_str(&render_model_observations(observations));
+    if let Some(csrf) = facts_form {
+        body.push_str(&render_model_facts_form(model_id, info, csrf));
+    }
     body
+}
+
+/// The console's form for the facts an operator supplies about one model.
+///
+/// The form writes through the same service the command-line tool uses, so
+/// the validation a row must pass is the validation the public reader uses.
+/// A benchmark score is a third party's claim: it is published with the party
+/// that produced it and the moment it was observed, or it is not published.
+pub(in crate::server::dashboard) fn render_model_facts_form(
+    model_id: &str,
+    info: &Value,
+    csrf: &str,
+) -> String {
+    let detail = info.get("detail").unwrap_or(&Value::Null);
+    let text = |key: &str| {
+        detail
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let family = text("family");
+    let license = text("license");
+    let display_name = text("display_name");
+    let operator_note = text("operator_note");
+    format!(
+        r#"<section class="panel"><h2>Operator facts</h2><p>These facts are published on the model's public page. A fact this instance does not hold reads as unknown, which is not the same as a zero. Publication grants no access.</p><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="facts"><input type="hidden" name="model_id" value="{model_id}"><label>Family <input name="family" maxlength="128" value="{family}"></label><label>License <input name="license" maxlength="128" value="{license}"></label><label>Display name <input name="display_name" maxlength="128" value="{display_name}"></label><label>Operator note <input name="operator_note" maxlength="256" value="{operator_note}"></label><label>Benchmark visibility <select name="hidden"><option value="">Unchanged</option><option value="1">Hidden</option><option value="0">Published</option></select></label><p><button type="submit">Save facts</button></p></form><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="benchmark"><input type="hidden" name="model_id" value="{model_id}"><label>Benchmark name <input name="benchmark_name" maxlength="128"></label><label>Benchmark score <input name="benchmark_score"></label><label>Benchmark source <input name="benchmark_source" maxlength="128" placeholder="the party that produced the score"></label><label>Observed at <input name="benchmark_observed_at" maxlength="40" placeholder="2026-12-01T00:00:00Z"></label><p><button type="submit">Add or replace benchmark</button></p></form><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="clear-benchmark"><input type="hidden" name="model_id" value="{model_id}"><label>Benchmark name <input name="benchmark_name" maxlength="128"></label><label>Benchmark source <input name="benchmark_source" maxlength="128"></label><p><button type="submit">Clear the named benchmark</button> <button type="submit" name="benchmark_name" value="">Clear every benchmark</button></p></form></section>"#,
+        csrf = html_escape(csrf),
+        model_id = html_escape(model_id),
+        family = html_escape(&family),
+        license = html_escape(&license),
+        display_name = html_escape(&display_name),
+        operator_note = html_escape(&operator_note),
+    )
 }
 
 pub(in crate::server::dashboard) fn render_model_info_detail(

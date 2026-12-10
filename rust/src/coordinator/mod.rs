@@ -15,6 +15,11 @@ mod semantic;
 mod streaming;
 mod wire_resolver;
 
+// The routing owner exposes its servable projection so the operator
+// surfaces read the same set the public pages read, rather than a second
+// definition of what this instance can serve.
+pub(crate) use endpoints::servable_model_ids_from_pairs;
+
 pub use attempt::{
     AttemptBuilder, AttemptError, AttemptInput, AttemptPreparation, PreparedUpstreamAttempt,
     UpstreamResponseEvidence,

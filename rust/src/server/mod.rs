@@ -19,7 +19,8 @@ use crate::server::public_site::{
     site_about, site_docs_api, site_docs_clients, site_docs_index, site_docs_limits,
     site_docs_models, site_docs_quickstart, site_docs_troubleshooting, site_faq, site_favicon,
     site_front_door, site_landing, site_logo, site_markdown_page, site_model, site_model_compare,
-    site_pricing, site_privacy, site_quickstart, site_robots, site_sitemap, site_stats, site_terms,
+    site_models, site_pricing, site_privacy, site_quickstart, site_robots, site_sitemap,
+    site_stats, site_terms,
 };
 use crate::server::registration::{
     site_invite_page, site_invite_submit, site_recover_page, site_recover_submit,
@@ -49,9 +50,9 @@ use dashboard::{
     timeseries_page, traces_page, unassign_user_plan, update_profile, usage_page, users_page,
 };
 use dashboard::{
-    create_plan, preview_markdown_page, remove_markdown_page, save_markdown_page,
-    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
-    site_page_editor, site_pages_page, update_plan,
+    create_plan, offering_page, preview_markdown_page, remove_markdown_page, save_markdown_page,
+    set_model_facts, set_offering, set_plan_public_listing, set_public_site_page,
+    set_public_site_state, site_editor_page, site_page_editor, site_pages_page, update_plan,
 };
 use dashboard::{
     grant_account_allowance, member_auto_topup, member_consent_submit, member_plan_checkout,
@@ -1587,6 +1588,7 @@ pub fn build_router(state: AppState) -> Router {
         router = router
             .route("/site", get(site_landing))
             .route("/site/stats", get(site_stats))
+            .route("/site/models", get(site_models))
             .route("/site/models/compare", get(site_model_compare))
             .route("/site/models/{model_id}", get(site_model))
             .route("/site/pricing", get(site_pricing))
@@ -1646,6 +1648,9 @@ pub fn build_router(state: AppState) -> Router {
             .route("/accounts", get(accounts_page))
             .route("/models", get(models_page))
             .route("/models/{*model_id}", get(model_detail_page))
+            // The operator's own facts about a model. The write goes through
+            // the same service the command line uses.
+            .route("/admin/models/facts", post(set_model_facts))
             .route("/latency", get(latency_page))
             .route("/events", get(events_page))
             .route("/timeseries", get(timeseries_page))
@@ -1682,6 +1687,13 @@ pub fn build_router(state: AppState) -> Router {
             .route("/admin/site", get(site_editor_page))
             .route("/admin/site/state", post(set_public_site_state))
             .route("/admin/site/page", post(set_public_site_page))
+            // The operator's declared public model offering: the editor and
+            // its mutations. Publication is a description of what the instance
+            // offers, and it grants no access.
+            .route(
+                "/admin/site/offering",
+                get(offering_page).post(set_offering),
+            )
             // The operator's own Markdown pages: a list, one editor, and the
             // three writes that create, change, and withdraw a page.
             .route("/admin/site/pages", get(site_pages_page))

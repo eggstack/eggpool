@@ -27,6 +27,8 @@ pub mod personal_upstream;
 pub mod provider_profile;
 pub mod providers;
 pub mod public_latency;
+pub mod public_model_facts;
+pub mod public_offering;
 pub mod public_site;
 pub mod public_site_content;
 pub mod public_site_docs;

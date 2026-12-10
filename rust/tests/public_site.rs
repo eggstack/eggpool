@@ -1546,6 +1546,28 @@ async fn an_unknown_documentation_topic_is_refused_at_the_gate_on_a_managed_inst
 }
 
 #[tokio::test]
+async fn the_stats_page_leads_with_a_display_title_and_a_freshness_stamp() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    let mut update = empty_state();
+    update.stats_enabled = true;
+    write_state(&database, "m024-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let app = build_router(app_state(public_config(), database).await);
+    let (status, _headers, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    // The reference guide dates its figures and gives the page a display
+    // title; the statistics page does the same, and its sections sit beside
+    // the title rather than inside a card that would nest them.
+    assert!(body.contains(r#"<h1 class="site-display">"#), "{body}");
+    assert!(body.contains(r#"class="site-page-lead""#), "{body}");
+    assert!(body.contains("<time datetime="), "{body}");
+    assert!(body.contains("site-freshness"), "{body}");
+}
+
+#[tokio::test]
 async fn the_stats_page_publishes_the_summary_the_freshness_line_and_the_chart() {
     let (_directory, database) = database().await;
     insert_probe_request(&database).await;
@@ -2171,6 +2193,7 @@ async fn the_discovery_documents_name_only_what_the_instance_publishes() {
             "https://gateway.example.test/site/docs/models",
             "https://gateway.example.test/site/docs/limits",
             "https://gateway.example.test/site/docs/troubleshooting",
+            "https://gateway.example.test/site/models",
         ],
         "{sitemap}"
     );

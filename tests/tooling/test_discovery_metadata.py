@@ -185,3 +185,12 @@ def test_the_sitemap_is_derived_from_the_mounted_vocabulary() -> None:
     assert len(re.findall(r'"/site/[a-z]*"', paths)) <= 1, (
         f"{SURFACE.relative_to(ROOT)} sitemap_paths must not hard-code a page list"
     )
+    # The model family's mount point is a named constant, so the sitemap and
+    # the router cannot drift apart.
+    assert "MODEL_DIRECTORY_PATH" in paths, (
+        f"{SURFACE.relative_to(ROOT)} sitemap_paths must take the model mount "
+        "from the code-owned constant"
+    )
+    assert '"/site/models"' not in paths, (
+        f"{SURFACE.relative_to(ROOT)} sitemap_paths must not hard-code the model mount"
+    )

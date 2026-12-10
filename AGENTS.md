@@ -44,7 +44,10 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   stored public-site content and the plan listing flag, `public_site_markdown.rs`
   the code-owned Markdown subset the operator's own pages are rendered from,
   `public_site_docs.rs`
-  code-owned public documentation topics, `public_stats.rs`
+  code-owned public documentation topics, `public_offering.rs`
+  the operator's stored public model offering and its published projection,
+  `public_model_facts.rs`
+  the pure model fact sheet and its provenance classes, `public_stats.rs`
   disclosure-safe public statistics projections (a rollup-backed week and a
   request-backed day), cache, and read budget,
   `email.rs` outbound SMTP + `registration.rs` pending registrations,
@@ -52,7 +55,7 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v84 immutable.
+  `rust/assets/db/migrations/` v1–v85 immutable.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
 - Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
@@ -107,6 +110,24 @@ dir, then `serve` (it daemonizes), curl, `stop`.
 
 ## Conventions agents miss
 
+- The public model offering chooses what the public site lists and nothing else.
+  `public_offering.rs` is the only store, the published set is the operator's
+  declaration intersected with the routing owner's servable projection, and
+  publication is never admission: an omitted model stays callable, and
+  `/v1/models`, discovery, admission, authorization, routing, and health are
+  unchanged. A fact carries its class, and unknown is never zero.
+- The public model directory is derived from the offering projection, never
+  from the catalogue or from traffic: a published model with no traffic still
+  has a page, an unpublished identifier gets the uniform not-found response,
+  and the comparison page's only caller-controlled input is the bounded pair
+  drawn from the published vocabulary, with the canonical at the unfiltered
+  path. A page's fact sheet and its benchmark panel read one set of rows, so
+  a page never denies a score it shows, and a compared benchmark row names
+  the model it belongs to.
+- The model-info store's producer is the operator path, and no external
+  fetcher exists in this build: an enabled external model-info source
+  publishes nothing, the configuration says so, and the catalogue refresh
+  merges rather than replaces, so an operator's own facts survive it.
 - Operator routing policy lives in SQLite (v69), not configuration: a stored
   row overrides, absence inherits the config baseline and then the upstream
   fact, and an unreadable snapshot fails closed. `models.expose_mode` stays
@@ -195,6 +216,34 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   themes; sprites are server-rendered SVG rectangles, not image assets. Keep the
   surface script-free and free of third-party assets, and keep every animation
   rule inside `@media (prefers-reduced-motion: no-preference)`.
+- The public data pages lead with a page head. The model page, the directory,
+  the comparison, and the statistics page render `site-page-head` with a
+  display title, and the model page adds a `site-crumbs` breadcrumb that keeps
+  the published identifier on the page. A fact sheet's label column is a label
+  and its value column is a metric, so both take the metric tile's roles, and
+  the class and the definition stay quiet because the methodology block states
+  them again. Only the text `public_model_facts::UNKNOWN` is set apart;
+  `NOT_PRICED` is a fact the instance holds, not an unknown one. The metric
+  strip is one strip divided by hairlines, not isolated cards, and the fact,
+  benchmark, and directory tables carry a width floor so a phone scrolls them
+  instead of crushing a column. A note is prose and reads at the reading
+  measure, and a table's column label reads as one word: the table scrolls
+  rather than splitting a label. Keep the published headings' text intact:
+  the closed milestones' tests pin it.
+- The public charts are drawn in the reference guide's two forms, and the pages
+  that carry them are flat. The statistics page's traffic chart is dense
+  columns with the period's labels across the top and a chip legend; the
+  model page's own daily traffic is a smooth area over a raw bar strip on a
+  dashed baseline with the days along the bottom, beside an aligned table of
+  the same figures. `rust/src/public_site.rs::SITE_CSS` owns the marks and
+  `server/public_site.rs` owns the renderers; the model's daily series is the
+  monthly projection the page already reads, so a model with no published row
+  states the empty state rather than drawing an empty chart. The statistics,
+  model, directory, and comparison pages render their sections through
+  `flat_sections`, so a section is separated by a hairline instead of nested
+  in a card, and a section head is a title and one sentence over a dotted
+  rule. Keep every published figure available as text, keep the marks inside
+  the projected palette roles, and keep the surface free of any program.
 - Public HTML carries its own stricter content security policy
   (`default-src 'none'`, `style-src 'unsafe-inline'`, `img-src 'self'`), and
   the console keeps its own. The statistics chart remains server-rendered

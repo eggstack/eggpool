@@ -111,7 +111,7 @@ def test_only_the_validated_period_is_caller_controlled() -> None:
 def test_the_page_labels_the_selected_period_and_its_source() -> None:
     """ADR-0031 replaces simultaneous fixed windows with one labelled period."""
     source = SURFACE.read_text(encoding="utf-8")
-    render_start = source.index("fn render_stats(")
+    render_start = source.index("fn render_stats_lead(")
     render_end = source.index("fn rounded_milliseconds(", render_start)
     renderer = source[render_start:render_end]
     assert "render_stats_freshness(stats)" in renderer
