@@ -1,6 +1,6 @@
 # Public Deployment Milestone 056 — The member's support and service-state surfaces
 
-Status: ready
+Status: implemented
 
 Repository baseline: `c7a80697` on `feat/routing-exposure-provider-family-correction`
 

@@ -1,6 +1,6 @@
 # Public Deployment Milestone 057 — The member's own request log
 
-Status: ready
+Status: implemented
 
 Repository baseline: `c7a80697` on `feat/routing-exposure-provider-family-correction`
 

@@ -1,6 +1,6 @@
 # Public Deployment Milestone 055 — The member's own client configuration
 
-Status: ready
+Status: implemented
 
 Repository baseline: `c7a80697` on `feat/routing-exposure-provider-family-correction`
 
