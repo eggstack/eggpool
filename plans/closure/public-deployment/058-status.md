@@ -15,13 +15,15 @@ Repository baseline reviewed: `6dfad915` on branch
 
 Implementation commits or pull requests:
 
-- Uncommitted change set at baseline `6dfad915`. The change set carries the
-  shared base-URL root derivation, the five production sites that now route
-  through it, the member's encoded model chooser, the escaped-once model note,
-  the unit and integration tests, the tooling guard, this closure record, the
-  roadmap rows, the registry rows, and the documentation. The untracked
-  capture tree and `mock.pid` are development artefacts and are not part of
-  the change set.
+- `6a4c49e1` — the implementation commit for M058: it carried the shared
+  base-URL root derivation, the five production sites that now route through
+  it, the member's encoded model chooser, the escaped-once model note, the
+  unit and integration tests, the tooling guard, this closure record, the
+  roadmap rows, the registry rows, and the documentation. The change set was
+  created from `6dfad915` on branch
+  `feat/routing-exposure-provider-family-correction`. The untracked capture
+  tree and `mock.pid` are development artefacts and are not part of the
+  change set.
 
 ## 1. Executive finding
 
@@ -51,11 +53,12 @@ rendered as `model-a&amp;b`. The note is now named once and escaped once,
 and the live capture shows the page naming the model the member chose.
 
 Nothing an operator or a member can read changed except that. The operator's
-eleven command-line snippets are byte-identical to what they were, measured
-against the baseline binary; the member's eleven configurations name the same
-origin, the same models, and the same environment variable; and the member's
-routes, the stored values, the migrations, and the published figures are
-untouched.
+eleven rendered configurations are byte-identical to what they were once the
+`opencode` renderer's own wall-clock warning timestamp is normalised out,
+measured against the baseline binary; the member's eleven configurations name
+the same origin, the same models, and the same environment variable; and the
+member's routes, the stored values, the migrations, and the published figures
+are untouched.
 
 ## 2. Requirement-to-evidence matrix
 
@@ -69,7 +72,7 @@ untouched.
 | The member's chooser writes an encoded query value | rust/src/server/member_surface.rs:1057 | pass | The live chooser carried `?model=acme-large` and `?model=model-a%26b`. |
 | The encoded value decodes back to the model it names | rust/src/server/member_surface.rs:1983 | pass | The server's own query extractor decoded the encoded identifier back to it, for `&`, `+`, `#`, `%`, a space, and a non-ASCII character. |
 | A model whose identifier holds a reserved character renders that model | rust/tests/public_member_surface.rs:1062 | pass | The resolved page named `This configuration names the model model-a&amp;b.` and never `model-a&amp;amp;b`. |
-| The operator's eleven command-line snippets are byte-identical to what they were | rust/src/operations/integrations.rs:231 | pass | The baseline binary and the implementation binary rendered all eleven against the same configuration and their digests match one for one. |
+| The operator's eleven rendered configurations are byte-identical to what they were, apart from the `opencode` renderer's own wall-clock warning timestamp | rust/src/operations/integrations.rs:231 | pass | The baseline binary and the implementation binary rendered all eleven against the same configuration; once that timestamp is normalised out, their digests match one for one. |
 | The member's eleven rendered configurations are unchanged by the milestone | rust/src/server/member_surface.rs:1274 | pass | The live index rendered eleven configurations naming the declared origin's API root and `EGGPOOL_API_KEY`, and no LAN address and no resolved credential. |
 | The member surface stays server-rendered and script-free | rust/src/server/member_surface.rs:286 | pass | The live index and the live target page carried no script element. |
 | The member's context builder is the only production site that changed | rust/src/operations/integrations.rs:1006 | pass | No route, stored value, migration, configuration leaf, or public page was added. |
@@ -294,8 +297,9 @@ member has no authorized model.
   production sites that carry a root call it.
 - The operator's command-line path is unchanged. It keeps resolving the
   operator's key, keeps its LAN-derived base URL, and keeps its lifecycle
-  actions; section 4 shows all eleven rendered snippets are byte-identical
-  before and after.
+  actions; section 4 shows all eleven rendered configurations are
+  byte-identical before and after once the renderer's own wall-clock warning
+  timestamp is normalised out.
 - The rendered base URL is the declared origin, not a LAN address. The
   member's context still reads `public_origin()`, and the live capture
   shows no LAN address in any of the eleven configurations.
@@ -394,7 +398,9 @@ character now resolves correctly.
   the third finding, the double-escaped model note, is recorded in the
   plan's own evidence, scope, and design sections.
 - Guards: `tests/tooling/test_member_client_configuration.py` pins the
-  shared derivation on the member's path and the encoded chooser.
+  shared derivation on the member's path and the encoded chooser, and
+  `tests/tooling/test_closure_record_citations.py` now covers milestones 35
+  through 59, so this record's own citations and vocabulary are checked by it.
 
 ## 10. Unresolved findings
 
@@ -411,9 +417,10 @@ No critical, high, or medium finding is open.
 Milestone 058 is closed, and the next dependency may proceed. The
 milestone's exit conditions are met: the root is one derivation on every
 path that carries one, the chooser's query value is encoded and decodes back
-to the model it names, the operator's eleven rendered snippets are
-byte-identical, and no route, published figure, stored value, migration, or
-configuration leaf was introduced. The deferred work the roadmap records — a
+to the model it names, the operator's eleven rendered configurations are
+byte-identical apart from the renderer's own wall-clock warning timestamp, and
+no route, published figure, stored value, migration, or configuration leaf was
+introduced. The deferred work the roadmap records — a
 playground, a client installer, and a written configuration into a member's
 machine — stays deferred.
 

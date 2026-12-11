@@ -19,8 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   normalised base URL. The per-target model chooser now carries the chosen
   model as a percent-encoded query value instead of an HTML-escaped one, so
   an identifier that holds a reserved character still resolves to the model
-  it names. The operator's own command-line output is unchanged, byte for
-  byte.
+  it names. The operator's own rendered command-line configurations are
+  unchanged, byte for byte, apart from the `opencode` renderer's own
+  timestamped warning line.
 - **A response carries one request identifier under two names, and the plan
   that said otherwise now says what the code does.** The gateway already
   wrote `X-Proxy-Request-Id` on the responses the coordinator built, and the

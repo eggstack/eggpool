@@ -15,13 +15,15 @@ Repository baseline reviewed: `6dfad915` on branch
 
 Implementation commits or pull requests:
 
-- Uncommitted change set at baseline `6dfad915`. The change set carries the
-  one owner that writes both response-identifier names, the ingress block
-  that keeps a client-supplied copy of either name off the provider hop, the
-  unit and integration tests, the tooling guard, this closure record, the
-  roadmap rows, the registry rows, the corrected M057 plan, and the
-  documentation. The untracked capture tree and `mock.pid` are development
-  artefacts and are not part of the change set.
+- `6a4c49e1` — the implementation commit for M059: it carried the one owner
+  that writes both response-identifier names, the ingress block that keeps a
+  client-supplied copy of either name off the provider hop, the unit and
+  integration tests, the tooling guard, this closure record, the roadmap
+  rows, the registry rows, the corrected M057 plan, and the documentation.
+  The change set was created from `6dfad915` on branch
+  `feat/routing-exposure-provider-family-correction`. The untracked capture
+  tree and `mock.pid` are development artefacts and are not part of the
+  change set.
 
 ## 1. Executive finding
 
@@ -349,7 +351,9 @@ require.
 - `plans/implementation/public-deployment/057-the-members-own-request-log.md`:
   three sentences are corrected and nothing else in that plan changed.
 - Guards: `tests/tooling/test_response_request_identifier.py` pins the
-  published documentation and the corrected M057 plan.
+  published documentation and the corrected M057 plan, and
+  `tests/tooling/test_closure_record_citations.py` now covers milestones 35
+  through 59, so this record's own citations and vocabulary are checked by it.
 
 ### The M057 plan's three corrected sentences, as they now read
 

@@ -171,9 +171,11 @@ milestone and is kept.
 
 ## 4. Invariants that must not regress
 
-- The operator's command-line output is byte-identical to what it was. The
-  operator's eleven rendered snippets must not change by one character, and
-  the operator's base-URL root must keep its current value on every path that
+- The operator's command-line output is byte-identical to what it was, apart
+  from the `opencode` renderer's own wall-clock warning line, which carries a
+  timestamp and is not part of the rendered configuration. The operator's
+  eleven rendered configurations must not change by one character, and the
+  operator's base-URL root must keep its current value on every path that
   produces one.
 - A member-facing configuration names the origin this instance declares for
   its public surface, never the integration resolver's LAN fallback, and
@@ -336,7 +338,8 @@ is the root above the prefix and is the same value the operator's context
 derives for the same base URL; and the operator's eleven command-line
 snippets, rendered by the binary at the baseline commit and by the binary at
 the implementation commit against the same configuration, are byte-identical
-with matching digests.
+with matching digests once the renderer's own wall-clock warning timestamp is
+normalised out.
 
 ## 8. Failure, cancellation, restart, contention semantics
 
@@ -375,9 +378,9 @@ No migration, no stored state, and no configuration leaf. The schema chain is
 unchanged.
 
 No rendered configuration changes. The operator's command-line output is
-unchanged byte for byte, and the member's eleven configurations name the same
-origin, the same model list, and the same environment variable they named
-before.
+unchanged byte for byte apart from the `opencode` renderer's own wall-clock
+warning line, and the member's eleven configurations name the same origin, the
+same model list, and the same environment variable they named before.
 
 Two behaviours change, and neither is visible in a shipped rendering:
 
@@ -465,8 +468,9 @@ The closure record must state which of these commands were actually run.
 - The member's model chooser writes an encoded query value, and the value the
   server decodes is the model the member chose, for every identifier shape.
 - A member's eleven rendered configurations are unchanged by this milestone.
-- The operator's eleven command-line snippets are byte-identical to what they
-  were, with matching digests.
+- The operator's eleven rendered configurations are byte-identical to what
+  they were, with matching digests, apart from the `opencode` renderer's own
+  wall-clock warning timestamp.
 - The member's pages remain server-rendered and script-free, and the public
   site's routes, pages, and figures are unchanged.
 - No route, stored value, migration, configuration leaf, or public page was

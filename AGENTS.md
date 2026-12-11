@@ -273,8 +273,9 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   `ServerState::public_origin()` — `[registration].base_url` — and never
   `resolve_advertised_base_url` or `detect_lan_ip`, and the rendered text
   carries the name `EGGPOOL_API_KEY` where the operator's path embeds a
-  resolved key. The operator's command-line output stays byte-identical; the
-  member's path is a separate entry point, not a widened operator context.
+  resolved key. The operator's command-line output stays byte-identical apart
+  from a renderer's own timestamped warning line; the member's path is a
+  separate entry point, not a widened operator context.
   Every context that carries a base-URL root derives it through one rule —
   the base URL without its `/v1` suffix — so a root means the same thing on
   every path that carries one, and the member's context derives it from its
