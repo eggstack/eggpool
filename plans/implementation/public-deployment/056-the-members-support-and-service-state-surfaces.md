@@ -76,6 +76,14 @@ and no upstream account, and discloses nothing about any member.
   tagline, intro, pricing copy, terms URL, and privacy URL
   (`rust/assets/db/migrations/0079_public_site_content.sql`), with the
   appearance overrides added additively in v80.
+- That singleton is already editable from the console: its editor renders
+  one form posting to `/admin/site/state`
+  (`rust/src/server/dashboard/render/site.rs`, `PublicSiteStateForm`,
+  `set_public_site_state`), and the form's fields are the stored columns.
+  Adding a column and its field is the established pattern, not a new one.
+- The migration head is `0085_public_model_offering.sql`, so the next free
+  version is `0086`, and `rust/assets/db/migrations/checksums.json` is the
+  manifest every migration's entry goes into.
 - The operator may already publish a visitor-facing support page through the
   bounded Markdown namespace `/site/pages/{slug}`, and such a page appears
   in the footer and in the public navigation when the operator marks it for
@@ -89,7 +97,11 @@ and no upstream account, and discloses nothing about any member.
   `rust/src/operations/status.rs` — a proxy status snapshot, per-provider
   health summaries, a runtime health summary, and an offline snapshot — and
   is the same aggregation the readiness check uses. It performs no outbound
-  probe and emits no secret.
+  probe and emits no secret. The snapshot's own proxy block carries
+  `status`, `ready`, `available`, `version`, `base_url`,
+  `uptime_seconds`, `model_count`, `routable_accounts`,
+  `enabled_accounts`, and `reason_code` (`ProxyHealthSummary`), so the
+  page must state which of those it reads rather than take the struct.
 - The intake paths an instance serves are already computed for the sign-in
   page: registration, recovery, and invitation availability
   (`rust/src/server/member_surface.rs`, `signin_actions`).
@@ -105,8 +117,11 @@ and no upstream account, and discloses nothing about any member.
 - Every console write stays CSRF-checked, administrator-fenced, audited, and
   redirecting.
 - The member page names no provider, no upstream account, no model owner,
-  and no request. It states the instance's own condition and the operator's
-  own contact.
+  and no request, and it publishes no account or model count. It reads an
+  allowlisted subset of the aggregation — `status`, `ready`, `available`,
+  `reason_code`, and the observation time — and nothing else, because the
+  struct it reads also carries `model_count`, `routable_accounts`, and
+  `enabled_accounts`.
 - The instance's service state is read from the existing aggregation. This
   milestone adds no outbound probe, no poller, and no background task.
 - The public site's route vocabulary, page vocabulary, figures, and
@@ -152,9 +167,15 @@ and no upstream account, and discloses nothing about any member.
 ## 6. Required production changes
 
 **Storage.** One additive migration adds one nullable, bounded text column
-to `public_site_state`. The column is absent by default, so an upgraded
-instance behaves exactly as it behaved before, and the checksums entry
-follows the repository's migration rule.
+to `public_site_state`. The migration is the next free version —
+`0086_*`, because `0085_public_model_offering.sql` is the head and v1–v85
+are immutable — and it takes an entry in
+`rust/assets/db/migrations/checksums.json`, the manifest the runtime
+manifest already lists. The column is absent by default, so an upgraded
+instance behaves exactly as it behaved before. Its bound is one number
+stated once and repeated in the Rust layer, 2048 bytes, matching
+`terms_url` and `privacy_url` beside it, because a tooling guard compares
+the Rust bound to the SQL bound.
 
 **The stored value.** The column holds the operator's contact destination:
 either an email address or an absolute http(s) address. The shape is
@@ -168,9 +189,12 @@ administrator-fenced, audited, and redirecting. An empty submission clears
 the value rather than storing an empty string.
 
 **The service state.** The page reads the instance's own condition from the
-existing aggregation in `rust/src/operations/status.rs`. The page states
-whether the instance is serving requests, whether it is ready, and, when it
-is not, a bounded reason drawn from the aggregation's own vocabulary. It
+existing aggregation in `rust/src/operations/status.rs`, through an
+allowlisted projection rather than the whole snapshot: `status`, `ready`,
+`available`, `reason_code`, and the observation time, and no account,
+model, version, or address figure. The page states whether the instance is
+serving requests, whether it is ready, and, when it is not, a bounded reason
+drawn from the aggregation's own vocabulary. It
 adds no probe, no poll, and no stored snapshot, so the page is true at the
 moment it is rendered and says so.
 
@@ -198,7 +222,8 @@ absolute http(s) address with the editor's own error wording.
 
 Acceptance evidence: an instance upgraded from the baseline behaves
 unchanged; a valid address is stored and read back; an invalid address is
-refused and nothing is stored; an empty submission clears the value.
+refused and nothing is stored; an empty submission clears the value; the SQL
+bound and the Rust bound are the same number and a tooling guard proves it.
 
 ### Work package B — The console editor field
 
@@ -223,9 +248,9 @@ the page free of a provider, an account, a model owner, and a request.
 
 Acceptance evidence: the page renders for a member; the page states the
 contact the operator declared and no other; the page states the instance's
-condition from the aggregation and names a provider nowhere; an
-administrator keeps the console; a closed instance keeps its console member
-surface.
+condition from the aggregation and names a provider nowhere; the page
+renders no account count and no model count; an administrator keeps the
+console; a closed instance keeps its console member surface.
 
 ### Work package D — The guard and the documentation
 
@@ -233,7 +258,8 @@ Intent: keep the page's disclosure boundary written down.
 
 Required changes: add a tooling guard that fails when the member support
 page or its renderer carries a provider identifier, an upstream account
-name, or an upstream secret; document the new stored column and the new
+name, an upstream secret, `model_count`, `routable_accounts`, or
+`enabled_accounts`; document the new stored column and the new
 member destination in the operator-facing documentation.
 
 Acceptance evidence: the guard fails against a renderer that names a
@@ -286,19 +312,23 @@ route vocabulary, its figures, and its disclosure boundary are unchanged.
 - Unit tests for the stored value: an absent value, a valid email address, a
   valid http(s) address, an invalid address, an over-long address, and a
   whitespace-bearing address.
+- Unit test for the service-state projection: it reads only the allowlisted
+  fields, and a rendered page carries no account count and no model count.
 - Integration tests in `rust/tests/public_member_surface.rs`: a member
   reaches the page; the page carries the operator's declared contact; the
-  page names no provider and no upstream account; the page renders a
-  refusal rather than a false condition when the service state cannot be
-  read; an administrator keeps the console; a closed instance keeps its
-  console member surface.
+  page names no provider and no upstream account; the page renders no
+  account count and no model count; the page renders a refusal rather than a
+  false condition when the service state cannot be read; an administrator
+  keeps the console; a closed instance keeps its console member surface.
 - Console tests for the editor write: the field round-trips, a
   non-administrator is refused, a missing CSRF token is refused, and the
   write is audited.
 - Migration test: an instance at the baseline schema upgrades and renders
   every page it rendered before.
 - Tooling test: the member support page's source carries no provider
-  identifier or upstream account name.
+  identifier, no upstream account name, and none of `model_count`,
+  `routable_accounts`, or `enabled_accounts`; and the Rust column bound
+  equals the SQL bound.
 - Rust tests run serially with `--test-threads=1`.
 
 ## 11. Required verification commands
@@ -330,9 +360,10 @@ The closure record must state which of these commands were actually run.
   row when it closes.
 - `plans/registry.md`: this milestone's status.
 - `CHANGELOG.md`: an entry naming the member support page.
-- `AGENTS.md`: a convention line, if the milestone introduces a rule a
-  later change would break — for example that the member support page
-  names no provider and no upstream account.
+- `AGENTS.md`: a convention line stating that the member support page
+  names no provider, no upstream account, and no account or model count, and
+  that the stored contact lives on `public_site_state` rather than in a
+  second table or a configuration leaf.
 
 ## 13. Acceptance criteria
 
@@ -363,8 +394,9 @@ subscription, or a notification.
 
 ## 15. Closure evidence required
 
-The closure record must contain: the exact baseline and the exact
-implementation commit; the migration and its checksums entry; the console
+The closure record must contain, with every code citation written as a
+`path:line` that resolves inside the repository: the exact baseline and the
+exact implementation commit; the migration and its checksums entry; the console
 editor's field before and after a write, with the audit row shown; the
 member page captured live from an isolated operator-public instance, read
 before the record is written; the captured markup searched for a provider
@@ -392,3 +424,8 @@ a new one, and it must not mint a new audit actor.
 The member surface is served under the public content security policy and
 carries no client program. A page that needs an interactive widget is
 out of scope by construction.
+
+The aggregation's struct is wider than this page. Read the allowlisted
+projection, not `ProxyStatusSnapshot` as a whole: `model_count`,
+`routable_accounts`, and `enabled_accounts` are operator facts, and taking
+the struct is the easiest disclosure mistake this milestone can make.

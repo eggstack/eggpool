@@ -31,7 +31,8 @@ Primary class: capability
 
 Give a member of an operator-public instance a ready-to-use client
 configuration for the supported coding harnesses, rendered from the member's
-own authorized models and the instance's advertised public base URL.
+own authorized models and the origin the instance declares for its public
+surface.
 
 Eleven client targets are already implemented and already render a correct
 configuration. They are reachable only through the operator's command-line
@@ -53,13 +54,16 @@ surface, ADR-0026 gives it a design system to render in, and ADR-0028 keeps it
 free of a client program. M005, M015, M017 and M054 are closed, so the public
 site, the operator-stored site content, the code-owned documentation, and the
 member surface all exist. The client renderers, the target vocabulary, and
-the advertised base URL all exist. The milestone adds no route to the public
-site, publishes no figure, stores no state, and needs no migration.
+the declared public origin all exist. The milestone adds no route to the
+public site, publishes no figure, stores no state, and needs no migration.
 
 The one open question this milestone answers is not architectural: it is
 whether a member-facing configuration may carry a resolved secret. It may
 not, and this milestone makes that a written invariant rather than a property
-of the operator path.
+of the operator path. The base-URL source is likewise decided rather than
+open: the origin the operator declares, through the projection the public
+surface already uses, not the integration resolver whose fallback is a LAN
+address.
 
 ## 3. Current implementation evidence
 
@@ -75,9 +79,9 @@ of the operator path.
   `ConfigsetupArgs` has no key flag
   (`rust/src/cli.rs`, `ConfigsetupArgs`).
 - The operator path derives the base URL from the machine's LAN address and
-  the configured port, not from the instance's advertised origin
-  (`rust/src/operations/integrations.rs`, `build_context` and
-  `build_endpoint_context`, `detect_lan_ip`).
+  the configured port, not from the origin the instance declares for its
+  public surface (`rust/src/operations/integrations.rs`, `build_context`
+  and `build_endpoint_context`, `detect_lan_ip`).
 - `Target::contains_secret` marks every target except codex and opencode as
   carrying the resolved secret inside the rendered artifact.
 - The portable client-configuration crate renders only codex and opencode
@@ -86,9 +90,20 @@ of the operator path.
 - A member-scoped, secret-free profile already exists:
   `GET /api/integrations/v1/profile` (`rust/src/server/mod.rs`) returns
   `AgentIntegrationProfileV1` — a base URL, the authorized model
-  projections, and a capability set — with the base URL resolved from the
-  advertised origin by `resolve_advertised_base_url`. Its response carries
-  no key.
+  projections, and a capability set — and its response carries no key
+  (`rust/src/server/health.rs`, `integration_profile`). Its base URL comes
+  from `resolve_advertised_base_url`, which is the configured
+  `[integrations].advertise_base_url` when the operator set one and a
+  detected LAN address otherwise, because the function falls back to the LAN
+  before it fails (`rust/src/operations/integrations.rs`,
+  `resolve_advertised_base_url`, `detect_lan_ip`). It is not the origin the
+  public site publishes.
+- The origin a public surface may publish is already projected, and it is a
+  different value: `ServerState::public_origin()` is
+  `[registration].base_url` with its trailing slash stripped, and `None`
+  when the operator declared none (`rust/src/server/mod.rs`). The robots
+  document and the page head are its only readers today
+  (`rust/src/server/public_site.rs`).
 - The public documentation topic `clients` instructs the reader to run
   `eggpool configsetup` and lists the eleven targets
   (`rust/src/public_site_docs.rs`, the `clients` topic).
@@ -102,9 +117,13 @@ of the operator path.
 - The operator's command-line path is unchanged. It keeps resolving the
   operator's key, keeps its LAN-derived base URL, and keeps its lifecycle
   actions. This milestone adds a member path beside it, not a change to it.
-- The rendered base URL is the instance's advertised public origin. A
+- The rendered base URL is the origin the operator declared for this
+  instance, not a LAN address and not the listen address. It is
+  `[registration].base_url` read through `ServerState::public_origin()`,
+  the one origin every absolute public URL on this instance already uses. A
   configuration a member copies must work from outside the operator's
-  network.
+  network, so the resolver that feeds the operator's command-line path is
+  never the member path's source.
 - The rendered model list is the member's own authorized models, from the
   same policy snapshot the request path enforces. A model the member may not
   call never appears.
@@ -121,10 +140,10 @@ of the operator path.
 
 ### In scope
 
-- A narrow client-snippet context that carries the base URL, the credential
-  placeholder, and the model list, separate from the operator's
-  `IntegrationContext`, which also carries file paths and mutation flags
-  that mean nothing for a member.
+- A narrow client-snippet context that carries the declared public origin,
+  the credential placeholder, and the model list, separate from the
+  operator's `IntegrationContext`, which also carries file paths and
+  mutation flags that mean nothing for a member.
 - The member's authorized model projection for the snippet, read from the
   same policy snapshot the inference path uses.
 - Two member routes: an index that lists every target with its rendered
@@ -161,15 +180,33 @@ snippet context is introduced beside `IntegrationContext`; the renderers
 take the narrow context, and the operator path converts its context into one.
 The portable crate is not widened.
 
-**The member context.** The snippet context carries the advertised base URL
-and its root, the credential placeholder, and the member's model list. It
-carries no configuration path, no host, no port, and no mutation flag,
-because a member context has none of those and a field that is always
+**The member context.** The snippet context carries the declared public
+origin and its API root, the credential placeholder, and the member's model
+list. It carries no configuration path, no host, no port, and no mutation
+flag, because a member context has none of those and a field that is always
 meaningless invites a reader to trust it.
 
+**The base URL.** The origin is `ServerState::public_origin()`, the
+`[registration].base_url` leaf this instance already publishes, never
+`resolve_advertised_base_url` and never `detect_lan_ip`. An instance that
+declared no origin renders no configuration and says so, because a
+configuration naming a guessed origin is worse than none. The API root is
+the origin with `/v1` appended, formed by the same
+`normalize_advertise_base_url` rule the operator leaf uses: a bare origin
+gains `/v1`, an origin already ending in `/v1` — including a reverse-proxy
+prefix such as `/prefix/v1` — is kept, and an origin carrying any other path
+is refused rather than rewritten. The member profile endpoint
+`/api/integrations/v1/profile` keeps its current resolver; changing it is a
+separate milestone, and this one neither reads nor changes it.
+
 **The placeholder.** One placeholder token is used everywhere, naming the
-environment variable the member's key belongs in. For a target whose client
-reads an environment variable, the rendered text is that variable's name and
+environment variable the member's key belongs in: the name
+`EGGPOOL_API_KEY`, held in one code-owned constant beside the snippet
+context in `rust/src/operations/integrations.rs` and reused by every
+target, because the operator path already renders that name for the two
+targets that carry no secret and the documentation names it too. For a
+target whose client reads an environment variable, the rendered text is
+that variable's name and
 the client resolves it. For a target whose client has a settings field, the
 rendered text carries the same variable name and the page says plainly that
 the member pastes their key into that field. The page never shows the
@@ -178,8 +215,12 @@ member's key, because the server does not have it.
 **The member page.** The index renders one section per target: the target's
 name, the client it configures, the rendered configuration, and the note
 that says where the key goes. The per-target page renders one target. Both
-are member routes behind the session gate, under the member surface's shell,
-with the member navigation gaining a destination.
+render in `rust/src/server/member_surface.rs`, the module that owns the
+member surface, and both go through the one existing gate,
+`member_surface::public_member_page`: an administrator keeps the console and
+a closed instance keeps its console member surface. The member navigation
+gains one destination through `MEMBER_DESTINATIONS`, a fixed-arity array,
+so adding an entry changes that constant's type as well as its rendering.
 
 **The documentation topic.** The `clients` topic keeps its place in the
 code-owned vocabulary and its path. Its words change: a member is told that
@@ -220,7 +261,8 @@ rendering an empty or a stale list.
 
 Acceptance evidence: a member with two authorized models sees those two and
 no other; a member with a snapshot that cannot be read sees a refusal and
-not an empty configuration.
+not an empty configuration; an instance that declared no public origin sees
+a refusal and not a configuration with a listen address in it.
 
 ### Work package C — The member's client-configuration pages
 
@@ -247,7 +289,9 @@ cannot run, and keep it that way.
 Required changes: rewrite the `clients` topic's text; add a tooling guard
 that fails when the topic names the operator's command as the member's
 path; add a tooling guard that fails when a member-facing rendered
-configuration carries a resolved secret or a LAN-derived base URL.
+configuration carries a resolved secret, and when the member path reaches
+for `resolve_advertised_base_url` or `detect_lan_ip` instead of the declared
+public origin.
 
 Acceptance evidence: the guard fails against a topic that names the
 operator's command as the reader's path; the guard fails against a renderer
@@ -262,9 +306,10 @@ Required changes: none beyond the capture.
 
 Acceptance evidence: on an isolated operator-public instance, a registered
 member signs in, opens the client-configuration page, copies the codex and
-cline configurations, and each names the instance's advertised public base
-URL, an authorized model, and the key's environment variable; a request made
-with that configuration and the member's key reaches the instance; the
+cline configurations, and each names the origin the instance declares for
+its public surface, an authorized model, and the key's environment variable;
+a request made with that configuration and the member's key reaches the
+instance; the
 captured pages are read at a desktop width and at a phone width.
 
 ## 8. Failure, cancellation, restart, contention semantics
@@ -273,12 +318,12 @@ The page is a read. A concurrent member browsing the page while the routing
 policy reloads sees the snapshot its own read observed; the page never mixes
 two generations, because the model projection is read once.
 
-If the advertised base URL cannot be resolved, the page refuses with the
-instance's own refusal wording rather than rendering a configuration with a
-missing origin. If the model policy snapshot cannot be read, the page
-refuses. Neither failure renders a partial configuration, because a
-configuration that names the wrong origin or the wrong model is worse than no
-configuration.
+If the instance declared no public origin, or the declared origin cannot be
+normalized to an API root, the page refuses with the instance's own refusal
+wording rather than rendering a configuration with a guessed origin. If the
+model policy snapshot cannot be read, the page refuses. Neither failure
+renders a partial configuration, because a configuration that names the
+wrong origin or the wrong model is worse than no configuration.
 
 The page holds no lock, opens no transaction it does not close, and writes
 nothing, so a cancelled request leaves no state and a restart leaves no
@@ -289,7 +334,8 @@ or not rendered.
 
 No migration. No stored state. No configuration leaf. No change to the
 operator's command-line behaviour, to the portable crate, to the inference
-path, or to the public site's routes, figures, or vocabulary.
+path, to `/api/integrations/v1/profile`, or to the public site's routes,
+figures, or vocabulary.
 
 The documentation topic's words change, which is a content change in a
 code-owned document and not a contract change. The tooling guard that pins
@@ -300,8 +346,11 @@ unchanged.
 
 - Unit tests in `rust/src/operations/integrations.rs`: every one of the
   eleven targets renders from the snippet context; the rendered text names
-  the environment variable and never a resolved key; the rendered base URL
-  is the supplied one.
+  `EGGPOOL_API_KEY` and never a resolved key; the rendered base URL is the
+  supplied origin and not a listen host.
+- Unit tests for the API root: a bare declared origin gains `/v1`, an origin
+  already ending in `/v1` is kept, a prefixed `/v1` is kept, and an origin
+  carrying any other path is refused.
 - Unit test: the operator path's rendered output is unchanged for all
   eleven targets.
 - Integration tests in `rust/tests/public_member_surface.rs`: a member
@@ -309,7 +358,9 @@ unchanged.
   stylesheet and the projected palette; every target renders; an unknown
   target is the uniform not-found response; an administrator keeps the
   console; a closed instance keeps the console member surface; a member
-  sees only their own authorized models.
+  sees only their own authorized models; an instance with no declared public
+  origin sees a refusal; both pages render through the single existing
+  member-surface gate.
 - Tooling test in `tests/tooling/`: the documentation topic does not name
   the operator's command as the member's path, and a member-facing
   renderer does not emit a resolved key or a LAN-derived base URL.
@@ -341,16 +392,17 @@ The closure record must state which of these commands were actually run.
   row when it closes.
 - `plans/registry.md`: this milestone's status.
 - `CHANGELOG.md`: an entry naming the member configuration page.
-- `AGENTS.md`: a convention line, if the milestone introduces a rule a
-  later change would break — for example that a member-facing configuration
-  carries an environment variable and never a resolved key.
+- `AGENTS.md`: a convention line stating that a member-facing
+  configuration carries an environment variable and never a resolved key,
+  and that its base URL is the declared public origin rather than the
+  integration resolver's LAN fallback.
 
 ## 13. Acceptance criteria
 
 - A member of an operator-public instance reaches a page that renders a
   client configuration for each of the eleven supported targets.
-- Every rendered configuration names this instance's advertised public base
-  URL and the name of the environment variable the member's key belongs in.
+- Every rendered configuration names this instance's declared public origin
+  and the name of the environment variable the member's key belongs in.
 - No rendered configuration contains a resolved credential.
 - Every model named in a rendered configuration is one the member may call.
 - The three targets that require an explicit model render with one.
@@ -361,9 +413,10 @@ The closure record must state which of these commands were actually run.
 
 ## 14. Stop conditions
 
-Stop and report rather than improvise when: the advertised base URL cannot
-be resolved for an operator-public instance; the member's model projection
-cannot be read; a renderer would have to change its output shape to carry a
+Stop and report rather than improvise when: the instance declares no public
+origin, or the only origin available is a LAN or listen address; the
+member's model projection cannot be read; a renderer would have to change
+its output shape to carry a
 placeholder; making the snippet work would require widening the portable
 crate's contract; the public surface would need a new route or a new
 palette role; the operator's command-line output would change; or the scope
@@ -371,8 +424,9 @@ grows into a playground, a credential surface, or an installer.
 
 ## 15. Closure evidence required
 
-The closure record must contain: the exact baseline and the exact
-implementation commit; the rendered configuration for each of the eleven
+The closure record must contain, with every code citation written as a
+`path:line` that resolves inside the repository: the exact baseline and the
+exact implementation commit; the rendered configuration for each of the eleven
 targets, captured from a live member session on an isolated operator-public
 instance, with any resolved secret demonstrably absent; the live proof that
 a request made with a copied configuration and the member's key reaches the
@@ -391,6 +445,12 @@ Rust tests are serial. Never run the tooling suite beside a cargo build.
 `rust/src/operations/integrations.rs` holds both the operator path and the
 new member path, so a change there is a change to a file the operator
 depends on. Keep the operator path byte-identical and prove it.
+
+The two base-URL sources look interchangeable and are not.
+`resolve_advertised_base_url` prefers `[integrations].advertise_base_url`
+and then a detected LAN address; `ServerState::public_origin()` is
+`[registration].base_url` and can be absent. The member path reads only the
+second, and an absent origin is a refusal, never a fallback.
 
 The public design system is `rust/src/public_site.rs::SITE_CSS`. A member
 page that needs a rule the member stylesheet does not have adds one there;
