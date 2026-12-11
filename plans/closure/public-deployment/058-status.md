@@ -343,7 +343,7 @@ No migration, no stored state, and no configuration leaf. The schema chain
 is unchanged.
 
 No rendered configuration changes for a member whose origin is a bare
-origin, and none for the operator. Two behaviours change, and neither is
+origin, and none for the operator. Three behaviours change, and none is
 visible in a shipped rendering before the change:
 
 - The base-URL root a context carries is derived by the shared rule. The
@@ -355,6 +355,10 @@ visible in a shipped rendering before the change:
   carried no reserved character is unchanged; a link whose value carried one
   now resolves to the model the member chose instead of to a truncated or
   altered parameter.
+- The note that names the chosen model is escaped once instead of twice. A
+  model identifier carrying an HTML-special character is rendered as the
+  identifier itself, where it previously rendered in its escaped form; the
+  shipped catalogue contains no such identifier, so no shipped page changes.
 
 A client that follows a member's chooser link keeps working, and one that
 copied a link by hand from a page whose identifier carried a reserved

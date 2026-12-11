@@ -76,7 +76,7 @@ to a visitor.
 | The published documentation names both headers and their relationship | docs/api-reference.md:21 | pass | The response-header note names both, says they carry the same identifier, and says a client-supplied copy of either is not forwarded upstream. |
 | The M057 plan no longer claims that no response-side request identifier header exists | plans/implementation/public-deployment/057-the-members-own-request-log.md:109 | pass | The two false sentences are corrected; the rest of the plan is unchanged. |
 | The request path's writes are unchanged | rust/src/coordinator/attempt.rs:664 | pass | The identifier was already computed and stored; this milestone only places it on the response, under two names. |
-| The member's request log is unchanged | rust/src/server/inference.rs:495 | pass | The log's read, its columns, its bound, its ordering, its pagination, and its guard are untouched. |
+| The member's request log is unchanged | rust/src/server/member_surface.rs:1835 | pass | The log's read, its columns, its bound, its ordering, its pagination, and its guard are untouched. |
 
 ## 3. Production implementation evidence
 
@@ -101,7 +101,7 @@ to a visitor.
   `rust/src/server/inference.rs:512`).
 - The ingress boundary: `rust/src/server/inference.rs:541`
   (`filtered_incoming_headers`) holds the blocked list, which now carries
-  fourteen names, and `rust/src/server/inference.rs:571` shows the alias
+  fourteen names, and `rust/src/server/inference.rs:552` shows the alias
   beside the member-facing name in it. A client-supplied copy of either name
   is therefore dropped before the provider hop.
 - The coordinator's own writes are unchanged:
@@ -240,6 +240,12 @@ state before the perturbation.
 The embedding response and the compaction response were not each captured
 live; both share the builders the unit tests exercise, and the finite
 response was captured live.
+
+The streamed error envelope — the `execution.error_body` branch of
+`finish_stream_execution` (`rust/src/server/inference.rs:335`, with the
+insertion at `rust/src/server/inference.rs:347`) — was not captured live and
+has no test of its own; it shares the insertion helper the streamed-success
+test exercises, and the live streamed capture was a success.
 
 The refusal produced before the handler was captured live as an
 unauthenticated `401`; a transport refusal and a throttle refusal before
