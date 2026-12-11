@@ -135,9 +135,10 @@ use render::OfferingModel;
 // The public-site renderer reuses the dashboard's escaping and HTML response
 // helpers instead of owning a second copy of either.
 use crate::theme::*;
-pub(in crate::server) use format::html_escape;
+use crate::user_budget::USAGE_ROW_CAP;
+pub(in crate::server) use format::{format_microdollar_usd, html_escape};
 use render::{
-    DASHBOARD_TABLE_OPEN, USAGE_ROW_CAP, UserAdminFacts, dashboard_page_with_body,
+    DASHBOARD_TABLE_OPEN, MemberVocabulary, UserAdminFacts, dashboard_page_with_body,
     dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
     render_dashboard_page_body, render_invitations_admin, render_member_upstream,
     render_model_detail, render_my_usage, render_offering_admin, render_overview,
@@ -153,6 +154,7 @@ use render::{
     render_bandwidth_page, render_models_page, render_timeseries_page, render_token_heatmap,
     render_traces_page,
 };
+pub(in crate::server) use response::apply_public_html_security_headers;
 pub(in crate::server) use response::html_response;
 pub(in crate::server) use response::public_html_response;
 use response::static_response;

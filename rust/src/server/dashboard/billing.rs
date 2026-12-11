@@ -458,6 +458,7 @@ pub(super) async fn member_billing_panel(
     state: &AppState,
     user_id: &str,
     csrf: &str,
+    vocabulary: MemberVocabulary,
 ) -> Result<String, &'static str> {
     if !state.server.accounting_enabled() {
         return Ok(String::new());
@@ -480,15 +481,18 @@ pub(super) async fn member_billing_panel(
         .await
         .map_err(|_| "balance unavailable")?;
     let facts = payments_facts(state.server.payments());
-    Ok(render::render_member_billing(render::MemberBillingInputs {
-        balance: &balance,
-        preference: &preference,
-        consent_current,
-        history: &history,
-        plans: &plans,
-        payments: &facts,
-        csrf,
-    }))
+    Ok(render::render_member_billing(
+        render::MemberBillingInputs {
+            balance: &balance,
+            preference: &preference,
+            consent_current,
+            history: &history,
+            plans: &plans,
+            payments: &facts,
+            csrf,
+        },
+        vocabulary,
+    ))
 }
 
 /// The overflow toggle is the member's own decision (ADR-0015 decision 2).

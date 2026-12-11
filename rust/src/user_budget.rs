@@ -5,6 +5,13 @@ use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
 use crate::db::{Database, DatabaseError};
 
+/// The most rows a usage query returns.
+///
+/// The query refuses a larger limit, and every surface that shows usage
+/// derives its truncation disclosure from this same number, so the console
+/// and the member surface disclose one limit rather than two.
+pub const USAGE_ROW_CAP: usize = 500;
+
 /// Durable downstream limit period.
 ///
 /// `day` and `month` are UTC calendar periods derived from one clock read.
@@ -469,7 +476,7 @@ impl UserBudgetService {
         since_utc: &str,
         limit: u16,
     ) -> Result<Vec<UserBudgetUsage>, UserBudgetError> {
-        if since_utc.len() != 10 || limit == 0 || limit > 500 {
+        if since_utc.len() != 10 || limit == 0 || limit > USAGE_ROW_CAP as u16 {
             return Err(UserBudgetError::InvalidRule);
         }
         let user_id = user_id.to_owned();
@@ -605,7 +612,7 @@ impl UserBudgetService {
         &self,
         limit: u16,
     ) -> Result<AdminUsageSnapshot, UserBudgetError> {
-        if limit == 0 || limit > 500 {
+        if limit == 0 || limit > USAGE_ROW_CAP as u16 {
             return Err(UserBudgetError::InvalidRule);
         }
         self.database

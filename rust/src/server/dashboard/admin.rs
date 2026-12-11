@@ -291,6 +291,16 @@ pub(super) fn mutation_error(error: impl std::fmt::Display, fallback: &'static s
     (StatusCode::BAD_REQUEST, fallback).into_response()
 }
 
+/// Whether this principal's member page belongs to the public product.
+///
+/// The deployment profile decides whether a public surface exists, and the
+/// principal's role decides whether the page is the member's. An
+/// administrator keeps the console, because the console is the operator's
+/// tool and the operator must not lose it.
+fn member_public_surface(state: &AppState, session: &crate::web_session::Principal) -> bool {
+    crate::server::member_surface::public_member_page(state, &session.role)
+}
+
 fn one_time_token_page(
     token: &str,
     return_path: &str,
@@ -708,6 +718,7 @@ pub(in crate::server) async fn usage_page(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,
+    headers: HeaderMap,
     Query(query): Query<ThemeQuery>,
 ) -> Response {
     let theme = selected_theme(
@@ -747,6 +758,29 @@ pub(in crate::server) async fn usage_page(
                 Ok(rules) => rules,
                 Err(_) => return degraded("usage unavailable"),
             };
+        if member_public_surface(&state, &session) {
+            let csrf = crate::web_session::csrf_cookie_value(&headers)
+                .filter(|token| crate::web_session::verify_csrf(&session, token))
+                .unwrap_or_default();
+            let body = crate::server::member_surface::usage_body(
+                &rules,
+                &rows,
+                &allowance,
+                &instance_rules,
+            );
+            let page = crate::server::member_surface::MemberPage {
+                title: "My usage",
+                description: "Your own requests, tokens, and remaining allowance.",
+                body,
+                active: "usage",
+                csrf: &csrf,
+                username: &session.username,
+            };
+            return crate::server::auth::public_session_html_response(
+                StatusCode::OK,
+                crate::server::member_surface::member_document(&state, &page).await,
+            );
+        }
         return html_response(render_my_usage(
             &session.username,
             &rules,
@@ -895,9 +929,10 @@ pub(in crate::server) async fn my_account_page(
         html_escape(&credential.label), html_escape(&credential.created_at),
         html_escape(credential.last_used_at.as_deref().unwrap_or("Never")), html_escape(&csrf), html_escape(&credential.id)
     )).collect::<String>();
-    let token_flash = crate::web_session::csrf_cookie_value(&headers)
-        .map(|_| "<p>New credentials are displayed only once when created. Store them in your client environment as EGGPOOL_API_KEY.</p>")
-        .unwrap_or_default();
+    // The one-time rule is a standing statement about the section, not a
+    // message about a credential that was just issued. A credential is shown
+    // once, when it is created; the account page never shows it again.
+    let credential_note = "<p>New credentials are displayed only once when created. Store them in your client environment as EGGPOOL_API_KEY.</p>";
     let theme = selected_theme(
         query
             .theme
@@ -925,22 +960,55 @@ pub(in crate::server) async fn my_account_page(
     let providers = crate::provider_profile::bundled_profiles()
         .map(|registry| registry.ids().map(str::to_owned).collect::<Vec<_>>())
         .unwrap_or_default();
-    let upstream = render_member_upstream(allowed, &upstreams, &providers, &csrf);
+    let public = member_public_surface(&state, &session);
+    let vocabulary = if public {
+        MemberVocabulary::Public
+    } else {
+        MemberVocabulary::Console
+    };
+    let upstream = if public {
+        crate::server::member_surface::upstream_body(allowed, &upstreams, &providers, &csrf)
+    } else {
+        render_member_upstream(allowed, &upstreams, &providers, &csrf)
+    };
     // The balance section renders nothing when accounting is off, so an
     // instance without a ledger shows no control it cannot honour. The
     // section is scoped to the session's own account by construction.
-    let billing = match super::billing::member_billing_panel(&state, &session.user_id, &csrf).await
-    {
-        Ok(section) => section,
-        Err(reason) => return degraded(reason),
-    };
+    let billing =
+        match super::billing::member_billing_panel(&state, &session.user_id, &csrf, vocabulary)
+            .await
+        {
+            Ok(section) => section,
+            Err(reason) => return degraded(reason),
+        };
+    if public {
+        let body = crate::server::member_surface::account_body(
+            &session.username,
+            &credentials,
+            &csrf,
+            &upstream,
+            &billing,
+        );
+        let page = crate::server::member_surface::MemberPage {
+            title: "My account",
+            description: "Your own client credentials, your own upstream account, and your own balance.",
+            body,
+            active: "account",
+            csrf: &csrf,
+            username: &session.username,
+        };
+        return crate::server::auth::public_session_html_response(
+            StatusCode::OK,
+            crate::server::member_surface::member_document(&state, &page).await,
+        );
+    }
     html_response(account_page_for_role(
         &session.role,
         "My account",
         "my-account",
         theme,
         &format!(
-            "<section class=\"panel\"><h1>My account</h1><p>Signed in as {}</p><p><a href=\"/usage\">My usage</a> · <a href=\"/my-account/models\">My accessible models</a> · <a href=\"/account\">Change password</a></p><section><h2>Personal client credentials</h2>{token_flash}<form method=\"post\" action=\"/account/tokens\"><label>Credential label <input name=\"label\" minlength=\"1\" maxlength=\"80\" required></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create credential</button></form><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Personal client credentials\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Label</th><th>Created</th><th>Last used</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table></div></section>{upstream}{billing}<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Log out</button></form></section>",
+            "<section class=\"panel\"><h1>My account</h1><p>Signed in as {}</p><p><a href=\"/usage\">My usage</a> · <a href=\"/my-account/models\">My accessible models</a> · <a href=\"/account\">Change password</a></p><section><h2>Personal client credentials</h2>{credential_note}<form method=\"post\" action=\"/account/tokens\"><label>Credential label <input name=\"label\" minlength=\"1\" maxlength=\"80\" required></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create credential</button></form><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Personal client credentials\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Label</th><th>Created</th><th>Last used</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table></div></section>{upstream}{billing}<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Log out</button></form></section>",
             html_escape(&session.username),
             html_escape(&csrf),
             html_escape(&csrf)
@@ -951,6 +1019,7 @@ pub(in crate::server) async fn my_account_page(
 pub(in crate::server) async fn my_models_page(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
     Query(query): Query<ThemeQuery>,
 ) -> Response {
     let lease = match state.runtime.acquire().await {
@@ -977,16 +1046,34 @@ pub(in crate::server) async fn my_models_page(
     } else {
         "This list is filtered by your current model policy."
     };
-    let models = available_models
-        .into_iter()
-        .map(|model| format!("<li><code>{}</code></li>", html_escape(&model)))
-        .collect::<String>();
     let theme = selected_theme(
         query
             .theme
             .as_deref()
             .unwrap_or(&state.server.dashboard_theme),
     );
+    if member_public_surface(&state, &session) {
+        let csrf = crate::web_session::csrf_cookie_value(&headers)
+            .filter(|token| crate::web_session::verify_csrf(&session, token))
+            .unwrap_or_default();
+        let body = crate::server::member_surface::models_body(&available_models, explanation);
+        let page = crate::server::member_surface::MemberPage {
+            title: "My models",
+            description: "The models your profile permits on this instance.",
+            body,
+            active: "models",
+            csrf: &csrf,
+            username: &session.username,
+        };
+        return crate::server::auth::public_session_html_response(
+            StatusCode::OK,
+            crate::server::member_surface::member_document(&state, &page).await,
+        );
+    }
+    let models = available_models
+        .into_iter()
+        .map(|model| format!("<li><code>{}</code></li>", html_escape(&model)))
+        .collect::<String>();
     html_response(account_page_for_role(
         &session.role,
         "My models",
@@ -1704,12 +1791,34 @@ pub(in crate::server) async fn create_personal_token(
     )
     .await
     {
-        Ok(credential) => one_time_token_page(
-            &credential.token,
-            "/my-account",
-            "This is your personal credential.",
-            &state.server.dashboard_theme,
-        ),
+        Ok(credential) => {
+            if member_public_surface(&state, &session) {
+                let csrf = crate::web_session::csrf_cookie_value(&headers)
+                    .filter(|token| crate::web_session::verify_csrf(&session, token))
+                    .unwrap_or_default();
+                let page = crate::server::member_surface::MemberPage {
+                    title: "Save this credential now",
+                    description: "This is your personal credential.",
+                    body: crate::server::member_surface::credential_body(
+                        &credential.token,
+                        "/my-account",
+                    ),
+                    active: "account",
+                    csrf: &csrf,
+                    username: &session.username,
+                };
+                return crate::server::auth::public_session_html_response(
+                    StatusCode::OK,
+                    crate::server::member_surface::member_document(&state, &page).await,
+                );
+            }
+            one_time_token_page(
+                &credential.token,
+                "/my-account",
+                "This is your personal credential.",
+                &state.server.dashboard_theme,
+            )
+        }
         Err(error) => mutation_error(error, "Could not create credential."),
     }
 }

@@ -10,6 +10,7 @@ mod auth;
 mod dashboard;
 mod health;
 mod inference;
+mod member_surface;
 mod middleware;
 mod payments;
 mod public_site;

@@ -41,28 +41,42 @@ pub(super) async fn login_page(
     peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
 ) -> Response {
     let connection = peer.as_ref().map(|extension| &extension.0.0);
-    let (status, html) = login_page_for_transport(connection, &headers, &state.server);
-    if status == StatusCode::FORBIDDEN {
+    if !web_auth_transport_allowed(connection, &headers, &state.server) {
         state.record_security_event(
             crate::security_events::SecurityEventCode::TransportRejected,
             crate::security_events::SecurityEventOutcome::Refused,
             crate::security_events::SecurityPrincipalKind::Anonymous,
             None,
         );
+        let html = if public_member_surface(&state.server) {
+            member_surface::sign_in_document(
+                &state,
+                "Secure sign-in required",
+                &member_surface::transport_refusal_body(),
+            )
+            .await
+        } else {
+            unsafe_login_transport_html()
+        };
+        return sign_in_response(&state.server, StatusCode::FORBIDDEN, html);
     }
-    sign_in_response(status, html)
+    let html = if public_member_surface(&state.server) {
+        member_surface::sign_in_document(&state, "Sign in", &member_surface::sign_in_body(None))
+            .await
+    } else {
+        login_html(None)
+    };
+    sign_in_response(&state.server, StatusCode::OK, html)
 }
 
-fn login_page_for_transport(
-    connection: Option<&eggserve_primitives::connection_info::ConnectionInfo>,
-    headers: &HeaderMap,
-    server: &ServerState,
-) -> (StatusCode, String) {
-    if web_auth_transport_allowed(connection, headers, server) {
-        (StatusCode::OK, login_html(None))
-    } else {
-        (StatusCode::FORBIDDEN, unsafe_login_transport_html())
-    }
+/// Whether this instance serves its member surface as part of the public
+/// product.
+///
+/// The deployment profile decides. An operator-public instance has a public
+/// surface, and a member's pages belong to it; a closed instance mounts no
+/// public surface at all, so its member pages keep the console shell.
+fn public_member_surface(server: &ServerState) -> bool {
+    server.deployment_profile.is_operator_public()
 }
 
 /// The refusal shown when the connection is neither local nor fronted by a
@@ -71,17 +85,18 @@ fn login_page_for_transport(
 /// It names the SSH port forward and the reverse-proxy path because that text
 /// is operator-facing documentation of the supported ways to reach the console,
 /// not a generic error, and it never asks for a credential.
-fn unsafe_login_transport_html() -> String {
-    session_document(
-        "Secure sign-in required",
-        &format!(
-            "<p class=\"status\" role=\"alert\">{}</p>\
-             <p>This connection is not local and is not protected by a trusted HTTPS proxy. EggPool did not request a username or password.</p>\
-             <p>For a solo headless device, use an SSH port forward such as <code>ssh -L 11300:127.0.0.1:11300 operator@device</code> and open <code>http://127.0.0.1:11300/login</code>.</p>\
-             <p>For a team server, use an operator-managed HTTPS reverse proxy or VPN.</p>",
-            html_escape("Browser sign-in requires HTTPS or loopback.")
-        ),
+fn unsafe_login_transport_body() -> String {
+    format!(
+        "<p class=\"status\" role=\"alert\">{}</p>\
+         <p>This connection is not local and is not protected by a trusted HTTPS proxy. EggPool did not request a username or password.</p>\
+         <p>For a solo headless device, use an SSH port forward such as <code>ssh -L 11300:127.0.0.1:11300 operator@device</code> and open <code>http://127.0.0.1:11300/login</code>.</p>\
+         <p>For a team server, use an operator-managed HTTPS reverse proxy or VPN.</p>",
+        html_escape("Browser sign-in requires HTTPS or loopback.")
     )
+}
+
+fn unsafe_login_transport_html() -> String {
+    session_document("Secure sign-in required", &unsafe_login_transport_body())
 }
 
 pub(super) async fn login_submit(
@@ -99,7 +114,17 @@ pub(super) async fn login_submit(
             crate::security_events::SecurityPrincipalKind::Anonymous,
             None,
         );
-        return sign_in_response(StatusCode::FORBIDDEN, unsafe_login_transport_html());
+        let html = if public_member_surface(&state.server) {
+            member_surface::sign_in_document(
+                &state,
+                "Secure sign-in required",
+                &member_surface::transport_refusal_body(),
+            )
+            .await
+        } else {
+            unsafe_login_transport_html()
+        };
+        return sign_in_response(&state.server, StatusCode::FORBIDDEN, html);
     }
     if !same_origin(&headers, secure) {
         state.record_security_event(
@@ -109,9 +134,11 @@ pub(super) async fn login_submit(
             None,
         );
         return sign_in_failure(
+            &state,
             StatusCode::FORBIDDEN,
             "Cross-origin sign-in is not allowed.",
-        );
+        )
+        .await;
     }
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
     // The account bucket is a hard refusal consulted before the credential
@@ -125,13 +152,15 @@ pub(super) async fn login_submit(
             None,
         );
         return sign_in_failure(
+            &state,
             StatusCode::TOO_MANY_REQUESTS,
             "Sign-in failed. Try again later.",
-        );
+        )
+        .await;
     }
     let access_state = match crate::identity::access_state(&state.database).await {
         Ok(access_state) => access_state,
-        Err(_) => return sign_in_unavailable(),
+        Err(_) => return sign_in_unavailable(&state).await,
     };
     if !matches!(access_state.as_str(), "admin_initialized" | "managed") {
         return no_store(
@@ -151,7 +180,12 @@ pub(super) async fn login_submit(
             crate::security_events::SecurityPrincipalKind::Anonymous,
             None,
         );
-        return sign_in_failure(StatusCode::UNAUTHORIZED, "Invalid username or password.");
+        return sign_in_failure(
+            &state,
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password.",
+        )
+        .await;
     };
     // A successful credential check clears the account's failure bucket, so a
     // run of failures that does not end in a successful sign-in is what
@@ -162,7 +196,7 @@ pub(super) async fn login_submit(
     crate::web_session::clear_login_failures(&form.username);
     let session = match crate::web_session::issue(&state.database, &user.id).await {
         Ok(session) => session,
-        Err(_) => return sign_in_unavailable(),
+        Err(_) => return sign_in_unavailable(&state).await,
     };
     state.record_security_event(
         crate::security_events::SecurityEventCode::SignInSucceeded,
@@ -196,9 +230,105 @@ pub(super) async fn login_submit(
 /// It links only the member destinations and exposes no administrative route
 /// and no administrative datum.
 pub(super) async fn member_landing_page(
+    State(state): State<AppState>,
     Extension(principal): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
 ) -> Response {
-    session_html_response(StatusCode::OK, member_landing_html(&principal.username))
+    if !member_surface::public_member_page(&state, &principal.role) {
+        return session_html_response(StatusCode::OK, member_landing_html(&principal.username));
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&principal, token))
+        .unwrap_or_default();
+    let models = member_model_count(&state, &principal.user_id).await;
+    let credentials =
+        match crate::identity::list_user_credentials(&state.database, &principal.user_id).await {
+            Ok(credentials) => credentials,
+            Err(_) => {
+                return member_error_response(
+                    &state,
+                    &principal,
+                    &csrf,
+                    "Account details unavailable.",
+                )
+                .await;
+            }
+        };
+    let budgets = crate::user_budget::UserBudgetService::new(state.database.clone());
+    let usage = match budgets
+        .usage(
+            &principal.user_id,
+            "0000-01-01",
+            crate::user_budget::USAGE_ROW_CAP as u16,
+        )
+        .await
+    {
+        Ok(usage) => usage,
+        Err(_) => {
+            return member_error_response(&state, &principal, &csrf, "Usage unavailable.").await;
+        }
+    };
+    let allowance = match budgets.current_allowance(&principal.user_id).await {
+        Ok(allowance) => allowance,
+        Err(_) => {
+            return member_error_response(&state, &principal, &csrf, "Usage unavailable.").await;
+        }
+    };
+    let body = member_surface::overview_body(
+        &principal.username,
+        models,
+        credentials.len(),
+        &usage,
+        &allowance,
+    );
+    let page = member_surface::MemberPage {
+        title: "Your account",
+        description: "Your own models, credentials, usage, and remaining allowance.",
+        body,
+        active: "overview",
+        csrf: &csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
+        StatusCode::OK,
+        member_surface::member_document(&state, &page).await,
+    )
+}
+
+/// How many models the member's own profile permits.
+///
+/// A member whose instance runs no model policy has no figure rather than a
+/// zero: the models page is where the instance's reason is stated.
+async fn member_model_count(state: &AppState, user_id: &str) -> Option<usize> {
+    let lease = state.runtime.acquire().await.ok()?;
+    let inference = lease.generation().inference();
+    let policy = inference.model_policy_service()?;
+    let snapshot = policy.snapshot(user_id).await.ok()?;
+    Some(inference.authorized_discovery_model_ids(&snapshot).len())
+}
+
+/// The member surface's error document.
+///
+/// A read that fails fails the page. It never renders a page that states a
+/// figure the instance could not read.
+async fn member_error_response(
+    state: &AppState,
+    principal: &crate::web_session::Principal,
+    csrf: &str,
+    message: &str,
+) -> Response {
+    let page = member_surface::MemberPage {
+        title: "Unavailable",
+        description: "This page could not be read.",
+        body: member_surface::member_error_body(message),
+        active: "",
+        csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        member_surface::member_document(state, &page).await,
+    )
 }
 
 pub(super) fn member_landing_html(username: &str) -> String {
@@ -232,21 +362,66 @@ pub(super) fn member_refusal_html() -> String {
     )
 }
 
+/// The refusal a non-administrator receives for an administrative path.
+///
+/// On an operator-public instance the refusal is part of the public product,
+/// so it carries the brand and a route back to the member's own surface.
+pub(super) async fn member_refusal_response(
+    state: &AppState,
+    principal: &crate::web_session::Principal,
+    headers: &HeaderMap,
+) -> Response {
+    if !member_surface::public_member_page(state, &principal.role) {
+        return session_html_response(StatusCode::FORBIDDEN, member_refusal_html());
+    }
+    let csrf = crate::web_session::csrf_cookie_value(headers)
+        .filter(|token| crate::web_session::verify_csrf(principal, token))
+        .unwrap_or_default();
+    let page = member_surface::MemberPage {
+        title: "Administrator access required",
+        description: "Your account does not have access to the administrator console.",
+        body: member_surface::admin_refusal_body(),
+        active: "",
+        csrf: &csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
+        StatusCode::FORBIDDEN,
+        member_surface::member_document(state, &page).await,
+    )
+}
+
 pub(super) async fn account_page(
+    State(state): State<AppState>,
     Extension(principal): Extension<crate::web_session::Principal>,
     headers: HeaderMap,
 ) -> Response {
     let csrf = crate::web_session::csrf_cookie_value(&headers)
         .filter(|token| crate::web_session::verify_csrf(&principal, token));
     let csrf = csrf.unwrap_or_default();
-    session_html_response(
+    if !member_surface::public_member_page(&state, &principal.role) {
+        return session_html_response(
+            StatusCode::OK,
+            account_html(
+                &principal.username,
+                principal.must_change_password,
+                &csrf,
+                principal.role == "admin",
+            ),
+        );
+    }
+    let body = member_surface::password_body(&csrf, principal.must_change_password);
+    let page = member_surface::MemberPage {
+        title: "Password",
+        description: "Change the password you use to sign in to this instance.",
+        body,
+        active: "password",
+        csrf: &csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
         StatusCode::OK,
-        account_html(
-            &principal.username,
-            principal.must_change_password,
-            &csrf,
-            principal.role == "admin",
-        ),
+        member_surface::member_document(&state, &page).await,
     )
 }
 
@@ -637,8 +812,18 @@ fn account_error_html(message: &str) -> String {
 }
 
 /// One presentation for every sign-in failure.
-fn sign_in_failure(status: StatusCode, message: &str) -> Response {
-    sign_in_response(status, sign_in_failure_html(message))
+async fn sign_in_failure(state: &AppState, status: StatusCode, message: &str) -> Response {
+    let html = if public_member_surface(&state.server) {
+        member_surface::sign_in_document(
+            state,
+            "Sign in",
+            &member_surface::sign_in_body(Some(message)),
+        )
+        .await
+    } else {
+        sign_in_failure_html(message)
+    };
+    sign_in_response(&state.server, status, html)
 }
 
 /// The document every sign-in failure renders: the shared document with a
@@ -651,13 +836,34 @@ fn sign_in_failure_html(message: &str) -> String {
 /// middleware returns before it applies the `no-store` header that every
 /// session-authenticated response carries. The sign-in surface must set the
 /// header itself.
-fn sign_in_response(status: StatusCode, html: String) -> Response {
+///
+/// The sign-in page is the public product's front door on an operator-public
+/// instance, and it is script-free, so it is served under the public content
+/// security policy there: the browser refuses to run a script on it even if
+/// one were introduced by mistake. A closed instance keeps the console's own
+/// policy, because the console's document loads the console's own stylesheet
+/// and script.
+fn sign_in_response(server: &ServerState, status: StatusCode, html: String) -> Response {
+    if public_member_surface(server) {
+        return public_session_html_response(status, html);
+    }
     session_html_response(status, html)
 }
 
 pub(super) fn session_html_response(status: StatusCode, html: String) -> Response {
     let mut response = (status, Html(html)).into_response();
     super::dashboard::apply_html_security_headers(&mut response);
+    no_store(response)
+}
+
+/// A session page of the public member surface.
+///
+/// The member surface carries no client program, so it is served under the
+/// public content security policy: the browser refuses to run a script on
+/// it even if one were introduced by mistake.
+pub(super) fn public_session_html_response(status: StatusCode, html: String) -> Response {
+    let mut response = (status, Html(html)).into_response();
+    super::dashboard::apply_public_html_security_headers(&mut response);
     no_store(response)
 }
 
@@ -669,11 +875,13 @@ pub(super) fn sign_in_handoff_response() -> Response {
     no_store(Redirect::to("/login").into_response())
 }
 
-fn sign_in_unavailable() -> Response {
+async fn sign_in_unavailable(state: &AppState) -> Response {
     sign_in_failure(
+        state,
         StatusCode::SERVICE_UNAVAILABLE,
         "Authentication service unavailable.",
     )
+    .await
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -706,9 +914,13 @@ mod tests {
     use super::*;
 
     fn test_server() -> ServerState {
+        test_server_with_profile(DeploymentProfile::Local)
+    }
+
+    fn test_server_with_profile(deployment_profile: DeploymentProfile) -> ServerState {
         ServerState {
             api_key: None,
-            deployment_profile: DeploymentProfile::Local,
+            deployment_profile,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -863,7 +1075,7 @@ mod tests {
             unsafe_login_transport_html(),
         ] {
             assert!(html.contains("role=\"alert\""), "{html}");
-            let response = sign_in_response(StatusCode::FORBIDDEN, html);
+            let response = sign_in_response(&test_server(), StatusCode::FORBIDDEN, html);
             assert_eq!(
                 response
                     .headers()
@@ -880,6 +1092,31 @@ mod tests {
             );
             assert_html_security_headers(&response);
         }
+    }
+
+    #[test]
+    fn the_public_sign_in_page_carries_the_public_content_security_policy() {
+        // The public sign-in page is script-free, so it is served under the
+        // public policy: the browser refuses to run a script on it even if
+        // one were introduced by mistake.
+        let server = test_server_with_profile(DeploymentProfile::PublicInvited);
+        let response = sign_in_response(&server, StatusCode::OK, "<html></html>".to_owned());
+        assert_eq!(
+            response
+                .headers()
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some(
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            )
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, max-age=0")
+        );
     }
 
     #[test]
@@ -960,19 +1197,26 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("trusted.example"));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        let (status, html) = login_page_for_transport(Some(&connection), &headers, &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
-        assert!(!html.contains("name=\"username\""));
-        assert!(html.contains("ssh -L 11300:127.0.0.1:11300"));
+        assert!(!web_auth_transport_allowed(
+            Some(&connection),
+            &headers,
+            &server
+        ));
+        let refusal = unsafe_login_transport_body();
+        assert!(!refusal.contains("type=\"password\""));
+        assert!(!refusal.contains("name=\"username\""));
+        assert!(refusal.contains("ssh -L 11300:127.0.0.1:11300"));
     }
 
     #[test]
     fn login_get_fails_closed_for_missing_peer_and_ambiguous_proxy_scheme() {
         let server = test_server();
-        let (status, html) = login_page_for_transport(None, &HeaderMap::new(), &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
+        assert!(!web_auth_transport_allowed(
+            None,
+            &HeaderMap::new(),
+            &server
+        ));
+        assert!(!unsafe_login_transport_body().contains("type=\"password\""));
 
         let proxy = eggserve_primitives::connection_info::ConnectionInfo::new(
             None,
@@ -983,18 +1227,16 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
         headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
-        let (status, html) = login_page_for_transport(Some(&proxy), &headers, &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
+        assert!(!web_auth_transport_allowed(Some(&proxy), &headers, &server));
+        assert!(!unsafe_login_transport_body().contains("type=\"password\""));
 
         headers.clear();
         headers.insert(
             "x-forwarded-proto",
             HeaderValue::from_bytes(b"https\xff").expect("opaque header value"),
         );
-        let (status, html) = login_page_for_transport(Some(&proxy), &headers, &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
+        assert!(!web_auth_transport_allowed(Some(&proxy), &headers, &server));
+        assert!(!unsafe_login_transport_body().contains("type=\"password\""));
     }
 
     #[test]
@@ -1009,16 +1251,18 @@ mod tests {
             )
         };
         let loopback = make_connection("127.0.0.1:3000");
-        let (status, html) = login_page_for_transport(Some(&loopback), &HeaderMap::new(), &server);
-        assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("type=\"password\""));
+        assert!(web_auth_transport_allowed(
+            Some(&loopback),
+            &HeaderMap::new(),
+            &server
+        ));
+        assert!(login_html(None).contains("type=\"password\""));
 
         let proxy = make_connection("192.0.2.10:443");
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        let (status, html) = login_page_for_transport(Some(&proxy), &headers, &server);
-        assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("type=\"password\""));
+        assert!(web_auth_transport_allowed(Some(&proxy), &headers, &server));
+        assert!(login_html(None).contains("type=\"password\""));
     }
 
     #[test]

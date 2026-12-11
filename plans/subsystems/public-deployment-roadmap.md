@@ -2612,6 +2612,46 @@ session, and geography facts, which ADR-0036 decision 10 defers, and the
 guide's tile grids and watermark numerals, which this surface's type system
 does not reproduce.
 
+### Milestone 54 — The member surface is the public product
+
+Class: polish
+
+Objective: make the signed-in member's own pages part of the public product
+rather than a doorway into the operator console.
+
+Dependencies: none hard. ADR-0019 keeps the public surface a distinct surface
+from the console, ADR-0022 and ADR-0026 give it its own type and pixel
+design systems, and ADR-0028 keeps it free of a client program, so the pages
+this milestone redraws have a design language to redraw them in. M017 and the
+on-prem member access line are closed, so the member routes, the session
+layer, and the registration surface are stable.
+
+Deliverable boundary: the member's own pages — the sign-in page, the
+overview, the account, the models, the usage, the password, the one-time
+credential page, and the administrative refusal — rendered in the public
+design language with the operator's brand, the projected public palette, the
+public navigation, a member navigation, and a route back to the public site;
+the console's default anchor colour; and the console's own member pages
+regaining their navigation on a phone. No route, query, figure, stored value,
+migration, or configuration leaf.
+
+Identifier: `plans/implementation/public-deployment/054-the-member-surface-is-the-public-product.md`.
+
+User or operator value: a member of a public instance reads the same instance
+the visitor reads, under the operator's brand, and reaches their own
+destinations on a phone.
+
+Exit conditions: the sign-in page carries the brand, links back to the public
+site, and offers the intake paths the instance serves; every member page
+carries the public stylesheet, the projected palette, the brand, the public
+navigation, a member navigation, and a route back to the site; no member page
+loads a console stylesheet or carries a client program; the member navigation
+is reachable at a phone width; an administrator and a closed instance keep the
+console; and every member feature still works.
+
+Deferred work: none. The milestone changes no route, query, figure, stored
+value, migration, or configuration leaf.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -2808,3 +2848,4 @@ invariant in §2 regressed.
 | 51 | closed | `plans/implementation/public-deployment/051-the-model-facts-the-instance-supplies.md` | `plans/closure/public-deployment/051-status.md` | None. No hard dependency; ADR-0032 and ADR-0036 are accepted and M041 is closed. The external enrichment engine stays deferred, and the legacy flat plan 161's premise is superseded. Implemented and closed at baseline `526bc67d`: the audited fact-supply service, the merge-preserving refresh, the command-line surface, and the truthful configuration notice landed. |
 | 52 | closed | `plans/implementation/public-deployment/052-the-reference-aligned-public-surface.md` | `plans/closure/public-deployment/052-status.md` | None. No hard dependency; ADR-0022, ADR-0026, and ADR-0036 are accepted and M047 to M051 are closed. A polish pass over closed scope: no figure, window, section, route, query, palette role, or program changed. Implemented and closed at baseline `526bc67d`: the page head, the fact tables' roles, the connected metric strip, the unknown value, the freshness stamp, the phone-width floors, the reading measure, and the whole column label landed. |
 | 53 | closed | `plans/implementation/public-deployment/053-the-reference-aligned-charts-and-sections.md` | `plans/closure/public-deployment/053-status.md` | None. No hard dependency; ADR-0022, ADR-0026, ADR-0028, ADR-0029, and ADR-0036 are accepted and M047 to M052 are closed. A polish pass over closed scope: no published figure, window, section, route, query, palette role, font, or program changed. Implemented and closed at baseline `526bc67d`: the dense traffic columns with their labels across the top, the chip legend, the model page's own daily area chart over its raw strip, the aligned table of the same figures, and the flat sections with their section heads landed. |
+| 54 | closed | `plans/implementation/public-deployment/054-the-member-surface-is-the-public-product.md` | `plans/closure/public-deployment/054-status.md` | None. No hard dependency; ADR-0019, ADR-0022, ADR-0026, and ADR-0028 are accepted and M017 and the on-prem member access line are closed. A polish pass over closed scope: no route, query, figure, stored value, migration, or configuration leaf changed. Implemented and closed at baseline `526bc67d`: the member surface's own module, the public sign-in page, the member's own overview, the unified profile-and-role gate, and the console's default anchor rule landed. |

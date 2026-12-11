@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A member of a public instance is served the public product, not the operator's console.**
+  Under an operator-public deployment profile the sign-in page and every page a member owns — the
+  overview, the account, the models, the usage, the password, the one-time credential page, and the
+  administrative refusal — render in the public design language: the operator's brand, the projected
+  public palette, the public navigation, a member navigation that scrolls rather than wraps, a route
+  back to the public site, and a sign-out action that posts the session's request token. The surface
+  is server-rendered and carries no client program, so it is served under the public content security
+  policy. The sign-in page is the product's front door rather than a bare form: it names the brand
+  and offers the intake paths the instance actually serves. The member's overview states the
+  member's own models, credentials, usage, and remaining allowance, and a newly issued credential is
+  still shown once and never again. One gate decides all of this, and it takes the deployment profile
+  and the principal's role, so a closed instance and an administrator keep the console unchanged. The
+  console's own defects were repaired with it: an in-content link now takes the theme's link colour
+  instead of the browser's blue, and the console's member pages regain the navigation burger that
+  reveals their navigation on a phone. No route, query, figure, stored value, migration, or
+  configuration leaf changed, and no member feature changed its behaviour.
 - **An operator can declare which models this instance offers to everyone.** The public
   model offering is stored, ordered operator state, bounded at one hundred models, edited in the
   console at `/admin/site/offering` and read with `eggpool models offering`. The published set is

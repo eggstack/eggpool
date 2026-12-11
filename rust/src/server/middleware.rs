@@ -237,10 +237,7 @@ pub(super) async fn authenticate(
             crate::security_events::SecurityPrincipalKind::BrowserSession,
             Some(&principal.user_id),
         );
-        return super::auth::session_html_response(
-            StatusCode::FORBIDDEN,
-            super::auth::member_refusal_html(),
-        );
+        return super::auth::member_refusal_response(&state, &principal, request.headers()).await;
     }
     if principal.must_change_password
         && !matches!(path.as_str(), "/account" | "/account/password" | "/logout")

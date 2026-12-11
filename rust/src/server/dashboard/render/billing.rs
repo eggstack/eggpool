@@ -222,6 +222,31 @@ pub(in crate::server::dashboard) struct MemberBillingInputs<'a> {
     pub(in crate::server::dashboard) csrf: &'a str,
 }
 
+/// The vocabulary a member's money section speaks.
+///
+/// The console and the public product state the same facts and post to the
+/// same member paths; only the wrapper differs. One set of facts and one set
+/// of terms, so the two surfaces cannot drift apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::server::dashboard) enum MemberVocabulary {
+    /// The operator console.
+    Console,
+    /// The public product.
+    Public,
+}
+
+/// One section, in the vocabulary the surface speaks.
+fn section(vocabulary: MemberVocabulary, title: &str, public_note: &str, body: &str) -> String {
+    match vocabulary {
+        MemberVocabulary::Console => {
+            format!("<section><h2>{}</h2>{body}</section>", html_escape(title))
+        }
+        MemberVocabulary::Public => {
+            crate::server::member_surface::section(title, public_note, body)
+        }
+    }
+}
+
 /// Render the member balance, the overflow control, the purchase actions, the
 /// automatic top-up settings, the consent control, and the posting history.
 ///
@@ -230,6 +255,7 @@ pub(in crate::server::dashboard) struct MemberBillingInputs<'a> {
 /// crafted body cannot act on another member's ledger.
 pub(in crate::server::dashboard) fn render_member_billing(
     inputs: MemberBillingInputs<'_>,
+    vocabulary: MemberVocabulary,
 ) -> String {
     let MemberBillingInputs {
         balance,
@@ -259,9 +285,19 @@ pub(in crate::server::dashboard) fn render_member_billing(
     let history_table = if history.is_empty() {
         "<p role=\"status\">No postings yet.</p>".to_owned()
     } else {
-        format!(
-            "<div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Bucket</th><th>Kind</th><th>Amount</th><th>UTC time</th></tr></thead><tbody>{history_rows}</tbody></table></div>",
-        )
+        match vocabulary {
+            MemberVocabulary::Console => {
+                "<div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Bucket</th><th>Kind</th><th>Amount</th><th>UTC time</th></tr></thead><tbody>"
+                    .to_owned()
+                    + &history_rows
+                    + "</tbody></table></div>"
+            }
+            MemberVocabulary::Public => crate::server::member_surface::table(
+                "Posting history",
+                &["Bucket", "Kind", "Amount", "UTC time"],
+                &history_rows,
+            ),
+        }
     };
     let period_end = balance
         .period_end
@@ -287,7 +323,7 @@ pub(in crate::server::dashboard) fn render_member_billing(
         .collect::<String>();
     let plan_form = if payments.checkout && !priced.is_empty() {
         format!(
-            "<form method=\"post\" action=\"/account/billing/plan\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Plan <select name=\"plan_id\">{priced}</select></label> <button type=\"submit\">Continue to payment</button></form>",
+            "<form class=\"site-form\" method=\"post\" action=\"/account/billing/plan\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Plan <select name=\"plan_id\">{priced}</select></label> <button type=\"submit\">Continue to payment</button></form>",
             html_escape(csrf),
         )
     } else {
@@ -295,7 +331,7 @@ pub(in crate::server::dashboard) fn render_member_billing(
     };
     let topup_form = if payments.checkout {
         format!(
-            "<form method=\"post\" action=\"/account/billing/topup\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Amount (whole dollars) <input name=\"amount_dollars\" type=\"number\" min=\"1\" max=\"{}\" step=\"1\" value=\"{}\" required></label> <button type=\"submit\">Continue to payment</button></form>",
+            "<form class=\"site-form\" method=\"post\" action=\"/account/billing/topup\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Amount (whole dollars) <input name=\"amount_dollars\" type=\"number\" min=\"1\" max=\"{}\" step=\"1\" value=\"{}\" required></label> <button type=\"submit\">Continue to payment</button></form>",
             html_escape(csrf),
             payments.max_amount_microdollars / 1_000_000,
             payments.default_amount_microdollars / 1_000_000,
@@ -319,7 +355,7 @@ pub(in crate::server::dashboard) fn render_member_billing(
     let auto_disabled = if consent_current { "" } else { " disabled" };
     let auto_form = if payments.configured {
         format!(
-            "<form method=\"post\" action=\"/account/billing/auto-topup\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><p><label><input type=\"checkbox\" name=\"enabled\"{auto_checked}{auto_disabled}> Top up automatically when my prepaid balance falls below the threshold</label></p><p><label>Top-up amount (whole dollars) <input name=\"amount_dollars\" type=\"number\" min=\"1\" max=\"{max}\" step=\"1\" value=\"{auto_amount}\"></label> <label>Threshold (whole dollars) <input name=\"threshold_dollars\" type=\"number\" min=\"0\" max=\"{max}\" step=\"1\" value=\"{auto_threshold}\"></label></p><button type=\"submit\">Save automatic top-up</button></form>",
+            "<form class=\"site-form\" method=\"post\" action=\"/account/billing/auto-topup\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><p><label><input type=\"checkbox\" name=\"enabled\"{auto_checked}{auto_disabled}> Top up automatically when my prepaid balance falls below the threshold</label></p><p><label>Top-up amount (whole dollars) <input name=\"amount_dollars\" type=\"number\" min=\"1\" max=\"{max}\" step=\"1\" value=\"{auto_amount}\"></label> <label>Threshold (whole dollars) <input name=\"threshold_dollars\" type=\"number\" min=\"0\" max=\"{max}\" step=\"1\" value=\"{auto_threshold}\"></label></p><button type=\"submit\">Save automatic top-up</button></form>",
             csrf = html_escape(csrf),
             max = payments.max_amount_microdollars / 1_000_000,
         )
@@ -333,7 +369,7 @@ pub(in crate::server::dashboard) fn render_member_billing(
         )
     } else {
         format!(
-            "<p>Automatic top-up is a charge you authorize in advance: it runs without further action from you when your prepaid balance falls below your threshold, for the amount you set, through the operator's payment service. EggPool stores no card or payment instrument. Accept terms version <strong>{}</strong> to enable it, and clear the checkbox above at any time to stop it.</p><form method=\"post\" action=\"/account/billing/consent\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"accepted\" required> I accept these terms</label> <button type=\"submit\">Record acceptance</button></form>",
+            "<p>Automatic top-up is a charge you authorize in advance: it runs without further action from you when your prepaid balance falls below your threshold, for the amount you set, through the operator's payment service. EggPool stores no card or payment instrument. Accept terms version <strong>{}</strong> to enable it, and clear the checkbox above at any time to stop it.</p><form class=\"site-form\" method=\"post\" action=\"/account/billing/consent\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"accepted\" required> I accept these terms</label> <button type=\"submit\">Record acceptance</button></form>",
             html_escape(crate::billing::payments::TERMS_VERSION),
             html_escape(csrf),
         )
@@ -384,7 +420,7 @@ pub(in crate::server::dashboard) fn render_member_billing(
         _ => String::new(),
     };
     let spend_form = format!(
-        r#"<p>Effective spending order: <strong>{effective_order_label}</strong></p>{expiry_note}<form method="post" action="/account/billing/spend-order"><input type="hidden" name="csrf" value="{csrf}"><label>Spending preference <select name="preference"><option value="auto"{selected_auto}>Automatic (plan first)</option><option value="plan_only"{selected_plan_only}>Plan only (never spend prepaid on a plan)</option><option value="prepaid_first"{selected_prepaid_first}>Prepaid first</option></select></label> <label>Prepaid-first duration <select name="minutes"><option value="">No expiry (until I change it)</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option><option value="custom">Custom</option></select></label> <label>Custom duration in minutes <input name="custom_minutes" type="number" min="1" max="1440" step="1"></label><p><strong>Price warning:</strong> Prepaid is charged at the API price, while plan allowance is a discounted grant. The same work may therefore cost more. Prepaid-first leaves unused plan allowance untouched; a free model consumes neither source.</p><label><input type="checkbox" name="acknowledged"> I understand and acknowledge the prepaid price difference.</label> <button type="submit">Save spending preference</button></form>"#,
+        r#"<p>Effective spending order: <strong>{effective_order_label}</strong></p>{expiry_note}<form class="site-form" method="post" action="/account/billing/spend-order"><input type="hidden" name="csrf" value="{csrf}"><label>Spending preference <select name="preference"><option value="auto"{selected_auto}>Automatic (plan first)</option><option value="plan_only"{selected_plan_only}>Plan only (never spend prepaid on a plan)</option><option value="prepaid_first"{selected_prepaid_first}>Prepaid first</option></select></label> <label>Prepaid-first duration <select name="minutes"><option value="">No expiry (until I change it)</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option><option value="custom">Custom</option></select></label> <label>Custom duration in minutes <input name="custom_minutes" type="number" min="1" max="1440" step="1"></label><p><strong>Price warning:</strong> Prepaid is charged at the API price, while plan allowance is a discounted grant. The same work may therefore cost more. Prepaid-first leaves unused plan allowance untouched; a free model consumes neither source.</p><label><input type="checkbox" name="acknowledged"> I understand and acknowledge the prepaid price difference.</label> <button type="submit">Save spending preference</button></form>"#,
         effective_order_label = effective_order_label,
         expiry_note = expiry_note,
         csrf = html_escape(csrf),
@@ -392,18 +428,50 @@ pub(in crate::server::dashboard) fn render_member_billing(
         selected_plan_only = selected_plan_only,
         selected_prepaid_first = selected_prepaid_first,
     );
-    format!(
-        "<section><h2>Balance</h2><ul><li>Plan allowance: <strong>{plan}</strong></li><li>Prepaid balance: <strong>{prepaid}</strong></li><li>Current plan period ends: {period_end}</li></ul>{spend_form}</section><section><h2>Add funds</h2>{checkout_note}{topup_form}{plan_form}<p>Your balance rises only after the operator's payment service confirms the payment. Returning to this page is not a confirmation.</p></section><section><h2>Automatic top-up</h2>{auto_form}{consent_section}</section><section><h2>Posting history</h2>{history_table}</section>",
+    let balance_body = format!(
+        "<ul class=\"site-list\"><li>Plan allowance: <strong>{plan}</strong></li><li>Prepaid balance: <strong>{prepaid}</strong></li><li>Current plan period ends: {period_end}</li></ul>{spend_form}",
         plan = money(balance.plan_microdollars),
         prepaid = money(balance.prepaid_microdollars),
         period_end = period_end,
         spend_form = spend_form,
+    );
+    let funds_body = format!(
+        "{checkout_note}{topup_form}{plan_form}<p>Your balance rises only after the operator's payment service confirms the payment. Returning to this page is not a confirmation.</p>",
         checkout_note = checkout_note,
         topup_form = topup_form,
         plan_form = plan_form,
+    );
+    let automatic_body = format!(
+        "{auto_form}{consent_section}",
         auto_form = auto_form,
         consent_section = consent_section,
-        history_table = history_table,
+    );
+    format!(
+        "{balance}{funds}{automatic}{history}",
+        balance = section(
+            vocabulary,
+            "Balance",
+            "What your own balance holds, and the order your requests spend it in.",
+            &balance_body,
+        ),
+        funds = section(
+            vocabulary,
+            "Add funds",
+            "Top up your prepaid balance or start a plan.",
+            &funds_body,
+        ),
+        automatic = section(
+            vocabulary,
+            "Automatic top-up",
+            "Charge your prepaid balance automatically when it falls below your threshold.",
+            &automatic_body,
+        ),
+        history = section(
+            vocabulary,
+            "Posting history",
+            "What has been charged to your own balance.",
+            &history_table,
+        ),
     )
 }
 
@@ -424,15 +492,18 @@ mod tests {
             auto_topup_threshold_microdollars: None,
         };
         let payments = PaymentsAdminFacts::default();
-        render_member_billing(MemberBillingInputs {
-            balance: &balance,
-            preference: &preference,
-            consent_current: false,
-            history: &[],
-            plans: &[],
-            payments: &payments,
-            csrf: "csrf<&",
-        })
+        render_member_billing(
+            MemberBillingInputs {
+                balance: &balance,
+                preference: &preference,
+                consent_current: false,
+                history: &[],
+                plans: &[],
+                payments: &payments,
+                csrf: "csrf<&",
+            },
+            MemberVocabulary::Console,
+        )
     }
 
     #[test]

@@ -123,6 +123,24 @@ pub(in crate::server) fn html_escape(value: impl std::fmt::Display) -> String {
         .replace('\'', "&#x27;")
 }
 
+/// USD text for a stored microdollar integer. The stored unit does not change.
+pub(in crate::server) fn format_microdollar_usd(microdollars: i64) -> String {
+    let negative = microdollars < 0;
+    let value = microdollars.unsigned_abs();
+    let whole = value / 1_000_000;
+    let fraction = value % 1_000_000;
+    let mut text = if fraction == 0 {
+        whole.to_string()
+    } else {
+        let digits = format!("{fraction:06}");
+        format!("{whole}.{}", digits.trim_end_matches('0'))
+    };
+    if negative {
+        text.insert(0, '-');
+    }
+    format!("{text} USD")
+}
+
 pub(super) fn sanitize_class_name(value: &str) -> String {
     value
         .chars()

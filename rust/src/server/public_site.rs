@@ -1177,7 +1177,7 @@ async fn asset_response(state: &AppState, digest: &str, slot: AssetSlot) -> Resp
 /// An operator digest is a content hash, so this name collides with none of
 /// them, and a fixed name is cacheable because the bytes behind it never
 /// change.
-const FALLBACK_FAVICON_DIGEST: &str = "brand";
+pub(super) const FALLBACK_FAVICON_DIGEST: &str = "brand";
 
 /// The icon response.
 ///
@@ -1213,9 +1213,9 @@ fn public_site_unavailable() -> Response {
     )
 }
 
-struct SiteContent {
-    snapshot: Arc<PublicSiteBranding>,
-    branding: EffectiveBranding,
+pub(super) struct SiteContent {
+    pub(super) snapshot: Arc<PublicSiteBranding>,
+    pub(super) branding: EffectiveBranding,
     state: Option<PublicSiteState>,
     pages: Option<Vec<PublicSitePage>>,
     /// The operator's own Markdown pages, as rows without their bodies.
@@ -1226,7 +1226,7 @@ struct SiteContent {
     /// renders the site without operator pages rather than failing the page.
     operator_pages: Option<Vec<crate::public_site_content::MarkdownPageSummary>>,
     /// The palette the console's theme projects onto the public surface.
-    palette: PublicPalette,
+    pub(super) palette: PublicPalette,
     /// The origin this instance declared for absolute public URLs.
     ///
     /// Every canonical, social URL, sitemap entry, and documentation example
@@ -1245,7 +1245,7 @@ impl SiteContent {
 }
 
 /// Resolve the generation snapshot plus one complete stored override, if available.
-async fn site_content(state: &AppState) -> Option<SiteContent> {
+pub(super) async fn site_content(state: &AppState) -> Option<SiteContent> {
     let snapshot = branding(state).await?;
     let stored = match read_state(&state.database).await {
         Ok(stored) => Some(stored),
@@ -1358,11 +1358,28 @@ fn pricing_fallback(branding: &EffectiveBranding) -> String {
 }
 
 fn navigation_markup(site: &SiteContent, active: &str) -> String {
+    navigation_markup_with_class(site, active, "site-nav")
+}
+
+/// The public navigation, with the row's own class.
+///
+/// The member shell stacks the member's destinations beneath this row, so the
+/// row carries a class that lets the two read as one block.
+fn navigation_markup_with_class(site: &SiteContent, active: &str, nav_class: &str) -> String {
     let operator = operator_nav_pages(site);
     match site.pages.as_deref() {
-        Some(pages) => render_navigation(pages, &operator, &site.branding, active),
-        None => snapshot_navigation(&operator, &site.branding, active),
+        Some(pages) => render_navigation(nav_class, pages, &operator, &site.branding, active),
+        None => snapshot_navigation(nav_class, &operator, &site.branding, active),
     }
+}
+
+/// The public navigation row, for a page that stacks another row beneath it.
+///
+/// The member shell puts the member's own destinations under the public row,
+/// so the public row carries no rule of its own and the two read as one
+/// block rather than as two unrelated bars.
+pub(super) fn public_navigation_row(site: &SiteContent) -> String {
+    navigation_markup_with_class(site, "", "site-nav site-public-nav")
 }
 
 /// The operator's own pages the navigation shows.
@@ -1393,6 +1410,7 @@ fn operator_page_path(slug: &str) -> String {
 }
 
 fn render_navigation(
+    nav_class: &str,
     pages: &[PublicSitePage],
     operator: &[&crate::public_site_content::MarkdownPageSummary],
     branding: &EffectiveBranding,
@@ -1424,10 +1442,14 @@ fn render_navigation(
             active,
         ));
     }
-    format!(r#"<nav class="site-nav" aria-label="Public site">{links}</nav>"#)
+    format!(
+        r#"<nav class="{nav_class}" aria-label="Public site">{links}</nav>"#,
+        nav_class = html_escape(nav_class)
+    )
 }
 
 fn snapshot_navigation(
+    nav_class: &str,
     operator: &[&crate::public_site_content::MarkdownPageSummary],
     branding: &EffectiveBranding,
     active: &str,
@@ -1449,7 +1471,10 @@ fn snapshot_navigation(
             active,
         ));
     }
-    format!(r#"<nav class="site-nav" aria-label="Public site">{links}</nav>"#)
+    format!(
+        r#"<nav class="{nav_class}" aria-label="Public site">{links}</nav>"#,
+        nav_class = html_escape(nav_class)
+    )
 }
 
 /// One navigation link, marked when it names the page the reader is on.
@@ -1724,7 +1749,7 @@ const BRAND_MARK_GRID: [&str; 8] = [
 ];
 
 /// The brand mark, drawn as pixels.
-fn brand_sprite() -> String {
+pub(super) fn brand_sprite() -> String {
     pixel_sprite(&BRAND_MARK_GRID)
 }
 
@@ -4878,7 +4903,7 @@ fn render_shell(
 /// pages the operator has left enabled, and the legal pages. A column never
 /// links to a page the operator has withdrawn, and the legal links moved here
 /// from the navigation because that is where a reader looks for them.
-fn render_footer(
+pub(super) fn render_footer(
     site: &SiteContent,
     brand: &str,
     tagline: &str,

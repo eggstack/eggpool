@@ -728,12 +728,6 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
     )
 }
 
-/// The row cap the usage queries apply.
-///
-/// The disclosure on the page is derived from this same number, so the page
-/// cannot claim a complete table when the query truncated it.
-pub(in crate::server::dashboard) const USAGE_ROW_CAP: usize = 500;
-
 /// The disclosure a truncated usage table carries.
 pub(in crate::server::dashboard) fn usage_truncation_notice(row_count: usize) -> String {
     if row_count < USAGE_ROW_CAP {
@@ -742,24 +736,6 @@ pub(in crate::server::dashboard) fn usage_truncation_notice(row_count: usize) ->
     format!(
         "<p class=\"sub\" role=\"status\">Showing the first {USAGE_ROW_CAP} rows returned by the usage query. The usage table is truncated.</p>"
     )
-}
-
-/// USD text for a stored microdollar integer. The stored unit does not change.
-pub(in crate::server::dashboard) fn format_microdollar_usd(microdollars: i64) -> String {
-    let negative = microdollars < 0;
-    let value = microdollars.unsigned_abs();
-    let whole = value / 1_000_000;
-    let fraction = value % 1_000_000;
-    let mut text = if fraction == 0 {
-        whole.to_string()
-    } else {
-        let digits = format!("{fraction:06}");
-        format!("{whole}.{}", digits.trim_end_matches('0'))
-    };
-    if negative {
-        text.insert(0, '-');
-    }
-    format!("{text} USD")
 }
 
 fn money_cell(microdollars: i64) -> String {

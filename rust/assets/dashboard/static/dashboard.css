@@ -46,6 +46,29 @@ body {
   line-height: 1.45;
 }
 
+/* The theme's own link colour, for every link the console renders.
+   The stylesheet had no default rule for an anchor: only `table.data td a`
+   and `.show-disabled-toggle` were styled, so every other in-content link
+   fell back to the browser's blue. That blue is about 2.1:1 against the dark
+   bundled themes and below the 4.5:1 text floor. The theme already publishes
+   `--link-color` and `--link-color-hover` for exactly this. */
+a {
+  color: var(--link-color);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+a:hover,
+a:focus-visible {
+  color: var(--link-color-hover);
+}
+
+a:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 body::before {
   content: "";
   position: fixed;

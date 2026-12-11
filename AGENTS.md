@@ -254,6 +254,19 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   on exactly one branch and `server/middleware.rs::is_public_front_door` never
   enters `is_unconditionally_public`. A closed instance keeps the console at
   the apex.
+- The signed-in member's own surface is part of the public product, not a
+  doorway into the operator console. Under an operator-public profile the
+  sign-in page and every member page render in the public design language:
+  the operator's brand, the projected public palette, the public navigation,
+  a member navigation, and a route back to the public site. The member
+  surface is server-rendered and script-free, so it is served under the
+  public content security policy; the console keeps its own. One gate owns
+  the decision — `server/member_surface.rs::public_member_page` takes the
+  deployment profile and the principal's role — so a closed instance and an
+  administrator keep the console unchanged, and a second gate must never
+  appear. The member surface lives in `rust/src/server/member_surface.rs`;
+  `server/public_site.rs` exposes only the internals its shell needs. Do
+  not add a client program, a palette colour, or a console stylesheet to it.
 - Self-service registration is an unauthenticated write surface, fenced four
   ways: the router mounts the five `/site/*` routes only when
   the profile is operator-public *and* `[registration].enabled`; each handler

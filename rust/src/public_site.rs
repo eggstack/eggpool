@@ -123,6 +123,16 @@ border-radius:var(--site-radius-sm)}
 .site-nav a:hover{color:var(--site-text);background:var(--site-surface)}
 .site-nav a[aria-current=page]{color:var(--site-text);font-weight:600;box-shadow:inset 0 -2px 0 var(--site-accent)}
 .site-nav.site-back{margin-bottom:1rem}
+/* The member shell stacks the member's destinations beneath the public
+   navigation, and the two rows read as one block: the public row keeps no
+   rule of its own, the member row carries the one rule that separates the
+   navigation from the page, and a hairline marks where the public row ends
+   and the member's own destinations begin. */
+.site-public-nav{margin-bottom:0;border-bottom:0}
+.site-member-nav{padding-top:.5rem}
+.site-member-nav a:first-child{border-left:1px solid var(--site-border);padding-left:.9rem;margin-left:.25rem}
+.site-member-name{display:inline-flex;align-items:center;min-height:44px;color:var(--site-muted);font-size:.9rem}
+.site-member-form{display:inline-flex;margin:0}
 .site-legal-link{color:var(--site-accent);font-weight:600}
 .site-band{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius-lg);
 padding:clamp(1.5rem,4vw,2.75rem);margin:0 0 var(--site-rhythm)}
@@ -295,6 +305,14 @@ border:1px solid var(--site-border);border-radius:var(--site-radius)}
 border-radius:var(--site-radius-sm);background:var(--site-surface);color:var(--site-text);font:inherit}
 .site-main button{min-height:44px;padding:.65rem 1.15rem;border:1px solid var(--site-primary);border-radius:var(--site-radius-sm);
 background:var(--site-primary);color:var(--site-primary-text);font:inherit;font-weight:700;cursor:pointer}
+.site-main select,.site-main textarea{width:100%;max-width:30rem;min-height:44px;padding:.6rem .7rem;
+border:1px solid var(--site-border-strong);border-radius:var(--site-radius-sm);background:var(--site-surface);
+color:var(--site-text);font:inherit}
+.site-main textarea{resize:vertical}
+/* The member surface's own forms: the label sits above its control, and a
+   checkbox stays a checkbox rather than becoming a full-width field. */
+.site-main form.site-form label{display:block;margin:0 0 .4rem}
+.site-main form.site-form input[type=checkbox]{width:auto;min-height:0;margin-right:.45rem;vertical-align:middle}
 .site-main .status{padding:.75rem .9rem;border-left:var(--site-step) solid var(--site-accent);background:var(--site-surface-2);
 border-radius:0 var(--site-radius-sm) var(--site-radius-sm) 0}
 .site-footer{margin-top:3.25rem;padding:2rem 0 2.75rem;border-top:1px solid var(--site-border);
