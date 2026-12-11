@@ -242,6 +242,7 @@ async fn publish_statistics(database: &Database) {
         database,
         "operator",
         &eggpool::public_site_content::StateUpdate {
+            support_contact: None,
             stats_enabled: true,
             currency_label: None,
             brand_name: None,

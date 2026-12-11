@@ -230,6 +230,7 @@ set. Stored values are bounded in characters and page bodies are plain text (not
 | Pricing copy | At most 4000 characters. |
 | Currency label | At most 8 characters. |
 | Terms URL, privacy URL | At most 2048 characters each. |
+| Support contact | At most 2048 bytes; an email address or an absolute URL. |
 | Page title | At most 120 characters. |
 | Page subtitle | At most 300 characters. |
 | Page body | At most 4000 characters. |
@@ -239,6 +240,16 @@ the console value is the one visitors see; when no stored override exists, the c
 is used before the embedded default. Existing configuration leaves remain restart-required because their branding belongs to the
 published runtime generation; the separate stored appearance overrides are read per request
 and are live.
+
+The stored support contact is the one destination the operator declares for
+members. It is edited in the same console editor, and it is the contact the
+member's support page names. An empty submission clears it, and the page
+then says that the instance declares no contact destination. The page also
+states the intake paths this instance actually serves and the instance's own
+condition — whether it is ready, whether it is serving, and when that was
+observed — and it publishes no provider, no upstream account, and no model
+count. The support page is served only under an operator-public deployment
+profile; a closed instance mounts no support route.
 
 ### Operator-authored public pages
 

@@ -324,6 +324,14 @@ pub(in crate::server::dashboard) fn render_site_admin(
             &baseline.terms_url,
         ),
         text_input(
+            "Support contact (email address or absolute http(s) URL)",
+            "support_contact",
+            state.support_contact.as_deref().unwrap_or(""),
+            2_048,
+            "text",
+            "",
+        ),
+        text_input(
             "Privacy URL (absolute http(s) URL)",
             "privacy_url",
             state.privacy_url.as_deref().unwrap_or(""),

@@ -65,6 +65,9 @@ use health::{
     user_budget_api,
 };
 use inference::{chat_completions, embeddings, messages, responses, responses_compact};
+use member_surface::{
+    client_configuration_page, client_target_page, member_request_log_page, member_support_page,
+};
 use middleware::{
     admit_inference_body, authenticate, is_loopback_host, map_generation_error,
     validate_server_access, validate_server_key,
@@ -1563,6 +1566,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/account/password", post(password_change))
         .route("/my-account", get(my_account_page))
         .route("/my-account/models", get(my_models_page))
+        .route("/my-account/clients", get(client_configuration_page))
+        .route("/my-account/clients/{target}", get(client_target_page))
+        .route("/my-account/requests", get(member_request_log_page))
         .route("/account/tokens", post(create_personal_token))
         .route("/account/tokens/revoke", post(revoke_personal_token))
         .route("/usage", get(usage_page))
@@ -1616,7 +1622,11 @@ pub fn build_router(state: AppState) -> Router {
             // this instance publishes. They are mounted with the surface they
             // describe, so a closed profile serves neither.
             .route("/site/robots.txt", get(site_robots))
-            .route("/site/sitemap.xml", get(site_sitemap));
+            .route("/site/sitemap.xml", get(site_sitemap))
+            // The member's support surface belongs to the public product, so
+            // it is mounted with it: a closed instance mounts no support
+            // route and its console member surface stays unchanged.
+            .route("/my-account/support", get(member_support_page));
     }
 
     if registration {

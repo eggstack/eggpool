@@ -92,6 +92,7 @@ pub(super) async fn embeddings(
     body: Bytes,
 ) -> Response {
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
+    let response_request_id = proxy_request_id.clone();
     let country = request_country(peer.as_ref(), &headers, &state.server);
     let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
         crate::coordinator::execute_embeddings_attributed_with_context(
@@ -107,13 +108,24 @@ pub(super) async fn embeddings(
     .await;
     match execution {
         Ok(execution) => {
-            finish_finite_execution(state, ClientSurface::ChatCompletions, execution).await
+            finish_finite_execution(
+                state,
+                ClientSurface::ChatCompletions,
+                execution,
+                &response_request_id,
+            )
+            .await
         }
         Err(error) => {
             let status = error.status();
             let detail =
                 crate::coordinator::endpoint_error_body_for(ClientSurface::ChatCompletions, &error);
-            error_body_response(status, ClientSurface::ChatCompletions, detail)
+            error_body_response_with_proxy_request_id(
+                status,
+                ClientSurface::ChatCompletions,
+                detail,
+                &response_request_id,
+            )
         }
     }
 }
@@ -168,6 +180,7 @@ pub(super) async fn handle_finite_compact(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
+    let response_request_id = proxy_request_id.clone();
     let incoming = filtered_incoming_headers(&headers);
     let country = request_country(peer.as_ref(), &headers, &state.server);
     let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
@@ -191,6 +204,7 @@ pub(super) async fn handle_finite_compact(
             for (name, value) in &execution.response.headers {
                 outgoing.insert(name.clone(), value.clone());
             }
+            insert_proxy_request_id_header(&mut outgoing, &response_request_id);
             let body = execution.response.body.clone();
             // Best-effort: usage metrics must not fail the already-admitted
             // response; failures are coalesced and retried by the metrics task.
@@ -212,14 +226,19 @@ pub(super) async fn handle_finite_compact(
                 Ok(_) => (status, outgoing, body).into_response(),
                 Err(_) => {
                     let detail = endpoint_error_body(surface, "Finalization failed");
-                    error_body_response(StatusCode::SERVICE_UNAVAILABLE, surface, detail)
+                    error_body_response_with_proxy_request_id(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        surface,
+                        detail,
+                        &response_request_id,
+                    )
                 }
             }
         }
         Err(error) => {
             let status = error.status();
             let detail = crate::coordinator::endpoint_error_body_for(surface, &error);
-            error_body_response(status, surface, detail)
+            error_body_response_with_proxy_request_id(status, surface, detail, &response_request_id)
         }
     }
 }
@@ -240,6 +259,7 @@ pub(super) async fn handle_inference(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
+    let response_request_id = proxy_request_id.clone();
     let incoming = filtered_incoming_headers(&headers);
     let country = request_country(peer.as_ref(), &headers, &state.server);
     let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
@@ -258,15 +278,15 @@ pub(super) async fn handle_inference(
     .await;
     match execution {
         Ok(crate::coordinator::EndpointExecution::Finite(execution, _)) => {
-            finish_finite_execution(state, surface, *execution).await
+            finish_finite_execution(state, surface, *execution, &response_request_id).await
         }
         Ok(crate::coordinator::EndpointExecution::Stream(execution, _)) => {
-            finish_stream_execution(state, *execution, lease).await
+            finish_stream_execution(state, *execution, lease, &response_request_id).await
         }
         Err(error) => {
             let status = error.status();
             let detail = crate::coordinator::endpoint_error_body_for(surface, &error);
-            error_body_response(status, surface, detail)
+            error_body_response_with_proxy_request_id(status, surface, detail, &response_request_id)
         }
     }
 }
@@ -275,6 +295,7 @@ async fn finish_finite_execution(
     state: AppState,
     surface: ClientSurface,
     execution: crate::coordinator::FiniteExecution,
+    proxy_request_id: &str,
 ) -> Response {
     execution.mark_started();
     let status = execution.response.status;
@@ -282,6 +303,7 @@ async fn finish_finite_execution(
     for (name, value) in &execution.response.headers {
         outgoing.append(name.clone(), value.clone());
     }
+    insert_proxy_request_id_header(&mut outgoing, proxy_request_id);
     let body = execution.response.body.clone();
     // Best-effort: usage metrics must not fail the already-admitted response.
     if let Some(metrics) = state
@@ -300,7 +322,12 @@ async fn finish_finite_execution(
         Ok(_) => (status, outgoing, body).into_response(),
         Err(_) => {
             let detail = endpoint_error_body(surface, "Finalization failed");
-            error_body_response(StatusCode::SERVICE_UNAVAILABLE, surface, detail)
+            error_body_response_with_proxy_request_id(
+                StatusCode::SERVICE_UNAVAILABLE,
+                surface,
+                detail,
+                proxy_request_id,
+            )
         }
     }
 }
@@ -309,6 +336,7 @@ async fn finish_stream_execution(
     state: AppState,
     execution: crate::coordinator::StreamingExecution,
     lease: Arc<GenerationLease>,
+    proxy_request_id: &str,
 ) -> Response {
     if let Some(error_body) = execution.error_body.clone() {
         let status = execution.headers.status;
@@ -316,6 +344,7 @@ async fn finish_stream_execution(
         for (name, value) in &execution.headers.headers {
             outgoing.append(name.clone(), value.clone());
         }
+        insert_proxy_request_id_header(&mut outgoing, proxy_request_id);
         execution.mark_started();
         // Best-effort: usage metrics must not fail the pre-built error response.
         if let Some(metrics) = state
@@ -343,6 +372,7 @@ async fn finish_stream_execution(
     for (name, value) in &execution.headers.headers {
         outgoing.append(name.clone(), value.clone());
     }
+    insert_proxy_request_id_header(&mut outgoing, proxy_request_id);
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let metrics = state
         .process
@@ -437,10 +467,41 @@ async fn finish_stream_execution(
     (status, outgoing, axum::body::Body::from_stream(stream)).into_response()
 }
 
+const PROXY_REQUEST_ID_HEADER: &str = "x-eggpool-request-id";
+const MAX_PROXY_REQUEST_ID_CHARS: usize = 128;
+
+fn insert_proxy_request_id_header(headers: &mut HeaderMap, proxy_request_id: &str) {
+    let bounded = proxy_request_id
+        .chars()
+        .take(MAX_PROXY_REQUEST_ID_CHARS)
+        .collect::<String>();
+    if let Ok(value) = HeaderValue::from_bytes(bounded.as_bytes()) {
+        headers.insert(PROXY_REQUEST_ID_HEADER, value);
+    }
+}
+
 pub(super) fn error_body_response(
+    status: StatusCode,
+    surface: ClientSurface,
+    detail: Vec<u8>,
+) -> Response {
+    error_body_response_inner(status, surface, detail, None)
+}
+
+pub(super) fn error_body_response_with_proxy_request_id(
+    status: StatusCode,
+    surface: ClientSurface,
+    detail: Vec<u8>,
+    proxy_request_id: &str,
+) -> Response {
+    error_body_response_inner(status, surface, detail, Some(proxy_request_id))
+}
+
+fn error_body_response_inner(
     status: StatusCode,
     _surface: ClientSurface,
     detail: Vec<u8>,
+    proxy_request_id: Option<&str>,
 ) -> Response {
     // `detail` is already shaped by `endpoint_error_body` for `_surface`
     // (Messages uses `{"type":"error",...}`, others use OpenAI shape).
@@ -449,6 +510,9 @@ pub(super) fn error_body_response(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    if let Some(proxy_request_id) = proxy_request_id {
+        insert_proxy_request_id_header(&mut headers, proxy_request_id);
+    }
     (status, headers, Bytes::from(detail)).into_response()
 }
 
@@ -463,7 +527,7 @@ pub(super) fn surface_for_path(path: &str) -> ClientSurface {
 /// Incoming headers forwarded toward provider selection, minus credentials
 /// and hop-by-hop framing. The session header is hashed, never forwarded.
 pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
-    const BLOCKED: [&str; 12] = [
+    const BLOCKED: [&str; 13] = [
         "authorization",
         "proxy-authorization",
         "x-api-key",
@@ -472,6 +536,7 @@ pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
         "host",
         "content-length",
         "x-eggpool-route-session",
+        "x-eggpool-request-id",
         "connection",
         "transfer-encoding",
         "upgrade",
@@ -489,7 +554,10 @@ pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
 
 #[cfg(test)]
 mod tests {
-    use super::filtered_incoming_headers;
+    use super::{
+        MAX_PROXY_REQUEST_ID_CHARS, PROXY_REQUEST_ID_HEADER, filtered_incoming_headers,
+        insert_proxy_request_id_header,
+    };
 
     #[test]
     fn prefilter_drops_browser_credentials_and_preserves_existing_exclusions() {
@@ -535,6 +603,61 @@ mod tests {
         assert_eq!(
             outgoing.get("x-allowed").expect("allowed header"),
             "forwarded"
+        );
+    }
+
+    #[test]
+    fn response_request_id_header_name_is_eggpool_specific() {
+        assert_eq!(PROXY_REQUEST_ID_HEADER, "x-eggpool-request-id");
+    }
+
+    #[test]
+    fn client_eggpool_request_id_is_blocked_but_x_request_id_is_forwarded() {
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert(
+            "x-eggpool-request-id",
+            http::HeaderValue::from_static("client-supplied-id"),
+        );
+        incoming.insert(
+            "x-request-id",
+            http::HeaderValue::from_static("client-request-id"),
+        );
+
+        let outgoing = filtered_incoming_headers(&incoming);
+
+        assert!(outgoing.get("x-eggpool-request-id").is_none());
+        assert_eq!(outgoing.get("x-request-id").unwrap(), "client-request-id");
+    }
+
+    #[test]
+    fn response_request_id_header_is_bounded_to_128_characters() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-upstream-meta",
+            http::HeaderValue::from_static("preserved"),
+        );
+        let request_id = "a".repeat(MAX_PROXY_REQUEST_ID_CHARS + 1);
+
+        insert_proxy_request_id_header(&mut headers, &request_id);
+
+        let value = headers
+            .get(PROXY_REQUEST_ID_HEADER)
+            .expect("request ID header");
+        assert_eq!(value.as_bytes().len(), MAX_PROXY_REQUEST_ID_CHARS);
+        assert_eq!(headers.get("x-upstream-meta").unwrap(), "preserved");
+    }
+
+    #[test]
+    fn post_admission_error_response_contains_request_id() {
+        let response = super::error_body_response_with_proxy_request_id(
+            http::StatusCode::BAD_REQUEST,
+            super::ClientSurface::ChatCompletions,
+            Vec::new(),
+            "recorded-request-id",
+        );
+        assert_eq!(
+            response.headers().get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            "recorded-request-id"
         );
     }
 }

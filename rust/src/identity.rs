@@ -117,48 +117,101 @@ impl std::fmt::Debug for SecurityEventAuditEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UserRequestSummary {
+    pub id: i64,
     pub proxy_request_id: Option<String>,
     pub model_id: String,
-    pub provider_id: String,
+    pub credential_label: Option<String>,
     pub status: String,
+    pub status_code: Option<i64>,
+    pub error_class: Option<String>,
     pub started_at: String,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cost_microdollars: i64,
+    pub upstream_latency_ms: Option<f64>,
+    pub first_byte_ms: Option<i64>,
+    pub streamed: bool,
+    pub retry_count: i64,
+    pub principal_kind: String,
 }
 
-/// Return a bounded, content-free request history for one user. Internal
-/// selector children are excluded so downstream callers see logical requests.
+/// Return one user's bounded logical request history, newest first.
+///
+/// The cursor is the last row's (started_at, id) pair from the preceding
+/// page. Internal selector children are excluded from this projection.
 pub async fn recent_user_requests(
     database: &Database,
     user_id: &str,
     limit: usize,
+    cursor: Option<(String, i64)>,
 ) -> Result<Vec<UserRequestSummary>, IdentityError> {
     let user_id = user_id.to_owned();
     let limit = limit.clamp(1, 500) as i64;
     database
         .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT proxy_request_id, model_id, provider_id, status, started_at, \
-                        COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
-                        COALESCE(cost_microdollars, 0) \
-                 FROM requests WHERE user_id = ?1 AND request_kind = 'logical' \
-                 ORDER BY started_at DESC, id DESC LIMIT ?2",
-            )?;
-            let rows = statement.query_map((user_id, limit), |row| {
+            let sql = if cursor.is_some() {
+                r#"SELECT r.id, r.proxy_request_id, r.model_id, user_credentials.label,
+                          r.status, r.status_code, r.error_class, r.started_at,
+                          COALESCE(r.input_tokens, 0), COALESCE(r.output_tokens, 0),
+                          COALESCE(r.cost_microdollars, 0), r.upstream_latency_ms,
+                          r.first_byte_ms, r.streamed, r.retry_count, r.principal_kind
+                   FROM requests AS r
+                   LEFT JOIN user_credentials
+                     ON user_credentials.id = r.credential_id
+                    AND user_credentials.user_id = r.user_id
+                   WHERE r.user_id = ?1 AND r.request_kind = 'logical'
+                     AND (r.started_at < ?2 OR (r.started_at = ?3 AND r.id < ?4))
+                   ORDER BY r.started_at DESC, r.id DESC LIMIT ?5"#
+            } else {
+                r#"SELECT r.id, r.proxy_request_id, r.model_id, user_credentials.label,
+                          r.status, r.status_code, r.error_class, r.started_at,
+                          COALESCE(r.input_tokens, 0), COALESCE(r.output_tokens, 0),
+                          COALESCE(r.cost_microdollars, 0), r.upstream_latency_ms,
+                          r.first_byte_ms, r.streamed, r.retry_count, r.principal_kind
+                   FROM requests AS r
+                   LEFT JOIN user_credentials
+                     ON user_credentials.id = r.credential_id
+                    AND user_credentials.user_id = r.user_id
+                   WHERE r.user_id = ?1 AND r.request_kind = 'logical'
+                   ORDER BY r.started_at DESC, r.id DESC LIMIT ?2"#
+            };
+            let mut statement = connection.prepare(sql)?;
+            let map_row = |row: &tokio_rusqlite::rusqlite::Row<'_>|
+                -> tokio_rusqlite::rusqlite::Result<UserRequestSummary> {
                 Ok(UserRequestSummary {
-                    proxy_request_id: row.get(0)?,
-                    model_id: row.get(1)?,
-                    provider_id: row.get(2)?,
-                    status: row.get(3)?,
-                    started_at: row.get(4)?,
-                    input_tokens: row.get(5)?,
-                    output_tokens: row.get(6)?,
-                    cost_microdollars: row.get(7)?,
+                    id: row.get(0)?,
+                    proxy_request_id: row.get(1)?,
+                    model_id: row.get(2)?,
+                    credential_label: row.get(3)?,
+                    status: row.get(4)?,
+                    status_code: row.get(5)?,
+                    error_class: row.get(6)?,
+                    started_at: row.get(7)?,
+                    input_tokens: row.get(8)?,
+                    output_tokens: row.get(9)?,
+                    cost_microdollars: row.get(10)?,
+                    upstream_latency_ms: row.get(11)?,
+                    first_byte_ms: row.get(12)?,
+                    streamed: row.get(13)?,
+                    retry_count: row.get(14)?,
+                    principal_kind: row.get(15)?,
                 })
-            })?;
+            };
+            let rows = match cursor {
+                Some((cursor_started_at, cursor_id)) => statement.query_map(
+                    (
+                        user_id,
+                        cursor_started_at.as_str(),
+                        cursor_started_at.as_str(),
+                        cursor_id,
+                        limit,
+                    ),
+                    map_row,
+                )?,
+                None => statement.query_map((user_id, limit), map_row)?,
+            };
             rows.collect::<Result<Vec<_>, _>>()
         })
         .await

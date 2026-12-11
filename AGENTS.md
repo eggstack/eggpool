@@ -55,7 +55,7 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v85 immutable.
+  `rust/assets/db/migrations/` v1–v86 immutable.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
 - Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
@@ -267,6 +267,27 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   appear. The member surface lives in `rust/src/server/member_surface.rs`;
   `server/public_site.rs` exposes only the internals its shell needs. Do
   not add a client program, a palette colour, or a console stylesheet to it.
+- The member's client configuration is rendered from a narrow snippet context,
+  never from the operator's. `operations/integrations.rs` owns the target
+  vocabulary and the eleven renderers; the member path reads
+  `ServerState::public_origin()` — `[registration].base_url` — and never
+  `resolve_advertised_base_url` or `detect_lan_ip`, and the rendered text
+  carries the name `EGGPOOL_API_KEY` where the operator's path embeds a
+  resolved key. The operator's command-line output stays byte-identical; the
+  member's path is a separate entry point, not a widened operator context.
+- The member's support page reads an allowlist, never the whole snapshot. The
+  operator's one stored contact destination lives on the `public_site_state`
+  singleton (migration v86) and is edited at `/admin/site`; the page states
+  the contact, the intake paths the instance serves, and the instance's own
+  condition, and publishes no provider, no upstream account, and no model
+  count. The route is mounted only under an operator-public profile.
+- Every post-admission inference response carries `x-eggpool-request-id`, and
+  the member's own request log reads the same identifier. The header is
+  response-only, bounded to 128 characters, and a client-supplied copy is
+  never forwarded upstream. The log's read is member-scoped, keeps the
+  `request_kind = 'logical'` predicate, and selects its columns explicitly:
+  no provider, no upstream account, no client address, and no raw error
+  text.
 - Self-service registration is an unauthenticated write surface, fenced four
   ways: the router mounts the five `/site/*` routes only when
   the profile is operator-public *and* `[registration].enabled`; each handler

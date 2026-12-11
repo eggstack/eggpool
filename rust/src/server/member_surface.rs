@@ -19,7 +19,8 @@
 
 use super::{
     AppState,
-    dashboard::{format_microdollar_usd, html_escape},
+    auth::public_session_html_response,
+    dashboard::{format_microdollar_usd, html_escape, html_response},
     public_site::{
         FALLBACK_FAVICON_DIGEST, SiteContent, brand_sprite, public_navigation_row, render_footer,
         site_content,
@@ -28,12 +29,19 @@ use super::{
 use crate::{
     identity::CredentialSummary,
     instance_budget::InstanceBudgetRule,
+    operations::integrations::{self, IntegrationModel, Target},
     public_site::SITE_CSS,
     theme::{PublicPaletteOverrides, public_palette, public_palette_css},
     user_budget::{
         BudgetWindow, USAGE_ROW_CAP, UserBudgetAllowance, UserBudgetRule, UserBudgetUsage,
     },
 };
+use axum::{
+    extract::{Extension, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::Response,
+};
+use serde_json::json;
 
 /// The member's own destinations, in the order a member reads them.
 ///
@@ -41,11 +49,14 @@ use crate::{
 /// page comes last because it is the least frequent. The paths are the
 /// member routes the router already mounts; this list names them for the
 /// member's navigation and nothing else.
-pub(in crate::server) const MEMBER_DESTINATIONS: [(&str, &str, &str); 5] = [
+pub(in crate::server) const MEMBER_DESTINATIONS: [(&str, &str, &str); 8] = [
     ("overview", "/account/landing", "Overview"),
     ("account", "/my-account", "Account"),
     ("models", "/my-account/models", "My models"),
+    ("clients", "/my-account/clients", "Clients"),
+    ("requests", "/my-account/requests", "Requests"),
     ("usage", "/usage", "Usage"),
+    ("support", "/my-account/support", "Support"),
     ("password", "/account", "Password"),
 ];
 
@@ -286,12 +297,26 @@ pub(in crate::server) fn section(title: &str, note: &str, body: &str) -> String 
 /// The wrapper scrolls, so a phone scrolls the table instead of crushing a
 /// column, and the region is focusable so a keyboard can reach it too.
 pub(in crate::server) fn table(label: &str, columns: &[&str], rows: &str) -> String {
+    table_with_class(label, columns, rows, "")
+}
+
+/// One scrollable table, with an extra class on its wrapper.
+///
+/// The class is the table's own scope: it lets one table carry its own
+/// reading rule without changing any other table on the surface.
+fn table_with_class(label: &str, columns: &[&str], rows: &str, class: &str) -> String {
     let head = columns
         .iter()
         .map(|column| format!("<th>{}</th>", html_escape(column)))
         .collect::<String>();
+    let class = if class.is_empty() {
+        String::new()
+    } else {
+        format!(" {class}")
+    };
     format!(
-        r#"<div class="site-table-wrap" tabindex="0" role="region" aria-label="{label}"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>"#,
+        r#"<div class="site-table-wrap{class}" tabindex="0" role="region" aria-label="{label}"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>"#,
+        class = class,
         label = html_escape(label),
         head = head,
         rows = rows,
@@ -300,10 +325,21 @@ pub(in crate::server) fn table(label: &str, columns: &[&str], rows: &str) -> Str
 
 /// A scrollable table, or the empty state when the member has no rows.
 fn table_or_empty(label: &str, columns: &[&str], rows: &str, empty: &str) -> String {
+    table_or_empty_with_class(label, columns, rows, empty, "")
+}
+
+/// A scrollable table with its own scope, or the empty state.
+fn table_or_empty_with_class(
+    label: &str,
+    columns: &[&str],
+    rows: &str,
+    empty: &str,
+    class: &str,
+) -> String {
     if rows.is_empty() {
         return format!(r#"<p role="status">{}</p>"#, html_escape(empty));
     }
-    table(label, columns, rows)
+    table_with_class(label, columns, rows, class)
 }
 
 /// A count, or the dash that means the member has no such bound.
@@ -938,5 +974,963 @@ fn render_signin_shell(title: &str, body: &str, site: &SiteContent, actions: &st
 "##,
         body = body,
         css = SITE_CSS,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The member's own client configuration.
+//
+// The server never resolves, stores, or writes a secret into the rendered
+// text: the configuration names the environment variable the member's own
+// key belongs in, and the page says where the key goes.
+// ---------------------------------------------------------------------------
+
+/// One target's rendered client configuration, ready for the member page.
+pub(in crate::server) struct ClientConfiguration {
+    /// The target this configuration is for.
+    pub target: Target,
+    /// The target's name, as the member reads it.
+    pub label: &'static str,
+    /// The client product this configuration configures.
+    pub client: &'static str,
+    /// The rendered configuration, absent when this target needs a model
+    /// and no model is available to the member.
+    pub snippet: Option<String>,
+}
+
+/// The note that says where a member's own key belongs.
+///
+/// The server holds no key, so the page points at the environment variable
+/// instead of showing a credential that was never shown.
+fn key_note(client: &str) -> String {
+    format!(
+        "This configures {client}. Put your own key in the environment variable {env} before you launch it. The configuration names that variable, never your key.",
+        client = client,
+        env = integrations::MEMBER_API_KEY_ENV,
+    )
+}
+
+/// The index of every supported client configuration.
+pub(in crate::server) fn client_configuration_body(
+    models: &[String],
+    configurations: &[ClientConfiguration],
+) -> String {
+    let models_note = if models.is_empty() {
+        "No model is available to your account right now.".to_owned()
+    } else {
+        let list = models
+            .iter()
+            .map(html_escape)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("The configurations name the models your account may call: {list}.")
+    };
+    let sections = configurations
+        .iter()
+        .map(|configuration| {
+            let body = match configuration.snippet.as_deref() {
+                Some(snippet) => format!(
+                    r#"<pre class="site-code"><code>{snippet}</code></pre><p><a href="/my-account/clients/{slug}">Open this configuration on its own page</a></p>"#,
+                    snippet = html_escape(snippet),
+                    slug = html_escape(configuration.target.name()),
+                ),
+                None => format!(
+                    r#"<p role="status">This configuration names a model, and no model is available to your account yet.</p><p><a href="/my-account/clients/{slug}">Open this configuration on its own page</a></p>"#,
+                    slug = html_escape(configuration.target.name()),
+                ),
+            };
+            section(configuration.label, &key_note(configuration.client), &body)
+        })
+        .collect::<String>();
+    format!(
+        r#"{head}<p class="site-note">{models}</p>{sections}"#,
+        head = page_head(
+            "Client setup",
+            "A configuration you can copy for each supported coding client.",
+        ),
+        models = models_note,
+        sections = sections,
+    )
+}
+
+/// One target's client configuration, on its own page.
+pub(in crate::server) fn client_target_body(
+    configuration: &ClientConfiguration,
+    models: &[String],
+    chosen_model: Option<&str>,
+) -> String {
+    let model_note = match chosen_model {
+        Some(model) => format!(
+            "This configuration names the model {model}.",
+            model = html_escape(model)
+        ),
+        None => "This configuration names no model, so your client selects one itself.".to_owned(),
+    };
+    let chooser = if models.is_empty() {
+        String::new()
+    } else {
+        let links = models
+            .iter()
+            .map(|model| {
+                format!(
+                    r#"<li><a href="/my-account/clients/{target}?model={model}">{model}</a></li>"#,
+                    target = html_escape(configuration.target.name()),
+                    model = html_escape(model),
+                )
+            })
+            .collect::<String>();
+        format!(
+            r#"<p class="site-note">Choose the model this configuration names.</p><ul class="site-list">{links}</ul>"#
+        )
+    };
+    format!(
+        r#"{head}{section}{chooser}"#,
+        head = page_head(
+            configuration.label,
+            &format!(
+                "The configuration for {client}.",
+                client = configuration.client
+            ),
+        ),
+        section = section(
+            configuration.label,
+            &format!(
+                "{model} {key}",
+                model = model_note,
+                key = key_note(configuration.client)
+            ),
+            &format!(
+                r#"<pre class="site-code"><code>{snippet}</code></pre>"#,
+                snippet = html_escape(configuration.snippet.as_deref().unwrap_or_default())
+            ),
+        ),
+        chooser = chooser,
+    )
+}
+
+/// The per-target page's only caller-controlled input: the model the
+/// configuration names.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(in crate::server) struct ClientTargetQuery {
+    /// The model the member chose.
+    pub model: Option<String>,
+}
+
+/// The models this member may call, from the same snapshot the request path enforces.
+///
+/// A snapshot that cannot be read is a refusal, never an empty list: a
+/// configuration that names a model the member may not call is worse than
+/// no configuration at all.
+async fn member_authorized_models(
+    state: &AppState,
+    session: &crate::web_session::Principal,
+) -> Result<Vec<String>, String> {
+    let unavailable = "The model list could not be read right now.".to_owned();
+    let lease = state
+        .runtime
+        .acquire()
+        .await
+        .map_err(|_| unavailable.clone())?;
+    let inference = lease.generation().inference();
+    let Some(policy) = inference.model_policy_service() else {
+        return Err(unavailable);
+    };
+    let snapshot = policy
+        .snapshot(&session.user_id)
+        .await
+        .map_err(|_| unavailable.clone())?;
+    Ok(inference.authorized_discovery_model_ids(&snapshot))
+}
+
+/// The member's own client-snippet context, or the reason it has none.
+///
+/// The base URL is the origin the instance declares for its public surface,
+/// never a listen address and never the integration resolver's LAN
+/// fallback, because a configuration a member copies has to work from
+/// outside the operator's network.
+async fn member_snippet_context(
+    state: &AppState,
+    session: &crate::web_session::Principal,
+) -> Result<(Vec<String>, integrations::SnippetContext), String> {
+    let Some(origin) = state.server.public_origin() else {
+        return Err(
+            "This instance declares no public address, so it cannot render a configuration for you."
+                .to_owned(),
+        );
+    };
+    let models = member_authorized_models(state, session).await?;
+    let projections = models
+        .iter()
+        .map(|model_id| IntegrationModel {
+            model_id: model_id.clone(),
+            base_model_id: model_id.clone(),
+            provider_id: None,
+            display_name: model_id.clone(),
+            capabilities: json!({}),
+            source_metadata: json!({}),
+            limits: Default::default(),
+        })
+        .collect::<Vec<_>>();
+    let context = integrations::member_snippet_context(origin, projections).map_err(|_| {
+        "This instance declares no public address, so it cannot render a configuration for you."
+            .to_owned()
+    })?;
+    Ok((models, context))
+}
+
+/// The client configurations this member may copy.
+struct PreparedClientConfigurations {
+    /// The models this member may call.
+    models: Vec<String>,
+    /// One rendered configuration per supported target.
+    configurations: Vec<ClientConfiguration>,
+}
+
+/// Every supported target, rendered for this member.
+async fn prepare_client_configurations(
+    state: &AppState,
+    session: &crate::web_session::Principal,
+) -> Result<PreparedClientConfigurations, String> {
+    let (models, context) = member_snippet_context(state, session).await?;
+    let default_model = models.first().map(String::as_str);
+    let mut configurations = Vec::new();
+    for target in Target::ALL {
+        let model = if target.requires_model() {
+            default_model
+        } else {
+            None
+        };
+        // A target that names a model cannot be rendered without one, so it
+        // is listed with its note rather than dropped from the index.
+        if target.requires_model() && model.is_none() {
+            configurations.push(ClientConfiguration {
+                target,
+                label: target.display_name(),
+                client: target.client_name(),
+                snippet: None,
+            });
+            continue;
+        }
+        let snippet =
+            integrations::render_member_target(target, &context, model).map_err(|_| {
+                format!(
+                    "The configuration for {} could not be rendered.",
+                    target.display_name()
+                )
+            })?;
+        configurations.push(ClientConfiguration {
+            target,
+            label: target.display_name(),
+            client: target.client_name(),
+            snippet: Some(snippet),
+        });
+    }
+    Ok(PreparedClientConfigurations {
+        models,
+        configurations,
+    })
+}
+
+/// The member's client-configuration index.
+///
+/// The page renders a configuration for each supported client from the
+/// origin the instance declares for its public surface and the models this
+/// member may call.
+pub(in crate::server) async fn client_configuration_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let public = public_member_page(&state, &session.role);
+    let prepared = match prepare_client_configurations(&state, &session).await {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            return client_configuration_refusal(&state, &session, &csrf, public, &reason).await;
+        }
+    };
+    if public {
+        let body = client_configuration_body(&prepared.models, &prepared.configurations);
+        let page = MemberPage {
+            title: "Client setup",
+            description: "A configuration you can copy for each supported coding client.",
+            body,
+            active: "clients",
+            csrf: &csrf,
+            username: &session.username,
+        };
+        return public_session_html_response(StatusCode::OK, member_document(&state, &page).await);
+    }
+    html_response(console_client_configuration_body(
+        &state,
+        &session.role,
+        &prepared,
+    ))
+}
+
+/// One target's client configuration.
+pub(in crate::server) async fn client_target_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    Path(target): Path<String>,
+    Query(query): Query<ClientTargetQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(target) = Target::ALL
+        .iter()
+        .copied()
+        .find(|candidate| candidate.name() == target)
+    else {
+        return member_not_found();
+    };
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let public = public_member_page(&state, &session.role);
+    let (models, context) = match member_snippet_context(&state, &session).await {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            return client_configuration_refusal(&state, &session, &csrf, public, &reason).await;
+        }
+    };
+    let chosen = query
+        .model
+        .as_deref()
+        .filter(|model| models.iter().any(|allowed| allowed == model));
+    let model = if target.requires_model() {
+        chosen.or_else(|| models.first().map(String::as_str))
+    } else {
+        chosen
+    };
+    let snippet = match integrations::render_member_target(target, &context, model) {
+        Ok(snippet) => snippet,
+        Err(_) => {
+            let reason = "No model is available to your account for this configuration.".to_owned();
+            return client_configuration_refusal(&state, &session, &csrf, public, &reason).await;
+        }
+    };
+    let configuration = ClientConfiguration {
+        target,
+        label: target.display_name(),
+        client: target.client_name(),
+        snippet: Some(snippet),
+    };
+    if public {
+        let body = client_target_body(&configuration, &models, model);
+        let page = MemberPage {
+            title: configuration.label,
+            description: "The configuration for this client.",
+            body,
+            active: "clients",
+            csrf: &csrf,
+            username: &session.username,
+        };
+        return public_session_html_response(StatusCode::OK, member_document(&state, &page).await);
+    }
+    html_response(console_client_target_body(
+        &state,
+        &session.role,
+        &configuration,
+        &models,
+        model,
+    ))
+}
+
+/// The refusal the client-configuration pages show.
+///
+/// A configuration that names the wrong origin or the wrong model is worse
+/// than no configuration, so a page that cannot read either refuses.
+async fn client_configuration_refusal(
+    state: &AppState,
+    session: &crate::web_session::Principal,
+    csrf: &str,
+    public: bool,
+    reason: &str,
+) -> Response {
+    if public {
+        let page = MemberPage {
+            title: "Client setup",
+            description: "A configuration you can copy for each supported coding client.",
+            body: member_error_body(reason),
+            active: "clients",
+            csrf,
+            username: &session.username,
+        };
+        return public_session_html_response(StatusCode::OK, member_document(state, &page).await);
+    }
+    html_response(console_page(
+        state,
+        &session.role,
+        "Client setup",
+        "my-account",
+        reason,
+    ))
+}
+
+/// The console's own view of the client configurations.
+///
+/// An administrator and a closed instance keep the console, so the same
+/// configurations are rendered in the console's own vocabulary.
+fn console_client_configuration_body(
+    state: &AppState,
+    role: &str,
+    prepared: &PreparedClientConfigurations,
+) -> String {
+    let blocks = prepared
+        .configurations
+        .iter()
+        .map(|configuration| {
+            format!(
+                r#"<h3>{label}</h3><p>{client}</p><pre><code>{snippet}</code></pre>"#,
+                label = html_escape(configuration.label),
+                client = html_escape(configuration.client),
+                snippet = html_escape(configuration.snippet.as_deref().unwrap_or_default())
+            )
+        })
+        .collect::<String>();
+    console_page(
+        state,
+        role,
+        "Client setup",
+        "my-account",
+        &format!(
+            r#"<p>Configurations for the models this account may call.</p>{blocks}"#,
+            blocks = blocks
+        ),
+    )
+}
+
+/// The console's own view of one client configuration.
+fn console_client_target_body(
+    state: &AppState,
+    role: &str,
+    configuration: &ClientConfiguration,
+    models: &[String],
+    model: Option<&str>,
+) -> String {
+    let models = models
+        .iter()
+        .map(html_escape)
+        .collect::<Vec<_>>()
+        .join(", ");
+    console_page(
+        state,
+        role,
+        configuration.label,
+        "my-account",
+        &format!(
+            r#"<p>Client: {client}</p><p>Models: {models}</p><p>Model named: {model}</p><pre><code>{snippet}</code></pre>"#,
+            client = html_escape(configuration.client),
+            models = models,
+            model = model.map_or_else(|| "—".to_owned(), html_escape),
+            snippet = html_escape(configuration.snippet.as_deref().unwrap_or_default())
+        ),
+    )
+}
+
+/// A console page.
+///
+/// The console is the operator's tool, so an administrator and a closed
+/// instance keep it rather than being handed the public member surface.
+/// The role decides the shell: an administrator keeps the operator's
+/// navigation, and a member of a closed instance keeps the console's own
+/// member navigation.
+fn console_page(state: &AppState, role: &str, title: &str, active: &str, body: &str) -> String {
+    let body = format!(
+        r#"<section class="panel"><h1>{title}</h1>{body}</section>"#,
+        title = html_escape(title),
+        body = body
+    );
+    crate::server::dashboard::account_page_for_role(
+        role,
+        title,
+        active,
+        &state.server.dashboard_theme,
+        &body,
+    )
+}
+
+/// The uniform not-found response.
+///
+/// An unknown target answers the way any other unknown path does: the
+/// identifier is never reflected back.
+fn member_not_found() -> Response {
+    public_session_html_response(
+        StatusCode::NOT_FOUND,
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Not found</title></head><body><main><h1>Not found</h1></main></body></html>"#
+            .to_owned(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The member's support and service-state surfaces.
+//
+// The page states the contact the operator declared, the intake paths the
+// instance actually serves, and the instance's own condition. It names no
+// provider, no upstream account, no model owner, and no request.
+// ---------------------------------------------------------------------------
+
+/// The operator's declared contact destination.
+pub(in crate::server) enum ContactDestination {
+    /// The operator declared one.
+    Declared(String),
+    /// The operator declared none.
+    Absent,
+    /// The stored value could not be read.
+    Unreadable,
+}
+
+/// The instance's own condition, as the member page may state it.
+///
+/// This is an allowlisted projection. The aggregation's own struct also
+/// carries account counts, a model count, a version, and an address, and
+/// those are operator facts the page must not publish.
+pub(in crate::server) struct ServiceState {
+    /// The instance's status, in the aggregation's own vocabulary.
+    pub status: String,
+    /// Whether the instance is ready to serve.
+    pub ready: bool,
+    /// Whether the instance is serving.
+    pub available: bool,
+    /// Why the instance is not in its best state, when it says so.
+    pub reason_code: Option<String>,
+    /// When the condition was observed.
+    pub observed_at: String,
+}
+
+impl ServiceState {
+    /// The instance's condition, read from the existing aggregation.
+    ///
+    /// The read is an allowlist rather than the whole snapshot: the struct
+    /// it reads also carries account counts, a model count, a version, and
+    /// an address, and taking the struct whole is the easiest disclosure
+    /// mistake this page can make.
+    fn from_snapshot(snapshot: &crate::operations::status::ProxyStatusSnapshot) -> Self {
+        Self {
+            status: snapshot.proxy.status.as_str().to_owned(),
+            ready: snapshot.proxy.ready,
+            available: snapshot.proxy.available,
+            reason_code: snapshot.proxy.reason_code.clone(),
+            observed_at: snapshot.observed_at.clone(),
+        }
+    }
+}
+
+/// The member's support page.
+pub(in crate::server) fn support_body(
+    contact: &ContactDestination,
+    intake: &[(String, String)],
+    service: &ServiceState,
+) -> String {
+    let contact_body = match contact {
+        ContactDestination::Declared(value) => contact_markup(value),
+        ContactDestination::Absent => {
+            r#"<p role="status">This instance declares no contact destination.</p>"#.to_owned()
+        }
+        ContactDestination::Unreadable => {
+            r#"<p class="status" role="alert">The declared contact could not be read right now.</p>"#
+                .to_owned()
+        }
+    };
+    let intake_body = if intake.is_empty() {
+        r#"<p role="status">This instance opens no intake path for you.</p>"#.to_owned()
+    } else {
+        let items = intake
+            .iter()
+            .map(|(label, href)| {
+                format!(
+                    r#"<li><a href="{href}">{label}</a></li>"#,
+                    href = html_escape(href),
+                    label = html_escape(label)
+                )
+            })
+            .collect::<String>();
+        format!(r#"<ul class="site-list">{items}</ul>"#)
+    };
+    let reason = service
+        .reason_code
+        .as_deref()
+        .map_or_else(String::new, |reason| {
+            format!(
+                r#"<p class="site-note">Reason: {reason}.</p>"#,
+                reason = html_escape(reason)
+            )
+        });
+    format!(
+        r#"{head}{contact}{intake}{service}"#,
+        head = page_head(
+            "Support",
+            "How to reach the operator, and whether this instance is serving.",
+        ),
+        contact = section(
+            "Reach the operator",
+            "The contact destination this instance declares.",
+            &contact_body,
+        ),
+        intake = section(
+            "Get an account",
+            "The intake paths this instance serves.",
+            &intake_body,
+        ),
+        service = section(
+            "Service state",
+            "This instance's own condition, read when this page was rendered.",
+            &format!(
+                r#"<dl class="site-metrics">
+<div class="site-metric"><dt>Status</dt><dd>{status}</dd></div>
+<div class="site-metric"><dt>Ready</dt><dd>{ready}</dd></div>
+<div class="site-metric"><dt>Serving</dt><dd>{available}</dd></div>
+</dl><p class="site-note">Observed at {observed}.</p>{reason}"#,
+                status = html_escape(&service.status),
+                ready = if service.ready { "yes" } else { "no" },
+                available = if service.available { "yes" } else { "no" },
+                observed = html_escape(&service.observed_at),
+                reason = reason
+            ),
+        ),
+    )
+}
+
+/// The declared contact, rendered as the link it is.
+fn contact_markup(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return format!(
+            r#"<p><a href="{contact}">{contact}</a></p>"#,
+            contact = html_escape(trimmed)
+        );
+    }
+    format!(
+        r#"<p><a href="mailto:{contact}">{contact}</a></p>"#,
+        contact = html_escape(trimmed)
+    )
+}
+
+/// The member's support page.
+///
+/// The route is behind the session gate and the existing transport
+/// refusal. An administrator keeps the console.
+pub(in crate::server) async fn member_support_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let public = public_member_page(&state, &session.role);
+    let contact = match crate::public_site_content::read_state(&state.database).await {
+        Ok(stored) => match stored.support_contact {
+            Some(value) if !value.trim().is_empty() => ContactDestination::Declared(value),
+            _ => ContactDestination::Absent,
+        },
+        Err(_) => ContactDestination::Unreadable,
+    };
+    let mut intake = Vec::new();
+    if state.server.registration_enabled() {
+        intake.push(("Create an account".to_owned(), "/site/register".to_owned()));
+        intake.push(("Reset your password".to_owned(), "/site/recover".to_owned()));
+    }
+    if state.server.invitations_enabled() {
+        intake.push(("Use an invitation".to_owned(), "/site/invite".to_owned()));
+    }
+    let snapshot = crate::server::health::build_status_snapshot(&state).await;
+    let service = ServiceState::from_snapshot(&snapshot);
+    if public {
+        let body = support_body(&contact, &intake, &service);
+        let page = MemberPage {
+            title: "Support",
+            description: "How to reach the operator, and whether this instance is serving.",
+            body,
+            active: "support",
+            csrf: &csrf,
+            username: &session.username,
+        };
+        return public_session_html_response(StatusCode::OK, member_document(&state, &page).await);
+    }
+    html_response(console_support_body(
+        &state,
+        &session.role,
+        &contact,
+        &intake,
+        &service,
+    ))
+}
+
+/// The console's own view of the support surface.
+fn console_support_body(
+    state: &AppState,
+    role: &str,
+    contact: &ContactDestination,
+    intake: &[(String, String)],
+    service: &ServiceState,
+) -> String {
+    let contact_text = match contact {
+        ContactDestination::Declared(value) => html_escape(value),
+        ContactDestination::Absent => "No contact destination is declared.".to_owned(),
+        ContactDestination::Unreadable => "The declared contact could not be read.".to_owned(),
+    };
+    let intake_text = if intake.is_empty() {
+        "No intake path is served.".to_owned()
+    } else {
+        intake
+            .iter()
+            .map(|(label, href)| format!("{} ({href})", html_escape(label)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    console_page(
+        state,
+        role,
+        "Support",
+        "my-account",
+        &format!(
+            r#"<p>Contact: {contact}</p><p>Intake paths: {intake}</p><p>Status: {status}</p><p>Ready: {ready}</p><p>Serving: {available}</p><p>Observed at {observed}.</p>"#,
+            contact = contact_text,
+            intake = intake_text,
+            status = html_escape(&service.status),
+            ready = if service.ready { "yes" } else { "no" },
+            available = if service.available { "yes" } else { "no" },
+            observed = html_escape(&service.observed_at)
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The member's own request log.
+//
+// The rows are the member's own logical requests, newest first, in bounded
+// pages. The rendered column set is fixed: no prompt, no completion, no
+// client address, no provider, no upstream account, and no raw error text
+// reaches the page.
+// ---------------------------------------------------------------------------
+
+/// How many rows one page of the request log carries.
+pub(in crate::server) const REQUEST_LOG_PAGE_SIZE: usize = 50;
+
+/// The request log's only caller-controlled input: the page cursor.
+///
+/// The cursor names the last row of the preceding page. The member's own
+/// identity never comes from here; it comes from the session.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(in crate::server) struct RequestLogQuery {
+    /// The recorded time of the last row of the preceding page.
+    pub after: Option<String>,
+    /// The id of the last row of the preceding page.
+    pub id: Option<i64>,
+}
+
+/// The member's own request log.
+pub(in crate::server) fn request_log_body(
+    rows: &[crate::identity::UserRequestSummary],
+    next: Option<&str>,
+) -> String {
+    let body = rows
+        .iter()
+        .map(|row| {
+            format!(
+                r#"<tr><td>{started}</td><td>{model}</td><td>{credential}</td><td>{principal}</td><td>{status}</td><td>{code}</td><td>{error}</td><td>{input}</td><td>{output}</td><td>{cost}</td><td>{latency}</td><td>{first_byte}</td><td>{streamed}</td><td>{retries}</td><td>{request_id}</td></tr>"#,
+                started = html_escape(&row.started_at),
+                model = html_escape(&row.model_id),
+                credential = optional_text(row.credential_label.as_deref()),
+                principal = html_escape(&row.principal_kind),
+                status = html_escape(&row.status),
+                code = optional_count(row.status_code),
+                error = optional_text(row.error_class.as_deref()),
+                input = row.input_tokens,
+                output = row.output_tokens,
+                cost = format_microdollar_usd(row.cost_microdollars),
+                latency = optional_decimal(row.upstream_latency_ms),
+                first_byte = optional_count(row.first_byte_ms),
+                streamed = if row.streamed { "yes" } else { "no" },
+                retries = row.retry_count,
+                request_id = optional_text(row.proxy_request_id.as_deref()),
+            )
+        })
+        .collect::<String>();
+    let next_link = next.map_or_else(String::new, |next| {
+        format!(
+            r#"<p><a href="{next}">Older requests</a></p>"#,
+            next = html_escape(next)
+        )
+    });
+    let head = page_head("Request log", "Your own requests, newest first.");
+    let note = format!(
+        r#"<p class="site-note">This page shows at most {bound} of your own requests. A request that is still running is not here yet, and a request that was cancelled is shown as it was recorded.</p>"#,
+        bound = REQUEST_LOG_PAGE_SIZE
+    );
+    let table = table_or_empty_with_class(
+        "Your requests",
+        &[
+            "Started (UTC)",
+            "Model",
+            "Credential",
+            "Principal",
+            "Status",
+            "Code",
+            "Error class",
+            "Input tokens",
+            "Output tokens",
+            "Cost",
+            "Upstream latency (ms)",
+            "Time to first byte (ms)",
+            "Streamed",
+            "Retries",
+            "Request id",
+        ],
+        &body,
+        "No request of yours has been recorded yet.",
+        "site-request-log",
+    );
+    format!(
+        r#"{head}{note}{table}{next}"#,
+        head = head,
+        note = note,
+        table = table,
+        next = next_link,
+    )
+}
+
+/// A value, or the dash that means the row does not carry one.
+fn optional_text(value: Option<&str>) -> String {
+    value.map_or_else(|| "\u{2014}".to_owned(), html_escape)
+}
+
+/// A decimal measurement, or the dash that means the row does not carry one.
+fn optional_decimal(value: Option<f64>) -> String {
+    value.map_or_else(|| "\u{2014}".to_owned(), |value| format!("{value:.0}"))
+}
+
+/// The link to the page of older requests.
+fn request_log_next_link(started_at: &str, id: i64) -> String {
+    format!(
+        "/my-account/requests?after={}&id={}",
+        urlencode(started_at),
+        id
+    )
+}
+
+/// Percent-encode one query-string value.
+fn urlencode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(*byte));
+            }
+            b' ' => encoded.push('+'),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// The member's own request log.
+///
+/// The identity comes from the session, never from the query string, and the
+/// read keeps the logical-request predicate, so the gateway's own selector
+/// children never appear.
+pub(in crate::server) async fn member_request_log_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    Query(query): Query<RequestLogQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let public = public_member_page(&state, &session.role);
+    let cursor = match (query.after.as_deref(), query.id) {
+        (Some(after), Some(id)) => Some((after.to_owned(), id)),
+        _ => None,
+    };
+    let mut rows = match crate::identity::recent_user_requests(
+        &state.database,
+        &session.user_id,
+        REQUEST_LOG_PAGE_SIZE + 1,
+        cursor,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            let reason = "Your request log could not be read right now.".to_owned();
+            if public {
+                let page = MemberPage {
+                    title: "Request log",
+                    description: "Your own requests, newest first.",
+                    body: member_error_body(&reason),
+                    active: "requests",
+                    csrf: &csrf,
+                    username: &session.username,
+                };
+                return public_session_html_response(
+                    StatusCode::OK,
+                    member_document(&state, &page).await,
+                );
+            }
+            return html_response(console_page(
+                &state,
+                &session.role,
+                "Request log",
+                "my-account",
+                &reason,
+            ));
+        }
+    };
+    let more = rows.len() > REQUEST_LOG_PAGE_SIZE;
+    rows.truncate(REQUEST_LOG_PAGE_SIZE);
+    let next = more
+        .then(|| rows.last())
+        .flatten()
+        .map(|row| request_log_next_link(&row.started_at, row.id));
+    if public {
+        let body = request_log_body(&rows, next.as_deref());
+        let page = MemberPage {
+            title: "Request log",
+            description: "Your own requests, newest first.",
+            body,
+            active: "requests",
+            csrf: &csrf,
+            username: &session.username,
+        };
+        return public_session_html_response(StatusCode::OK, member_document(&state, &page).await);
+    }
+    html_response(console_request_log_body(&state, &session.role, &rows))
+}
+
+/// The console's own view of the request log.
+fn console_request_log_body(
+    state: &AppState,
+    role: &str,
+    rows: &[crate::identity::UserRequestSummary],
+) -> String {
+    let body = rows
+        .iter()
+        .map(|row| {
+            format!(
+                r#"<tr><td>{started}</td><td>{model}</td><td>{credential}</td><td>{status}</td><td>{code}</td><td>{error}</td><td>{cost}</td><td>{request_id}</td></tr>"#,
+                started = html_escape(&row.started_at),
+                model = html_escape(&row.model_id),
+                credential = optional_text(row.credential_label.as_deref()),
+                status = html_escape(&row.status),
+                code = optional_count(row.status_code),
+                error = optional_text(row.error_class.as_deref()),
+                cost = format_microdollar_usd(row.cost_microdollars),
+                request_id = optional_text(row.proxy_request_id.as_deref()),
+            )
+        })
+        .collect::<String>();
+    console_page(
+        state,
+        role,
+        "Request log",
+        "my-account",
+        &format!(
+            r#"<div class="table-scroll" tabindex="0" role="region" aria-label="Your requests"><table class="data"><thead><tr><th>Started (UTC)</th><th>Model</th><th>Credential</th><th>Status</th><th>Code</th><th>Error class</th><th>Cost</th><th>Request id</th></tr></thead><tbody>{body}</tbody></table></div>"#,
+            body = body
+        ),
     )
 }

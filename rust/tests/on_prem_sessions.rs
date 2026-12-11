@@ -385,7 +385,7 @@ fn assert_html_security_headers(response: &str) {
         .to_ascii_lowercase();
     for expected in [
         "x-content-type-options: nosniff",
-        "referrer-policy: no-referrer",
+        "referrer-policy: same-origin",
         "x-frame-options: deny",
         "content-security-policy: frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     ] {

@@ -159,7 +159,10 @@ operation, not a Responses alias); discovery and health at `/v1/models`,
 `/api/stats/request-shaping`, `/api/timeseries`, `/api/timeseries/grouped`);
 managed-user at `/login`, `/logout`, `/account`, `/account/landing`,
 `/account/password`, `/my-account`, `/my-account/models`,
-`/my-account/upstreams`, `/my-account/upstreams/remove`, `/account/tokens`,
+`/my-account/clients`, `/my-account/clients/{target}`,
+`/my-account/requests`, `/my-account/support` (mounted only under an
+operator-public profile), `/my-account/upstreams`,
+`/my-account/upstreams/remove`, `/account/tokens`,
 `/account/tokens/revoke`, `/usage`, `/api/user-budget`, and the member
 accounting actions `/account/billing/overflow`, `/account/billing/spend-order`,
 `/account/billing/topup`,
@@ -400,7 +403,7 @@ is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
 Migrations (`rust/assets/db/migrations/`,
-currently v1–v85 with `checksums.json`) are embedded and immutable; commit or
+currently v1–v86 with `checksums.json`) are embedded and immutable; commit or
 ownership ambiguity fails closed; startup reconciliation repairs only covered
 states. Repositories accept no unbounded diagnostic content and never store
 credentials, prompts, raw bodies, or cache keys.

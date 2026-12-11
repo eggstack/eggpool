@@ -2538,7 +2538,7 @@ async fn configsetup(
     }
 
     if target == Target::ClaudeCode {
-        let snippet = integrations::render_target(target, &context, None)
+        let snippet = integrations::render_target(target, &context.snippet_context(), None)
             .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
         let delivery = integrations::deliver(
             &snippet,
@@ -2583,8 +2583,9 @@ async fn configsetup(
             args.write || args.output.is_some(),
         )
         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
-        let snippet = integrations::render_target(target, &context, model.as_deref())
-            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+        let snippet =
+            integrations::render_target(target, &context.snippet_context(), model.as_deref())
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
         let delivery = integrations::deliver(
             &snippet,
             target,
@@ -2707,7 +2708,7 @@ async fn run_managed_configsetup(
     // Snippet mode preserves the existing clipboard/output workflow.
     let Some(action) = lifecycle_mode else {
         if target == crate::operations::integrations::Target::Opencode {
-            let snippet = integrations::render_target(target, &context, None)
+            let snippet = integrations::render_target(target, &context.snippet_context(), None)
                 .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
             let delivery = integrations::deliver(
                 &snippet,
@@ -2751,8 +2752,9 @@ async fn run_managed_configsetup(
             lifecycle_args.write || lifecycle_args.output.is_some(),
         )
         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
-        let snippet = integrations::render_target(target, &context, model.as_deref())
-            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+        let snippet =
+            integrations::render_target(target, &context.snippet_context(), model.as_deref())
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
         let delivery = integrations::deliver(
             &snippet,
             target,

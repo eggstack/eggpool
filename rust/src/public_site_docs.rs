@@ -196,19 +196,21 @@ pub const DOC_TOPICS: [DocTopic; 6] = [
     DocTopic {
         slug: "clients",
         title: "Client setup",
-        summary: "Write a local client configuration or export a read-only remote setup view.",
+        summary: "Copy a client configuration this instance renders for you.",
         sections: &[
             DocSection {
-                heading: "Write a client configuration",
+                heading: "Copy a client configuration",
                 blocks: &[
                     DocBlock::Paragraph(
-                        "Run configsetup with a supported target to write a ready-to-use client configuration.",
+                        "This instance renders a client configuration for you. Sign in and open Client setup at /my-account/clients; the configuration names this instance's public address, the models your own account may call, and the environment variable your own key belongs in.",
                     ),
-                    DocBlock::Code("eggpool configsetup opencode"),
+                    DocBlock::Paragraph(
+                        "The server never shows your key, because it does not hold it. Store your key in the environment that launches your client as EGGPOOL_API_KEY, and paste it where the configuration names that variable.",
+                    ),
                 ],
             },
             DocSection {
-                heading: "Supported configsetup targets",
+                heading: "Supported clients",
                 blocks: &[DocBlock::List(&[
                     "opencode",
                     "claude-code",
@@ -224,16 +226,20 @@ pub const DOC_TOPICS: [DocTopic; 6] = [
                 ])],
             },
             DocSection {
-                heading: "Export without changing a client",
+                heading: "The operator's own command",
                 blocks: &[
                     DocBlock::Paragraph(
-                        "Run configremote with codex or opencode for a read-only export; it never mutates a client configuration.",
+                        "The instance operator writes a client configuration from the command line, against the operator's own configuration file and the operator's own key. That path belongs to the operator, not to a member.",
+                    ),
+                    DocBlock::Code("eggpool configsetup opencode"),
+                    DocBlock::Paragraph(
+                        "The operator may also export a read-only remote setup view for codex or opencode; it never mutates a client configuration.",
                     ),
                     DocBlock::Code("eggpool configremote codex"),
                 ],
             },
             DocSection {
-                heading: "Common flags",
+                heading: "The operator's flags",
                 blocks: &[DocBlock::Facts(&[
                     ("--base-url", "Set the gateway base URL."),
                     (

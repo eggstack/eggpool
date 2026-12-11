@@ -52,6 +52,8 @@ pub const MAX_PAGE_BODY_CHARS: usize = 4_000;
 pub const MAX_CURRENCY_LABEL_CHARS: usize = 8;
 /// Longest terms or privacy URL, in characters.
 pub const MAX_URL_CHARS: usize = 2_048;
+/// Longest support contact destination, in UTF-8 bytes.
+pub const MAX_SUPPORT_CONTACT_BYTES: usize = 2_048;
 /// Longest stored theme name, in characters.
 pub const MAX_THEME_NAME_CHARS: usize = 128;
 /// Longest operator Markdown page slug, in characters.
@@ -97,6 +99,9 @@ pub enum PublicSiteContentError {
         /// The refused field.
         field: &'static str,
     },
+    /// A support contact is neither an email address nor an absolute http(s) URL.
+    #[error("support_contact must be an email address or an absolute http(s) URL")]
+    InvalidSupportContact,
     /// The theme name is not one of the bundled themes.
     #[error("unknown public site theme: {0}")]
     UnknownTheme(String),
@@ -148,6 +153,8 @@ pub struct PublicSiteState {
     pub terms_url: Option<String>,
     /// Override for the configured privacy URL.
     pub privacy_url: Option<String>,
+    /// Operator-declared email address or absolute http(s) support destination.
+    pub support_contact: Option<String>,
     /// The public site's theme, absent when it inherits the console's.
     pub theme: Option<String>,
     /// Override for the page canvas colour.
@@ -278,6 +285,8 @@ pub struct StateUpdate {
     pub terms_url: Option<String>,
     /// The privacy URL override, or `None` to clear it.
     pub privacy_url: Option<String>,
+    /// The support contact override; an empty submission clears the value.
+    pub support_contact: Option<String>,
     /// The public site's theme, or `None` to inherit the console's.
     pub theme: Option<String>,
     /// The page canvas colour override, or `None` to clear it.
@@ -662,7 +671,7 @@ pub fn validate_state(update: &StateUpdate) -> Result<(), PublicSiteContentError
         ),
     ] {
         if let Some(value) = value {
-            bound(field, value, max)?;
+            bound(field, value, max, BoundUnit::Characters)?;
         }
     }
     for (field, value) in [
@@ -708,10 +717,21 @@ pub fn validate_state(update: &StateUpdate) -> Result<(), PublicSiteContentError
         ("privacy_url", update.privacy_url.as_deref()),
     ] {
         if let Some(value) = value {
-            bound(field, value, MAX_URL_CHARS)?;
+            bound(field, value, MAX_URL_CHARS, BoundUnit::Characters)?;
             if !is_absolute_http_url(value) {
                 return Err(PublicSiteContentError::InvalidUrl { field });
             }
+        }
+    }
+    if let Some(value) = update.support_contact.as_deref() {
+        bound(
+            "support_contact",
+            value,
+            MAX_SUPPORT_CONTACT_BYTES,
+            BoundUnit::Bytes,
+        )?;
+        if !is_valid_support_contact(value) {
+            return Err(PublicSiteContentError::InvalidSupportContact);
         }
     }
     Ok(())
@@ -722,9 +742,24 @@ pub fn validate_page(update: &PageUpdate) -> Result<(), PublicSiteContentError> 
     if !is_known_slug(&update.slug) {
         return Err(PublicSiteContentError::UnknownPage(update.slug.clone()));
     }
-    bound("title", &update.title, MAX_PAGE_TITLE_CHARS)?;
-    bound("subtitle", &update.subtitle, MAX_PAGE_SUBTITLE_CHARS)?;
-    bound("body", &update.body, MAX_PAGE_BODY_CHARS)?;
+    bound(
+        "title",
+        &update.title,
+        MAX_PAGE_TITLE_CHARS,
+        BoundUnit::Characters,
+    )?;
+    bound(
+        "subtitle",
+        &update.subtitle,
+        MAX_PAGE_SUBTITLE_CHARS,
+        BoundUnit::Characters,
+    )?;
+    bound(
+        "body",
+        &update.body,
+        MAX_PAGE_BODY_CHARS,
+        BoundUnit::Characters,
+    )?;
     Ok(())
 }
 
@@ -740,9 +775,24 @@ pub fn validate_markdown_page(update: &MarkdownPageUpdate) -> Result<(), PublicS
             update.slug.clone(),
         ));
     }
-    bound("title", &update.title, MARKDOWN_PAGE_TITLE_MAX)?;
-    bound("summary", &update.summary, MARKDOWN_PAGE_SUMMARY_MAX)?;
-    bound("body", &update.body, MARKDOWN_PAGE_BODY_MAX)?;
+    bound(
+        "title",
+        &update.title,
+        MARKDOWN_PAGE_TITLE_MAX,
+        BoundUnit::Characters,
+    )?;
+    bound(
+        "summary",
+        &update.summary,
+        MARKDOWN_PAGE_SUMMARY_MAX,
+        BoundUnit::Characters,
+    )?;
+    bound(
+        "body",
+        &update.body,
+        MARKDOWN_PAGE_BODY_MAX,
+        BoundUnit::Characters,
+    )?;
     if !(0..=1000).contains(&update.nav_position) {
         return Err(PublicSiteContentError::InvalidNavPosition(
             update.nav_position,
@@ -759,7 +809,7 @@ pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSi
                 "SELECT revision, stats_enabled, currency_label, brand_name, tagline, intro, \
                  pricing_copy, primary_color, accent_color, terms_url, privacy_url, \
                  theme, page_color, surface_color, surface_alt_color, text_color, \
-                 muted_color, border_color, updated_at, updated_by \
+                 muted_color, border_color, support_contact, updated_at, updated_by \
                  FROM public_site_state WHERE singleton = 1",
                 [],
                 |row| {
@@ -782,8 +832,9 @@ pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSi
                         text_color: row.get(15)?,
                         muted_color: row.get(16)?,
                         border_color: row.get(17)?,
-                        updated_at: row.get(18)?,
-                        updated_by: row.get(19)?,
+                        support_contact: row.get(18)?,
+                        updated_at: row.get(19)?,
+                        updated_by: row.get(20)?,
                     })
                 },
             )
@@ -948,8 +999,8 @@ pub async fn write_state(
                  primary_color = ?7, accent_color = ?8, terms_url = ?9, privacy_url = ?10, \
                  theme = ?11, page_color = ?12, surface_color = ?13, \
                  surface_alt_color = ?14, text_color = ?15, muted_color = ?16, \
-                 border_color = ?17, updated_at = CURRENT_TIMESTAMP, updated_by = ?18 \
-                 WHERE singleton = 1",
+                 border_color = ?17, support_contact = ?18, updated_at = CURRENT_TIMESTAMP, \
+                 updated_by = ?19 WHERE singleton = 1",
                 rusqlite::params![
                     i64::from(update.stats_enabled),
                     update.currency_label,
@@ -968,6 +1019,7 @@ pub async fn write_state(
                     update.text_color,
                     update.muted_color,
                     update.border_color,
+                    update.support_contact,
                     actor_id,
                 ],
             )?;
@@ -1322,9 +1374,41 @@ fn pick(stored: &str, baseline: &str) -> String {
     }
 }
 
+/// Whether a contact is an email address or absolute HTTP(S) URL.
+fn is_valid_support_contact(value: &str) -> bool {
+    if value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+    if is_absolute_http_url(value) {
+        return true;
+    }
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && domain.contains('.') && !domain.contains('@')
+}
+
+#[derive(Clone, Copy)]
+enum BoundUnit {
+    Characters,
+    Bytes,
+}
+
 /// Refuse a field above its bound.
-fn bound(field: &'static str, value: &str, max: usize) -> Result<(), PublicSiteContentError> {
-    if value.chars().count() > max {
+fn bound(
+    field: &'static str,
+    value: &str,
+    max: usize,
+    unit: BoundUnit,
+) -> Result<(), PublicSiteContentError> {
+    let length = match unit {
+        BoundUnit::Characters => value.chars().count(),
+        BoundUnit::Bytes => value.len(),
+    };
+    if length > max {
         return Err(PublicSiteContentError::TooLong { field, max });
     }
     Ok(())
@@ -1346,6 +1430,7 @@ mod tests {
             accent_color: None,
             terms_url: None,
             privacy_url: None,
+            support_contact: None,
             theme: None,
             page_color: None,
             surface_color: None,
@@ -1481,6 +1566,7 @@ mod tests {
             accent_color: None,
             terms_url: None,
             privacy_url: None,
+            support_contact: None,
             theme: None,
             page_color: None,
             surface_color: None,
@@ -1589,6 +1675,73 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_support_contact_is_allowed() {
+        assert!(validate_state(&empty_update()).is_ok());
+    }
+
+    #[test]
+    fn an_email_support_contact_is_allowed() {
+        let mut update = empty_update();
+        update.support_contact = Some("help@example.com".to_owned());
+        assert!(validate_state(&update).is_ok());
+    }
+
+    #[test]
+    fn absolute_http_and_https_support_contacts_are_allowed() {
+        for value in ["http://example.com/support", "https://example.com/support"] {
+            let mut update = empty_update();
+            update.support_contact = Some(value.to_owned());
+            assert!(
+                validate_state(&update).is_ok(),
+                "{value} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_support_contact_is_refused() {
+        let mut update = empty_update();
+        update.support_contact = Some("support@localhost".to_owned());
+        assert!(matches!(
+            validate_state(&update).expect_err("a malformed contact is refused"),
+            PublicSiteContentError::InvalidSupportContact
+        ));
+    }
+
+    #[test]
+    fn an_overlong_support_contact_is_refused_by_byte_bound() {
+        let suffix = "@example.com";
+        let ascii = format!(
+            "{}{suffix}",
+            "a".repeat(MAX_SUPPORT_CONTACT_BYTES + 1 - suffix.len())
+        );
+        let utf8 = format!("{}@x.y", "é".repeat(MAX_SUPPORT_CONTACT_BYTES / 2));
+        for value in [ascii, utf8] {
+            let mut update = empty_update();
+            update.support_contact = Some(value);
+            assert!(matches!(
+                validate_state(&update).expect_err("an overlong contact is refused"),
+                PublicSiteContentError::TooLong {
+                    field: "support_contact",
+                    max: MAX_SUPPORT_CONTACT_BYTES,
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_whitespace_bearing_support_contact_is_refused() {
+        for value in ["support team@example.com", "support@example.com\n"] {
+            let mut update = empty_update();
+            update.support_contact = Some(value.to_owned());
+            assert!(matches!(
+                validate_state(&update).expect_err("whitespace in a contact is refused"),
+                PublicSiteContentError::InvalidSupportContact
+            ));
+        }
+    }
+
+    #[test]
     fn an_empty_override_clears_rather_than_stores_an_empty_string() {
         let branding = crate::public_site::default_for(&crate::config::Config::default());
         let state = PublicSiteState {
@@ -1603,6 +1756,7 @@ mod tests {
             accent_color: None,
             terms_url: None,
             privacy_url: None,
+            support_contact: None,
             theme: None,
             page_color: None,
             surface_color: None,

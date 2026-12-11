@@ -14,6 +14,13 @@ EggPool exposes OpenAI Chat Completions- and Anthropic Messages-compatible paths
 | `POST` | `/v1/responses/compact` | Bounded remote-compaction operation returning replacement history/checkpoint material; native compact-capable upstreams only, otherwise rejected before submission with `501` and the code `remote_compaction_unsupported` |
 | `POST` | `/v1/messages` | Anthropic Messages-compatible requests |
 
+Every post-admission inference response carries `X-EggPool-Request-Id`: the
+instance's own identifier for the logical request, at most 128 characters.
+It is the identifier the member's own request log shows, so a client can
+correlate a response with the row that recorded it. A client-supplied
+`X-EggPool-Request-Id` is not forwarded upstream and never replaces the
+instance's own identifier.
+
 The compact endpoint is a distinct operation, not an ordinary Responses
 alias. It shares the stateless Responses contract (`store` may be omitted or
 false; `store: true`, continuation references, and background execution are
@@ -475,8 +482,19 @@ in `X-EggPool-Admission-Remaining` and the window in
 restart and do not replace durable daily/monthly user or instance budgets.
 
 With `[dashboard].enabled = true`, the dashboard also serves browser-session
-pages for `/users`, `/profiles`, `/usage`, `/admin/audit`, `/my-account`, and
-`/my-account/models`. Mutations use same-origin, CSRF-protected form posts
+pages for `/users`, `/profiles`, `/usage`, `/admin/audit`, `/my-account`,
+`/my-account/models`, `/my-account/clients`, `/my-account/requests`, and
+`/my-account/support`. The client-configuration page renders a ready-to-use
+configuration for each supported coding harness, from the origin the instance
+declares for its public surface and from the models the signed-in member may
+call; it names the environment variable the member's key belongs in and
+never a resolved secret. The request log shows the member's own logical
+requests, newest first, with the same `X-EggPool-Request-Id` the inference
+response returned. The support page states the operator's stored contact,
+the intake paths this instance serves, and the instance's own service state.
+Under an operator-public deployment profile these pages render in the public
+member surface; a closed instance keeps the console and mounts no support
+route. Mutations use same-origin, CSRF-protected form posts
 under `/admin/users/*`, `/admin/profiles/*`, `/admin/budget/instance*`, and
 `/account/tokens*`.
 Billing under `public-paid`: `GET /admin/billing` is the tariff table with its

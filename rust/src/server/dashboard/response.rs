@@ -28,7 +28,16 @@ pub(in crate::server) fn apply_html_security_headers(response: &mut Response) {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    // The referrer stays inside this instance.
+    //
+    // `no-referrer` would strip the browser's own provenance as well: a
+    // Chromium page served with that policy makes its same-origin form post
+    // carry `Origin: null`, because the browser derives the `Origin` header
+    // from the referrer policy. The origin check then refuses a sign-in or a
+    // console mutation that was never cross-origin. `same-origin` withholds
+    // the referrer from every other origin, which is the leak this header
+    // exists to prevent, and leaves the browser's own provenance intact.
+    headers.insert("referrer-policy", HeaderValue::from_static("same-origin"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     headers.insert(
         "content-security-policy",
@@ -65,7 +74,10 @@ pub(in crate::server) fn apply_public_html_security_headers(response: &mut Respo
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    // The referrer stays inside this instance, for the reason the console
+    // policy gives: `no-referrer` would strip the browser's own `Origin`
+    // header and make a same-origin post look cross-origin.
+    headers.insert("referrer-policy", HeaderValue::from_static("same-origin"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     headers.insert(
         "content-security-policy",
@@ -103,7 +115,7 @@ mod tests {
         let html = html_response("<p>dashboard</p>".to_owned());
         let headers = html.headers();
         assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
-        assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(headers.get("referrer-policy").unwrap(), "same-origin");
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
         assert_eq!(
             headers.get("content-security-policy").unwrap(),
@@ -143,7 +155,7 @@ mod tests {
         let headers = public.headers();
         assert_eq!(headers.get("content-security-policy").unwrap(), PUBLIC_CSP);
         assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
-        assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(headers.get("referrer-policy").unwrap(), "same-origin");
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
 
         // The console keeps its own policy, because the console loads its own

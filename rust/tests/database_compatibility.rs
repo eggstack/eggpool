@@ -78,7 +78,7 @@ async fn security_event_vocabulary_extension_preserves_existing_aggregates() {
     assert_eq!(
         state.applied_this_run,
         vec![
-            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85
+            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86
         ]
     );
 
@@ -118,8 +118,8 @@ async fn fresh_database_migrates_idempotently_and_preserves_pragmas() {
         .run()
         .await
         .expect("migrations apply");
-    assert_eq!(first.applied_versions.len(), 85);
-    assert_eq!(first.applied_this_run.len(), 85);
+    assert_eq!(first.applied_versions.len(), 86);
+    assert_eq!(first.applied_this_run.len(), 86);
     let default_member_profile: Option<String> = database
         .call(|connection| {
             connection.query_row(
@@ -348,7 +348,7 @@ async fn python_historical_fixture_upgrades_and_repositories_round_trip() {
         .await
         .expect("current migrations apply");
     assert_eq!(state.applied_this_run.first(), Some(&12));
-    assert_eq!(state.applied_this_run.last(), Some(&85));
+    assert_eq!(state.applied_this_run.last(), Some(&86));
     let account = AccountRepository::new(&database)
         .get_by_name("historical-account")
         .await
@@ -716,14 +716,14 @@ async fn schema54_image_upgrades_with_legacy_state_preserved() {
         .archive;
     BackupService::validate_archive(&archive).expect("pre-upgrade archive validates");
 
-    // Forward-only production upgrade: migrations 55 through 85 inclusive.
+    // Forward-only production upgrade: migrations 55 through 86 inclusive.
     let state = MigrationRunner::new(&database)
         .run()
         .await
         .expect("production upgrade applies");
     assert_eq!(state.applied_this_run.first(), Some(&55));
-    assert_eq!(state.applied_this_run.last(), Some(&85));
-    assert_eq!(state.applied_this_run.len(), 31);
+    assert_eq!(state.applied_this_run.last(), Some(&86));
+    assert_eq!(state.applied_this_run.len(), 32);
     database
         .quick_check()
         .await
@@ -1172,8 +1172,8 @@ async fn the_v64_migration_removes_the_legacy_rows_and_constrains_the_null_scope
     );
     assert_eq!(
         state.applied_versions.last(),
-        Some(&85),
-        "the migration chain is contiguous and ends at v85"
+        Some(&86),
+        "the migration chain is contiguous and ends at v86"
     );
 
     database
@@ -1325,7 +1325,7 @@ async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
         .expect("the ledger and payment-boundary migrations apply");
     assert_eq!(
         state.applied_this_run,
-        vec![75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85]
+        vec![75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86]
     );
 
     let preserved = database

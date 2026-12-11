@@ -156,6 +156,7 @@ async fn get(app: &axum::Router, path: &str) -> (u16, String) {
 /// The state of the public site with its statistics switch on.
 fn stats_state() -> StateUpdate {
     StateUpdate {
+        support_contact: None,
         stats_enabled: true,
         currency_label: None,
         brand_name: None,

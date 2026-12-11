@@ -324,7 +324,7 @@ fn one_time_token_page(
     response
 }
 
-fn account_page_for_role(
+pub(in crate::server) fn account_page_for_role(
     role: &str,
     title: &str,
     active_nav: &str,

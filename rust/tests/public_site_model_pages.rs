@@ -170,6 +170,7 @@ async fn request(app: &axum::Router, path: &str, host: Option<&str>) -> (u16, He
 
 fn stats_state() -> StateUpdate {
     StateUpdate {
+        support_contact: None,
         stats_enabled: true,
         currency_label: None,
         brand_name: None,

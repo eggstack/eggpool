@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A member of a public instance gets a client configuration they can copy.**
+  The eleven supported coding harnesses are rendered for the member, from the
+  origin the instance declares for its public surface and from the models that
+  member is actually allowed to call. The rendered text names the environment
+  variable the member's key belongs in — never a resolved secret, because the
+  server does not have it — and it names the instance's declared origin, never
+  a LAN address or a listen socket, so a configuration copied on a laptop
+  still works from outside the operator's network. The operator's own
+  command-line path is unchanged: it keeps its resolved key, its LAN-derived
+  base URL, and its lifecycle actions, and the two paths share one renderer
+  through a narrow context that carries only what a member's context means.
+  An instance that declared no public origin renders no configuration at all
+  and says so.
+- **A member of a public instance can find the operator and see whether the
+  instance is serving.** The operator declares one contact destination — an
+  email address or an absolute URL — in the console, and the member's support
+  page states it, states the intake paths this instance actually serves, and
+  states the instance's own condition: whether it is ready, whether it is
+  serving, and when that was observed. The page publishes nothing about any
+  upstream: no provider, no account, and no model count reach it, because the
+  page reads an allowlist rather than the operator's own status struct. The
+  stored contact is one bounded column on the existing public-site state, and
+  an empty submission clears it.
+- **A member of a public instance can see their own requests.** Every
+  post-admission inference response now carries `x-eggpool-request-id`, the
+  instance's own identifier for the logical request, and the member's request
+  log shows the same identifier next to the model, the credential, the
+  outcome, the token counts, the cost, and the latencies of their own
+  requests, newest first. The log reads only the member's own logical
+  requests: no other member's row, no internal selector child, no provider,
+  no upstream account, no client address, and no raw error text. A
+  client-supplied copy of the header is ignored rather than forwarded.
+
 - **A member of a public instance is served the public product, not the operator's console.**
   Under an operator-public deployment profile the sign-in page and every page a member owns — the
   overview, the account, the models, the usage, the password, the one-time credential page, and the

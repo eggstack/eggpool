@@ -918,6 +918,7 @@ async fn insert_probe_plan(database: &Database, id: &str, name: &str) {
 /// A state write that changes nothing, so a test can set exactly one field.
 fn empty_state() -> StateUpdate {
     StateUpdate {
+        support_contact: None,
         stats_enabled: false,
         currency_label: None,
         brand_name: None,

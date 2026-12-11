@@ -70,6 +70,10 @@ pub enum IntegrationError {
     ClientConfig(#[from] client_config::ClientConfigError),
     #[error("--base-url must be an absolute HTTP(S) URL")]
     InvalidBaseUrl,
+    #[error("member configuration cannot carry a resolved credential")]
+    ResolvedMemberCredential,
+    #[error("model is required for {target} in a member configuration")]
+    MemberModelRequired { target: String },
     #[error(
         "--model is required for {target} in write mode because the catalog has {count} models"
     )]
@@ -120,11 +124,63 @@ pub fn aggregate_projections(
     client_config::aggregate_projections(public_id, display_name, projections)
 }
 
+/// The name of the environment variable a member's credential belongs in.
+pub const MEMBER_API_KEY_ENV: &str = client_config::EGGPOOL_API_KEY_ENV;
+
+/// What a rendered client artifact carries where a credential belongs.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SnippetCredential {
+    /// A resolved key. Only the operator's own path constructs this.
+    Resolved(String),
+    /// The name of the environment variable a credential belongs in.
+    EnvVar(String),
+}
+
+impl SnippetCredential {
+    /// Return the text a rendered artifact carries in place of a credential.
+    pub fn rendered_value(&self) -> &str {
+        match self {
+            Self::Resolved(value) | Self::EnvVar(value) => value,
+        }
+    }
+}
+
+impl fmt::Debug for SnippetCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Resolved(value) => formatter
+                .debug_tuple("Resolved")
+                .field(&config_mutation::redact_key(value))
+                .finish(),
+            Self::EnvVar(value) => formatter.debug_tuple("EnvVar").field(value).finish(),
+        }
+    }
+}
+
+/// The narrow context a rendered client artifact is built from.
+///
+/// It carries no configuration path, no host, no port, and no mutation flag:
+/// a member context has none of those.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnippetContext {
+    pub base_url: String,
+    pub base_url_root: String,
+    pub credential: SnippetCredential,
+    pub models: Vec<IntegrationModel>,
+}
+
 /// Project every public model/alias in deterministic order.
 ///
 /// Thin adapter: converts the application context into the portable slice
 /// form and delegates to [`client_config::project_models`].
 pub fn project_context_models(context: &IntegrationContext) -> Vec<AgentModelProjection> {
+    client_config::project_models(&context.models)
+}
+
+/// Project every snippet model/alias in deterministic order.
+///
+/// Thin adapter over [`client_config::project_models`].
+pub fn project_snippet_models(context: &SnippetContext) -> Vec<AgentModelProjection> {
     client_config::project_models(&context.models)
 }
 
@@ -157,6 +213,18 @@ impl fmt::Debug for IntegrationContext {
             .field("config_mutated", &self.config_mutated)
             .field("transcoder_mutated", &self.transcoder_mutated)
             .finish()
+    }
+}
+
+impl IntegrationContext {
+    /// Build the equivalent narrow snippet context for an operator render.
+    pub fn snippet_context(&self) -> SnippetContext {
+        SnippetContext {
+            base_url: self.base_url.clone(),
+            base_url_root: self.base_url_root.clone(),
+            credential: SnippetCredential::Resolved(self.api_key.clone()),
+            models: self.models.clone(),
+        }
     }
 }
 
@@ -208,6 +276,38 @@ impl Target {
 
     pub const fn requires_model(self) -> bool {
         matches!(self, Self::Continue | Self::Goose | Self::Openhands)
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Opencode => "OpenCode",
+            Self::ClaudeCode => "Claude Code",
+            Self::Aider => "Aider",
+            Self::Codex => "Codex",
+            Self::QwenCode => "Qwen Code",
+            Self::Kilo => "Kilo Code",
+            Self::Continue => "Continue",
+            Self::Cline => "Cline",
+            Self::RooCode => "Roo Code",
+            Self::Goose => "Goose",
+            Self::Openhands => "OpenHands",
+        }
+    }
+
+    pub const fn client_name(self) -> &'static str {
+        match self {
+            Self::Opencode => "OpenCode",
+            Self::ClaudeCode => "Claude Code",
+            Self::Aider => "Aider",
+            Self::Codex => "Codex",
+            Self::QwenCode => "Qwen Code",
+            Self::Kilo => "Kilo Code",
+            Self::Continue => "Continue",
+            Self::Cline => "Cline",
+            Self::RooCode => "Roo Code",
+            Self::Goose => "Goose",
+            Self::Openhands => "OpenHands",
+        }
     }
 
     pub const fn contains_secret(self) -> bool {
@@ -872,7 +972,7 @@ pub fn resolve_model(
 
 pub fn render_target(
     target: Target,
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
 ) -> Result<String, IntegrationError> {
     match target {
@@ -888,6 +988,41 @@ pub fn render_target(
         Target::Goose => Ok(build_goose_env_snippet(context, model)),
         Target::Openhands => Ok(build_openhands_env_snippet(context, model)),
     }
+}
+
+/// Build a member snippet context from the instance's declared public origin.
+pub fn member_snippet_context(
+    origin: &str,
+    models: Vec<IntegrationModel>,
+) -> Result<SnippetContext, IntegrationError> {
+    let base_url = crate::config::normalize_advertise_base_url(origin)
+        .map_err(|_| IntegrationError::InvalidBaseUrl)?;
+    if base_url.len() > crate::config::MAX_ADVERTISE_BASE_URL_BYTES {
+        return Err(IntegrationError::InvalidBaseUrl);
+    }
+    Ok(SnippetContext {
+        base_url,
+        base_url_root: origin.trim_end_matches('/').to_owned(),
+        credential: SnippetCredential::EnvVar(MEMBER_API_KEY_ENV.to_owned()),
+        models,
+    })
+}
+
+/// Render a target for a member without allowing a resolved credential.
+pub fn render_member_target(
+    target: Target,
+    context: &SnippetContext,
+    model: Option<&str>,
+) -> Result<String, IntegrationError> {
+    if matches!(&context.credential, SnippetCredential::Resolved(_)) {
+        return Err(IntegrationError::ResolvedMemberCredential);
+    }
+    if target.requires_model() && model.is_none() {
+        return Err(IntegrationError::MemberModelRequired {
+            target: target.name().to_owned(),
+        });
+    }
+    render_target(target, context, model)
 }
 
 pub async fn deliver(
@@ -989,9 +1124,12 @@ pub fn paste_hint(target: Target) -> Option<&'static str> {
     }
 }
 
-pub fn build_aider_env_snippet(context: &IntegrationContext, model: Option<&str>) -> String {
+pub fn build_aider_env_snippet(context: &SnippetContext, model: Option<&str>) -> String {
     let mut lines = vec![
-        format!("export OPENAI_API_KEY={}", shell_quote(&context.api_key)),
+        format!(
+            "export OPENAI_API_KEY={}",
+            shell_quote(context.credential.rendered_value())
+        ),
         format!("export OPENAI_API_BASE={}", shell_quote(&context.base_url)),
     ];
     if let Some(model) = model {
@@ -1001,14 +1139,14 @@ pub fn build_aider_env_snippet(context: &IntegrationContext, model: Option<&str>
 }
 
 pub fn build_codex_toml_snippet(
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
 ) -> Result<String, IntegrationError> {
     Ok(client_config::render_codex_toml(&context.base_url, model)?)
 }
 
 pub fn build_codex_toml_snippet_with_catalog(
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
     catalog_path: Option<&str>,
 ) -> Result<String, IntegrationError> {
@@ -1024,8 +1162,8 @@ pub fn build_codex_toml_snippet_with_catalog(
 /// Thin adapter over [`client_config::build_codex_catalog_json`]; the
 /// portable crate owns deterministic ordering, bounds, sanitization, and the
 /// strict-parser contract. The catalog must never carry credentials.
-pub fn build_codex_catalog_json(context: &IntegrationContext) -> Result<String, IntegrationError> {
-    let projections = project_context_models(context);
+pub fn build_codex_catalog_json(context: &SnippetContext) -> Result<String, IntegrationError> {
+    let projections = project_snippet_models(context);
     let rendered =
         client_config::build_codex_catalog_json(&projections).map_err(|error| match error {
             client_config::ClientConfigError::CatalogTooLarge { count } => {
@@ -1035,7 +1173,9 @@ pub fn build_codex_catalog_json(context: &IntegrationContext) -> Result<String, 
             other => IntegrationError::ClientConfig(other),
         })?;
     // The catalog must never carry credentials or raw source metadata.
-    debug_assert!(!rendered.contains(&context.api_key));
+    if let SnippetCredential::Resolved(key) = &context.credential {
+        debug_assert!(!rendered.contains(key));
+    }
     Ok(rendered)
 }
 
@@ -1052,20 +1192,23 @@ pub fn validate_codex_catalog_json(
     )?)
 }
 
-fn build_claude_code_json(context: &IntegrationContext) -> Result<String, IntegrationError> {
+fn build_claude_code_json(context: &SnippetContext) -> Result<String, IntegrationError> {
     Ok(format!(
         "{{\n  \"api_key\": {},\n  \"base_url\": {}\n}}",
-        json_string(&context.api_key)?,
+        json_string(context.credential.rendered_value())?,
         json_string(&context.base_url)?,
     ))
 }
 
 fn build_qwen_code_provider_snippet(
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
 ) -> Result<String, IntegrationError> {
     let mut provider = BTreeMap::from([
-        ("api_key", Value::String(context.api_key.clone())),
+        (
+            "api_key",
+            Value::String(context.credential.rendered_value().to_owned()),
+        ),
         ("base_url", Value::String(context.base_url.clone())),
         ("name", Value::String("EggPool".to_owned())),
         ("type", Value::String("openai".to_owned())),
@@ -1077,7 +1220,7 @@ fn build_qwen_code_provider_snippet(
 }
 
 fn build_kilo_snippet(
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
 ) -> Result<String, IntegrationError> {
     let mut models = BTreeMap::new();
@@ -1098,7 +1241,10 @@ fn build_kilo_snippet(
     }
     let provider = BTreeMap::from([
         ("apiBase", Value::String(context.base_url.clone())),
-        ("apiKey", Value::String(context.api_key.clone())),
+        (
+            "apiKey",
+            Value::String(context.credential.rendered_value().to_owned()),
+        ),
         ("models", serde_json::to_value(models)?),
         ("name", Value::String("EggPool".to_owned())),
     ]);
@@ -1108,7 +1254,7 @@ fn build_kilo_snippet(
     )]))?)
 }
 
-fn build_continue_yaml_snippet(context: &IntegrationContext, model: Option<&str>) -> String {
+fn build_continue_yaml_snippet(context: &SnippetContext, model: Option<&str>) -> String {
     let mut lines = vec![
         "models:".to_owned(),
         format!("  - title: {}", yaml_string("EggPool")),
@@ -1121,18 +1267,24 @@ fn build_continue_yaml_snippet(context: &IntegrationContext, model: Option<&str>
     }
     lines.extend([
         format!("    apiBase: {}", yaml_string(&context.base_url)),
-        format!("    apiKey: {}", yaml_string(&context.api_key)),
+        format!(
+            "    apiKey: {}",
+            yaml_string(context.credential.rendered_value())
+        ),
     ]);
     lines.join("\n")
 }
 
 fn build_cline_snippet(
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
 ) -> Result<String, IntegrationError> {
     let mut profile = BTreeMap::from([
         ("apiProvider", Value::String("openai-compatible".to_owned())),
-        ("openAiApiKey", Value::String(context.api_key.clone())),
+        (
+            "openAiApiKey",
+            Value::String(context.credential.rendered_value().to_owned()),
+        ),
         ("openAiBaseUrl", Value::String(context.base_url.clone())),
     ]);
     if let Some(model) =
@@ -1144,13 +1296,13 @@ fn build_cline_snippet(
 }
 
 fn build_roo_code_snippet(
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
 ) -> Result<String, IntegrationError> {
     build_cline_snippet(context, model)
 }
 
-fn build_goose_env_snippet(context: &IntegrationContext, model: Option<&str>) -> String {
+fn build_goose_env_snippet(context: &SnippetContext, model: Option<&str>) -> String {
     let mut lines = vec![
         format!(
             "export GOOSE_PROVIDER__BASE_URL={}",
@@ -1158,7 +1310,7 @@ fn build_goose_env_snippet(context: &IntegrationContext, model: Option<&str>) ->
         ),
         format!(
             "export GOOSE_PROVIDER__API_KEY={}",
-            shell_quote(&context.api_key)
+            shell_quote(context.credential.rendered_value())
         ),
     ];
     if let Some(model) = model {
@@ -1170,10 +1322,13 @@ fn build_goose_env_snippet(context: &IntegrationContext, model: Option<&str>) ->
     lines.join("\n")
 }
 
-fn build_openhands_env_snippet(context: &IntegrationContext, model: Option<&str>) -> String {
+fn build_openhands_env_snippet(context: &SnippetContext, model: Option<&str>) -> String {
     let mut lines = vec![
         format!("export LLM_BASE_URL={}", shell_quote(&context.base_url)),
-        format!("export LLM_API_KEY={}", shell_quote(&context.api_key)),
+        format!(
+            "export LLM_API_KEY={}",
+            shell_quote(context.credential.rendered_value())
+        ),
     ];
     if let Some(model) = model {
         lines.push(format!("export LLM_MODEL={}", shell_quote(model)));
@@ -1181,8 +1336,8 @@ fn build_openhands_env_snippet(context: &IntegrationContext, model: Option<&str>
     lines.join("\n")
 }
 
-fn build_opencode_config_json(context: &IntegrationContext) -> Result<String, IntegrationError> {
-    let projections = project_context_models(context);
+fn build_opencode_config_json(context: &SnippetContext) -> Result<String, IntegrationError> {
+    let projections = project_snippet_models(context);
     Ok(client_config::render_opencode_config(
         &context.base_url,
         &projections,
@@ -1370,7 +1525,7 @@ fn remove_codex_owned_text(existing: &str, previous: &CodexPrevious, owned_model
 }
 
 fn codex_expected_snippet(
-    context: &IntegrationContext,
+    context: &SnippetContext,
     model: Option<&str>,
     catalog_path: &Path,
 ) -> Result<String, IntegrationError> {
@@ -1462,11 +1617,12 @@ pub fn codex_lifecycle(
     let catalog_path = codex_catalog_path_for_state(state_dir);
     let manifest_path = codex_manifest_path_for_state(state_dir);
 
-    let catalog_json = build_codex_catalog_json(context)?;
+    let snippet_context = context.snippet_context();
+    let catalog_json = build_codex_catalog_json(&snippet_context)?;
     validate_codex_catalog_json(&catalog_json, &context.api_key)?;
     let manage_model = options.model.is_some();
     let expected_snippet =
-        codex_expected_snippet(context, options.model.as_deref(), &catalog_path)?;
+        codex_expected_snippet(&snippet_context, options.model.as_deref(), &catalog_path)?;
 
     let existing_text = fs::read_to_string(config_path).unwrap_or_default();
     let manifest = load_manifest(&manifest_path);
@@ -2636,10 +2792,231 @@ mod tests {
             } else {
                 None
             };
-            let snippet = render_target(target, &context, model)
+            let snippet = render_target(target, &context.snippet_context(), model)
                 .unwrap_or_else(|_| panic!("{}", target.name()));
             assert!(!snippet.is_empty(), "{}", target.name());
         }
+    }
+
+    #[test]
+    fn operator_rendered_output_is_byte_identical_for_all_targets() {
+        let context = context();
+        let snippet_context = context.snippet_context();
+        let expected = [
+            (
+                Target::Opencode,
+                r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "eggpool": {
+      "npm": "@ai-sdk/openai",
+      "name": "EggPool",
+      "options": {
+        "baseURL": "http://192.168.1.100:11300/v1",
+        "apiKey": "{env:EGGPOOL_API_KEY}"
+      },
+      "models": {
+        "gpt-4o/openai": {
+          "name": "GPT-4o",
+          "limit": {
+            "context": 128000
+          },
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        }
+      }
+    }
+  }
+}"#,
+            ),
+            (
+                Target::ClaudeCode,
+                r#"{
+  "api_key": "ep_test_key_123",
+  "base_url": "http://192.168.1.100:11300/v1"
+}"#,
+            ),
+            (
+                Target::Aider,
+                "export OPENAI_API_KEY=ep_test_key_123\nexport OPENAI_API_BASE=http://192.168.1.100:11300/v1",
+            ),
+            (
+                Target::Codex,
+                "model_provider = \"eggpool\"\n\n[model_providers.eggpool]\nname = \"EggPool\"\nbase_url = \"http://192.168.1.100:11300/v1\"\nwire_api = \"responses\"\nsupports_websockets = false\nenv_key = \"EGGPOOL_API_KEY\"",
+            ),
+            (
+                Target::QwenCode,
+                r#"{
+  "api_key": "ep_test_key_123",
+  "base_url": "http://192.168.1.100:11300/v1",
+  "name": "EggPool",
+  "type": "openai"
+}"#,
+            ),
+            (
+                Target::Kilo,
+                r#"{
+  "openai_compatible": {
+    "apiBase": "http://192.168.1.100:11300/v1",
+    "apiKey": "ep_test_key_123",
+    "models": {
+      "gpt-4o/openai": {
+        "context_length": 128000
+      }
+    },
+    "name": "EggPool"
+  }
+}"#,
+            ),
+            (
+                Target::Continue,
+                "models:\n  - title: \"EggPool\"\n    provider: \"openai\"\n    model: \"gpt-4o/openai\"\n    apiBase: \"http://192.168.1.100:11300/v1\"\n    apiKey: \"ep_test_key_123\"",
+            ),
+            (
+                Target::Cline,
+                r#"{
+  "apiProvider": "openai-compatible",
+  "openAiApiKey": "ep_test_key_123",
+  "openAiBaseUrl": "http://192.168.1.100:11300/v1",
+  "openAiModelId": "gpt-4o/openai"
+}"#,
+            ),
+            (
+                Target::RooCode,
+                r#"{
+  "apiProvider": "openai-compatible",
+  "openAiApiKey": "ep_test_key_123",
+  "openAiBaseUrl": "http://192.168.1.100:11300/v1",
+  "openAiModelId": "gpt-4o/openai"
+}"#,
+            ),
+            (
+                Target::Goose,
+                "export GOOSE_PROVIDER__BASE_URL=http://192.168.1.100:11300/v1\nexport GOOSE_PROVIDER__API_KEY=ep_test_key_123\nexport GOOSE_PROVIDER__MODEL=gpt-4o/openai",
+            ),
+            (
+                Target::Openhands,
+                "export LLM_BASE_URL=http://192.168.1.100:11300/v1\nexport LLM_API_KEY=ep_test_key_123\nexport LLM_MODEL=gpt-4o/openai",
+            ),
+        ];
+
+        for (target, expected) in expected {
+            let model = target.requires_model().then_some("gpt-4o/openai");
+            let rendered = render_target(target, &snippet_context, model).expect("render");
+            assert_eq!(rendered, expected, "{}", target.name());
+        }
+    }
+
+    #[test]
+    fn member_snippets_render_all_targets_with_declared_origin_and_env_key() {
+        let models = context().models;
+        let snippet_context =
+            member_snippet_context("https://gateway.example", models).expect("member context");
+        let secret = "sk-member-secret-sentinel";
+
+        for target in Target::ALL {
+            let model = target.requires_model().then_some("gpt-4o/openai");
+            let rendered = render_member_target(target, &snippet_context, model)
+                .unwrap_or_else(|_| panic!("{}", target.name()));
+            assert!(!rendered.is_empty(), "{}", target.name());
+            assert!(rendered.contains(MEMBER_API_KEY_ENV), "{}", target.name());
+            assert!(
+                rendered.contains("https://gateway.example/v1"),
+                "{}",
+                target.name()
+            );
+            assert!(!rendered.contains("192.168.1.100"), "{}", target.name());
+            assert!(!rendered.contains(secret), "{}", target.name());
+        }
+    }
+
+    #[test]
+    fn member_snippet_context_normalizes_only_public_api_roots() {
+        let models = context().models;
+        let cases = [
+            (
+                "https://gateway.example",
+                "https://gateway.example/v1",
+                "https://gateway.example",
+            ),
+            (
+                "https://gateway.example/v1/",
+                "https://gateway.example/v1",
+                "https://gateway.example/v1",
+            ),
+            (
+                "https://gateway.example/prefix/v1/",
+                "https://gateway.example/prefix/v1",
+                "https://gateway.example/prefix/v1",
+            ),
+        ];
+        for (origin, expected_base, expected_root) in cases {
+            let snippet_context =
+                member_snippet_context(origin, models.clone()).expect("valid API root");
+            assert_eq!(snippet_context.base_url, expected_base);
+            assert_eq!(snippet_context.base_url_root, expected_root);
+            assert_eq!(
+                snippet_context.credential,
+                SnippetCredential::EnvVar(MEMBER_API_KEY_ENV.to_owned())
+            );
+        }
+        assert!(matches!(
+            member_snippet_context("https://gateway.example/portal", models),
+            Err(IntegrationError::InvalidBaseUrl)
+        ));
+    }
+
+    #[test]
+    fn render_member_target_refuses_resolved_credentials() {
+        let mut snippet_context =
+            member_snippet_context("https://gateway.example", context().models)
+                .expect("member context");
+        snippet_context.credential =
+            SnippetCredential::Resolved("sk-member-secret-sentinel".to_owned());
+        assert!(matches!(
+            render_member_target(Target::Aider, &snippet_context, None),
+            Err(IntegrationError::ResolvedMemberCredential)
+        ));
+    }
+
+    #[test]
+    fn render_member_target_requires_explicit_models_when_target_requires_one() {
+        let snippet_context = member_snippet_context("https://gateway.example", context().models)
+            .expect("member context");
+        assert!(matches!(
+            render_member_target(Target::Continue, &snippet_context, None),
+            Err(IntegrationError::MemberModelRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn snippet_context_has_only_member_rendering_fields() {
+        let snippet_context = SnippetContext {
+            base_url: "https://gateway.example/v1".to_owned(),
+            base_url_root: "https://gateway.example".to_owned(),
+            credential: SnippetCredential::EnvVar(MEMBER_API_KEY_ENV.to_owned()),
+            models: Vec::new(),
+        };
+        assert_eq!(snippet_context.base_url, "https://gateway.example/v1");
+        assert_eq!(snippet_context.base_url_root, "https://gateway.example");
+        assert_eq!(
+            snippet_context.credential.rendered_value(),
+            MEMBER_API_KEY_ENV
+        );
+        assert!(snippet_context.models.is_empty());
+    }
+
+    #[test]
+    fn snippet_credential_debug_redacts_resolved_key() {
+        let secret = "sk-member-secret-sentinel";
+        let debug = format!("{:?}", SnippetCredential::Resolved(secret.to_owned()));
+        assert!(!debug.contains(secret));
     }
 
     #[test]
@@ -2647,16 +3024,18 @@ mod tests {
         let mut context = context();
         context.api_key = "ep_'key\\tail".to_owned();
         context.base_url = "http://host/\"v1".to_owned();
-        let aider = build_aider_env_snippet(&context, Some("model with space"));
+        let aider = build_aider_env_snippet(&context.snippet_context(), Some("model with space"));
         assert!(aider.contains(r#"'ep_'"'"'key\tail'"#));
-        let codex = build_codex_toml_snippet(&context, Some("model\"\\x")).expect("toml");
+        let codex =
+            build_codex_toml_snippet(&context.snippet_context(), Some("model\"\\x")).expect("toml");
         assert!(codex.contains("model = \"model\\\"\\\\x\""));
     }
 
     #[test]
     fn codex_renderer_matches_the_http_responses_provider_contract() {
         let context = context();
-        let snippet = build_codex_toml_snippet(&context, Some("router-alias")).expect("toml");
+        let snippet = build_codex_toml_snippet(&context.snippet_context(), Some("router-alias"))
+            .expect("toml");
         let parsed: toml::Value = snippet.parse().expect("valid TOML");
         let provider = parsed
             .get("model_providers")
@@ -2703,7 +3082,7 @@ mod tests {
     #[test]
     fn codex_renderer_omits_model_when_none_is_selected() {
         let context = context();
-        let snippet = build_codex_toml_snippet(&context, None).expect("toml");
+        let snippet = build_codex_toml_snippet(&context.snippet_context(), None).expect("toml");
         let parsed: toml::Value = snippet.parse().expect("valid TOML");
 
         assert_eq!(
@@ -2764,7 +3143,7 @@ mod tests {
     #[test]
     fn adapter_catalog_delegates_to_portable_crate() {
         let context = context();
-        let catalog = build_codex_catalog_json(&context).expect("catalog");
+        let catalog = build_codex_catalog_json(&context.snippet_context()).expect("catalog");
         let count = validate_codex_catalog_json(&catalog, &context.api_key).expect("valid");
         assert_eq!(count, 1);
         assert!(!catalog.contains(&context.api_key));
@@ -2774,7 +3153,7 @@ mod tests {
     fn codex_toml_with_catalog_points_at_generated_artifact() {
         let context = context();
         let snippet = build_codex_toml_snippet_with_catalog(
-            &context,
+            &context.snippet_context(),
             None,
             Some("/tmp/eggpool-codex-models.json"),
         )
@@ -2792,7 +3171,7 @@ mod tests {
     #[test]
     fn opencode_renderer_uses_responses_runtime_and_env_key() {
         let context = context();
-        let rendered = build_opencode_config_json(&context).expect("opencode");
+        let rendered = build_opencode_config_json(&context.snippet_context()).expect("opencode");
         assert!(!rendered.contains(&context.api_key));
         assert!(rendered.contains(client_config::OPENCODE_RESPONSES_NPM));
         assert!(!rendered.contains("@ai-sdk/openai-compatible"));

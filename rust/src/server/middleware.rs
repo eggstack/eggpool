@@ -211,9 +211,12 @@ pub(super) async fn authenticate(
             | "/api/user-budget"
             | "/my-account"
             | "/my-account/models"
+            | "/my-account/support"
+            | "/my-account/requests"
             | "/usage"
     );
     let account_surface = account_surface
+        || member_client_path(&path)
         || path.starts_with("/account/tokens")
         // The member money surfaces are member self-service writes: every one
         // takes the account from the session and none is administrative, so a
@@ -322,11 +325,14 @@ fn requires_browser_session(path: &str) -> bool {
             | "/logout"
             | "/my-account"
             | "/my-account/models"
+            | "/my-account/support"
+            | "/my-account/requests"
             | "/usage"
             | "/users"
             | "/profiles"
             | "/routing/policy"
-    ) || path.starts_with("/account/tokens")
+    ) || member_client_path(path)
+        || path.starts_with("/account/tokens")
         // Member money surfaces are session paths for the same reason the
         // token controls are: the account they act on comes from the session,
         // never from the form, so an agent credential must not stand in.
@@ -338,6 +344,14 @@ fn requires_browser_session(path: &str) -> bool {
 
 fn personal_upstream_member_path(path: &str) -> bool {
     path == "/my-account/upstreams" || path == "/my-account/upstreams/remove"
+}
+
+/// The member's own client-configuration paths.
+///
+/// The index and one page per target share a prefix, so a prefix arm covers
+/// both without naming every target the vocabulary holds.
+fn member_client_path(path: &str) -> bool {
+    path == "/my-account/clients" || path.starts_with("/my-account/clients/")
 }
 
 fn sign_in_handoff_applies(path: &str, method: &http::Method, access_state: &str) -> bool {
@@ -370,11 +384,14 @@ fn html_navigation_page(path: &str) -> bool {
                 | "/account/password"
                 | "/my-account"
                 | "/my-account/models"
+                | "/my-account/support"
+                | "/my-account/requests"
                 | "/usage"
                 | "/users"
                 | "/profiles"
                 | "/routing/policy"
         )
+        || member_client_path(path)
         || path.starts_with("/models/")
         || path.starts_with("/account/tokens")
         || path.starts_with("/admin/")
@@ -528,8 +545,11 @@ pub(super) fn requires_auth(path: &str, method: &http::Method, server: &ServerSt
             | "/logout"
             | "/my-account"
             | "/my-account/models"
+            | "/my-account/support"
+            | "/my-account/requests"
             | "/usage"
-    ) || path.starts_with("/account/tokens")
+    ) || member_client_path(path)
+        || path.starts_with("/account/tokens")
         || path.starts_with("/account/billing/")
         || personal_upstream_member_path(path)
         || path.starts_with("/admin/")

@@ -1142,7 +1142,7 @@ mod tests {
     fn assert_html_security_headers(response: &Response) {
         for (name, expected) in [
             ("x-content-type-options", "nosniff"),
-            ("referrer-policy", "no-referrer"),
+            ("referrer-policy", "same-origin"),
             ("x-frame-options", "DENY"),
             (
                 "content-security-policy",
@@ -1302,6 +1302,26 @@ mod tests {
             HeaderValue::from_static("http://127.0.0.1:11300/login?next=%2Fusers"),
         );
         assert!(same_origin(&headers, false));
+    }
+
+    #[test]
+    fn an_opaque_origin_is_refused_and_an_origin_without_a_referer_is_accepted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:11300"));
+        // A browser derives the `Origin` header of its own same-origin post
+        // from the referrer policy of the document that posted it, so a
+        // document served with `no-referrer` makes that post carry
+        // `Origin: null`. Such a request carries no provenance this
+        // instance can read, so it is refused rather than trusted; a document
+        // served with `same-origin` keeps its origin, and that request is
+        // accepted on the origin alone.
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:11300"),
+        );
+        assert!(same_origin(&headers, false));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin(&headers, false));
     }
 
     #[test]

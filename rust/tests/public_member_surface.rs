@@ -711,3 +711,481 @@ async fn a_member_signs_out_and_the_session_stops_working() {
 
     stop_server(handle, task).await;
 }
+
+/// The client names the eleven supported harnesses carry.
+const CLIENT_NAMES: [&str; 11] = [
+    "OpenCode",
+    "Claude Code",
+    "Aider",
+    "Codex",
+    "Qwen Code",
+    "Kilo Code",
+    "Continue",
+    "Cline",
+    "Roo Code",
+    "Goose",
+    "OpenHands",
+];
+
+/// The pages the client, support, and request-log milestones add.
+const MILESTONE_PAGES: [&str; 4] = [
+    "/my-account/clients",
+    "/my-account/clients/codex",
+    "/my-account/requests",
+    "/my-account/support",
+];
+
+/// Give the member a profile that allows the models it may call.
+async fn seed_allowing_member(database: &Database, admin_id: &str, member_id: &str) {
+    let policy = ModelPolicyService::new(database.clone());
+    policy
+        .create_profile(
+            "allowed-members",
+            "Allowed members",
+            "allow",
+            ProfileRateTier::default(),
+            admin_id,
+        )
+        .await
+        .expect("the allowing profile is created");
+    policy
+        .assign_profile(member_id, "allowed-members", admin_id)
+        .await
+        .expect("the allowing profile is assigned");
+}
+
+/// One catalog model, so the member has a model a configuration may name.
+async fn seed_catalog_model(database: &Database) {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, protocol, provider_id, resolution_status) \
+                 VALUES ('model-a', 'openai', 'provider-a', 'resolved')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the catalog model fixture is inserted");
+}
+
+/// One logical request row, owned by the named user.
+async fn seed_request_row(database: &Database, user_id: &str, proxy_request_id: &str) {
+    let user_id = user_id.to_owned();
+    let proxy_request_id = proxy_request_id.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                r#"INSERT INTO requests
+                   (account_id, model_id, provider_id, proxy_request_id, user_id,
+                    request_kind, started_at, credential_id)
+                   VALUES (1, 'model-a', 'provider-a', ?1, ?2, 'logical', ?3, 'removed-key')"#,
+                (proxy_request_id, user_id, "2026-01-02T00:00:00Z"),
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the request row is inserted");
+}
+
+/// A state write that changes nothing but the support contact.
+fn state_with_contact(contact: Option<&str>) -> eggpool::public_site_content::StateUpdate {
+    eggpool::public_site_content::StateUpdate {
+        stats_enabled: false,
+        currency_label: None,
+        brand_name: None,
+        tagline: None,
+        intro: None,
+        pricing_copy: None,
+        primary_color: None,
+        accent_color: None,
+        terms_url: None,
+        privacy_url: None,
+        support_contact: contact.map(str::to_owned),
+        theme: None,
+        page_color: None,
+        surface_color: None,
+        surface_alt_color: None,
+        text_color: None,
+        muted_color: None,
+        border_color: None,
+    }
+}
+
+#[tokio::test]
+async fn every_milestone_page_carries_the_public_surface_and_not_the_console() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    for path in MILESTONE_PAGES {
+        let page = http_request(address, "GET", path, "", Some(&cookies), None, None).await;
+        assert_eq!(response_status(&page), 200, "{path}");
+        let body = response_body(&page);
+        assert!(body.contains(BRAND), "{path} names the brand: {body}");
+        assert!(
+            body.contains("--site-accent:"),
+            "{path} carries the public palette: {body}"
+        );
+        assert!(
+            body.contains(r#"class="site-nav site-member-nav""#),
+            "{path} carries the member navigation: {body}"
+        );
+        assert!(
+            !body.contains("/static/dashboard.css"),
+            "{path} loads no console stylesheet: {body}"
+        );
+        assert!(
+            !body.contains("<script"),
+            "{path} carries no client program: {body}"
+        );
+        assert_eq!(
+            response_header(&page, "content-security-policy"),
+            Some(PUBLIC_CSP),
+            "{path}"
+        );
+    }
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_client_configuration_names_the_public_origin_and_never_a_secret() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    let origin = format!("http://{address}");
+
+    // The member holds a real credential, so the page has something to leak.
+    let created = http_request(
+        address,
+        "POST",
+        "/account/tokens",
+        &format!("label=client-check&csrf={csrf}"),
+        Some(&cookies),
+        Some(&origin),
+        Some(&format!("{origin}/my-account")),
+    )
+    .await;
+    assert_eq!(response_status(&created), 200, "{created}");
+    let credential = one_time_credential(response_body(&created));
+    assert!(!credential.is_empty(), "the credential is printed");
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/clients",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("EGGPOOL_API_KEY"),
+        "the configuration names the environment variable: {body}"
+    );
+    assert!(
+        body.contains("https://member.example.test/v1"),
+        "the configuration names the declared origin: {body}"
+    );
+    assert!(
+        !body.contains(&credential),
+        "the page never shows a resolved secret: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.1"),
+        "the page names no listen address: {body}"
+    );
+    assert!(
+        body.contains("model-a"),
+        "the configuration names the member's own model: {body}"
+    );
+    for name in CLIENT_NAMES {
+        assert!(body.contains(name), "the page names {name}: {body}");
+    }
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_client_configuration_of_one_target_is_rendered_on_its_own_page() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/clients/codex",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(body.contains("Codex"), "the page names the target: {body}");
+    assert!(
+        body.contains("EGGPOOL_API_KEY"),
+        "the configuration names the environment variable: {body}"
+    );
+    assert!(
+        body.contains("https://member.example.test/v1"),
+        "the configuration names the declared origin: {body}"
+    );
+
+    let unknown = http_request(
+        address,
+        "GET",
+        "/my-account/clients/not-a-client",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&unknown), 404, "{unknown}");
+    assert!(
+        !response_body(&unknown).contains("not-a-client"),
+        "the refusal reflects no identifier: {unknown}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_support_page_shows_the_declared_contact_and_no_operator_fact() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let _member = register_member(&database).await;
+    eggpool::public_site_content::write_state(
+        &database,
+        &admin.id,
+        &state_with_contact(Some("support@example.test")),
+    )
+    .await
+    .expect("the contact is stored");
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/support",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("mailto:support@example.test"),
+        "the page names the declared contact: {body}"
+    );
+    assert!(
+        !body.contains("provider-a"),
+        "the page names no provider: {body}"
+    );
+    assert!(
+        !body.contains("account-a"),
+        "the page names no account: {body}"
+    );
+    assert!(
+        !body.contains("model_count"),
+        "the page names no model count: {body}"
+    );
+    assert!(
+        !body.contains("routable_accounts"),
+        "the page names no routable account count: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_request_log_shows_the_members_own_rows_and_no_other_members() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_catalog_model(&database).await;
+    seed_request_row(&database, &member.id, "member-request").await;
+    seed_request_row(&database, &admin.id, "admin-request").await;
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/requests",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("member-request"),
+        "the log carries the member's own row: {body}"
+    );
+    assert!(
+        !body.contains("admin-request"),
+        "the log carries no other principal's row: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn an_administrator_keeps_the_console_on_the_milestone_pages() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let _member = register_member(&database).await;
+    let (address, handle, task) = start_server(&database, public_config()).await;
+
+    let (admin_cookies, _csrf, _location) =
+        sign_in(address, "admin", &ADMIN_PASSWORD.replace(' ', "+")).await;
+    for path in MILESTONE_PAGES {
+        let page = http_request(address, "GET", path, "", Some(&admin_cookies), None, None).await;
+        assert_eq!(response_status(&page), 200, "{path}");
+        let body = response_body(&page);
+        assert!(
+            body.contains("/static/dashboard.css"),
+            "{path} keeps the console stylesheet: {body}"
+        );
+        assert!(
+            !body.contains("--site-accent:"),
+            "{path} is not the public member surface: {body}"
+        );
+    }
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn a_closed_instance_keeps_the_console_and_mounts_no_support_route() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    let mut config = public_config();
+    config.deployment.profile = "local".to_owned();
+    let (address, handle, task) = start_server(&database, config).await;
+
+    let (member_cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    for path in [
+        "/my-account/clients",
+        "/my-account/clients/codex",
+        "/my-account/requests",
+    ] {
+        let page = http_request(address, "GET", path, "", Some(&member_cookies), None, None).await;
+        assert_eq!(response_status(&page), 200, "{path}");
+        let body = response_body(&page);
+        assert!(
+            body.contains("/static/dashboard.css"),
+            "{path} keeps the console stylesheet on a closed instance: {body}"
+        );
+    }
+
+    let support = http_request(
+        address,
+        "GET",
+        "/my-account/support",
+        "",
+        Some(&member_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&support), 404, "{support}");
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn an_instance_without_a_declared_origin_refuses_the_client_configuration() {
+    // A configuration that names a guessed origin is worse than none, so an
+    // instance that declared no public origin refuses rather than rendering.
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    let mut config = public_config();
+    // An operator-public profile requires a declared origin, so the refusal
+    // is reachable on a closed instance that declared none.
+    config.deployment.profile = "local".to_owned();
+    config.registration.base_url = String::new();
+    let (address, handle, task) = start_server(&database, config).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/clients",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("no public address"),
+        "the page refuses rather than guessing an origin: {body}"
+    );
+    assert!(
+        !body.contains("EGGPOOL_API_KEY"),
+        "the refusal renders no configuration: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.1:"),
+        "the refusal names no listen address: {body}"
+    );
+
+    stop_server(handle, task).await;
+}

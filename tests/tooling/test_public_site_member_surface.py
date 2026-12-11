@@ -36,7 +36,10 @@ MEMBER_DESTINATIONS = (
     "/account/landing",
     "/my-account",
     "/my-account/models",
+    "/my-account/clients",
+    "/my-account/requests",
     "/usage",
+    "/my-account/support",
     "/account",
 )
 

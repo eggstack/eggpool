@@ -138,6 +138,7 @@ async fn app_state(config: Config, database: Database) -> AppState {
 
 fn stats_state() -> StateUpdate {
     StateUpdate {
+        support_contact: None,
         stats_enabled: true,
         currency_label: None,
         brand_name: None,

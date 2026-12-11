@@ -281,6 +281,10 @@ vertical-align:top;overflow-wrap:anywhere}
 font-size:.7rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
 .site-table-wrap th[scope="row"]{overflow-wrap:break-word}
 .site-table-wrap thead th{white-space:nowrap}
+/* A table with many named columns keeps each value whole: the shared
+   break-anywhere rule would break every value inside a word once the
+   columns are narrow, and this table already scrolls. */
+.site-request-log th,.site-request-log td{overflow-wrap:normal;word-break:normal}
 .site-table-wrap tbody tr:last-child td{border-bottom:0}
 .site-table-wrap tbody tr:hover{background:var(--site-surface-2)}
 .site-chart-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;

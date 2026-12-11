@@ -127,7 +127,7 @@ fn every_configsetup_target_has_a_real_renderer() {
     for target in Target::ALL {
         let model = resolve_model(target, None, &context, false)
             .unwrap_or_else(|_| panic!("{}", target.name()));
-        let rendered = render_target(target, &context, model.as_deref())
+        let rendered = render_target(target, &context.snippet_context(), model.as_deref())
             .unwrap_or_else(|_| panic!("{}", target.name()));
         assert!(!rendered.is_empty(), "{}", target.name());
     }
@@ -138,10 +138,20 @@ fn renderers_preserve_structured_and_shell_escaping() {
     let mut context = context();
     context.api_key = "ep_'secret\\tail".into();
     context.base_url = "https://example.invalid/\"v1".into();
-    let aider = render_target(Target::Aider, &context, Some("model with space")).expect("aider");
+    let aider = render_target(
+        Target::Aider,
+        &context.snippet_context(),
+        Some("model with space"),
+    )
+    .expect("aider");
     assert!(aider.contains("OPENAI_API_KEY="));
     assert!(aider.contains("secret"));
-    let codex = render_target(Target::Codex, &context, Some("model\"\\x")).expect("codex");
+    let codex = render_target(
+        Target::Codex,
+        &context.snippet_context(),
+        Some("model\"\\x"),
+    )
+    .expect("codex");
     assert!(codex.contains("env_key = \"EGGPOOL_API_KEY\""));
     assert!(codex.contains("model = \"model\\\"\\\\x\""));
 }
@@ -448,7 +458,7 @@ fn codex_catalog_parses_with_limits_reasoning_and_no_websocket_advertisement() {
             ..Default::default()
         },
     });
-    let catalog = build_codex_catalog_json(&ctx).expect("catalog");
+    let catalog = build_codex_catalog_json(&ctx.snippet_context()).expect("catalog");
     let count = validate_codex_catalog_json(&catalog, &ctx.api_key).expect("valid");
     assert_eq!(count, 2);
     let value: Value = serde_json::from_str(&catalog).expect("json");
@@ -481,7 +491,8 @@ fn codex_catalog_parses_with_limits_reasoning_and_no_websocket_advertisement() {
 
 #[test]
 fn opencode_provider_uses_responses_runtime_with_limits_and_env_key() {
-    let rendered = render_target(Target::Opencode, &context(), None).expect("opencode");
+    let rendered =
+        render_target(Target::Opencode, &context().snippet_context(), None).expect("opencode");
     assert!(rendered.contains("@ai-sdk/openai"));
     assert!(!rendered.contains("@ai-sdk/openai-compatible\""));
     assert!(rendered.contains("{env:EGGPOOL_API_KEY}"));

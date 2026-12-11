@@ -500,6 +500,7 @@ async fn migration_adds_only_the_markdown_store_and_preserves_fixed_tables() {
             "text_color",
             "muted_color",
             "border_color",
+            "support_contact",
         ]
     );
     let mut expected_slugs = PAGE_SLUGS
