@@ -15,13 +15,15 @@ Repository baseline reviewed: `526bc67d` on branch
 
 Implementation commits or pull requests:
 
-- Uncommitted change set at baseline `526bc67d`. The change set carries the
-  member surface module, the profile-aware sign-in and member pages, the
-  public navigation and member navigation in the code-owned stylesheet, the
+- `02f5b0b1` — the implementation commit for M054: it carried the member
+  surface module, the profile-aware sign-in and member pages, the public
+  navigation and the member navigation in the code-owned stylesheet, the
   console's own link-colour and navigation fixes, the focused Rust target,
   the tooling guard, this closure record, the roadmap rows, the registry
-  rows, and the documentation. The untracked capture tree and `mock.pid`
-  are development artefacts and are not part of the change set.
+  rows, and the documentation. The change set was created from `526bc67d` on
+  branch `feat/routing-exposure-provider-family-correction`. The untracked
+  capture tree and `mock.pid` are development artefacts and are not part of
+  the change set.
 
 ## 1. Executive finding
 
