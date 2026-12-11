@@ -2652,6 +2652,129 @@ console; and every member feature still works.
 Deferred work: none. The milestone changes no route, query, figure, stored
 value, migration, or configuration leaf.
 
+### Milestone 55 — The member's own client configuration
+
+Class: capability
+
+Objective: give a member of an operator-public instance a ready-to-use client
+configuration for the supported coding harnesses, rendered from the member's
+own authorized models and the instance's advertised public base URL.
+
+Dependencies: none hard. ADR-0019 keeps the member surface distinct, ADR-0026
+gives it a design system, and ADR-0028 keeps it free of a client program, so
+the page has a design language to render in. M005, M015, M017, and M054 are
+closed, so the member surface and the operator-stored site content exist. The
+eleven client renderers and the advertised base URL already exist, so the
+milestone renders what is already implemented rather than adding a new
+capability of its own.
+
+Deliverable boundary: a narrow client-snippet context that carries the base
+URL, the credential placeholder, and the member's model list; the member's
+authorized model projection; two member routes that render the eleven
+targets and one target; the corrected client-setup documentation topic; and
+the guards that keep a member-facing configuration free of a resolved secret
+and of a LAN-derived base URL. No public route, published figure, stored
+value, migration, or configuration leaf.
+
+Identifier: `plans/implementation/public-deployment/055-the-members-own-client-configuration.md`.
+
+User or operator value: a member copies one configuration and their client
+talks to this instance, without running the operator's command-line tool and
+without ever pasting a key into a rendered page.
+
+Exit conditions: every one of the eleven targets renders for a member; each
+rendered configuration names this instance's advertised public base URL, a
+model the member may call, and the environment variable the member's key
+belongs in; no rendered configuration contains a resolved secret; the
+operator's command-line output is byte-identical to what it was; the
+documentation no longer tells a member to run the operator's command; and a
+request made with a copied configuration and the member's key reaches the
+instance.
+
+Deferred work: a playground, a client installer, and a written configuration
+into a member's machine. The milestone changes no route, figure, stored
+value, migration, or configuration leaf.
+
+### Milestone 56 — The member's support and service-state surfaces
+
+Class: capability
+
+Objective: give a member of an operator-public instance a way to reach the
+operator and a way to see whether the instance is serving.
+
+Dependencies: none hard. ADR-0019 keeps the member surface distinct,
+ADR-0026 gives it a design system, and ADR-0027 already provides the
+operator's own Markdown page namespace for a visitor-facing support page.
+M005, M015, M017, and M054 are closed, so the operator-stored site content,
+the console editor, and the member surface exist. The instance's own
+service state already exists as a secret-free aggregation behind the
+readiness check, so the milestone reads what is already computed.
+
+Deliverable boundary: one operator-stored contact destination on the
+`public_site_state` singleton with its console editor field; one member
+route rendering the contact, the intake paths the instance serves, and the
+instance's own service state; one member navigation destination; and the
+guard that keeps the page free of a provider identifier and an upstream
+account name. No public route, published figure, incident store, outbound
+probe, or notification.
+
+Identifier: `plans/implementation/public-deployment/056-the-members-support-and-service-state-surfaces.md`.
+
+User or operator value: a member whose client fails can reach the operator
+and can tell whether the instance is at fault.
+
+Exit conditions: an operator declares one contact destination from the
+console and reads it back; a member reaches a page that states that contact,
+the intake paths, and whether the instance is serving; the page names no
+provider, no upstream account, and no request; a read failure renders as a
+refusal and never as a healthy or empty value; the page performs no
+outbound probe; the public site's routes, pages, and figures are unchanged;
+and an administrator and a closed instance keep their existing surfaces.
+
+Deferred work: incident history, per-model availability, an
+anonymous-visitor status page, a ticketing system, and any notification.
+The milestone adds one stored value and one member route.
+
+### Milestone 57 — The member's own request log
+
+Class: capability
+
+Objective: let a member see the requests their own credentials made, and give
+a client something to quote when it asks the operator about a failed call.
+
+Dependencies: none hard. ADR-0019 keeps the member surface distinct, ADR-0026
+gives it a design system, and ADR-0032's disclosure boundary governs the
+public site, which this milestone does not touch. M005, M015, M017, and
+M054 are closed, so the member surface and the credential list exist. The
+request attribution columns and their index are already in the schema and
+already written by the request path, so the milestone reads rows that
+already exist.
+
+Deliverable boundary: a request identifier on every inference response; a
+bounded, user-scoped, ordered read of the member's own rows with an explicit
+column list; a member route rendering the rows with the credential label
+joined; one member navigation destination; and the guard that keeps the
+forbidden columns out. No migration, stored value, configuration leaf, public
+route, or published figure.
+
+Identifier: `plans/implementation/public-deployment/057-the-members-own-request-log.md`.
+
+User or operator value: a developer finds the failed call, sees which of
+their own keys made it and what it cost, and quotes an identifier the
+operator can find.
+
+Exit conditions: every inference response carries the request identifier
+under which the call was recorded, on success and on failure alike; the
+member's page lists their own requests, newest first, in bounded pages; the
+page shows no prompt, completion, body, client address, provider, upstream
+account, upstream request identifier, or raw error text; a member never sees
+another member's request; the public site publishes nothing new; and the
+operator console's request surfaces are unchanged.
+
+Deferred work: an export, a machine-readable member request endpoint, a
+filter, an administrator view of a member's requests, and the ingress
+country a request arrived from. The milestone writes nothing new.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -2849,3 +2972,6 @@ invariant in §2 regressed.
 | 52 | closed | `plans/implementation/public-deployment/052-the-reference-aligned-public-surface.md` | `plans/closure/public-deployment/052-status.md` | None. No hard dependency; ADR-0022, ADR-0026, and ADR-0036 are accepted and M047 to M051 are closed. A polish pass over closed scope: no figure, window, section, route, query, palette role, or program changed. Implemented and closed at baseline `526bc67d`: the page head, the fact tables' roles, the connected metric strip, the unknown value, the freshness stamp, the phone-width floors, the reading measure, and the whole column label landed. |
 | 53 | closed | `plans/implementation/public-deployment/053-the-reference-aligned-charts-and-sections.md` | `plans/closure/public-deployment/053-status.md` | None. No hard dependency; ADR-0022, ADR-0026, ADR-0028, ADR-0029, and ADR-0036 are accepted and M047 to M052 are closed. A polish pass over closed scope: no published figure, window, section, route, query, palette role, font, or program changed. Implemented and closed at baseline `526bc67d`: the dense traffic columns with their labels across the top, the chip legend, the model page's own daily area chart over its raw strip, the aligned table of the same figures, and the flat sections with their section heads landed. |
 | 54 | closed | `plans/implementation/public-deployment/054-the-member-surface-is-the-public-product.md` | `plans/closure/public-deployment/054-status.md` | None. No hard dependency; ADR-0019, ADR-0022, ADR-0026, and ADR-0028 are accepted and M017 and the on-prem member access line are closed. A polish pass over closed scope: no route, query, figure, stored value, migration, or configuration leaf changed. Implemented and closed at baseline `526bc67d`: the member surface's own module, the public sign-in page, the member's own overview, the unified profile-and-role gate, and the console's default anchor rule landed. |
+| 55 | ready | `plans/implementation/public-deployment/055-the-members-own-client-configuration.md` | — | None. No hard dependency; ADR-0019, ADR-0026, and ADR-0028 are accepted and M005, M015, M017, and M054 are closed. A capability milestone: it renders the eleven client targets that already exist for the member's own models and this instance's advertised base URL, adds one member route, and adds no public route, published figure, stored value, migration, or configuration leaf. |
+| 56 | ready | `plans/implementation/public-deployment/056-the-members-support-and-service-state-surfaces.md` | — | None. No hard dependency; ADR-0019, ADR-0026, and ADR-0027 are accepted and M005, M015, M017, and M054 are closed. A capability milestone: one operator-stored contact destination, one member route carrying the contact and the instance's own service state, one migration, and no public route, published figure, incident store, or outbound probe. |
+| 57 | ready | `plans/implementation/public-deployment/057-the-members-own-request-log.md` | — | None. No hard dependency; ADR-0019, ADR-0026, and ADR-0032 are accepted and M005, M015, M017, and M054 are closed. A capability milestone: a request identifier on the response, a bounded read of the member's own rows over the index that already exists, one member route, and no migration, stored value, public route, or published figure. |
