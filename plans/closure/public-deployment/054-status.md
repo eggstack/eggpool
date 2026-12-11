@@ -165,7 +165,7 @@ rust/src/server/dashboard/billing.rs:457.
 `rust/src/public_site.rs` owns the pixel side. The member navigation, the
 member's name, and the member's form are at rust/src/public_site.rs:132,
 rust/src/public_site.rs:134, and rust/src/public_site.rs:135, and the
-member surface's own form rules are at rust/src/public_site.rs:312. No
+member surface's own form rules are at rust/src/public_site.rs:314. No
 palette role was added and no colour of the member surface's own was
 introduced.
 
@@ -210,9 +210,10 @@ passed and 1 skipped.
 Each gate reported once before it passed, and each report was repaired
 rather than waived.
 
-Strict Clippy reported one finding in the new code, a needless borrow at
-rust/src/server/auth.rs:374: the refusal helper takes the state by
-reference, so the call passed `&state` where `state` was wanted.
+Strict Clippy reported one finding in the new code, a needless borrow on the
+refusal path: the helper takes the state by reference, so the call passed
+`&state` where `state` was wanted. The corrected call is the one at
+rust/src/server/auth.rs:374.
 
 The serial suite reported one failure at first, in the console's own
 dashboard target, because the console stylesheet's digest is hash-locked in
@@ -270,8 +271,8 @@ are not part of the tracked change set.
 |---|---|
 | The public surface carries no client program | rust/src/server/member_surface.rs:86 |
 | The public surface's pixel design system is code-owned | rust/src/public_site.rs:132 |
-| Monospace means a label, a metric, or navigation | rust/src/public_site.rs:132 |
-| The raised tier stays scarce | rust/src/public_site.rs:312 |
+| Monospace means a label, a metric, or navigation | rust/src/public_site.rs:99 and rust/src/public_site.rs:158 |
+| The raised tier stays scarce | rust/src/public_site.rs:248 and tests/tooling/test_public_site_member_surface.py:146 |
 | A local instance mounts no public surface | rust/src/server/member_surface.rs:59 |
 | A member is refused an administrative path, and the refusal carries no administrative datum | rust/src/server/member_surface.rs:358 |
 | The member's own figures stay the member's own | rust/src/server/member_surface.rs:420 |
