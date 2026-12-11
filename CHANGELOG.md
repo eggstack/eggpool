@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A member's client configuration derives its base-URL root by one rule, and
+  the model chooser encodes the model it names.** The member's context used to
+  trim trailing slashes off the raw declared origin while the operator's four
+  sites derived the root as the base URL without its `/v1` suffix, so an
+  instance whose public origin carries a path prefix gave the two paths
+  different roots. Every context that carries a root now derives it through
+  one shared rule, and the member's context applies that rule to its own
+  normalised base URL. The per-target model chooser now carries the chosen
+  model as a percent-encoded query value instead of an HTML-escaped one, so
+  an identifier that holds a reserved character still resolves to the model
+  it names. The operator's own command-line output is unchanged, byte for
+  byte.
+- **A response carries one request identifier under two names, and the plan
+  that said otherwise now says what the code does.** The gateway already
+  wrote `X-Proxy-Request-Id` on the responses the coordinator built, and the
+  server layer added `X-EggPool-Request-Id` beside it, so a client received
+  two names for one identifier with only one of them documented. One place
+  now owns the response identifier and writes both names from one bounded
+  value, so the two cannot drift apart, and a refusal after admission carries
+  the same pair a success carries. The published documentation names both
+  headers, states that they carry the same value, and says which one the
+  member's own request log shows. Milestone 057's plan no longer claims that
+  no response-side request identifier header exists in the server layer.
+
 - **A member of a public instance gets a client configuration they can copy.**
   The eleven supported coding harnesses are rendered for the member, from the
   origin the instance declares for its public surface and from the models that

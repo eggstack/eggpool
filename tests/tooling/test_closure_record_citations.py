@@ -7,7 +7,7 @@ make the evidence ambiguous. Keep these checks here so every new closure record
 uses repository-resolvable evidence and the documented template vocabulary.
 
 The records covered are the public deployment closure records from milestone 35
-through milestone 54, so a record written by a later corrective milestone is
+through milestone 59, so a record written by a later corrective milestone is
 held to the same rules as the ones it corrects.
 """
 
@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).parents[2]
 CLOSURE_RECORDS = tuple(
     ROOT / "plans/closure/public-deployment" / f"{number:03}-status.md"
-    for number in range(35, 55)
+    for number in range(35, 60)
 )
 
 RESULT_VALUES = {"pass", "fail", "partial", "not run"}

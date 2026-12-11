@@ -17,9 +17,12 @@ EggPool exposes OpenAI Chat Completions- and Anthropic Messages-compatible paths
 Every post-admission inference response carries `X-EggPool-Request-Id`: the
 instance's own identifier for the logical request, at most 128 characters.
 It is the identifier the member's own request log shows, so a client can
-correlate a response with the row that recorded it. A client-supplied
-`X-EggPool-Request-Id` is not forwarded upstream and never replaces the
-instance's own identifier.
+correlate a response with the row that recorded it. The same response also
+carries `X-Proxy-Request-Id`, the compatibility alias the gateway has always
+written; both names carry the same identifier, so a client that reads either
+name reads the identifier the call was recorded under. A client-supplied copy
+of either name is not forwarded upstream and never replaces the instance's own
+identifier.
 
 The compact endpoint is a distinct operation, not an ordinary Responses
 alias. It shares the stateless Responses contract (`store` may be omitted or
@@ -488,9 +491,15 @@ pages for `/users`, `/profiles`, `/usage`, `/admin/audit`, `/my-account`,
 configuration for each supported coding harness, from the origin the instance
 declares for its public surface and from the models the signed-in member may
 call; it names the environment variable the member's key belongs in and
-never a resolved secret. The request log shows the member's own logical
-requests, newest first, with the same `X-EggPool-Request-Id` the inference
-response returned. The support page states the operator's stored contact,
+never a resolved secret. The rendered base URL is that declared origin
+normalised to the instance's API root, and a model the member chooses in the
+per-target chooser is carried as an encoded query value, so an identifier
+that holds a reserved character still resolves to the model it names. The
+request log shows the member's own logical requests, newest first, with the
+same `X-EggPool-Request-Id` the inference response returned; that response
+also carries the compatibility alias `X-Proxy-Request-Id`, and both names
+carry the same identifier. The support page states the operator's stored
+contact,
 the intake paths this instance serves, and the instance's own service state.
 Under an operator-public deployment profile these pages render in the public
 member surface; a closed instance keeps the console and mounts no support

@@ -101,9 +101,14 @@ stored state, no configuration leaf, and no public route.
 - The operator console has request-level surfaces of its own; they are
   operator-only and this milestone leaves them alone.
 - The server assigns every inference request a proxy request identifier
-  (`rust/src/server/inference.rs`, `new_proxy_request_id`), stores it on
-  the row, and never returns it to the client. No response-side request
-  identifier header exists anywhere in the server layer.
+  (`rust/src/server/inference.rs`, `new_proxy_request_id`) and stores it on
+  the row. The response already carried that identifier under the
+  coordinator's own pre-existing name, `x-proxy-request-id`
+  (`rust/src/coordinator/finite.rs`, `client_response`;
+  `rust/src/coordinator/streaming/coordinator.rs`, `client_headers`), so a
+  response-side request identifier header did exist in the server layer
+  before this milestone; this milestone names the member-facing header
+  `x-eggpool-request-id` beside it.
 - The header name `x-request-id` is already taken on the request side: the
   coordinator forwards a client-supplied `x-request-id` to the provider
   unchanged and reads the provider's own `x-request-id` back as the
@@ -124,8 +129,11 @@ stored state, no configuration leaf, and no public route.
   `request_kind = 'logical'` predicate so the gateway's own selector
   requests never appear.
 - The response identifier is named `x-eggpool-request-id`. The client's own
-  `x-request-id` keeps being forwarded to the provider unchanged and is not
-  echoed back under either name. The new header is response-only: a
+  `x-request-id` is forwarded toward the provider on the ingress hop and is
+  replaced by the instance's own request identifier on the outbound hop
+  (`rust/src/coordinator/attempt.rs`, `add_forwarded_headers`;
+  `add_request_identity_headers`), and it is not echoed back under either
+  name. The new header is response-only: a
   client-supplied header of that name never reaches a provider and never
   changes the value reported, and a streamed response carries the header
   before its body begins.

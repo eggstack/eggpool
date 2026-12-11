@@ -275,6 +275,12 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   carries the name `EGGPOOL_API_KEY` where the operator's path embeds a
   resolved key. The operator's command-line output stays byte-identical; the
   member's path is a separate entry point, not a widened operator context.
+  Every context that carries a base-URL root derives it through one rule —
+  the base URL without its `/v1` suffix — so a root means the same thing on
+  every path that carries one, and the member's context derives it from its
+  own normalised base URL. The member's model chooser carries its query value
+  percent-encoded, so an identifier that holds a reserved character still
+  resolves to the model it names.
 - The member's support page reads an allowlist, never the whole snapshot. The
   operator's one stored contact destination lives on the `public_site_state`
   singleton (migration v86) and is edited at `/admin/site`; the page states
@@ -282,12 +288,15 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   condition, and publishes no provider, no upstream account, and no model
   count. The route is mounted only under an operator-public profile.
 - Every post-admission inference response carries `x-eggpool-request-id`, and
-  the member's own request log reads the same identifier. The header is
-  response-only, bounded to 128 characters, and a client-supplied copy is
-  never forwarded upstream. The log's read is member-scoped, keeps the
-  `request_kind = 'logical'` predicate, and selects its columns explicitly:
-  no provider, no upstream account, no client address, and no raw error
-  text.
+  the member's own request log reads the same identifier. The response also
+  carries `x-proxy-request-id`, the compatibility alias the gateway has
+  always written; both names carry the same bounded value and are written
+  from one place, so a later change must not treat the second name as a
+  defect. The identifier is response-only, bounded to 128 characters, and a
+  client-supplied copy of either name is never forwarded upstream. The log's
+  read is member-scoped, keeps the `request_kind = 'logical'` predicate, and
+  selects its columns explicitly: no provider, no upstream account, no client
+  address, and no raw error text.
 - Self-service registration is an unauthenticated write surface, fenced four
   ways: the router mounts the five `/site/*` routes only when
   the profile is operator-public *and* `[registration].enabled`; each handler

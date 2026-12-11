@@ -1,6 +1,6 @@
 # Public Deployment Milestone 058 — The member's client configuration corrected
 
-Status: ready
+Status: implemented
 
 Repository baseline: `6dfad915` on `feat/routing-exposure-provider-family-correction`
 
@@ -134,6 +134,7 @@ the public site, or the request path.
 |---|---|---|---|
 | low | The member's base-URL root is derived by a different rule from the operator's, and on a prefix-bearing origin the two disagree: the member's value names the API root where the operator's names the root above it | `rust/src/operations/integrations.rs`, `member_snippet_context` against `build_context`, `build_endpoint_context_with_credential`, `build_remote_context_from_config`, and `apply_overrides` | One derivation, used by every site that carries a root, with a test per site |
 | low | The member's model chooser builds a query value with HTML escaping alone, so an identifier carrying a reserved character is read back as a different model | `rust/src/server/member_surface.rs`, `client_target_body` | Encode the query value with the encoder the module already holds, and prove the round trip |
+| low | The member's target page names the chosen model in a note the section already escapes, so an identifier carrying an HTML-special character is escaped twice and the page shows `model-a&amp;b` where it should show `model-a&b` | `rust/src/server/member_surface.rs`, `client_target_body` against `section` | Name the model once and let the section escape the note once |
 
 ### The M055 closure's own findings
 
@@ -200,6 +201,9 @@ milestone and is kept.
   that a prefix-bearing declared origin yields the root above the prefix.
 - The member's model chooser encodes the chosen model as a query value, using
   the encoder the module already holds.
+- The member's target page names the chosen model once. The note that names
+  it is escaped by the section that carries it, so the note names the model
+  as it is.
 - The tests that pin both, and the guard that keeps the member path from
   growing a second derivation.
 - The documentation that states the rule and the encoding.
@@ -257,6 +261,14 @@ placed in the attribute as it stands.
 The server's read is unchanged: it decodes the query and filters the decoded
 value against the member's own authorized list. The milestone changes the
 bytes on the wire, not the rule that decides what a member may choose.
+
+**The note's escaping.** The member's target page states which model its
+configuration names. The section that carries that note escapes it, so the
+note must name the model as it is; escaping the model before the note is
+built escapes it twice, and an identifier holding an HTML-special character
+is then shown in its escaped form. The note names the model once and the
+section escapes it once. The page's own code block and the chooser's link
+text were already escaped exactly once and are unchanged.
 
 ## 7. Ordered work packages
 

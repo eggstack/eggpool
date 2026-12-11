@@ -1,6 +1,6 @@
 # Public Deployment Milestone 059 — The response request identifier corrected
 
-Status: ready
+Status: implemented
 
 Repository baseline: `6dfad915` on `feat/routing-exposure-provider-family-correction`
 
@@ -237,7 +237,9 @@ evidence asked whether a second name existed.
 - The identifier's format, its generation, its storage on the request row,
   and its bound.
 - The upstream request identifier the coordinator reads back from a provider.
-- The ingress block list beyond the name it already carries.
+- The ingress block list beyond the two names it now carries. The alias is a
+  response name, so a client-supplied copy of it is dropped at the ingress
+  beside the member-facing name; nothing else on the list changed.
 - A machine-readable member request endpoint, an export, a filter, a
   date range, and an administrator view of a member's requests.
 - A new route, a public page, a stored value, a migration, and a
@@ -271,6 +273,12 @@ The coordinator's own insertions are left where they are
 They are the coordinator's own contract for the surfaces it builds, and the
 server layer is where the client's response is assembled.
 
+**The ingress.** The alias is a response name, so the ingress block now
+carries it beside the member-facing name. A client-supplied copy of either
+name is dropped before the provider hop, which is the property the
+acceptance criteria state. The list grew by one name and changed nothing
+else.
+
 **The documentation.** `docs/api-reference.md` states that the response
 carries `X-EggPool-Request-Id`, that the instance also carries the
 pre-existing `X-Proxy-Request-Id` on the same responses with the same value,
@@ -301,7 +309,9 @@ disagree.
 Required changes: in `rust/src/server/inference.rs`, give the alias its own
 name beside the member-facing one and write both from the one bounded value
 inside the insertion function. Every path that calls the function therefore
-carries the same pair, including the refusal after admission.
+carries the same pair, including the refusal after admission. Drop a
+client-supplied copy of the alias at the ingress beside the member-facing
+name, so neither name reaches a provider.
 
 Acceptance evidence: a finite success, a streamed success, a streamed error
 envelope, an embedding response, and a refusal after admission each carry

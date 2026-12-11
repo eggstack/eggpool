@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RUST_SRC = ROOT / "rust" / "src"
 INTEGRATIONS = RUST_SRC / "operations" / "integrations.rs"
+MEMBER_SURFACE = RUST_SRC / "server" / "member_surface.rs"
 DOCS = RUST_SRC / "public_site_docs.rs"
 
 # The resolvers that answer with a LAN address. A configuration a member
@@ -177,4 +178,35 @@ def test_the_member_snippet_context_carries_no_resolved_key() -> None:
     assert constant is not None, "the member key environment variable is named once"
     assert "EGGPOOL_API_KEY" in constant.group(1), (
         "the member key environment variable is EGGPOOL_API_KEY"
+    )
+
+
+def test_member_snippet_context_uses_shared_base_url_root_derivation() -> None:
+    """The member context shares the API-root derivation."""
+    source = INTEGRATIONS.read_text(encoding="utf-8")
+    context = _item_body(source, "member_snippet_context")
+    assert "derive_base_url_root" in context, (
+        "the member snippet context must use derive_base_url_root"
+    )
+    assert "trim_end_matches" not in context, (
+        "the member snippet context must not derive its root with trim_end_matches"
+    )
+    assert "strip_suffix" not in context, (
+        "the member snippet context must not derive its root with strip_suffix"
+    )
+    derivation = _item_body(source, "derive_base_url_root")
+    assert 'strip_suffix("/v1")' in derivation, (
+        "derive_base_url_root must remove the /v1 suffix from a base URL"
+    )
+
+
+def test_member_model_chooser_urlencodes_its_query_value() -> None:
+    """Chooser links encode the model query parameter, not just its label."""
+    source = MEMBER_SURFACE.read_text(encoding="utf-8")
+    body = _item_body(source, "client_target_body")
+    assert "urlencode" in body, (
+        "the member model chooser must URL-encode its model query value"
+    )
+    assert "?model={model}" not in body, (
+        "the member model chooser must not interpolate an unencoded model value"
     )

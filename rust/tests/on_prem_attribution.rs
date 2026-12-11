@@ -377,6 +377,30 @@ async fn managed_inference_ignores_spoofed_user_headers_and_persists_token_owner
         })
         .filter(|request_id| !request_id.is_empty())
         .expect("inference response includes recorded request ID");
+    let response_alias_request_id = response
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-proxy-request-id")
+                .then_some(value.trim().to_owned())
+        })
+        .filter(|request_id| !request_id.is_empty())
+        .expect("inference response includes the compatibility alias");
+    assert_eq!(
+        response_proxy_request_id, response_alias_request_id,
+        "the member-facing name and the alias carry the same identifier"
+    );
+    assert_eq!(
+        response
+            .lines()
+            .filter(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("x-proxy-request-id"))
+            })
+            .count(),
+        1,
+        "the alias is written once"
+    );
     ModelPolicyService::new(database.clone())
         .set_instance_denial("attribution-model", &admin.id, true)
         .await

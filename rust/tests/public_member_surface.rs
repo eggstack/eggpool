@@ -769,6 +769,86 @@ async fn seed_catalog_model(database: &Database) {
         .expect("the catalog model fixture is inserted");
 }
 
+/// One catalog model whose identifier holds a reserved character.
+async fn seed_catalog_model_with_reserved_character(database: &Database) {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, protocol, provider_id, resolution_status) \
+                 VALUES ('model-a&b', 'openai', 'provider-a', 'resolved')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the reserved-character catalog model fixture is inserted");
+}
+
+/// A loopback provider that answers one chat completion.
+async fn provider_fixture(listener: TcpListener) {
+    let (mut stream, _) = listener.accept().await.expect("provider accepts");
+    let mut request = Vec::new();
+    let header_end = loop {
+        if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+        let mut buffer = [0_u8; 2048];
+        let read = stream.read(&mut buffer).await.expect("provider reads");
+        assert_ne!(read, 0, "provider request closes before headers");
+        request.extend_from_slice(&buffer[..read]);
+    };
+    let headers = String::from_utf8_lossy(&request[..header_end]);
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while request.len() < header_end + content_length {
+        let mut buffer = [0_u8; 2048];
+        let read = stream.read(&mut buffer).await.expect("provider reads");
+        assert_ne!(read, 0, "provider request body ends early");
+        request.extend_from_slice(&buffer[..read]);
+    }
+    let body = br#"{"id":"chatcmpl-member","object":"chat.completion","model":"model-a","choices":[{"index":0,"message":{"role":"assistant","content":"owned"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("provider writes the head");
+    stream
+        .write_all(body)
+        .await
+        .expect("provider writes the body");
+}
+
+/// One authenticated inference request, and the response it produced.
+async fn bearer_request(address: SocketAddr, path: &str, token: &str, body: &str) -> String {
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("loopback request connects");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("loopback request writes");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .expect("loopback response reads");
+    response
+}
+
 /// One logical request row, owned by the named user.
 async fn seed_request_row(database: &Database, user_id: &str, proxy_request_id: &str) {
     let user_id = user_id.to_owned();
@@ -975,6 +1055,146 @@ async fn the_client_configuration_of_one_target_is_rendered_on_its_own_page() {
         "the refusal reflects no identifier: {unknown}"
     );
 
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_model_chooser_carries_an_encoded_query_value_that_resolves_to_the_model() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    seed_catalog_model_with_reserved_character(&database).await;
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/clients/codex",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains(r#"href="/my-account/clients/codex?model=model-a%26b""#),
+        "the chooser carries the encoded model: {body}"
+    );
+    assert!(
+        !body.contains("?model=model-a&b"),
+        "the chooser carries no raw model in its query: {body}"
+    );
+
+    // The link the chooser carries resolves to the model it names.
+    let resolved = http_request(
+        address,
+        "GET",
+        "/my-account/clients/codex?model=model-a%26b",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&resolved), 200, "{resolved}");
+    let resolved_body = response_body(&resolved);
+    assert!(
+        resolved_body.contains("This configuration names the model model-a&amp;b."),
+        "the resolved page names the model the member chose: {resolved_body}"
+    );
+    assert!(
+        !resolved_body.contains("model-a&amp;amp;b"),
+        "the model is escaped exactly once: {resolved_body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_response_identifier_is_the_identifier_the_members_own_log_shows() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+
+    let provider_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("provider listener binds");
+    let provider_address = provider_listener
+        .local_addr()
+        .expect("provider listener address");
+    let provider_task = tokio::spawn(provider_fixture(provider_listener));
+
+    let mut config = public_config();
+    config
+        .providers
+        .get_mut("provider-a")
+        .expect("the fixture provider")
+        .base_url = format!("http://{provider_address}/v1");
+    let (address, handle, task) = start_server(&database, config).await;
+    let (cookies, csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    // The member holds a real credential, so the request is the member's own.
+    let created = http_request(
+        address,
+        "POST",
+        "/account/tokens",
+        &format!("label=identifier-check&csrf={csrf}"),
+        Some(&cookies),
+        Some(&format!("http://{address}")),
+        Some(&format!("http://{address}/my-account")),
+    )
+    .await;
+    assert_eq!(response_status(&created), 200, "{created}");
+    let credential = one_time_credential(response_body(&created));
+
+    let body = serde_json::json!({
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": false,
+        "max_tokens": 32,
+    })
+    .to_string();
+    let response = bearer_request(address, "/v1/chat/completions", &credential, &body).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let member_facing = response_header(&response, "x-eggpool-request-id")
+        .expect("the member-facing request identifier");
+    let alias = response_header(&response, "x-proxy-request-id").expect("the compatibility alias");
+    assert_eq!(
+        member_facing, alias,
+        "the two names carry the same identifier"
+    );
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/requests",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let page_body = response_body(&page);
+    assert!(
+        page_body.contains(member_facing),
+        "the member's own log shows the response's identifier: {page_body}"
+    );
+
+    provider_task.abort();
     stop_server(handle, task).await;
 }
 

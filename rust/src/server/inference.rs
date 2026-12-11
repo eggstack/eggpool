@@ -468,15 +468,27 @@ async fn finish_stream_execution(
 }
 
 const PROXY_REQUEST_ID_HEADER: &str = "x-eggpool-request-id";
+/// The compatibility alias the coordinator has always written on a response.
+///
+/// It carries the same identifier as `PROXY_REQUEST_ID_HEADER`, so a client
+/// that reads either name reads the identifier the call was recorded under.
+const PROXY_REQUEST_ID_ALIAS_HEADER: &str = "x-proxy-request-id";
 const MAX_PROXY_REQUEST_ID_CHARS: usize = 128;
 
+/// Write the response's request identifier under both names it is read by.
+///
+/// The server layer assembles the client's response, so this is the one place
+/// that decides which names carry the identifier. Both names are written from
+/// the one bounded value, and `insert` replaces any earlier copy of a name,
+/// so the coordinator's own copy of the alias cannot drift from this one.
 fn insert_proxy_request_id_header(headers: &mut HeaderMap, proxy_request_id: &str) {
     let bounded = proxy_request_id
         .chars()
         .take(MAX_PROXY_REQUEST_ID_CHARS)
         .collect::<String>();
     if let Ok(value) = HeaderValue::from_bytes(bounded.as_bytes()) {
-        headers.insert(PROXY_REQUEST_ID_HEADER, value);
+        headers.insert(PROXY_REQUEST_ID_HEADER, value.clone());
+        headers.insert(PROXY_REQUEST_ID_ALIAS_HEADER, value);
     }
 }
 
@@ -527,7 +539,7 @@ pub(super) fn surface_for_path(path: &str) -> ClientSurface {
 /// Incoming headers forwarded toward provider selection, minus credentials
 /// and hop-by-hop framing. The session header is hashed, never forwarded.
 pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
-    const BLOCKED: [&str; 13] = [
+    const BLOCKED: [&str; 14] = [
         "authorization",
         "proxy-authorization",
         "x-api-key",
@@ -537,6 +549,7 @@ pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
         "content-length",
         "x-eggpool-route-session",
         "x-eggpool-request-id",
+        "x-proxy-request-id",
         "connection",
         "transfer-encoding",
         "upgrade",
@@ -555,8 +568,8 @@ pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PROXY_REQUEST_ID_CHARS, PROXY_REQUEST_ID_HEADER, filtered_incoming_headers,
-        insert_proxy_request_id_header,
+        MAX_PROXY_REQUEST_ID_CHARS, PROXY_REQUEST_ID_ALIAS_HEADER, PROXY_REQUEST_ID_HEADER,
+        filtered_incoming_headers, insert_proxy_request_id_header,
     };
 
     #[test]
@@ -593,6 +606,7 @@ mod tests {
             "host",
             "content-length",
             "x-eggpool-route-session",
+            "x-proxy-request-id",
             "connection",
             "transfer-encoding",
             "upgrade",
@@ -659,5 +673,152 @@ mod tests {
             response.headers().get(PROXY_REQUEST_ID_HEADER).unwrap(),
             "recorded-request-id"
         );
+    }
+
+    /// The names the response identifier is read by.
+    #[test]
+    fn the_response_request_id_names_are_the_member_facing_one_and_its_alias() {
+        assert_eq!(PROXY_REQUEST_ID_HEADER, "x-eggpool-request-id");
+        assert_eq!(PROXY_REQUEST_ID_ALIAS_HEADER, "x-proxy-request-id");
+    }
+
+    /// A finite success carries the coordinator's alias and the server's own
+    /// name, and the server's write replaces the coordinator's copy with the
+    /// same value.
+    #[test]
+    fn a_finite_success_carries_one_value_under_each_request_id_name() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            http::header::HeaderName::from_static("x-proxy-request-id"),
+            http::HeaderValue::from_static("recorded-request-id"),
+        );
+        insert_proxy_request_id_header(&mut headers, "recorded-request-id");
+
+        assert_eq!(
+            headers.get_all(PROXY_REQUEST_ID_HEADER).iter().count(),
+            1,
+            "the member-facing name carries one value"
+        );
+        assert_eq!(
+            headers
+                .get_all(PROXY_REQUEST_ID_ALIAS_HEADER)
+                .iter()
+                .count(),
+            1,
+            "the alias carries one value"
+        );
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            headers.get(PROXY_REQUEST_ID_ALIAS_HEADER).unwrap(),
+            "the two names carry the same identifier"
+        );
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            "recorded-request-id"
+        );
+    }
+
+    /// A streamed response carries the same pair, through the same merge.
+    #[test]
+    fn a_streamed_response_carries_one_value_under_each_request_id_name() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            http::header::HeaderName::from_static("x-proxy-request-id"),
+            http::HeaderValue::from_static("streamed-request-id"),
+        );
+        insert_proxy_request_id_header(&mut headers, "streamed-request-id");
+
+        assert_eq!(headers.get_all(PROXY_REQUEST_ID_HEADER).iter().count(), 1);
+        assert_eq!(
+            headers
+                .get_all(PROXY_REQUEST_ID_ALIAS_HEADER)
+                .iter()
+                .count(),
+            1
+        );
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            headers.get(PROXY_REQUEST_ID_ALIAS_HEADER).unwrap()
+        );
+    }
+
+    /// A refusal after admission carries the same pair a success carries.
+    #[test]
+    fn a_refusal_after_admission_carries_both_request_id_names() {
+        let response = super::error_body_response_with_proxy_request_id(
+            http::StatusCode::BAD_REQUEST,
+            super::ClientSurface::ChatCompletions,
+            Vec::new(),
+            "recorded-request-id",
+        );
+        let member = response
+            .headers()
+            .get(PROXY_REQUEST_ID_HEADER)
+            .expect("the member-facing name");
+        let alias = response
+            .headers()
+            .get(PROXY_REQUEST_ID_ALIAS_HEADER)
+            .expect("the alias");
+        assert_eq!(member, alias, "the two names carry the same identifier");
+        assert_eq!(member, "recorded-request-id");
+    }
+
+    /// A refusal produced before the handler has no identifier to carry.
+    #[test]
+    fn a_refusal_before_the_handler_carries_neither_request_id_name() {
+        let response = super::error_body_response(
+            http::StatusCode::UNAUTHORIZED,
+            super::ClientSurface::ChatCompletions,
+            Vec::new(),
+        );
+        assert!(response.headers().get(PROXY_REQUEST_ID_HEADER).is_none());
+        assert!(
+            response
+                .headers()
+                .get(PROXY_REQUEST_ID_ALIAS_HEADER)
+                .is_none()
+        );
+    }
+
+    /// The bound applies to every name that carries the identifier.
+    #[test]
+    fn the_response_request_id_is_bounded_in_both_names() {
+        let mut headers = http::HeaderMap::new();
+        let request_id = "a".repeat(MAX_PROXY_REQUEST_ID_CHARS + 1);
+
+        insert_proxy_request_id_header(&mut headers, &request_id);
+
+        for name in [PROXY_REQUEST_ID_HEADER, PROXY_REQUEST_ID_ALIAS_HEADER] {
+            let value = headers.get(name).expect("the request ID header");
+            assert_eq!(value.as_bytes().len(), MAX_PROXY_REQUEST_ID_CHARS);
+        }
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            headers.get(PROXY_REQUEST_ID_ALIAS_HEADER).unwrap()
+        );
+    }
+
+    /// A client-supplied copy of either name never reaches a provider.
+    #[test]
+    fn a_client_supplied_request_id_of_either_name_never_reaches_a_provider() {
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert(
+            "x-eggpool-request-id",
+            http::HeaderValue::from_static("client-supplied-id"),
+        );
+        incoming.insert(
+            "x-proxy-request-id",
+            http::HeaderValue::from_static("client-supplied-id"),
+        );
+        incoming.insert(
+            "x-request-id",
+            http::HeaderValue::from_static("client-request-id"),
+        );
+
+        let outgoing = filtered_incoming_headers(&incoming);
+
+        assert!(outgoing.get("x-eggpool-request-id").is_none());
+        assert!(outgoing.get("x-proxy-request-id").is_none());
+        assert_eq!(outgoing.get("x-request-id").unwrap(), "client-request-id");
     }
 }

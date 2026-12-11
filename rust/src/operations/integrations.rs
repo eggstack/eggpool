@@ -169,6 +169,16 @@ pub struct SnippetContext {
     pub models: Vec<IntegrationModel>,
 }
 
+/// The API root of a base URL: the base URL without its `/v1` suffix.
+///
+/// Every context that carries a base-URL root derives it here, so a root
+/// means one thing on every path that carries one: the root of that
+/// context's own base URL. A base URL that does not carry the `/v1` suffix
+/// is its own root.
+pub fn derive_base_url_root(base_url: &str) -> String {
+    base_url.strip_suffix("/v1").unwrap_or(base_url).to_owned()
+}
+
 /// Project every public model/alias in deterministic order.
 ///
 /// Thin adapter: converts the application context into the portable slice
@@ -369,11 +379,13 @@ pub fn build_endpoint_context_with_credential(
     };
     let port = config.server.port;
     let host = detect_lan_ip();
+    let base_url = format!("http://{host}:{port}/v1");
+    let base_url_root = derive_base_url_root(&base_url);
     Ok(IntegrationContext {
         config_path: config_path.to_owned(),
         api_key,
-        base_url: format!("http://{host}:{port}/v1"),
-        base_url_root: format!("http://{host}:{port}"),
+        base_url,
+        base_url_root,
         host,
         port,
         models: Vec::new(),
@@ -434,11 +446,13 @@ async fn build_context(
     } else {
         false
     };
+    let base_url = format!("http://{host}:{port}/v1");
+    let base_url_root = derive_base_url_root(&base_url);
     Ok(IntegrationContext {
         config_path: config_path.to_owned(),
         api_key,
-        base_url: format!("http://{host}:{port}/v1"),
-        base_url_root: format!("http://{host}:{port}"),
+        base_url,
+        base_url_root,
         host,
         port,
         models,
@@ -589,7 +603,7 @@ async fn build_remote_context_from_config(
     read_catalog: bool,
 ) -> Result<RemoteIntegrationContext, IntegrationError> {
     let base_url = resolve_advertised_base_url(config, base_url_override)?;
-    let base_url_root = base_url.strip_suffix("/v1").unwrap_or(&base_url).to_owned();
+    let base_url_root = derive_base_url_root(&base_url);
     let auth_env = REMOTE_AUTH_ENV.to_owned();
     // Remote profiles contain only an environment-variable reference. They
     // remain useful in managed mode without a shared server key; the receiving
@@ -932,10 +946,7 @@ pub fn apply_overrides(
             return Err(IntegrationError::InvalidBaseUrl);
         }
         let normalized = base_url.trim_end_matches('/').to_owned();
-        let root = normalized
-            .strip_suffix("/v1")
-            .unwrap_or(&normalized)
-            .to_owned();
+        let root = derive_base_url_root(&normalized);
         context.base_url = normalized;
         context.base_url_root = root;
         if let Some(host) = host {
@@ -943,8 +954,9 @@ pub fn apply_overrides(
         }
     } else if let Some(host) = host {
         context.host = host.to_owned();
-        context.base_url = format!("http://{host}:{}/v1", context.port);
-        context.base_url_root = format!("http://{host}:{}", context.port);
+        let base_url = format!("http://{host}:{}/v1", context.port);
+        context.base_url_root = derive_base_url_root(&base_url);
+        context.base_url = base_url;
     }
     Ok(context)
 }
@@ -1000,9 +1012,10 @@ pub fn member_snippet_context(
     if base_url.len() > crate::config::MAX_ADVERTISE_BASE_URL_BYTES {
         return Err(IntegrationError::InvalidBaseUrl);
     }
+    let base_url_root = derive_base_url_root(&base_url);
     Ok(SnippetContext {
         base_url,
-        base_url_root: origin.trim_end_matches('/').to_owned(),
+        base_url_root,
         credential: SnippetCredential::EnvVar(MEMBER_API_KEY_ENV.to_owned()),
         models,
     })
@@ -2937,39 +2950,112 @@ mod tests {
     }
 
     #[test]
-    fn member_snippet_context_normalizes_only_public_api_roots() {
+    fn the_shared_root_derivation_strips_only_the_v1_suffix() {
+        assert_eq!(
+            derive_base_url_root("https://gateway.example/v1"),
+            "https://gateway.example"
+        );
+        assert_eq!(
+            derive_base_url_root("https://gateway.example/prefix/v1"),
+            "https://gateway.example/prefix"
+        );
+        assert_eq!(
+            derive_base_url_root("https://gateway.example"),
+            "https://gateway.example"
+        );
+        assert_eq!(
+            derive_base_url_root("https://gateway.example/v1/v1"),
+            "https://gateway.example/v1"
+        );
+    }
+
+    #[test]
+    fn member_snippet_context_root_follows_the_shared_derivation() {
         let models = context().models;
         let cases = [
-            (
-                "https://gateway.example",
-                "https://gateway.example/v1",
-                "https://gateway.example",
-            ),
-            (
-                "https://gateway.example/v1/",
-                "https://gateway.example/v1",
-                "https://gateway.example/v1",
-            ),
+            // A bare origin normalises to the API root, whose root is the
+            // origin itself.
+            ("https://gateway.example", "https://gateway.example/v1"),
+            // A trailing slash is trimmed before the root is derived.
+            ("https://gateway.example/v1/", "https://gateway.example/v1"),
+            // A path prefix survives the normalisation, and the root is the
+            // root above the prefix.
             (
                 "https://gateway.example/prefix/v1/",
                 "https://gateway.example/prefix/v1",
-                "https://gateway.example/prefix/v1",
             ),
         ];
-        for (origin, expected_base, expected_root) in cases {
+        for (origin, expected_base) in cases {
             let snippet_context =
                 member_snippet_context(origin, models.clone()).expect("valid API root");
             assert_eq!(snippet_context.base_url, expected_base);
-            assert_eq!(snippet_context.base_url_root, expected_root);
+            assert_eq!(
+                snippet_context.base_url_root,
+                derive_base_url_root(expected_base),
+                "the member's root is the shared derivation of its own base URL: {origin}"
+            );
             assert_eq!(
                 snippet_context.credential,
                 SnippetCredential::EnvVar(MEMBER_API_KEY_ENV.to_owned())
             );
         }
+        assert_eq!(
+            member_snippet_context("https://gateway.example", models.clone())
+                .expect("valid API root")
+                .base_url_root,
+            "https://gateway.example"
+        );
+        assert_eq!(
+            member_snippet_context("https://gateway.example/prefix/v1", models.clone())
+                .expect("valid API root")
+                .base_url_root,
+            "https://gateway.example/prefix"
+        );
         assert!(matches!(
             member_snippet_context("https://gateway.example/portal", models),
             Err(IntegrationError::InvalidBaseUrl)
         ));
+    }
+
+    #[test]
+    fn the_member_and_the_operator_agree_on_the_root_for_the_same_base_url() {
+        for origin in [
+            "https://gateway.example",
+            "https://gateway.example/v1",
+            "https://gateway.example/prefix/v1",
+        ] {
+            let member = member_snippet_context(origin, context().models).expect("a valid origin");
+            let operator =
+                apply_overrides(context(), None, Some(&member.base_url)).expect("a valid base URL");
+            assert_eq!(
+                member.base_url_root, operator.base_url_root,
+                "the member and the operator derive the same root from {origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_operator_contexts_keep_the_roots_they_produced_before() {
+        // The local contexts pair `http://{host}:{port}/v1` with
+        // `http://{host}:{port}`.
+        let local = context();
+        assert_eq!(local.base_url, "http://192.168.1.100:11300/v1");
+        assert_eq!(local.base_url_root, "http://192.168.1.100:11300");
+        assert_eq!(
+            derive_base_url_root(&local.base_url),
+            local.base_url_root,
+            "the local root is the shared derivation of the local base URL"
+        );
+        // The remote context strips the `/v1` suffix from the advertised base
+        // URL.
+        let remote =
+            apply_overrides(context(), None, Some("https://example.invalid/v1/")).expect("url");
+        assert_eq!(remote.base_url, "https://example.invalid/v1");
+        assert_eq!(remote.base_url_root, "https://example.invalid");
+        // The host override keeps the same pair.
+        let host_overridden = apply_overrides(context(), Some("10.0.0.9"), None).expect("host");
+        assert_eq!(host_overridden.base_url, "http://10.0.0.9:11300/v1");
+        assert_eq!(host_overridden.base_url_root, "http://10.0.0.9:11300");
     }
 
     #[test]

@@ -1059,11 +1059,10 @@ pub(in crate::server) fn client_target_body(
     models: &[String],
     chosen_model: Option<&str>,
 ) -> String {
+    // The note is escaped by the section that carries it, so the model is
+    // named here as it is and escaped exactly once.
     let model_note = match chosen_model {
-        Some(model) => format!(
-            "This configuration names the model {model}.",
-            model = html_escape(model)
-        ),
+        Some(model) => format!("This configuration names the model {model}."),
         None => "This configuration names no model, so your client selects one itself.".to_owned(),
     };
     let chooser = if models.is_empty() {
@@ -1073,8 +1072,9 @@ pub(in crate::server) fn client_target_body(
             .iter()
             .map(|model| {
                 format!(
-                    r#"<li><a href="/my-account/clients/{target}?model={model}">{model}</a></li>"#,
+                    r#"<li><a href="/my-account/clients/{target}?model={encoded}">{model}</a></li>"#,
                     target = html_escape(configuration.target.name()),
+                    encoded = urlencode(model),
                     model = html_escape(model),
                 )
             })
@@ -1933,4 +1933,67 @@ fn console_request_log_body(
             body = body
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClientConfiguration, ClientTargetQuery, client_target_body, urlencode};
+    use crate::operations::integrations::Target;
+    use axum::{extract::Query, http::Uri};
+
+    /// One target's configuration, for the chooser to hang its links on.
+    fn configuration() -> ClientConfiguration {
+        ClientConfiguration {
+            target: Target::Codex,
+            label: "Codex",
+            client: "Codex",
+            snippet: Some("base_url = \"https://gateway.example/v1\"\n".to_owned()),
+        }
+    }
+
+    /// The identifiers the chooser must carry, and the query value each one
+    /// encodes to.
+    const RESERVED_IDENTIFIERS: [(&str, &str); 6] = [
+        ("model&other", "model%26other"),
+        ("model+plus", "model%2Bplus"),
+        ("model#hash", "model%23hash"),
+        ("model%percent", "model%25percent"),
+        ("model with space", "model+with+space"),
+        ("modèle-ünicode", "mod%C3%A8le-%C3%BCnicode"),
+    ];
+
+    #[test]
+    fn the_model_chooser_encodes_its_query_value() {
+        for (model, encoded) in RESERVED_IDENTIFIERS {
+            let body = client_target_body(&configuration(), &[model.to_owned()], None);
+            assert!(
+                body.contains(&format!(
+                    r#"href="/my-account/clients/codex?model={encoded}""#
+                )),
+                "the chooser carries the encoded model: {body}"
+            );
+            assert!(
+                !body.contains(&format!("?model={model}")),
+                "the chooser carries no raw model in its query: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_server_decodes_the_choosers_query_value_back_to_the_model() {
+        for (model, _) in RESERVED_IDENTIFIERS {
+            let encoded = urlencode(model);
+            let uri: Uri =
+                format!("http://member.invalid/my-account/clients/codex?model={encoded}")
+                    .parse()
+                    .expect("the chooser's own link parses");
+            let query = Query::<ClientTargetQuery>::try_from_uri(&uri)
+                .expect("the server's own extractor reads the chooser's link");
+            assert_eq!(
+                query.0.model.as_deref(),
+                Some(model),
+                "the value the server decodes is the model the member chose"
+            );
+        }
+    }
 }
