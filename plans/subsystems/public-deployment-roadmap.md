@@ -2781,6 +2781,94 @@ Deferred work: an export, a machine-readable member request endpoint, a
 filter, an administrator view of a member's requests, and the ingress
 country a request arrived from. The milestone writes nothing new.
 
+### Milestone 58 — The member's client configuration corrected
+
+Class: polish
+
+Objective: close the two defects an audit of milestone 055 found in the
+member's own client configuration: a base-URL root the member's context
+derives by a different rule from the operator's, and a model chooser that
+builds its query value with HTML escaping alone.
+
+Dependencies: none hard. ADR-0019 keeps the member surface distinct and
+ADR-0028 keeps it free of a client program, so the pages this milestone
+touches already carry the rules they keep. M055 is closed, and this
+milestone corrects the derivation and the encoding inside what that
+milestone delivered without reopening any of it.
+
+Deliverable boundary: one shared derivation of the base-URL root, used by
+every context that carries one, including the member's; a member context
+that derives its root from its own normalised base URL; a model chooser
+whose query value is percent-encoded with the encoder the member surface
+already holds; the tests that pin both; and the guard that keeps the member
+path from growing a second derivation. No route, published figure, stored
+value, migration, or configuration leaf, and no change to the operator's
+command-line output.
+
+Identifier: `plans/implementation/public-deployment/058-the-member-client-configuration-corrective.md`.
+
+User or operator value: a member's client configuration and its model chooser
+are correct on every instance, including one whose declared public origin
+carries a path prefix, and the two paths that render a base URL can no longer
+disagree about what a root is.
+
+Exit conditions: every context that carries a base-URL root derives it
+through one rule; the operator's contexts produce the values they produced
+before and the operator's eleven rendered snippets stay byte-identical; the
+member's root for a declared origin of `https://gateway.example/prefix/v1` is
+`https://gateway.example/prefix`; the chooser's query value decodes back to
+the model the member chose; the member's eleven rendered configurations are
+unchanged; and the member surface stays server-rendered and script-free.
+
+Deferred work: rendering a base-URL root on any page, removing the field
+from the contexts, and any change to the operator's advertised base URL or
+its LAN-derived root. The milestone changes no route, figure, stored value,
+migration, or configuration leaf.
+
+### Milestone 59 — The response request identifier corrected
+
+Class: invariant
+
+Objective: close the defect an audit of milestone 057 found in the response
+request identifier: the response carries two names for one identifier, one of
+them undocumented, and the milestone that introduced the second name was
+written on a premise that was false.
+
+Dependencies: none hard. ADR-0019 keeps the member surface distinct and
+ADR-0032's disclosure boundary governs the public site, which this milestone
+does not touch. M057 is closed, and this milestone corrects the ownership and
+the wording of what that milestone delivered without reopening the member's
+request log.
+
+Deliverable boundary: one owner for the response identifier, so that the
+member-facing `x-eggpool-request-id` and the pre-existing
+`x-proxy-request-id` are written from one bounded value on every
+post-admission response alike; the published documentation's statement of
+which name is the member-facing one and that the two carry the same value;
+the correction of the three sentences of the M057 plan that misdescribe the
+code; and the tests and guard that keep the two names equal. No header is
+withdrawn, and there is no migration, stored value, configuration leaf,
+public route, or published figure; the request path's writes are unchanged.
+
+Identifier: `plans/implementation/public-deployment/059-the-response-request-identifier-corrective.md`.
+
+User or operator value: a client that reads either response header reads the
+identifier its call was recorded under, whichever name it reads and whether
+the call succeeded or was refused after admission.
+
+Exit conditions: every post-admission response carries both names with equal
+values; a refusal produced before the handler carries neither; the bound
+applies to both; a client-supplied copy of either name neither reaches a
+provider nor changes the reported value; the published documentation names
+both; the M057 plan no longer claims that no response-side request
+identifier header exists; and the member's request log, the public site's
+figures, and the request path's writes are unchanged.
+
+Deferred work: withdrawing the alias, which is a compatibility change and
+needs an accepted decision record of its own, and the outbound
+`x-request-id` hop, which the coordinator already rewrites with the
+instance's own identifier.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -2981,3 +3069,5 @@ invariant in §2 regressed.
 | 55 | closed | `plans/implementation/public-deployment/055-the-members-own-client-configuration.md` | `plans/closure/public-deployment/055-status.md` | None. No hard dependency; ADR-0019, ADR-0026, and ADR-0028 are accepted and M005, M015, M017, and M054 are closed. A capability milestone: it renders the eleven client targets that already exist for the member's own models and the origin this instance declares for its public surface, adds one member route, and adds no public route, published figure, stored value, migration, or configuration leaf. Implemented and closed at baseline `2e9a1a6f`: the narrow client-snippet context, the member's own model projection, the two member routes, the corrected client-setup documentation topic, and the guards that keep a member-facing configuration free of a resolved secret and of a LAN-derived base URL landed. |
 | 56 | closed | `plans/implementation/public-deployment/056-the-members-support-and-service-state-surfaces.md` | `plans/closure/public-deployment/056-status.md` | None. No hard dependency; ADR-0019, ADR-0026, and ADR-0027 are accepted and M005, M015, M017, and M054 are closed. A capability milestone: one operator-stored contact destination, one member route carrying the contact and an allowlisted projection of the instance's own service state, one migration, and no public route, published figure, incident store, or outbound probe. Implemented and closed at baseline `2e9a1a6f`: the additive migration that gives the site-content singleton its contact column, the console editor field, the member route carrying the contact, the intake paths, and the allowlisted service-state projection, and the guard that keeps the page free of a provider, an account, and a count, landed. |
 | 57 | closed | `plans/implementation/public-deployment/057-the-members-own-request-log.md` | `plans/closure/public-deployment/057-status.md` | None. No hard dependency; ADR-0019, ADR-0026, and ADR-0032 are accepted and M005, M015, M017, and M054 are closed. A capability milestone: a request identifier on the response the endpoint produces, a bounded read of the member's own logical requests over the index that already exists, one member route, and no migration, stored value, public route, or published figure. Implemented and closed at baseline `2e9a1a6f`: the request identifier on every post-admission inference response, the extended member-scoped read of the member's own logical requests, the member route with the credential label joined, and the guard that keeps the forbidden columns out, landed. |
+| 58 | ready | `plans/implementation/public-deployment/058-the-member-client-configuration-corrective.md` | — | None. Corrective over M055, which is closed; ADR-0019 and ADR-0028 are accepted and no hard dependency is open. A polish milestone: one shared derivation of the base-URL root, a member context that derives its root from its own normalised base URL, and a percent-encoded model chooser query value. No route, published figure, stored value, migration, or configuration leaf, and the operator's command-line output is unchanged. |
+| 59 | ready | `plans/implementation/public-deployment/059-the-response-request-identifier-corrective.md` | — | None. Corrective over M057, which is closed; ADR-0019 and ADR-0032 are accepted and no hard dependency is open. An invariant milestone: one owner writes the member-facing `x-eggpool-request-id` and the pre-existing `x-proxy-request-id` from one bounded value on every post-admission response, the published documentation states the relationship, and the M057 plan's false sentences are corrected. No header is withdrawn, and the request path's writes are unchanged. |
