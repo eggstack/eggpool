@@ -30,7 +30,14 @@ pub(in crate::server::dashboard) fn render_accounts_page(
         "Avg cost/1k tok",
     ]
     .iter()
-    .map(|label| format!("<th data-priority=\"3\">{label}</th>"))
+    .map(|label| {
+        let tooltip = if *label == "Cache R" {
+            " title=\"Cache-read share is cache-read tokens divided by uncached input tokens plus cache-read tokens.\" aria-label=\"Cache-read share is cache-read tokens divided by uncached input tokens plus cache-read tokens.\""
+        } else {
+            ""
+        };
+        format!("<th data-priority=\"3\"{tooltip}>{label}</th>")
+    })
     .collect::<String>();
     let disabled_count = data
         .accounts

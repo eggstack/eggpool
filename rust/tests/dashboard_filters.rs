@@ -1,6 +1,8 @@
 //! Dashboard filter contract: a submitted `(any …)` option means no filter.
 
-use eggpool::db::{DashboardRepository, Database, DatabaseConfig, MigrationRunner};
+use eggpool::db::{
+    DashboardRepository, Database, DatabaseConfig, MigrationRunner, UsageRollupRepository,
+};
 use tempfile::TempDir;
 use tokio_rusqlite::rusqlite::params;
 
@@ -123,6 +125,96 @@ async fn cache_observability_uses_shared_canonical_read_share() {
     assert_eq!(cache["cache_eligible_input_tokens"].as_i64(), Some(10));
     assert_eq!(cache["cache_read_share_pct"].as_f64(), Some(30.0));
     database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dashboard_cache_share_matches_the_canonical_projection_everywhere() {
+    let directory = tempfile::tempdir().expect("temporary dashboard database");
+    let database = open_database(&directory, "canonical-cache-share").await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO requests(
+                    account_id, model_id, status, started_at, input_tokens,
+                    output_tokens, cache_read_tokens, cache_write_tokens,
+                    cache_counter_status)
+                 VALUES (1, 'model-a', 'completed', datetime('now','-1 minute'),
+                    0, 2, 50, 10, 'reported')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("fully cached request inserts");
+
+    let repository = DashboardRepository::new(&database);
+    let summary = UsageRollupRepository::new(&database)
+        .dashboard_summary_basic("24h")
+        .await
+        .expect("overview summary reads");
+    let overview_share_pct = eggpool::public_stats::cache_read_share_pct(
+        summary.total_cache_read_tokens,
+        summary.total_input_tokens,
+    );
+    let data = repository.load("24h").await.expect("dashboard rows load");
+    let account = data
+        .accounts
+        .iter()
+        .find(|row| row.name == "account-a")
+        .expect("account row exists");
+    let model = data
+        .models
+        .iter()
+        .find(|row| row.model_id == "model-a")
+        .expect("model row exists");
+    let stats = repository
+        .observability_stats("24h")
+        .await
+        .expect("cache projection reads");
+    let cache = &stats["cache_observability"];
+
+    assert_eq!(overview_share_pct, 100.0);
+    assert_eq!(account.cache_read_ratio, Some(1.0));
+    assert_eq!(model.cache_read_ratio, Some(1.0));
+    assert_eq!(cache["cache_eligible_input_tokens"].as_i64(), Some(50));
+    assert_eq!(
+        cache["cache_read_share_pct"].as_f64(),
+        Some(overview_share_pct)
+    );
+    assert_eq!(
+        account.cache_read_ratio.expect("account share") * 100.0,
+        overview_share_pct
+    );
+    assert_eq!(
+        model.cache_read_ratio.expect("model share") * 100.0,
+        overview_share_pct
+    );
+
+    // The summary renderer and JSON projection must keep reading the shared
+    // canonical helper, rather than restoring a local denominator.
+    let overview_source = include_str!("../src/server/dashboard/render/overview.rs");
+    assert!(overview_source.contains("crate::public_stats::cache_read_share_pct"));
+    assert!(overview_source.contains("\"cache_read_ratio\": cache_read_ratio(summary)"));
+    database.close().await.expect("database closes");
+}
+
+#[test]
+fn dashboard_cache_share_uses_share_labels_not_hit_rate_labels() {
+    let overview_source = include_str!("../src/server/dashboard/render/overview.rs");
+    let cache_source = include_str!("../src/server/dashboard/render/cache.rs");
+    let accounts_source = include_str!("../src/server/dashboard/render/accounts.rs");
+    let models_source = include_str!("../src/server/dashboard/render/models.rs");
+    assert!(overview_source.contains("\"Cache-read share\""));
+    assert!(cache_source.contains("\"Cache-read share\""));
+    assert!(overview_source.contains(
+        "Cache-read share is cache-read tokens divided by uncached input tokens plus cache-read tokens."
+    ));
+    assert!(cache_source.contains("cache reads / (uncached input + cache reads)"));
+    let table_tooltip = "Cache-read share is cache-read tokens divided by uncached input tokens plus cache-read tokens.";
+    assert!(accounts_source.contains(table_tooltip));
+    assert!(models_source.contains(table_tooltip));
+    assert!(!overview_source.contains("hit rate"));
+    assert!(!cache_source.contains("hit rate"));
 }
 
 /// A model whose per-status group rows straddle the projection's 100-row limit

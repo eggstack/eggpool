@@ -338,12 +338,12 @@ materialized copy of that predicate, so the derivation reads the protocol
 columns and the copy stays redundant rather than authoritative. The native
 count is the total minus the transcoded count.
 
-**Cache read ratio.** One denominator serves the overview page and the
-summary JSON: `cache_read / (input + cache_read + cache_write)`. The
-dashboard counts "input tokens" without the cache counters, so the total
-input tokens a provider was asked to read are the fresh input plus the
-tokens it served from cache plus the tokens it wrote to cache. The ratio is
-`None` when that denominator is zero.
+**Cache-read share.** The overview, summary JSON, account/model tables, and
+cache page use the shared projection: cache reads divided by uncached input
+plus cache reads. Cache writes are excluded. Rows predating the canonical
+input-token convention retain their earlier convention, so a mixed window
+can understate the share; a zero prompt-token denominator remains empty in
+the account/model tables.
 
 **Time to first token.** Both timeseries endpoints read the raw `requests`
 table and average the first-byte duration over the streamed rows that carry

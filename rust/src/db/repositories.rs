@@ -828,6 +828,13 @@ pub fn routing_policy_guard(reported: &Value, facts: &RoutingPolicyFacts) -> Opt
     Some(divergences.join("; "))
 }
 
+fn canonical_cache_read_ratio(cache_read_tokens: i64, input_tokens: i64) -> Option<f64> {
+    if cache_read_tokens <= 0 && input_tokens <= 0 {
+        return None;
+    }
+    Some(crate::public_stats::cache_read_share_pct(cache_read_tokens, input_tokens) / 100.0)
+}
+
 impl DashboardRepository {
     pub fn new(database: &Database) -> Self {
         Self {
@@ -1082,14 +1089,15 @@ impl DashboardRepository {
                      (SELECT COUNT(*) FROM reservations res WHERE res.account_id = a.id AND res.status = 'active' AND res.released_at IS NULL),\
                      COALESCE(SUM(r.bytes_received), 0), COALESCE(SUM(r.bytes_emitted), 0),\
                      CASE WHEN COUNT(r.id) > 0 THEN CAST(COALESCE(SUM(CASE WHEN r.exactness = 'estimated' THEN 1 ELSE 0 END), 0) AS REAL) / COUNT(r.id) ELSE 0 END,\
-                     CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_read_tokens,0)) AS REAL) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END,\
+                     NULL,\
                      CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_write_tokens,0)) AS REAL) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END,\
                      CASE WHEN SUM(COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.reasoning_tokens,0)) AS REAL) / SUM(COALESCE(r.output_tokens,0)) END,\
                      CASE WHEN COUNT(r.id) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) / COUNT(r.id) AS INTEGER) END,\
                      CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) AS INTEGER) END,\
                      COALESCE((SELECT SUM(w.cost_microdollars) / 5 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-5 hours')), 0),\
                      COALESCE((SELECT SUM(w.cost_microdollars) / 168 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-7 days')), 0),\
-                     COALESCE((SELECT SUM(w.cost_microdollars) / 720 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-30 days')), 0)\
+                     COALESCE((SELECT SUM(w.cost_microdollars) / 720 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-30 days')), 0),\
+                     COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.cache_read_tokens),0)\
                      FROM accounts a\
                      LEFT JOIN requests r ON r.account_id = a.id\
                        AND r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
@@ -1122,7 +1130,7 @@ impl DashboardRepository {
                             bytes_received: row.get(17)?,
                             bytes_emitted: row.get(18)?,
                             estimated_cost_fraction: row.get(19)?,
-                            cache_read_ratio: row.get(20)?,
+                            cache_read_ratio: canonical_cache_read_ratio(row.get(29)?, row.get(28)?),
                             cache_write_ratio: row.get(21)?,
                             reasoning_output_ratio: row.get(22)?,
                             avg_cost_per_request: row.get(23)?,
@@ -1151,11 +1159,12 @@ impl DashboardRepository {
                      ,COALESCE(SUM(CASE WHEN r.exactness='unknown' THEN 1 ELSE 0 END),0)\
                      ,COALESCE(SUM(CASE WHEN r.exactness='provider_reported' THEN 1 ELSE 0 END),0)\
                      ,CASE WHEN COUNT(r.id) > 0 THEN CAST(COALESCE(SUM(CASE WHEN r.exactness='estimated' THEN 1 ELSE 0 END), 0) AS REAL) / COUNT(r.id) ELSE 0 END\
-                     ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_read_tokens,0)) AS REAL) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END\
+                     ,NULL\
                      ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_write_tokens,0)) AS REAL) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END\
                      ,CASE WHEN SUM(COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.reasoning_tokens,0)) AS REAL) / SUM(COALESCE(r.output_tokens,0)) END\
                      ,CASE WHEN COUNT(r.id) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) / COUNT(r.id) AS INTEGER) END\
-                     ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) AS INTEGER) END\
+                     ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) AS INTEGER) END,\
+                     COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.cache_read_tokens),0)\
                      FROM models m\
                      LEFT JOIN requests r ON r.model_id = m.model_id\
                        AND r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
@@ -1187,7 +1196,7 @@ impl DashboardRepository {
                             unknown_count: row.get(15)?,
                             provider_reported_count: row.get(16)?,
                             estimated_cost_fraction: row.get(17)?,
-                            cache_read_ratio: row.get(18)?,
+                            cache_read_ratio: canonical_cache_read_ratio(row.get(24)?, row.get(23)?),
                             cache_write_ratio: row.get(19)?,
                             reasoning_output_ratio: row.get(20)?,
                             avg_cost_per_request: row.get(21)?,
@@ -3147,12 +3156,11 @@ impl UsageRollupRepository {
                         models: week_models
                             .into_iter()
                             .map(|model| {
-                                // A model's tokens are its input plus its
-                                // output tokens. The cache counters stay
-                                // beside them rather than inside them,
-                                // because a provider's input count may
-                                // already contain the reads it served from
-                                // a cache.
+                                // The model's recorded input and output are
+                                // its published token total. Cache counters
+                                // stay separate: newly stored input is
+                                // uncached, while historical input retains
+                                // its earlier convention.
                                 let tokens = model.input_tokens.saturating_add(model.output_tokens);
                                 let window_tokens = week_totals
                                     .input_tokens

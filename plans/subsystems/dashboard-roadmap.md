@@ -573,7 +573,7 @@ Deferred work:
 | 012 | closed | plans/implementation/dashboard/012-lifecycle-closure-and-documentation-polish.md | plans/closure/dashboard/012-status.md | M001-M011 closed; terminal planning/docs cleanup only; no production or oracle change. |
 | 013 | closed | plans/implementation/dashboard/013-observation-projection-derivation-reconciliation.md | plans/closure/dashboard/013-status.md | none |
 | 014 | closed | plans/implementation/dashboard/014-operator-surface-presentation-and-accessibility-corrective.md | plans/closure/dashboard/014-status.md | None. The intentional frontend change the asset-stability invariant requires; the oracle divergence record stays accurate with a reason per divergence. |
-| 015 | ready | plans/implementation/dashboard/015-console-cache-read-share-unification.md | — | None. ADR-0037 is accepted and decides the convention and the denominator; the audit at baseline `b407ea6c` is the evidence the milestone is written against. |
+| 015 | closed | plans/implementation/dashboard/015-console-cache-read-share-unification.md | plans/closure/dashboard/015-status.md | None. ADR-0037 is accepted and decides the convention and the denominator; the audit at baseline `b407ea6c` is the evidence the milestone is written against. |
 
 M001-M013 are closed. M008 corrected the post-merge strict-CI failure without
 reopening accepted dashboard parity dispositions.

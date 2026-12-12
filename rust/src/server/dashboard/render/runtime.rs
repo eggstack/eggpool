@@ -222,7 +222,7 @@ pub(in crate::server::dashboard) fn runtime_metric_card(
         "Provider clients" => {
             "How many per-provider HTTP clients were built in the provider client pool."
         }
-        "Provider cache hit rate" => {
+        "Cache-read share" => {
             "Cache-read share: cache_read_tokens / (uncached input_tokens + cache_read_tokens). Pre-change rows retain their earlier input convention, so mixed historical windows understate the share for those rows."
         }
         "Cache write/warmup rate" => {

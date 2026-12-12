@@ -97,7 +97,7 @@ pub(in crate::server::dashboard) fn render_cache_page(
             "Cache write tokens",
             num(&["cache_observability", "cache_write_tokens_canonical"]),
         ),
-        ("Provider cache hit rate", "not collected".to_owned()),
+        ("Cache-read share", cache_read_share_pct.clone()),
         (
             "Cache write/warmup rate",
             stats["cache_observability"]["cache_write_rate"]
@@ -215,7 +215,7 @@ pub(in crate::server::dashboard) fn render_cache_page(
             "Cache-read share",
             &cache_read_share_pct,
             &format!(
-                "read {} / prompt {} · write/warmup {} · {} reported",
+                "cache reads / (uncached input + cache reads) · read {} / prompt {} · write/warmup {} · {} reported",
                 num(&["cache_observability", "cache_read_tokens_canonical"]),
                 num(&["cache_observability", "cache_eligible_input_tokens"]),
                 write_rate,

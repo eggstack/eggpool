@@ -312,7 +312,9 @@ fn model_detail_observations_render_only_compact_metadata() {
 /// two different denominators: the page used `cache_read / (cache_read +
 /// input)` while the JSON used `cache_read / (input + cache_read +
 /// cache_write)`. The same installation therefore showed two cache read
-/// ratios for the same data.
+/// ratios for the same data. Both now read the canonical share over the
+/// canonical prompt size, the uncached input plus the cache read; the cache
+/// write is not part of that denominator.
 #[tokio::test]
 async fn overview_html_and_summary_json_report_the_same_cache_read_ratio() {
     let directory = tempfile::tempdir().expect("temporary dashboard database");
@@ -355,10 +357,10 @@ async fn overview_html_and_summary_json_report_the_same_cache_read_ratio() {
     let ratio = json["cache_read_ratio"]
         .as_f64()
         .expect("the summary reports a cache read ratio");
-    // Total input tokens are the fresh input plus the cache read and cache
-    // write tokens: 600 + 300 + 100.
+    // The canonical prompt size is the uncached input plus the cache read:
+    // 600 + 300. The cache write is not part of the prompt size.
     assert!(
-        (ratio - 0.3).abs() < 1e-9,
+        (ratio - 0.333).abs() < 1e-9,
         "unexpected cache read ratio {ratio}"
     );
 
@@ -376,14 +378,15 @@ async fn overview_html_and_summary_json_report_the_same_cache_read_ratio() {
     );
     // The page reports the same share the JSON reports.
     assert!(
-        html.contains("<p class=\"metric\">30.0%</p>"),
+        html.contains("<p class=\"metric\">33.3%</p>"),
         "the page and the JSON report different cache read ratios: {html}"
     );
-    // The chosen denominator is the one the existing labels describe: the
-    // card reports the cache reads as a share of total input tokens, and the
-    // dashboard counts input tokens without the cache counters.
-    assert!(html.contains("cache reads / total input"));
-    assert!(html.contains("cache-read tokens as a share of total input tokens"));
+    // The card names the canonical share and the canonical denominator, and
+    // the tooltip states the same rule the other console surfaces use.
+    assert!(html.contains("cache reads / (uncached input + cache reads)"));
+    assert!(html.contains(
+        "Cache-read share is cache-read tokens divided by uncached input tokens plus cache-read tokens."
+    ));
     assert!(html.contains(
         "Input plus output tokens recorded for the selected period, excluding cache-read and cache-write counters."
     ));

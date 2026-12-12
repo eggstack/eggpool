@@ -1,6 +1,6 @@
 # Dashboard Milestone 015 — One console cache-read share
 
-Status: ready
+Status: implemented
 
 Repository baseline: `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`
 
