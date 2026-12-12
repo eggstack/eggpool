@@ -1,6 +1,6 @@
 # Operations CLI Milestone 004 — Operator cost re-pricing convention boundary
 
-Status: ready
+Status: implemented
 
 Repository baseline: `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`
 

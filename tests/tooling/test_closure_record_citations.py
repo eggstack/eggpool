@@ -8,10 +8,10 @@ uses repository-resolvable evidence and the documented template vocabulary.
 
 The records covered are the public deployment closure records from milestone 35
 through milestone 59, plus the records written by the routing-selection M010,
-request-admission-wire M011 and M012, coordinator-lifecycle M001,
-planning-governance M003, and dashboard M015 corrective milestones, so a record
-written by a later corrective milestone is held to the same rules as the ones it
-corrects.
+request-admission-wire M011 and M012, coordinator-lifecycle M001, dashboard M015,
+operations-cli M004, and planning-governance M003 corrective milestones, so a
+record written by a later corrective milestone is held to the same rules as the
+ones it corrects.
 
 Two closure-claim rules apply to every closure record in the tree, not only to
 the ones listed above: a `closed` record may not carry a high or critical
@@ -36,6 +36,7 @@ CLOSURE_RECORDS = tuple(
     ROOT / "plans/closure/coordinator-lifecycle" / "001-status.md",
     ROOT / "plans/closure/request-admission-wire" / "012-status.md",
     ROOT / "plans/closure/dashboard" / "015-status.md",
+    ROOT / "plans/closure/operations-cli" / "004-status.md",
     ROOT / "plans/closure/planning-governance" / "003-status.md",
 )
 

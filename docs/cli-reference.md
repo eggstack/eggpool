@@ -51,6 +51,8 @@ Command list verified against `eggpool help` (0.8.3).
 | `eggpool stats recompute-costs` | Recompute `cost_microdollars` on historical requests |
 | `eggpool stats explain-dashboard` | Show EXPLAIN QUERY PLAN for dashboard queries |
 
+An OpenAI-family row with a positive cache read and a reported prompt count equal to stored input is treated as pre-change: stored input includes the cache read, so it is subtracted; missing or inconsistent facts default to canonical uncached input.
+
 ## Gateway audit
 
 | Command | Description |

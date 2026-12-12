@@ -12,6 +12,7 @@ use eggpool::{
     },
 };
 use tempfile::TempDir;
+use tokio_rusqlite::rusqlite::params;
 
 async fn database(path: &Path) -> Database {
     let database = Database::open(DatabaseConfig {
@@ -33,6 +34,86 @@ fn config(directory: &TempDir) -> (Config, std::path::PathBuf) {
     config.database.path = directory.path().join("usage.sqlite3").display().to_string();
     fs::write(&config_path, toml::to_string(&config).expect("config TOML")).expect("config file");
     (config, config_path)
+}
+
+#[derive(Clone, Copy)]
+struct CostRepricingFixture {
+    model_id: &'static str,
+    upstream_protocol: Option<&'static str>,
+    input_tokens: i64,
+    input_tokens_reported: Option<i64>,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    has_price_snapshot: bool,
+    snapshot_has_rates: bool,
+    started_at: &'static str,
+}
+
+async fn cached_pricing_database(path: &Path, fixtures: &[CostRepricingFixture]) -> Database {
+    let database = database(path).await;
+    let fixtures = fixtures.to_vec();
+    database
+        .with_transaction(move |connection| {
+            connection.execute(
+                "INSERT INTO providers (provider_id, base_url, protocols)
+                 VALUES ('cached-provider', 'https://provider.invalid', '[\"openai\",\"anthropic\"]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO accounts (name, api_key_env, enabled, weight, provider_id)
+                 VALUES ('cached-account', 'CACHED_KEY', 1, 1.0, 'cached-provider')",
+                [],
+            )?;
+            for fixture in fixtures {
+                let model_protocol = fixture.upstream_protocol.unwrap_or("openai");
+                connection.execute(
+                    "INSERT INTO models (model_id, protocol, provider_id)
+                     VALUES (?1, ?2, 'cached-provider')",
+                    params![fixture.model_id, model_protocol],
+                )?;
+                if fixture.has_price_snapshot {
+                    // A snapshot without a usable rate exercises the fallback
+                    // estimation path rather than the priced path.
+                    connection.execute(
+                        "INSERT INTO model_price_snapshots (
+                            model_id, provider_id, input_price_per_1k, output_price_per_1k,
+                            input_per_million_microdollars, output_per_million_microdollars,
+                            cache_read_per_million_microdollars)
+                         VALUES (?1, 'cached-provider', ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            fixture.model_id,
+                            fixture.snapshot_has_rates.then_some(0.003_f64),
+                            fixture.snapshot_has_rates.then_some(0.012_f64),
+                            fixture.snapshot_has_rates.then_some(3_000_000_i64),
+                            fixture.snapshot_has_rates.then_some(12_000_000_i64),
+                            fixture.snapshot_has_rates.then_some(1_000_000_i64),
+                        ],
+                    )?;
+                }
+                connection.execute(
+                    "INSERT INTO requests (
+                        account_id, model_id, provider_id, status, input_tokens,
+                        input_tokens_reported, output_tokens, cache_read_tokens,
+                        cache_read_input_tokens, cache_counter_status, cost_microdollars,
+                        exactness, protocol, upstream_protocol, started_at)
+                     VALUES (1, ?1, 'cached-provider', 'completed', ?2, ?3, ?4,
+                        ?5, ?5, 'reported', 999, 'estimated', 'openai', ?6, ?7)",
+                    params![
+                        fixture.model_id,
+                        fixture.input_tokens,
+                        fixture.input_tokens_reported,
+                        fixture.output_tokens,
+                        fixture.cache_read_tokens,
+                        fixture.upstream_protocol,
+                        fixture.started_at,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("cached repricing fixtures insert");
+    database
 }
 
 #[tokio::test]
@@ -577,5 +658,311 @@ async fn operator_repricing_uses_uncached_input_and_separate_cache_read() {
         summary.changes[0].new_cost, 48,
         "7 uncached input + 3 cache-read + 2 output are priced in separate components"
     );
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn operator_repricing_pre_change_openai_row_does_not_double_bill_cache_read() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("pre-change-pricing.sqlite3"),
+        &[CostRepricingFixture {
+            model_id: "pre-change-openai",
+            upstream_protocol: Some("openai"),
+            input_tokens: 10,
+            input_tokens_reported: Some(10),
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            has_price_snapshot: true,
+            snapshot_has_rates: true,
+            started_at: "2026-12-10 00:00:00",
+        }],
+    )
+    .await;
+
+    let dry_run = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("dry-run repricing");
+    assert_eq!(dry_run.changes[0].new_cost, 48);
+    assert_eq!(dry_run.pre_change_openai_rows, 1);
+    assert_eq!(dry_run.canonical_uncached_input_rows, 0);
+    assert_eq!(
+        dry_run.input_convention_boundary,
+        operator::COST_REPRICING_BOUNDARY
+    );
+    let before_apply: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT cost_microdollars FROM requests WHERE model_id='pre-change-openai'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("stored cost before apply");
+    assert_eq!(before_apply, 999, "dry run does not rewrite the stored row");
+
+    let applied = operator::recompute_costs(&database, None, true)
+        .await
+        .expect("apply repricing");
+    assert_eq!(applied.changes[0].new_cost, dry_run.changes[0].new_cost);
+    let after_apply: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT cost_microdollars FROM requests WHERE model_id='pre-change-openai'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("stored cost after apply");
+    assert_eq!(after_apply, 48);
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn operator_repricing_anthropic_input_is_not_reduced_in_either_era() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("anthropic-pricing.sqlite3"),
+        &[
+            CostRepricingFixture {
+                model_id: "anthropic-pre-change",
+                upstream_protocol: Some("anthropic"),
+                input_tokens: 7,
+                input_tokens_reported: Some(7),
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                has_price_snapshot: true,
+                snapshot_has_rates: true,
+                started_at: "2026-12-10 00:00:00",
+            },
+            CostRepricingFixture {
+                model_id: "anthropic-post-change",
+                upstream_protocol: Some("anthropic"),
+                input_tokens: 7,
+                input_tokens_reported: Some(7),
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                has_price_snapshot: true,
+                snapshot_has_rates: true,
+                started_at: "2026-12-12 00:00:00",
+            },
+        ],
+    )
+    .await;
+
+    let summary = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("Anthropic repricing");
+    for model_id in ["anthropic-pre-change", "anthropic-post-change"] {
+        let change = summary
+            .changes
+            .iter()
+            .find(|change| change.model_id == model_id)
+            .expect("Anthropic row is repriced");
+        assert_eq!(
+            change.new_cost, 48,
+            "Anthropic input excludes the cache read in either era"
+        );
+    }
+    assert_eq!(summary.canonical_uncached_input_rows, 2);
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn operator_repricing_missing_reported_prompt_uses_canonical_default() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("missing-reported-prompt.sqlite3"),
+        &[CostRepricingFixture {
+            model_id: "missing-reported-prompt",
+            upstream_protocol: Some("openai"),
+            input_tokens: 10,
+            input_tokens_reported: None,
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            has_price_snapshot: true,
+            snapshot_has_rates: true,
+            started_at: "2026-12-12 00:00:00",
+        }],
+    )
+    .await;
+
+    let summary = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("missing reported prompt repricing");
+    assert_eq!(summary.changes[0].new_cost, 57);
+    assert_eq!(summary.pre_change_openai_rows, 0);
+    assert_eq!(summary.canonical_uncached_input_rows, 1);
+    assert_eq!(
+        summary.input_convention_boundary,
+        operator::COST_REPRICING_BOUNDARY
+    );
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn operator_repricing_summary_counts_both_input_conventions() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("mixed-convention-pricing.sqlite3"),
+        &[
+            CostRepricingFixture {
+                model_id: "legacy-openai",
+                upstream_protocol: Some("openai"),
+                input_tokens: 10,
+                input_tokens_reported: Some(10),
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                has_price_snapshot: true,
+                snapshot_has_rates: true,
+                started_at: "2026-12-10 00:00:00",
+            },
+            CostRepricingFixture {
+                model_id: "canonical-openai",
+                upstream_protocol: Some("openai"),
+                input_tokens: 7,
+                input_tokens_reported: Some(10),
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                has_price_snapshot: true,
+                snapshot_has_rates: true,
+                started_at: "2026-12-12 00:00:00",
+            },
+        ],
+    )
+    .await;
+
+    let summary = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("mixed convention repricing");
+    assert_eq!(summary.pre_change_openai_rows, 1);
+    assert_eq!(summary.canonical_uncached_input_rows, 1);
+    assert_eq!(
+        summary.input_convention_boundary,
+        operator::COST_REPRICING_BOUNDARY
+    );
+    database.close().await.expect("close");
+}
+
+/// The fallback estimation path prices the counter the per-row decision
+/// returns. The pre-change row stores 10 input tokens that already contain
+/// its 3 cache-read tokens, so the estimate is 7 uncached input tokens plus 2
+/// output tokens, not 10 uncached input tokens.
+#[tokio::test]
+async fn operator_repricing_fallback_estimate_uses_the_decided_input_counter() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("fallback-pricing.sqlite3"),
+        &[CostRepricingFixture {
+            model_id: "fallback-pre-change-openai",
+            upstream_protocol: Some("openai"),
+            input_tokens: 10,
+            input_tokens_reported: Some(10),
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            has_price_snapshot: true,
+            snapshot_has_rates: false,
+            started_at: "2026-12-10 00:00:00",
+        }],
+    )
+    .await;
+
+    let summary = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("fallback repricing");
+    assert_eq!(summary.changes[0].new_cost, 51);
+    assert_eq!(summary.changes[0].new_exactness, "estimated");
+    assert_eq!(summary.pre_change_openai_rows, 1);
+    assert_eq!(summary.skipped_no_snapshot, 0);
+    database.close().await.expect("close");
+}
+
+/// A row with no price snapshot is not priced at all, and that is unchanged
+/// by this milestone: the stored amount of a row written after the convention
+/// change does not change.
+#[tokio::test]
+async fn operator_repricing_skips_a_row_without_a_price_snapshot() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("no-snapshot-pricing.sqlite3"),
+        &[CostRepricingFixture {
+            model_id: "no-snapshot-openai",
+            upstream_protocol: Some("openai"),
+            input_tokens: 10,
+            input_tokens_reported: Some(10),
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            has_price_snapshot: false,
+            snapshot_has_rates: true,
+            started_at: "2026-12-10 00:00:00",
+        }],
+    )
+    .await;
+
+    let summary = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("no-snapshot repricing");
+    assert_eq!(summary.scanned, 1);
+    assert_eq!(summary.skipped_no_snapshot, 1);
+    assert!(
+        summary.changes.is_empty(),
+        "a row with no price is not priced"
+    );
+    assert_eq!(summary.pre_change_openai_rows, 0);
+    assert_eq!(summary.canonical_uncached_input_rows, 0);
+    let stored: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT cost_microdollars FROM requests WHERE model_id='no-snapshot-openai'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("stored cost reads");
+    assert_eq!(stored, 999, "the dry run rewrites no stored row");
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn operator_repair_reprices_pre_change_local_estimate() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("repair-pre-change.sqlite3"),
+        &[CostRepricingFixture {
+            model_id: "repair-pre-change-openai",
+            upstream_protocol: Some("openai"),
+            input_tokens: 10,
+            input_tokens_reported: Some(10),
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            has_price_snapshot: true,
+            snapshot_has_rates: true,
+            started_at: "2026-12-10 00:00:00",
+        }],
+    )
+    .await;
+    database
+        .with_transaction(|connection| {
+            connection.execute(
+                "UPDATE requests
+                 SET cost_microdollars=225000000, exactness='estimated',
+                     local_cost_microdollars=57, local_cost_exactness='derived'
+                 WHERE model_id='repair-pre-change-openai'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("store suspicious cost and legacy local estimate");
+
+    let summary = operator::repair_costs(&database, None, None, None, false)
+        .await
+        .expect("dry-run repair");
+    assert_eq!(summary.repaired, 1);
+    assert_eq!(summary.changes[0].new_cost, 48);
+    assert_eq!(summary.changes[0].new_exactness, "derived");
     database.close().await.expect("close");
 }
