@@ -2062,7 +2062,7 @@ async fn stats(path: &Path, command: crate::cli::StatsCommand) -> Result<(), Boo
             args.apply,
         )
         .await
-        .map(|summary| ("recompute-costs", json!({"scanned": summary.scanned, "updated": summary.updated, "skipped": summary.skipped, "skipped_no_snapshot": summary.skipped_no_snapshot, "skipped_missing_tokens": summary.skipped_missing_tokens, "old_total": summary.old_total, "new_total": summary.new_total, "pre_change_openai_rows": summary.pre_change_openai_rows, "canonical_uncached_input_rows": summary.canonical_uncached_input_rows, "input_convention_boundary": summary.input_convention_boundary, "changes": summary.changes})))
+        .map(|summary| ("recompute-costs", json!({"scanned": summary.scanned, "updated": summary.updated, "skipped": summary.skipped, "skipped_no_snapshot": summary.skipped_no_snapshot, "skipped_missing_tokens": summary.skipped_missing_tokens, "old_total": summary.old_total, "new_total": summary.new_total, "pre_change_inclusive_rows": summary.pre_change_inclusive_rows, "canonical_uncached_input_rows": summary.canonical_uncached_input_rows, "input_convention_boundary": summary.input_convention_boundary, "changes": summary.changes})))
         .map_err(|error| error.to_string()),
         crate::cli::StatsCommand::RepairCosts(args) => crate::operations::operator::repair_costs(
             &database,
@@ -2143,8 +2143,10 @@ fn print_stats_human(kind: &str, value: &Value, apply: bool) {
                 value["skipped"].as_u64().unwrap_or_default()
             );
             println!(
-                "input convention: {} row(s) priced under the earlier OpenAI convention, {} row(s) priced under the canonical uncached-input convention",
-                value["pre_change_openai_rows"].as_u64().unwrap_or_default(),
+                "input convention: {} row(s) priced under the earlier OpenAI-family or Gemini convention, {} row(s) priced under the canonical uncached-input convention",
+                value["pre_change_inclusive_rows"]
+                    .as_u64()
+                    .unwrap_or_default(),
                 value["canonical_uncached_input_rows"]
                     .as_u64()
                     .unwrap_or_default()

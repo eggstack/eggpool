@@ -33,7 +33,7 @@ pub const VALID_MODEL_INFO_STATUSES: [&str; 6] = [
     "unmatched",
 ];
 pub const MAX_OPERATOR_ROWS: u32 = 10_000;
-pub const COST_REPRICING_BOUNDARY: &str = "An OpenAI-family row with a positive cache read and a reported prompt count equal to stored input is treated as pre-change: stored input includes the cache read, so it is subtracted; missing or inconsistent facts default to canonical uncached input.";
+pub const COST_REPRICING_BOUNDARY: &str = "An OpenAI-family or Gemini row with a positive cache read and a reported prompt count equal to stored input is treated as pre-change: stored input includes the cache read, so it is subtracted; missing or inconsistent facts default to canonical uncached input.";
 
 pub fn account_list(config: &Config) -> Vec<Value> {
     config
@@ -107,7 +107,7 @@ pub struct CostSummary {
     pub skipped_missing_tokens: usize,
     pub old_total: i64,
     pub new_total: i64,
-    pub pre_change_openai_rows: usize,
+    pub pre_change_inclusive_rows: usize,
     pub canonical_uncached_input_rows: usize,
     pub input_convention_boundary: &'static str,
     pub changes: Vec<CostChange>,
@@ -732,7 +732,7 @@ pub async fn recompute_costs(
         skipped_missing_tokens: 0,
         old_total: 0,
         new_total: 0,
-        pre_change_openai_rows: 0,
+        pre_change_inclusive_rows: 0,
         canonical_uncached_input_rows: 0,
         input_convention_boundary: COST_REPRICING_BOUNDARY,
         changes: Vec::new(),
@@ -756,7 +756,7 @@ pub async fn recompute_costs(
             continue;
         };
         match convention {
-            CostInputConvention::PreChangeOpenAi => summary.pre_change_openai_rows += 1,
+            CostInputConvention::PreChangeInclusivePrompt => summary.pre_change_inclusive_rows += 1,
             CostInputConvention::CanonicalUncached => summary.canonical_uncached_input_rows += 1,
         }
         summary.new_total = summary.new_total.saturating_add(new_cost);
@@ -846,7 +846,7 @@ pub async fn repair_costs(
         // count convention, so recompute it rather than carrying the double
         // count into this repair path.
         let local = match (convention, row.local_cost, row.local_exactness.clone()) {
-            (CostInputConvention::PreChangeOpenAi, _, _) | (_, None, _) | (_, _, None) => {
+            (CostInputConvention::PreChangeInclusivePrompt, _, _) | (_, None, _) | (_, _, None) => {
                 price_cost(database, &row)
                     .await?
                     .map(|(cost, exactness, _)| (cost, exactness))
@@ -1018,7 +1018,7 @@ pub async fn explain_dashboard(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CostInputConvention {
-    PreChangeOpenAi,
+    PreChangeInclusivePrompt,
     CanonicalUncached,
 }
 
@@ -1030,8 +1030,10 @@ struct CostInputDecision {
 
 /// Decide the regular-input counter from persisted protocol and usage facts.
 /// Missing or inconsistent facts default to canonical uncached input (the
-/// stored input is unchanged); Anthropic is always canonical because its
-/// stored input never included cache reads.
+/// stored input is unchanged). Anthropic is always canonical because its
+/// stored input never included cache reads; the OpenAI-family and Gemini
+/// protocols share an inclusive reported prompt count, so a pre-change row of
+/// either kind is priced with the cache read subtracted.
 fn decide_cost_input_convention(
     upstream_protocol: Option<&str>,
     input_tokens: i64,
@@ -1043,15 +1045,15 @@ fn decide_cost_input_convention(
     let reported_matches_canonical = input_tokens_reported.is_some_and(|reported| {
         reported >= 0 && reported == input_tokens.saturating_add(cache_read_tokens)
     });
-    let is_pre_change_openai = upstream_protocol == Some("openai")
+    let is_pre_change_inclusive = matches!(upstream_protocol, Some("openai" | "gemini"))
         && cache_read_tokens > 0
         && !reported_matches_canonical
         && input_tokens_reported == Some(input_tokens);
 
-    if is_pre_change_openai {
+    if is_pre_change_inclusive {
         CostInputDecision {
             regular_input_tokens: input_tokens.saturating_sub(cache_read_tokens),
-            convention: CostInputConvention::PreChangeOpenAi,
+            convention: CostInputConvention::PreChangeInclusivePrompt,
         }
     } else {
         CostInputDecision {

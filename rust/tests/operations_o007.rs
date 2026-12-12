@@ -684,7 +684,7 @@ async fn operator_repricing_pre_change_openai_row_does_not_double_bill_cache_rea
         .await
         .expect("dry-run repricing");
     assert_eq!(dry_run.changes[0].new_cost, 48);
-    assert_eq!(dry_run.pre_change_openai_rows, 1);
+    assert_eq!(dry_run.pre_change_inclusive_rows, 1);
     assert_eq!(dry_run.canonical_uncached_input_rows, 0);
     assert_eq!(
         dry_run.input_convention_boundary,
@@ -717,6 +717,78 @@ async fn operator_repricing_pre_change_openai_row_does_not_double_bill_cache_rea
         .await
         .expect("stored cost after apply");
     assert_eq!(after_apply, 48);
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn operator_repricing_pre_change_gemini_row_does_not_double_bill_cache_read() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("pre-change-gemini-pricing.sqlite3"),
+        &[CostRepricingFixture {
+            model_id: "pre-change-gemini",
+            upstream_protocol: Some("gemini"),
+            input_tokens: 10,
+            input_tokens_reported: Some(10),
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            has_price_snapshot: true,
+            snapshot_has_rates: true,
+            started_at: "2026-12-10 00:00:00",
+        }],
+    )
+    .await;
+
+    let dry_run = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("dry-run Gemini repricing");
+    assert_eq!(dry_run.changes[0].new_cost, 48);
+    assert_eq!(dry_run.pre_change_inclusive_rows, 1);
+    assert_eq!(dry_run.canonical_uncached_input_rows, 0);
+
+    let applied = operator::recompute_costs(&database, None, true)
+        .await
+        .expect("apply Gemini repricing");
+    assert_eq!(applied.changes[0].new_cost, 48);
+    let stored: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT cost_microdollars FROM requests WHERE model_id='pre-change-gemini'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("stored Gemini cost");
+    assert_eq!(stored, 48);
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn operator_repricing_canonical_gemini_row_is_priced_unchanged() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = cached_pricing_database(
+        &directory.path().join("canonical-gemini-pricing.sqlite3"),
+        &[CostRepricingFixture {
+            model_id: "canonical-gemini",
+            upstream_protocol: Some("gemini"),
+            input_tokens: 7,
+            input_tokens_reported: Some(10),
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            has_price_snapshot: true,
+            snapshot_has_rates: true,
+            started_at: "2026-12-12 00:00:00",
+        }],
+    )
+    .await;
+
+    let summary = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("canonical Gemini repricing");
+    assert_eq!(summary.changes[0].new_cost, 48);
+    assert_eq!(summary.pre_change_inclusive_rows, 0);
+    assert_eq!(summary.canonical_uncached_input_rows, 1);
     database.close().await.expect("close");
 }
 
@@ -793,7 +865,7 @@ async fn operator_repricing_missing_reported_prompt_uses_canonical_default() {
         .await
         .expect("missing reported prompt repricing");
     assert_eq!(summary.changes[0].new_cost, 57);
-    assert_eq!(summary.pre_change_openai_rows, 0);
+    assert_eq!(summary.pre_change_inclusive_rows, 0);
     assert_eq!(summary.canonical_uncached_input_rows, 1);
     assert_eq!(
         summary.input_convention_boundary,
@@ -837,7 +909,7 @@ async fn operator_repricing_summary_counts_both_input_conventions() {
     let summary = operator::recompute_costs(&database, None, false)
         .await
         .expect("mixed convention repricing");
-    assert_eq!(summary.pre_change_openai_rows, 1);
+    assert_eq!(summary.pre_change_inclusive_rows, 1);
     assert_eq!(summary.canonical_uncached_input_rows, 1);
     assert_eq!(
         summary.input_convention_boundary,
@@ -874,7 +946,7 @@ async fn operator_repricing_fallback_estimate_uses_the_decided_input_counter() {
         .expect("fallback repricing");
     assert_eq!(summary.changes[0].new_cost, 51);
     assert_eq!(summary.changes[0].new_exactness, "estimated");
-    assert_eq!(summary.pre_change_openai_rows, 1);
+    assert_eq!(summary.pre_change_inclusive_rows, 1);
     assert_eq!(summary.skipped_no_snapshot, 0);
     database.close().await.expect("close");
 }
@@ -910,7 +982,7 @@ async fn operator_repricing_skips_a_row_without_a_price_snapshot() {
         summary.changes.is_empty(),
         "a row with no price is not priced"
     );
-    assert_eq!(summary.pre_change_openai_rows, 0);
+    assert_eq!(summary.pre_change_inclusive_rows, 0);
     assert_eq!(summary.canonical_uncached_input_rows, 0);
     let stored: i64 = database
         .call(|connection| {
