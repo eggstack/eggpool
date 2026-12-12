@@ -555,7 +555,7 @@ def run_qualification(
         "plan": "Dashboard parity qualification",
         "candidate_sha": os.environ.get("EGGPOOL_DASHBOARD_CANDIDATE_SHA", _git_sha()),
         "python_identity": "python:eggpool:local",
-        "rust_identity": f"rust:{RUST_BINARY}",
+        "rust_identity": _rust_identity(),
         "environment": {
             "os": sys.platform,
             "python": sys.version.split()[0],
