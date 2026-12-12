@@ -402,3 +402,229 @@ async fn a_managed_instance_verifies_the_personal_credential() {
     );
     fixture.database.close().await.expect("database closes");
 }
+// The per-denial outcome matrix.
+//
+// Each refusal path is driven through the router and asserted against the
+// status and body the owning handler already returns. The fused admission
+// read changed no refusal path, so these assertions are the outcome
+// equivalence evidence: a path that changed its status or its body fails
+// here, and a path that stopped being reachable fails here too.
+
+/// Read a refusal body as JSON so the assertion states the exact shape the
+/// client receives.
+async fn json_body(response: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("the refusal body reads");
+    serde_json::from_slice(&bytes).expect("the refusal body is JSON")
+}
+
+#[tokio::test]
+async fn a_revoked_credential_keeps_its_own_status_and_body() {
+    let fixture = fixture("managed").await;
+    identity::revoke_user_api_tokens(&fixture.database, ADMIN_ID, MEMBER_ID)
+        .await
+        .expect("the member credentials are revoked");
+
+    let refused = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the refusal completes");
+
+    assert_eq!(
+        refused.status(),
+        StatusCode::UNAUTHORIZED,
+        "the revoked credential keeps the credential refusal status"
+    );
+    assert_eq!(
+        json_body(refused).await,
+        json!({ "detail": "Invalid or missing personal API credential" }),
+        "the revoked credential keeps the middleware's own body"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn a_credential_without_the_inference_scope_keeps_its_own_status_and_body() {
+    let fixture = fixture("managed").await;
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE user_credentials SET scopes = 'discovery' WHERE user_id = ?1",
+                [MEMBER_ID],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the credential loses the inference scope");
+
+    let refused = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the refusal completes");
+
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "a credential without the inference scope keeps the scope refusal status"
+    );
+    assert_eq!(
+        json_body(refused).await,
+        json!({ "detail": { "code": "required_scope_missing" } }),
+        "the scope refusal keeps the middleware's own body"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn an_auth_epoch_change_before_publication_keeps_its_own_status_and_body() {
+    let fixture = fixture("managed").await;
+    // A test-local trigger advances the member's auth epoch when the
+    // credential verification stamps its last-used mark. The principal then
+    // carries the epoch the verification read, and the publication's own
+    // check finds a newer epoch. The mismatch is produced by the shipped
+    // code; no production path is widened to make it reachable.
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute_batch(
+                "CREATE TRIGGER advance_member_auth_epoch
+                 AFTER UPDATE OF last_used_at ON user_credentials
+                 BEGIN
+                   UPDATE users SET auth_epoch = auth_epoch + 1 WHERE id = NEW.user_id;
+                 END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the epoch trigger is installed");
+
+    let refused = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the refusal completes");
+
+    assert_eq!(
+        refused.status(),
+        StatusCode::UNAUTHORIZED,
+        "a stale auth epoch keeps the publication's own refusal status"
+    );
+    assert_eq!(
+        json_body(refused).await,
+        json!({
+            "error": {
+                "message": "Authentication changed",
+                "type": "upstream_error"
+            }
+        }),
+        "the epoch mismatch keeps the endpoint's own body"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn an_exceeded_user_budget_keeps_its_own_status_and_body() {
+    let fixture = fixture("managed").await;
+    let budgets = eggpool::user_budget::UserBudgetService::new(fixture.database.clone());
+    budgets
+        .set_rule(
+            ADMIN_ID,
+            MEMBER_ID,
+            None,
+            eggpool::user_budget::BudgetWindow::Day,
+            eggpool::user_budget::BudgetLimits {
+                requests: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the administrator sets the request ceiling");
+    // One request is already accounted for today, so the request that
+    // follows is the one that exceeds the ceiling.
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO user_budget_usage(user_id, model_id, window, window_start, request_count)
+                 VALUES (?1, ?2, 'day', date('now'), 1)",
+                (MEMBER_ID, MODEL_ID),
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the day's usage is seeded");
+
+    let refused = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the refusal completes");
+
+    assert_eq!(
+        refused.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "the exceeded budget keeps the budget refusal status"
+    );
+    assert_eq!(
+        json_body(refused).await,
+        json!({
+            "error": {
+                "message": "User budget limit reached",
+                "type": "upstream_error",
+                "code": "budget_exceeded"
+            }
+        }),
+        "the budget refusal keeps the endpoint's own body"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn a_member_without_a_policy_profile_keeps_its_own_status_and_body() {
+    let fixture = fixture("managed").await;
+    // The member keeps no profile assignment, so the member default denies
+    // the model the administrator would otherwise have allowed.
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "DELETE FROM user_profile_assignments WHERE user_id = ?1",
+                [MEMBER_ID],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the profile assignment is removed");
+
+    let refused = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the refusal completes");
+
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "a member without a profile keeps the model refusal status"
+    );
+    assert_eq!(
+        json_body(refused).await,
+        json!({
+            "error": {
+                "message": "Model is not authorized",
+                "type": "upstream_error"
+            }
+        }),
+        "the model refusal keeps the endpoint's own body"
+    );
+    fixture.database.close().await.expect("database closes");
+}

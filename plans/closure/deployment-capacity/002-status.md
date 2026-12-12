@@ -32,7 +32,8 @@ Implementation commits or pull requests:
 ## 1. Executive finding
 
 Milestone 002 is closed. A managed inference request now takes two gate
-acquisitions before publication instead of four: one credential acquisition
+acquisitions before publication instead of the four always-on reads plus the
+optional funding read: one credential acquisition
 that carries the access state together with the personal credential, and one
 admission acquisition that carries the member-policy revision, the
 routing-policy revision, and the funding-source facts the request already
@@ -95,7 +96,7 @@ wrapper would have been dead code.
 | Each owning module keeps its SQL | rust/src/model_policy.rs:315 | pass | `read_revision`, `rust/src/db/routing_policy.rs:67`, and `rust/src/billing/funding_source.rs:26` keep their owners' statements; the composer holds none. |
 | The per-request policy revision probe stays | rust/src/model_policy.rs:344 | pass | `cached_snapshot` answers a snapshot only when it carries the revision just probed; a moved revision falls back to `rebuild`, so a committed revision is never served stale. |
 | A policy revision committed between two requests is observed by the second | rust/tests/fused_admission_read.rs:339 | pass | The target commits a new member-policy revision between two requests and asserts the second request observes it. |
-| Every denial and policy outcome is identical to baseline | rust/tests/fused_admission_read.rs:309 | pass | A revoked credential is refused with the same status before the admission read happens, so a refused credential never reaches the policy reads. |
+| Every denial and policy outcome is identical to baseline | `rust/tests/fused_admission_read.rs` (the per-denial matrix) | pass | The enumerated set is proved path by path: a revoked credential is refused with 401 and `Invalid or missing personal API credential` (`a_revoked_credential_keeps_its_own_status_and_body`); a credential without the `inference` scope is refused with 403 and `required_scope_missing` (`a_credential_without_the_inference_scope_keeps_its_own_status_and_body`); an auth-epoch change between the credential verification and the publication is refused with 401 and `Authentication changed` (`an_auth_epoch_change_before_publication_keeps_its_own_status_and_body`); an exceeded user budget is refused with 429 and `budget_exceeded` (`an_exceeded_user_budget_keeps_its_own_status_and_body`); a member without a profile is refused with 403 and `Model is not authorized` (`a_member_without_a_policy_profile_keeps_its_own_status_and_body`). Each path keeps the status and body its own handler already returns. The single revoked-credential test this cell used to cite covered one representative refusal. |
 | A legacy instance verifies no personal credential | rust/tests/fused_admission_read.rs:369 | pass | On a `legacy_unmigrated` instance the predicate refuses the verification, so the credential acquisition carries the access state alone. |
 | The credential keeps its own write of `last_used_at` | rust/tests/fused_admission_read.rs:391 | pass | The managed instance stamps `last_used_at` exactly as the standalone verification did. |
 | No module gains a second copy of another module's SQL | rust/src/db/connection.rs:151 | pass | `ReadKind` and `DatabaseReadCounts` are acquisition counters; they carry no statement and no row. |
@@ -164,9 +165,12 @@ git diff --check
 ### Results
 
 The workspace run exited 0. Its 126 test binaries reported `test result: ok`;
-the whole workspace reported 1,955 passed with 0 failed and 0 ignored. No
+the whole workspace reported 1,955 passed with 0 failed and 2 ignored. No
 target reported a failure, a panic, or an error, and the run used
-`--no-fail-fast` so one target's failure could not hide another's.
+`--no-fail-fast` so one target's failure could not hide another's. The two
+ignored tests are pre-existing, environment-gated qualifications - a manual
+file-backed dashboard time-to-first-token query-plan run and a live Ollama
+embedding run - and neither is in this milestone's scope.
 
 The focused target `fused_admission_read` passed 5 tests with 0 failed.
 The tooling suite passed 534 tests with 1 skipped, Ruff reported 0 errors and
@@ -191,9 +195,12 @@ representative hardware.
 
 The outcome-equivalence matrix the plan asked for is covered at the denial
 paths the milestone touches: a revoked credential, a legacy instance, and a
-committed policy revision. A per-denial enumeration over the whole refusal
-surface was not performed, because no refusal path's code changed: the
-consumers keep their own error mapping and their own response shapes.
+committed policy revision. This milestone performed no per-denial enumeration
+over the whole refusal surface, because no refusal path's code changed: the
+consumers keep their own error mapping and their own response shapes. The M007
+corrective closes that gap: it drives each named refusal path through the
+router and asserts the status and body its own handler returns, and records the
+matrix in `plans/closure/deployment-capacity/007-status.md`.
 
 ## 5. Invariant review
 
@@ -283,7 +290,7 @@ time, which is strictly more consistent than two acquisitions could be.
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|---|
 | low | The acquisition counts were not corroborated by the physical qualification runner | The non-default diagnostics feature reports the two counters in its snapshot, but the runner has no record kind for a read, so the end-to-end corroboration the plan asked for does not exist | None required for this milestone; a read has no transaction envelope to record |
-| low | A per-denial outcome-equivalence enumeration was not performed | The denial paths the milestone touches are covered, and no refusal path's code changed, so the residual risk is a mapping the consumer shares with another path | None required; a corrective pass would need a defect to correct |
+| low | A per-denial outcome-equivalence enumeration was not performed by this milestone | The denial paths the milestone touches are covered, and no refusal path's code changed, so the residual risk is a mapping the consumer shares with another path | Closed by the M007 corrective: each named refusal path is driven through the router and asserted against the status and body its own handler returns; see `plans/closure/deployment-capacity/007-status.md` |
 
 No critical, high, or medium finding is open.
 

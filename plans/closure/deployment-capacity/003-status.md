@@ -88,9 +88,9 @@ the resulting state rather than the plan's wording.
 |---|---|---|---|
 | One tick retires up to the configured target and stops on exhaustion or the time budget | rust/tests/runtime_lifecycle_r008.rs:423 | pass | Forty eligible rows against a target of twenty-five and a batch of ten: the tick retires thirty rows, reports the target reached, and the next tick continues and then reports the eligible set exhausted. |
 | An exhausted eligible set stops the tick early | rust/tests/runtime_lifecycle_r008.rs:462 | pass | Three eligible rows against a target of five hundred: the tick retires the three, reports the target not reached, reports the set exhausted, and reports that it did not run out of budget. |
-| No pending request, active reservation, or consumed registration row is ever selected | rust/tests/runtime_lifecycle_r008.rs:484 | pass | The pending request and the consumed registration row survive; the reserved request is retired together with its reservation in the same batch, which is the reservation delete running before the request delete. |
-| The request predicate uses `idx_requests_started` | rust/tests/runtime_lifecycle_r008.rs:549 | pass | The plan of the statement the tick runs names `idx_requests_started`. The plan's own predicate with `ORDER BY id` produced `SCAN requests`; the shipped statement orders by `started_at, id`. |
-| The runtime diagnostics report the deleted count, the oldest retained request, and whether retention is behind | rust/tests/runtime_lifecycle_r008.rs:576 | pass | A fresh database reports no projection; after a tick the projection carries the deleted count, the oldest retained request, and the behind flag; a tick that stopped at its target reports behind. |
+| A pending request and the active reservation it holds survive a tick; a terminal request and its settled reservation may be retired together; a consumed registration row is never selected | `rust/tests/runtime_lifecycle_r008.rs` (`retention_never_selects_a_pending_request_an_active_reservation_or_a_consumed_registration` and `retention_preserves_a_pending_request_that_holds_an_active_reservation`) | pass | The pending request and the consumed registration row survive; a pending request that holds an active reservation keeps both the request and the reservation, because the reservation delete selects only reservations whose request is no longer pending and the request delete selects only terminal requests; the reserved terminal request is retired together with its reservation in the same batch, which is the reservation delete running before the request delete. |
+| The request predicate uses `idx_requests_started` | `rust/src/db/connection.rs` (`retention_statement_tests::the_shipped_request_retirement_rides_the_started_index`) | pass | The plan of the statement the tick runs names `idx_requests_started`. The plan's own predicate with `ORDER BY id` produced `SCAN requests`; the shipped statement orders by `started_at, id`. The assertion now reads the shipped statement from the module that owns it, so it fails if the shipped ordering loses the index; the hand-written copy this cell used to cite was removed by the M007 corrective. |
+| The runtime diagnostics report the deleted count, the oldest retained request, and whether retention is behind | rust/tests/runtime_lifecycle_r008.rs:549 | pass | A fresh database reports no projection; after a tick the projection carries the deleted count, the oldest retained request, and the behind flag; a tick that stopped at its target reports behind. |
 | `[metrics].cleanup_max_rows_per_pass` governs the work | rust/src/task_supervisor.rs:466 | pass | The supervised tick builds the policy with `target_rows_per_tick: config.metrics.cleanup_max_rows_per_pass`, and the guard at tests/tooling/test_retention_configuration.py:30 fails if the runtime stops reading it. |
 | The oldest retained request is an indexed lookup, never a count | rust/src/db/connection.rs:1618 | pass | `oldest_retained_request_at` is `SELECT started_at FROM requests ORDER BY started_at LIMIT 1`; no `COUNT(*)` over `requests` was added. |
 | Deletion volume stays bounded by configuration | rust/src/db/connection.rs:2157 | pass | The effective batch limit is the configured count raised to the target's requirement, and the tick's time budget bounds it; a zero target retires nothing. |
@@ -189,9 +189,11 @@ new record kind, and the runner's accepted kinds are `publication`,
 
 The plan's wording that a pending request, an active reservation, and a
 consumed registration row all survive a tick is not what the code provides,
-and it was not verified as written. The reservation is retired together with
-the request that held it, in the same batch, because the reservation rows
-are deleted first. The verified guarantee is the one recorded in section 1.
+and it was not verified as written. The reservation of a terminal request is
+retired together with the request that held it, in the same batch, because the
+reservation rows are deleted first. The verified guarantee is the one recorded
+in section 1, and the M007 corrective proves the pending case: a pending
+request and the active reservation it holds both survive a tick.
 
 ## 5. Invariant review
 
@@ -201,7 +203,8 @@ are deleted first. The verified guarantee is the one recorded in section 1.
 - Retention never selects a request that still holds a reservation. The
   request delete keeps its `id NOT IN (SELECT request_id FROM reservations)`
   predicate; the test shows the request and its reservation retired
-  together, never the request alone.
+  together, never the request alone, and a pending request that holds an
+  active reservation keeps both rows.
 - Retention never selects a consumed registration row. The exclusion is
   unchanged and the test shows the consumed row surviving.
 - The retention windows keep their meaning. No window value, default, or
@@ -290,7 +293,7 @@ the new digest.
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|---|
-| low | The plan's never-delete wording does not match the code's guarantee | The plan said a pending request, an active reservation, and a consumed registration row all survive a tick; the reservation is retired together with the request that held it, because the reservation delete runs first in the same batch | None required for this milestone; the code's guarantee is the stronger one and the plan's sentence is corrected in this record |
+| low | The plan's never-delete wording does not match the code's guarantee | The plan said a pending request, an active reservation, and a consumed registration row all survive a tick; the reservation of a terminal request is retired together with the request that held it, because the reservation delete runs first in the same batch | None required for this milestone; the code's guarantee is the stronger one and the plan's sentence is corrected in this record. The M007 corrective proves the pending case against the shipped statement |
 | low | No retention rate was measured against a representative write volume | The operator's sizing is an arithmetic they perform, and no instance was loaded with production-shaped traffic to confirm a target keeps up | None required; the posture-labelled qualification is `deployment-capacity` M006, blocked on `public-deployment` M008 |
 
 No critical, high, or medium finding is open.

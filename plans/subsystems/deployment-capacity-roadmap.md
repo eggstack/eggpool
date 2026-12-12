@@ -104,9 +104,9 @@ It must not own, and must not create a second authority for:
 
 ### Infrastructure
 
-- M002: one fused admission read replaces the access-state read, the two
-  policy-revision reads, and the funding-source read on the hot path, without
-  caching a security decision across requests.
+- M002: one fused admission read replaces the two policy-revision reads and
+  the funding-source read on the hot path, the access state rides with the
+  credential read, and no security decision is cached across requests.
 - M003: retention becomes deletion-driven under the existing cadence, so a
   sustained-volume instance retires history up to a stated target and reports
   when it cannot keep up.
@@ -160,14 +160,15 @@ four measured facts bound it:
   (`rust/src/providers/transport.rs::build_eggfetch_client`). With HTTP/1.1
   only, one in-flight generation holds one connection per account.
 
-On the hot path a managed inference request performs, in order, an access
-state read (`rust/src/identity.rs::access_state`), a credential verification
-read (`rust/src/identity.rs::verify_api_token_principal`), a model-policy
-revision read (`rust/src/model_policy.rs::snapshot`), an optional
-funding-source read (`rust/src/server/middleware.rs::predicted_funding_source`),
-a routing-policy revision read (`rust/src/routing_policy.rs::snapshot`), then
-the publication and finalization transactions. Five reads and two writes per
-request, serialized through the one gate.
+On the hot path a managed inference request takes two gate acquisitions before
+publication instead of the four always-on reads plus the optional funding
+read: one credential acquisition that carries the access state together with
+the personal credential (`rust/src/identity.rs::access_state_and_principal`),
+and one admission acquisition that carries the member-policy revision, the
+routing-policy revision, and the funding-source facts the request already
+reads (`rust/src/request/admission_facts.rs`). The publication and finalization
+transactions follow. Two reads and two writes per request, serialized through
+the one gate.
 
 The committed evidence is:
 
@@ -207,9 +208,10 @@ silently fixed:
 
 **One resolution, projected once.** `Config::validate` resolves the
 deployment profile through `DeploymentConfig::resolve` today and, in the same
-place, a `ResolvedCapacity { posture, declared }`. The value is stored on the resolved
-configuration and projected onto `ServerState` and the generation, exactly as
-the deployment profile is. Validation, `eggpool check-config`, and generation
+place, a `ResolvedCapacity { posture, declaration }`, where `declaration` is a
+`CapacityDeclaration` of `Inherited` or `Declared`. The value is stored on the
+resolved configuration and projected onto `ServerState` and the generation,
+exactly as the deployment profile is. Validation, `eggpool check-config`, and generation
 construction keep calling the same function, so a value that loads cannot be
 rejected later for a different reason.
 
@@ -231,19 +233,62 @@ requires: an upstream fan-in of at least 64 live connections reachable through
 one enabled provider (summed over its enabled accounts), an admission wait
 (`pool_timeout_s`) of at most 10 seconds on every enabled provider, and at
 least one declared admission rate (`[admission_fairness].requests_per_minute_per_principal`
-or `.global_requests_per_minute`). Each refusal reuses
-`DeploymentProfileError::MissingPrerequisite` with the exact key.
+or `.global_requests_per_minute`). Each refusal names the exact key through a capacity-specific variant -
+`DeploymentProfileError::MissingCapacityPrerequisite`, and
+`DeploymentProfileError::UnknownCapacity` for an unrecognised value - so the
+refusal reads `capacity posture "public" requires ...` and never points at the
+deployment profile that was not at fault.
 
 **Unconditional work does not wait for the posture.** Read fusion and
 retention pacing are correct on every instance, so they land as their own
 milestones and apply to `local` too.
+
+### Implementation resolutions (M001–M004)
+
+The four closed milestones each shipped a design that differs from the one
+this roadmap originally described. The resolutions below state what shipped;
+they correct the roadmap, and they do not reopen a milestone, authorize a new
+design, or change a closure disposition.
+
+- **M001 — refusal vocabulary and declaration field.** A capacity refusal
+  does not reuse `DeploymentProfileError::MissingPrerequisite`: that variant
+  renders a deployment profile that was never at fault. The shipped refusal
+  vocabulary is `DeploymentProfileError::MissingCapacityPrerequisite` and
+  `DeploymentProfileError::UnknownCapacity`, and the resolved value carries the
+  posture and a `CapacityDeclaration` (`Inherited` or `Declared`) as two
+  separate facts rather than a `declared` field.
+- **M002 — the access-state split.** The access state rides with the personal
+  credential in one credential acquisition, because `authenticate` must know
+  the access state before it can decide whether a presented credential may be
+  verified at all. The admission acquisition carries the member-policy
+  revision, the routing-policy revision, and the funding-source facts. The
+  acquisition count is two either way, and the legacy predicate stays a
+  caller-supplied closure so the identity module never learns which access
+  state means legacy.
+- **M003 — the batch limit, the ordering, and the never-delete guarantee.**
+  The configured batch count stays a floor and the row target raises it, so a
+  target larger than one pass stays reachable; the time budget is the real
+  bound. The request delete orders by `started_at, id`, not by `id`, so the
+  selection is an indexed range over `idx_requests_started` rather than a full
+  scan. The never-delete guarantee is the one the code provides: a pending
+  request and the active reservation it holds both survive a tick, a terminal
+  request and its settled reservation may be retired together, and a consumed
+  registration row is never selected.
+- **M004 — the interface discharge and the rate-ceiling move.** The public
+  admission default reuses the instance's existing short-window limiter and
+  the same refusal, so the `routing-policy-capacity` M003 overflow vocabulary
+  was not needed and no second limiter or second refusal vocabulary was
+  created. The instance-wide admission rate's configurable ceiling moved from
+  60,000 to 600,000 requests per minute so the code-owned default of 180,000
+  is expressible by an operator and excludable by one; the per-principal
+  ceiling stays at 60,000.
 
 ## 6. Dependency graph
 
 | Edge | Kind | Meaning |
 |---|---|---|
 | `public-deployment` M001 → M001 | hard | The profile authority this axis extends exists and is closed. |
-| `routing-policy-capacity` M003 → M004 | interface | The public admission default must reuse that milestone's overflow vocabulary rather than invent a second one. |
+| `routing-policy-capacity` M003 → M004 | interface (discharged) | The public admission default reuses the instance's existing short-window limiter and names the same scope, so no second refusal vocabulary was created and that milestone's overflow vocabulary was not needed; see the implementation resolutions. |
 | `public-deployment` M008 → M006 | hard | Measurement reuses its harness and cannot precede it. |
 | M001 → M004 | hard | A declared posture must exist before code-owned defaults can key off it. |
 | M001–M004 → M007 | hard | The evidence and the roadmap statements being corrected belong to those records; the corrective cannot precede their closure. |
@@ -289,10 +334,11 @@ facts instead of four times, without caching a security decision.
 Dependencies: none hard; interface on the ambient admission context in
 `rust/src/coordinator/`.
 
-Deliverable boundary: one `Database::call` returning access state, model-policy
-revision, routing-policy revision, and the funding-source facts the request
-already reads; consumers take them from one owned value for the life of the
-request. Credential verification stays its own read.
+Deliverable boundary: two gate acquisitions - one credential acquisition
+carrying the access state and the personal credential, and one admission
+acquisition carrying the model-policy revision, the routing-policy revision, and
+the funding-source facts the request already reads; consumers take them from
+one owned value for the life of the request.
 
 User or operator value: less serialized work per request at no change in
 authorization semantics.
@@ -502,4 +548,4 @@ ADR or removed from the documentation.
 | 4 | closed | `plans/implementation/deployment-capacity/004-public-code-owned-admission-defaults.md` | `plans/closure/deployment-capacity/004-status.md` | None. |
 | 5 | blocked | — | — | Hard: a new accepted ADR on storage read isolation; `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` is proposed and not yet accepted. |
 | 6 | blocked | — | — | Hard: `public-deployment` M008, itself blocked on representative hardware. |
-| 7 | ready | `plans/implementation/deployment-capacity/007-closure-evidence-and-roadmap-reconciliation.md` | — | None; M001–M004 are closed. |
+| 7 | closed | `plans/implementation/deployment-capacity/007-closure-evidence-and-roadmap-reconciliation.md` | `plans/closure/deployment-capacity/007-status.md` | None; M001–M004 are closed. |

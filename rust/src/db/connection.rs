@@ -1490,9 +1490,9 @@ impl Database {
                     )?;
                     changed += delete_old_ordered(
                         connection,
-                        "requests",
-                        "id",
-                        "started_at, id",
+                        REQUEST_RETIREMENT_TABLE,
+                        REQUEST_RETIREMENT_ID_COLUMN,
+                        REQUEST_RETIREMENT_ORDER,
                         // `reservations.request_id` is a foreign key into
                         // `requests(id)`, so a request may only be deleted once
                         // it has no remaining reservation rows. Deleting the
@@ -1503,8 +1503,7 @@ impl Database {
                         // that still hold a reservation makes this order
                         // independent: a request becomes eligible in the same
                         // or the next batch, once its reservations are gone.
-                        "status != 'pending' AND started_at < datetime('now', ?1)
-                         AND id NOT IN (SELECT request_id FROM reservations)",
+                        REQUEST_RETIREMENT_PREDICATE,
                         policy.request_days,
                         row_limit,
                     )?;
@@ -2182,6 +2181,27 @@ fn delete_old(
     )
 }
 
+/// The table the retention tick retires request history from.
+const REQUEST_RETIREMENT_TABLE: &str = "requests";
+
+/// The identifier column of the request table.
+const REQUEST_RETIREMENT_ID_COLUMN: &str = "id";
+
+/// The order the request retirement uses.
+///
+/// The age index carries `started_at`, so the selection is an indexed range
+/// and the row identifier keeps the order stable inside one instant.
+const REQUEST_RETIREMENT_ORDER: &str = "started_at, id";
+
+/// The predicate that makes a request row eligible for retirement.
+///
+/// A pending request is never eligible, a request older than the window is,
+/// and a request that still holds a reservation is not: the reservation's
+/// foreign key would fail the whole tick. The text is the shipped
+/// statement's predicate, byte for byte, so the guard below proves the plan
+/// of the statement the tick actually runs.
+const REQUEST_RETIREMENT_PREDICATE: &str = "status != 'pending' AND started_at < datetime('now', ?1)\n                         AND id NOT IN (SELECT request_id FROM reservations)";
+
 /// Delete rows under a retention window, oldest first by the stated order.
 ///
 /// The order column is the one the table's index provides, so the selection
@@ -2199,11 +2219,27 @@ fn delete_old_ordered(
     limit: i64,
 ) -> Result<u64, SqliteError> {
     let modifier = format!("-{} days", retain_days.max(1));
-    let sql = format!(
-        "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {predicate} ORDER BY {order_column} LIMIT ?2)"
-    );
+    let sql = delete_old_ordered_sql(table, id_column, order_column, predicate);
     let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![modifier, limit])?;
     Ok(changed as u64)
+}
+
+/// The statement that retires rows under a retention window, oldest first.
+///
+/// The order column is the one the table's index provides, so the selection
+/// is an indexed range and a bounded number of rows rather than a scan of the
+/// whole table. The request table orders by `started_at, id`, which is the
+/// order `idx_requests_started` already carries: the oldest history goes
+/// first, and the row identifier keeps the order stable within one instant.
+fn delete_old_ordered_sql(
+    table: &str,
+    id_column: &str,
+    order_column: &str,
+    predicate: &str,
+) -> String {
+    format!(
+        "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {predicate} ORDER BY {order_column} LIMIT ?2)"
+    )
 }
 
 /// Delete rows that are already past the expiry they recorded themselves.
@@ -3366,5 +3402,97 @@ mod maintenance_tests {
             .expect("dedicated call completes");
         database.close().await.expect("database closes");
         remove_temp_database(&path);
+    }
+}
+
+#[cfg(test)]
+mod retention_statement_tests {
+    use super::*;
+
+    /// A migrated database, so the guard reads the shipped schema.
+    async fn migrated_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("retention-statement.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        crate::db::MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        (directory, database)
+    }
+
+    /// The shipped request retirement must ride the age index.
+    ///
+    /// The statement is built from the same constants the retention tick
+    /// uses, so a later edit to the shipped predicate or ordering fails this
+    /// guard instead of silently losing the index.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_shipped_request_retirement_rides_the_started_index() {
+        let (_directory, database) = migrated_database().await;
+        let plan = database
+            .call(|connection| {
+                let mut statement = connection.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    delete_old_ordered_sql(
+                        REQUEST_RETIREMENT_TABLE,
+                        REQUEST_RETIREMENT_ID_COLUMN,
+                        REQUEST_RETIREMENT_ORDER,
+                        REQUEST_RETIREMENT_PREDICATE,
+                    )
+                ))?;
+                let rows = statement
+                    .query_map(tokio_rusqlite::rusqlite::params!["-30 days", 10], |row| {
+                        row.get::<_, String>(3)
+                    })?;
+                let mut details = Vec::new();
+                for row in rows {
+                    details.push(row?);
+                }
+                Ok(details)
+            })
+            .await
+            .expect("the query plan is readable");
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("idx_requests_started")),
+            "the shipped request retirement rides the age index: {plan:?}"
+        );
+        database.close().await.expect("database closes");
+    }
+
+    /// A zero target asks for no retirement at all.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_zero_target_retires_nothing() {
+        let (_directory, database) = migrated_database().await;
+        let report = database
+            .cleanup_retention(RetentionCleanupPolicy {
+                request_days: 30,
+                event_days: 30,
+                ping_days: 30,
+                operational_event_days: 30,
+                routing_decision_days: 30,
+                rollup_days: 30,
+                price_snapshot_days: 30,
+                model_info_observation_days: 30,
+                max_rows_per_batch: 10,
+                max_batches: 1,
+                max_tick_duration: Duration::from_secs(1),
+                target_rows_per_tick: 0,
+            })
+            .await
+            .expect("the retention tick runs");
+        assert_eq!(report.rows_changed, 0, "a zero target retires nothing");
+        assert_eq!(report.batches_completed, 0);
+        assert!(!report.target_reached);
+        assert!(!report.exhausted);
+        database.close().await.expect("database closes");
     }
 }

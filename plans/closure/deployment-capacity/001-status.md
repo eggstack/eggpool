@@ -147,13 +147,16 @@ git diff --check
 
 The workspace run exited 0. Its 125 test binaries reported `test result: ok`;
 the `eggpool` library target alone reported 549 passed and 0 failed, and the
-whole workspace reported 1,945 passed with 0 failed and 0 ignored. No target
+whole workspace reported 1,945 passed with 0 failed and 2 ignored. No target
 reported a failure, a panic, or an error, and the run used `--no-fail-fast`
-so one target's failure could not hide another's.
+so one target's failure could not hide another's. The two ignored tests are
+pre-existing, environment-gated qualifications - a manual file-backed dashboard
+time-to-first-token query-plan run and a live Ollama embedding run - and
+neither is in this milestone's scope.
 
 Formatting clean; strict Clippy clean on the default and the no-default
 feature sets; the no-default check clean. The serial Rust suite passed
-1,945 tests with 0 failed across 125 suites. The focused
+1,945 tests with 0 failed and 2 ignored across 125 suites. The focused
 targets passed — `capacity_posture` 8 and `deployment_profile` 16, with 0
 failed each. The tooling suite passed 534 tests with 1 skipped; the
 release-docs validation reported `status: pass` over 7 documents; Ruff

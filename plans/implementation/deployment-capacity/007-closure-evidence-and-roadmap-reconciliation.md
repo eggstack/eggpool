@@ -1,6 +1,6 @@
 # Deployment Capacity Milestone 7 — Closure Evidence and Roadmap Reconciliation
 
-Status: ready
+Status: implemented
 
 Repository baseline: `dc4e3608` (branch
 `feat/routing-exposure-provider-family-correction`), schema head v86. This

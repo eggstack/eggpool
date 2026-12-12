@@ -546,33 +546,6 @@ async fn retention_never_selects_a_pending_request_an_active_reservation_or_a_co
 }
 
 #[tokio::test]
-async fn the_request_retirement_predicate_uses_the_started_index() {
-    let database = database().await;
-    let plan = database
-        .call(|connection| {
-            // The statement mirrors the request deletion the retention
-            // tick runs: the same predicate, ordered by the age index.
-            let mut statement = connection.prepare(
-                "EXPLAIN QUERY PLAN DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE status != 'pending' AND started_at < datetime('now', '-30 days') AND id NOT IN (SELECT request_id FROM reservations) ORDER BY started_at, id LIMIT 10)",
-            )?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(3))?;
-            let mut details = Vec::new();
-            for row in rows {
-                details.push(row?);
-            }
-            Ok(details)
-        })
-        .await
-        .expect("query plan");
-    assert!(
-        plan.iter()
-            .any(|line| line.contains("idx_requests_started")),
-        "the request predicate uses the started index: {plan:?}"
-    );
-    database.close().await.expect("database close");
-}
-
-#[tokio::test]
 async fn the_retention_projection_reports_the_deleted_count_and_the_oldest_retained_request() {
     let database = database().await;
     let process = ProcessRuntime::new(database.clone()).expect("process runtime builds");
@@ -630,5 +603,51 @@ async fn the_retention_projection_reports_the_deleted_count_and_the_oldest_retai
     );
     manager.shutdown();
     let _ = manager.active_generation().close().await;
+    database.close().await.expect("database close");
+}
+
+#[tokio::test]
+async fn retention_preserves_a_pending_request_that_holds_an_active_reservation() {
+    let database = database().await;
+    database
+        .with_transaction(|connection| {
+            seed_fixtures(connection)?;
+            connection.execute(
+                "INSERT INTO requests (id, account_id, model_id, status, started_at) VALUES (42, 1, 'fixture-model', 'pending', datetime('now', '-100 days'))",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO reservations (request_id, account_id, model_id, reserved_microdollars, created_at) VALUES (42, 1, 'fixture-model', 1, datetime('now', '-100 days'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed the pending request that holds an active reservation");
+
+    let report = database
+        .cleanup_retention(target_policy(10, 10))
+        .await
+        .expect("retention tick");
+    let survivors = database
+        .call(|connection| {
+            let request: i64 =
+                connection.query_row("SELECT COUNT(*) FROM requests WHERE id = 42", [], |row| {
+                    row.get(0)
+                })?;
+            let reservation: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM reservations WHERE request_id = 42",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((request, reservation))
+        })
+        .await
+        .expect("read the survivors");
+    assert_eq!(
+        survivors,
+        (1, 1),
+        "a pending request and the active reservation it holds both survive a tick: {report:?}"
+    );
     database.close().await.expect("database close");
 }

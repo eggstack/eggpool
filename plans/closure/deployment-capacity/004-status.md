@@ -228,6 +228,7 @@ uv run ruff check scripts/ tests/tooling/
 uv run pyright scripts/
 uv run pytest tests/tooling/ -q --tb=short --maxfail=1
 uv run python scripts/validate_release_docs.py
+uv run python scripts/validate_runtime_package_boundary.py
 git diff --check
 ```
 
