@@ -462,6 +462,6 @@ ADR or removed from the documentation.
 | 1 | closed | `plans/implementation/deployment-capacity/001-capacity-posture-and-public-prerequisites.md` | `plans/closure/deployment-capacity/001-status.md` | None; `public-deployment` M001 is closed. |
 | 2 | ready | `plans/implementation/deployment-capacity/002-fused-admission-read.md` | — | None. |
 | 3 | ready | `plans/implementation/deployment-capacity/003-volume-proportional-retention.md` | — | None. |
-| 4 | blocked | — | — | Hard: M001. Interface: `routing-policy-capacity` M003 overflow vocabulary. No implementation plan written yet. |
+| 4 | ready | `plans/implementation/deployment-capacity/004-public-code-owned-admission-defaults.md` | — | Hard: M001 is closed. Interface: `routing-policy-capacity` M003, discharged by reusing the existing admission-fairness refusal instead of the routing-overflow vocabulary. |
 | 5 | blocked | — | — | Hard: a new accepted ADR on storage read isolation. |
 | 6 | blocked | — | — | Hard: `public-deployment` M008, itself blocked on representative hardware. |
