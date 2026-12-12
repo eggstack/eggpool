@@ -548,6 +548,6 @@ ADR or removed from the documentation.
 | 2 | closed | `plans/implementation/deployment-capacity/002-fused-admission-read.md` | `plans/closure/deployment-capacity/002-status.md` | None. |
 | 3 | closed | `plans/implementation/deployment-capacity/003-volume-proportional-retention.md` | `plans/closure/deployment-capacity/003-status.md` | None. |
 | 4 | closed | `plans/implementation/deployment-capacity/004-public-code-owned-admission-defaults.md` | `plans/closure/deployment-capacity/004-status.md` | None. |
-| 5 | ready | — | — | None; `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` is accepted and selects Option A. |
+| 5 | ready | `plans/implementation/deployment-capacity/005-storage-read-isolation-promise-removal.md` | — | None; `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` is accepted and selects Option A. | None; `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` is accepted and selects Option A. |
 | 6 | blocked | — | — | Hard: `public-deployment` M008, itself blocked on representative hardware. |
 | 7 | closed | `plans/implementation/deployment-capacity/007-closure-evidence-and-roadmap-reconciliation.md` | `plans/closure/deployment-capacity/007-status.md` | None; M001–M004 are closed. |
