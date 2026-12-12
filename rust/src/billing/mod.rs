@@ -6,6 +6,7 @@
 
 pub mod contract;
 pub mod delivery;
+pub(crate) mod funding_source;
 pub mod ledger;
 pub mod payments;
 pub mod settlement;

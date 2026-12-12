@@ -71,8 +71,18 @@ pub(super) async fn authenticate(
         );
         return unauthorized("Invalid or missing personal API credential");
     }
-    let access_state = match crate::identity::access_state(&state.database).await {
-        Ok(access_state) => access_state,
+    // The access state and the personal credential are read in one gate
+    // acquisition. The legacy shared key is a server-layer policy, so the
+    // caller decides whether the access state it reads permits a personal
+    // credential at all.
+    let (access_state, verified_principal) = match crate::identity::access_state_and_principal(
+        &state.database,
+        token_candidate,
+        |access_state| !legacy_server_key_allowed(Some(access_state)),
+    )
+    .await
+    {
+        Ok(facts) => facts,
         Err(_) => return auth_unavailable(),
     };
     if legacy_server_key_allowed(Some(&access_state)) {
@@ -110,43 +120,39 @@ pub(super) async fn authenticate(
         return unauthorized("Invalid or missing API key");
     }
     if personal_credential_allowed(&path)
-        && let Some(token) = token_candidate
+        && let Some(principal) = verified_principal
     {
-        match crate::identity::verify_api_token_principal(&state.database, token).await {
-            Ok(Some(principal)) => {
-                if principal.kind == crate::identity::PrincipalKind::AgentToken
-                    && let Some(required_scope) = crate::identity::required_agent_scope(&path)
-                    && !principal.has_scope(required_scope)
-                {
-                    state.record_security_event(
-                        crate::security_events::SecurityEventCode::ScopeDenied,
-                        crate::security_events::SecurityEventOutcome::Denied,
-                        crate::security_events::SecurityPrincipalKind::AgentToken,
-                        principal.user_id.as_deref(),
-                    );
-                    return (
-                        StatusCode::FORBIDDEN,
-                        axum::Json(serde_json::json!({
-                            "detail": { "code": "required_scope_missing" }
-                        })),
-                    )
-                        .into_response();
-                }
-                let mut request = request;
-                request.extensions_mut().insert(principal);
-                return next.run(request).await;
-            }
-            Ok(None) => {
-                state.record_security_event(
-                    crate::security_events::SecurityEventCode::AgentTokenRejected,
-                    crate::security_events::SecurityEventOutcome::Refused,
-                    crate::security_events::SecurityPrincipalKind::AgentToken,
-                    None,
-                );
-                crate::web_session::record_personal_token_failure(token_peer);
-            }
-            Err(_) => return auth_unavailable(),
+        if principal.kind == crate::identity::PrincipalKind::AgentToken
+            && let Some(required_scope) = crate::identity::required_agent_scope(&path)
+            && !principal.has_scope(required_scope)
+        {
+            state.record_security_event(
+                crate::security_events::SecurityEventCode::ScopeDenied,
+                crate::security_events::SecurityEventOutcome::Denied,
+                crate::security_events::SecurityPrincipalKind::AgentToken,
+                principal.user_id.as_deref(),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "detail": { "code": "required_scope_missing" }
+                })),
+            )
+                .into_response();
         }
+        let mut request = request;
+        request.extensions_mut().insert(principal);
+        return next.run(request).await;
+    }
+    if personal_credential_allowed(&path) && token_candidate.is_some() {
+        // The credential was presented and did not verify.
+        state.record_security_event(
+            crate::security_events::SecurityEventCode::AgentTokenRejected,
+            crate::security_events::SecurityEventOutcome::Refused,
+            crate::security_events::SecurityPrincipalKind::AgentToken,
+            None,
+        );
+        crate::web_session::record_personal_token_failure(token_peer);
     }
     if personal_credential_allowed(&path) && path != "/api/user-budget" {
         if token_candidate.is_none() {
@@ -693,24 +699,40 @@ pub(super) async fn admit_inference_body(
     // Resolve the member policy and deployment-specific defaults once, before
     // the body is read. The minute bucket and the coordinator reuse the same
     // immutable snapshot for all three rate-limit dimensions.
-    let admission = match principal_id.as_deref() {
-        Some(user_id) => {
-            let Some(service) = lease.generation().inference().model_policy_service() else {
+    let mut admission = crate::coordinator::AdmissionContext::default();
+    if let Some(user_id) = principal_id.as_deref() {
+        let Some(service) = lease.generation().inference().model_policy_service() else {
+            return policy_snapshot_error_response(
+                surface,
+                crate::coordinator::EndpointError::Internal,
+            );
+        };
+        let routing_policy_service = lease.generation().inference().routing_policy_service();
+        // One acquisition reads the member policy's revision, the routing
+        // policy's revision, and the funding facts the request already needs.
+        let facts = match crate::request::admission_facts::read(
+            &service,
+            routing_policy_service.as_ref(),
+            user_id,
+            state.server.accounting_enabled(),
+        )
+        .await
+        {
+            Ok(facts) => facts,
+            Err(_) => {
                 return policy_snapshot_error_response(
                     surface,
                     crate::coordinator::EndpointError::Internal,
                 );
-            };
-            match service.snapshot(user_id).await {
-                Ok(policy) => crate::coordinator::AdmissionContext {
-                    policy: Some(std::sync::Arc::new(
-                        policy.with_operator_public_member_rate_defaults(
-                            lease.generation().config().deployment_profile(),
-                        ),
-                    )),
-                    token_rate: Some(state.token_rate.clone()),
-                    ..Default::default()
-                },
+            }
+        };
+        // A cached member policy that carries the probed revision is served
+        // from the cache. A revision that moved leaves the owner to rebuild
+        // it on its own path, which is where a policy error is reported.
+        let policy = match facts.model_policy {
+            Some(policy) => policy,
+            None => match service.rebuild(user_id).await {
+                Ok(policy) => policy,
                 Err(error) => {
                     let endpoint_error = match error {
                         crate::model_policy::ModelPolicyError::UserUnavailable => {
@@ -725,21 +747,21 @@ pub(super) async fn admit_inference_body(
                     };
                     return policy_snapshot_error_response(surface, endpoint_error);
                 }
-            }
-        }
-        None => crate::coordinator::AdmissionContext::default(),
-    };
-    // The rate buckets follow the source that will most likely fund the
-    // request. It is a prediction only: money and concurrency are decided by
-    // the split inside the admission transaction. With accounting disabled, or
-    // for an unattributable caller, the member's own assignment set applies and
-    // no extra read is issued.
-    let mut admission = admission;
-    if state.server.accounting_enabled()
-        && admission.policy.is_some()
-        && let Some(user_id) = principal_id.as_deref()
-    {
-        admission.predicted_source = predicted_funding_source(&state, user_id).await;
+            },
+        };
+        admission.policy = Some(std::sync::Arc::new(
+            policy.with_operator_public_member_rate_defaults(
+                lease.generation().config().deployment_profile(),
+            ),
+        ));
+        admission.token_rate = Some(state.token_rate.clone());
+        admission.routing_policy = facts.routing_policy;
+        // The rate buckets follow the source that will most likely fund the
+        // request. It is a prediction only: money and concurrency are decided by
+        // the split inside the admission transaction. With accounting disabled, or
+        // for an unattributable caller, the member's own assignment set applies and
+        // no extra read is issued.
+        admission.predicted_source = facts.predicted_source;
     }
     let profile_minute_rate = match admission.policy.as_ref() {
         Some(policy) => {
@@ -926,52 +948,6 @@ fn effective_principal_rate(configured: Option<u32>, profile: Option<u32>) -> Op
         (Some(configured), Some(profile)) => Some(configured.min(profile)),
         (configured, None) => configured,
         (None, Some(profile)) => Some(profile),
-    }
-}
-
-/// The funding source a request will most likely draw on: one indexed read of
-/// the stored preference, its lazy expiry, and the two cached balances. It
-/// chooses a rate ceiling only; the split decides money and concurrency.
-async fn predicted_funding_source(
-    state: &AppState,
-    user_id: &str,
-) -> Option<crate::model_policy::RateFundingSource> {
-    let user_id = user_id.to_owned();
-    let (preference, until, prepaid, plan_allowance, now) = state
-        .database
-        .call(move |connection| {
-            connection.query_row(
-                "SELECT coalesce(s.spend_preference, 'auto'), s.spend_preference_until,
-                        coalesce(p.balance_microdollars, 0),
-                        coalesce(a.balance_microdollars, 0), datetime('now')
-                 FROM (SELECT 1) AS one
-                 LEFT JOIN billing_account_settings AS s ON s.account_id = ?1
-                 LEFT JOIN billing_balance_cache AS p
-                     ON p.account_id = ?1 AND p.bucket = 'prepaid'
-                 LEFT JOIN billing_balance_cache AS a
-                     ON a.account_id = ?1 AND a.bucket = 'plan_allowance'",
-                [&user_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
-        })
-        .await
-        .ok()?;
-    let order =
-        crate::billing::ledger::effective_spend_order(Some(&preference), until.as_deref(), &now);
-    if order == crate::billing::ledger::SpendOrder::PrepaidFirst && prepaid > 0 {
-        Some(crate::model_policy::RateFundingSource::Prepaid)
-    } else if plan_allowance > 0 {
-        Some(crate::model_policy::RateFundingSource::Plan)
-    } else {
-        Some(crate::model_policy::RateFundingSource::Prepaid)
     }
 }
 

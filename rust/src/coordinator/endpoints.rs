@@ -710,6 +710,12 @@ impl InferenceState {
     pub fn model_policy_service(&self) -> Option<crate::model_policy::ModelPolicyService> {
         self.model_policy.clone()
     }
+
+    /// The process-owned routing policy service, when the generation
+    /// attached one.
+    pub fn routing_policy_service(&self) -> Option<crate::routing_policy::RoutingPolicyService> {
+        self.routing_policy.clone()
+    }
 }
 
 /// Virtual-router resolution facts (secret-free).
@@ -743,6 +749,9 @@ pub(crate) struct AdmissionContext {
     pub(crate) policy: Option<std::sync::Arc<crate::model_policy::ModelPolicySnapshot>>,
     pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
     pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
+    /// The routing policy snapshot, when the fused admission read found
+    /// one that carries the revision it probed.
+    pub(crate) routing_policy: Option<std::sync::Arc<crate::routing_policy::RoutingPolicySnapshot>>,
 }
 
 /// The admission facts a coordinator forwards into durable publication.
@@ -1400,8 +1409,13 @@ pub(crate) async fn execute_endpoint_attributed_with_context(
         })?;
     let stream = stream_flag(parsed.object()?)?;
     // One snapshot per request: resolved before the selector so the internal
-    // dispatch and the concrete facts share the same immutable Arc.
-    let routing_policy = state.routing_policy_snapshot().await?;
+    // dispatch and the concrete facts share the same immutable Arc. The
+    // admission read already probed the routing revision, so a cached
+    // snapshot that carries it is served without a second probe.
+    let routing_policy = match context.routing_policy.clone() {
+        Some(snapshot) => snapshot,
+        None => state.routing_policy_snapshot().await?,
+    };
     let resolved = resolve_concrete(
         state,
         surface,

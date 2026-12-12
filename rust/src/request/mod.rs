@@ -4,6 +4,7 @@
 //! owns the bounded parse and the values that later layers may safely reuse.
 
 pub mod admission;
+pub(crate) mod admission_facts;
 pub(crate) mod admission_fairness;
 pub mod body;
 pub mod embeddings;

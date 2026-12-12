@@ -142,6 +142,28 @@ pub struct DatabaseStats {
     pub transactions: u64,
 }
 
+/// The kind of read a gate acquisition carries.
+///
+/// A read kind names what the acquisition was for, never what it decided.
+/// The counters below are bounded observations of the request path's read
+/// count; they are not a cache and carry no decision across requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadKind {
+    /// The fused admission read: the post-verification facts one request
+    /// needs before it is admitted.
+    Admission,
+    /// The credential read: the access state and, when the access state
+    /// allows it, the personal credential.
+    Credential,
+}
+
+/// The bounded read counters a test asserts the request path against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DatabaseReadCounts {
+    pub admission_reads: u64,
+    pub credential_reads: u64,
+}
+
 /// Internal policy for opportunistic maintenance checkpoints. SQLite's
 /// automatic checkpoint threshold remains the hard fallback for WAL growth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +269,8 @@ struct DatabaseInner {
     physical_closed: AtomicBool,
     calls: AtomicU64,
     transactions: AtomicU64,
+    admission_reads: AtomicU64,
+    credential_reads: AtomicU64,
     config: DatabaseConfig,
     #[cfg(feature = "qualification-persist-journal")]
     persist_journal_candidate: bool,
@@ -433,6 +457,8 @@ impl Database {
                 physical_closed: AtomicBool::new(false),
                 calls: AtomicU64::new(0),
                 transactions: AtomicU64::new(0),
+                admission_reads: AtomicU64::new(0),
+                credential_reads: AtomicU64::new(0),
                 config,
                 #[cfg(feature = "qualification-persist-journal")]
                 persist_journal_candidate,
@@ -484,6 +510,15 @@ impl Database {
         }
     }
 
+    /// The bounded read counters. Each counter names an acquisition, never a
+    /// decision, and nothing it reports survives the request that made it.
+    pub fn read_counts(&self) -> DatabaseReadCounts {
+        DatabaseReadCounts {
+            admission_reads: self.inner.admission_reads.load(Ordering::Relaxed),
+            credential_reads: self.inner.credential_reads.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn transaction_count(&self) -> u64 {
         self.inner.transactions.load(Ordering::Relaxed)
     }
@@ -519,6 +554,8 @@ impl Database {
     #[cfg(feature = "qualification-db-diagnostics")]
     pub fn qualification_snapshot(&self) -> Option<crate::db::QualificationDbSnapshot> {
         let mut snapshot = self.inner.qualification.snapshot()?;
+        snapshot.admission_reads = self.inner.admission_reads.load(Ordering::Relaxed);
+        snapshot.credential_reads = self.inner.credential_reads.load(Ordering::Relaxed);
         snapshot.checkpoint_maintenance = self
             .inner
             .checkpoint_stats
@@ -628,8 +665,45 @@ impl Database {
         F: FnOnce(&mut SqliteConnection) -> Result<R, SqliteError> + Send + 'static,
         R: Send + 'static,
     {
+        self.call_inner(None, operation).await
+    }
+
+    /// One gate acquisition whose read kind is counted.
+    ///
+    /// The kind is an observation only: it names what the acquisition was
+    /// for, and the operation still owns its own SQL and its own decision.
+    pub async fn call_with_read_kind<F, R>(
+        &self,
+        kind: ReadKind,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> Result<R, SqliteError> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.call_inner(Some(kind), operation).await
+    }
+
+    async fn call_inner<F, R>(
+        &self,
+        kind: Option<ReadKind>,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> Result<R, SqliteError> + Send + 'static,
+        R: Send + 'static,
+    {
         let permit = self.acquire_permit().await?;
         self.inner.calls.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            Some(ReadKind::Admission) => {
+                self.inner.admission_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ReadKind::Credential) => {
+                self.inner.credential_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
         let result = self
             .inner
             .connection
@@ -2547,6 +2621,68 @@ mod qualification_tests {
         assert!(!snapshot.records[1].success);
         assert_eq!(snapshot.records[1].commit_us, None);
         database.close().await.expect("database closes");
+    }
+}
+
+#[cfg(test)]
+mod read_count_tests {
+    use super::*;
+
+    async fn temporary_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("read-counts.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        (directory, database)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_untagged_call_counts_against_no_read_kind() {
+        let (_directory, database) = temporary_database().await;
+        let before = database.read_counts();
+        let calls_before = database.stats().calls;
+        database
+            .call(|connection| connection.query_row("SELECT 1", [], |row| row.get::<_, i64>(0)))
+            .await
+            .expect("the call answers");
+        let after = database.read_counts();
+        assert_eq!(after.admission_reads, before.admission_reads);
+        assert_eq!(after.credential_reads, before.credential_reads);
+        assert_eq!(
+            database.stats().calls - calls_before,
+            1,
+            "an untagged call still counts as one gate acquisition"
+        );
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tagged_call_counts_against_its_own_read_kind() {
+        let (_directory, database) = temporary_database().await;
+        let before = database.read_counts();
+        database
+            .call_with_read_kind(ReadKind::Admission, |connection| {
+                connection.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            })
+            .await
+            .expect("the admission read answers");
+        database
+            .call_with_read_kind(ReadKind::Credential, |connection| {
+                connection.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            })
+            .await
+            .expect("the credential read answers");
+        let after = database.read_counts();
+        assert_eq!(after.admission_reads - before.admission_reads, 1);
+        assert_eq!(after.credential_reads - before.credential_reads, 1);
+        let _ = database.close().await;
     }
 }
 

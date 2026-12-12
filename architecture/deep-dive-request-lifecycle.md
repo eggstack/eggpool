@@ -103,6 +103,16 @@ adapts the response, and converges durable state.
   `NativeFeatureSummary` counts only). `body.rs::encode_compact_json` is the
   single deterministic encoder; `limits.rs` owns overflow-safe token, media,
   and output-token estimates.
+- The managed hot path acquires the storage gate twice before publication: one
+  credential read that carries the access state and, when the access state
+  permits it, the personal credential, and one fused admission read
+  (`request/admission_facts.rs`) that carries the member-policy revision, the
+  routing-policy revision, and the funding-source facts the request already
+  needs. Each fact keeps its owner and its owner keeps its SQL; the composer
+  only sequences the owner-supplied connection-level reads inside one
+  acquisition. The revision probes stay per request, a cached snapshot that
+  does not carry the probed revision is left to the owner's own rebuild path,
+  and no fact survives the request that read it.
 - `AttemptPreparation` borrows generation/request data only synchronously;
   `PreparedUpstreamAttempt` is fully owned before `submit_once` is awaited
   (`coordinator/attempt.rs::prepare_borrowed`). Credentials render only at

@@ -12,6 +12,18 @@ The completed control/projection storage investigation, including the schema-54 
 
 One `Database` holds one async connection behind one semaphore permit (`gate`) plus one worker. `DatabaseConfig::default` is WAL with `synchronous = "NORMAL"`; `configure` enforces `foreign_keys = ON`, the busy timeout, WAL mode (verified on file databases), synchronous level, and the optional journal-size limit. `call` runs one fenced closure; `with_transaction` runs `BEGIN IMMEDIATE` / body / `COMMIT`-or-`ROLLBACK` as one unit; `begin_transaction` returns a caller-owned `DatabaseTransaction` (`call`, `commit`, `rollback`) whose gate permit is held until finished — the primitive behind the reload acceptance window. Ordinary repository writes use `with_transaction`, never the long-lived handle.
 
+A managed inference request acquires that gate twice before publication: one
+credential read that carries the access state and, when the access state
+permits it, the personal credential, and one fused admission read
+(`request/admission_facts.rs`) that carries the member-policy revision, the
+routing-policy revision, and the funding-source facts the request already
+needs. Each fact keeps its owner and each owner keeps its own statement; the
+composer only sequences those owner-supplied connection-level reads inside
+one acquisition, so no module holds a second copy of another module's SQL.
+The revision probes stay per request, because an operator command can commit
+a revision while the instance is serving, and no fact is cached across
+requests: every value is dropped with the request that read it.
+
 ## Failure and integrity contract
 
 Commit/rollback ambiguity fails closed: body failure maps to `Transaction`/`Sqlite`, rollback failure to `RollbackFailed` (marks closed, closes the connection), commit failure to `CommitFailed` (closes only when the safety rollback also failed). `MigrationChecksumMismatch`, `UnknownMigration`, `MigrationNameMismatch`, and `ReadOnlyMigration` refuse startup before use. `quick_check` (`PRAGMA quick_check = ok`), `vacuum`, `checkpoint` (passive), `checkpoint_maintenance` (opportunistic, below), and `cleanup_retention` (bounded per-tick batches under `RetentionCleanupPolicy`, never selecting pending requests, active reservations, or a consumed registration row - that row is the durable address-to-member link recovery follows) complete the surface. Repositories never store credentials, prompts, raw bodies, or cache keys, and accept no unbounded diagnostic content. Compatibility fixtures under `tests/fixtures/` are test-only.

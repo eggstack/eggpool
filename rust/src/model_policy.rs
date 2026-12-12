@@ -306,6 +306,22 @@ impl std::fmt::Debug for ModelPolicyService {
     }
 }
 
+/// The policy revision the request path probes before it serves a cached
+/// snapshot.
+///
+/// The probe stays a per-request read: an operator command can commit a
+/// revision while the instance is serving, so a cached snapshot is never
+/// served without a fresh revision.
+pub(crate) fn read_revision(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+) -> Result<i64, tokio_rusqlite::rusqlite::Error> {
+    connection.query_row(
+        "SELECT revision FROM policy_state WHERE singleton = 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+}
+
 impl ModelPolicyService {
     pub fn new(database: Database) -> Self {
         Self {
@@ -313,6 +329,26 @@ impl ModelPolicyService {
             cache: Arc::new(Mutex::new(HashMap::new())),
             mutation_fence: None,
         }
+    }
+
+    /// The store this service reads.
+    pub(crate) fn database(&self) -> &Database {
+        &self.database
+    }
+
+    /// The cached snapshot for one principal, when it carries the revision
+    /// the caller just probed.
+    ///
+    /// A poisoned cache answers None, so the caller falls back to the
+    /// owner's own rebuild path instead of serving an unreadable snapshot.
+    pub(crate) fn cached_snapshot(
+        &self,
+        user_id: &str,
+        revision: i64,
+    ) -> Option<Arc<ModelPolicySnapshot>> {
+        let cache = self.cache.lock().ok()?;
+        let snapshot = cache.get(user_id)?;
+        (snapshot.revision == revision).then(|| Arc::clone(snapshot))
     }
 
     /// Fence browser-admin mutations against session revocation or user
@@ -1005,21 +1041,24 @@ impl ModelPolicyService {
         let key = user_id.to_owned();
         let revision = self
             .database
-            .call(|connection| {
-                connection.query_row(
-                    "SELECT revision FROM policy_state WHERE singleton = 1",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-            })
+            .call(|connection| read_revision(connection))
             .await?;
-        if let Ok(cache) = self.cache.lock()
-            && let Some(snapshot) = cache.get(&key)
-            && snapshot.revision == revision
-        {
-            return Ok(snapshot.clone());
+        if let Some(snapshot) = self.cached_snapshot(&key, revision) {
+            return Ok(snapshot);
         }
+        self.rebuild(&key).await
+    }
 
+    /// Rebuild the snapshot for one principal without a preceding probe.
+    ///
+    /// The caller owns the acquisition. A caller that already probed the
+    /// revision uses this, so a cold snapshot costs the single transaction it
+    /// costs on its own path and not a second probe.
+    pub(crate) async fn rebuild(
+        &self,
+        user_id: &str,
+    ) -> Result<Arc<ModelPolicySnapshot>, ModelPolicyError> {
+        let key = user_id.to_owned();
         let user_id_for_db = key.clone();
         let snapshot = self
             .database

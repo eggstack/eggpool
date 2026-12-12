@@ -112,14 +112,25 @@ def test_the_public_site_is_not_in_the_profile_blind_public_list() -> None:
     )
 
 
+# The access state is read either by its own call or, on the request
+# path, inside the fused credential acquisition. Either form is a read of the
+# access state, and the gate must precede whichever one carries it.
+ACCESS_STATE_READ_MARKERS = (
+    "crate::identity::access_state(&state.database)",
+    "crate::identity::access_state_and_principal(",
+)
+
+
 def test_the_public_surface_is_gated_before_the_access_state_read() -> None:
     middleware = MIDDLEWARE.read_text(encoding="utf-8")
     body = middleware.split("pub(super) async fn authenticate", 1)[-1]
     early = body.find("is_public_site_path(&path)")
-    access_state = body.find("crate::identity::access_state(&state.database)")
+    positions = [
+        body.find(marker) for marker in ACCESS_STATE_READ_MARKERS if body.find(marker) != -1
+    ]
     assert early != -1, "authenticate must return early for a public site path"
-    assert access_state != -1, "authenticate must still read the access state"
-    assert early < access_state, (
+    assert positions, "authenticate must still read the access state"
+    assert early < min(positions), (
         "the public site early return must precede the access-state read"
     )
     assert "state.server.deployment_profile.is_operator_public()" in body, (

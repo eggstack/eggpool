@@ -573,6 +573,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A managed request reads its admission facts in two acquisitions instead of
+  four.** The access state, the member policy's revision, the routing policy's
+  revision, and the funding-source facts were four separate gate acquisitions,
+  serialized behind the single SQLite worker against every console, public-site,
+  statistics, and maintenance read on the instance. The access state now rides
+  with the personal credential, and the three policy and funding facts ride
+  together, because each fact's owner keeps its own statement and the
+  composition holds none. Nothing is cached across requests: the revision
+  probes stay, so a policy revision committed while the instance is serving is
+  observed by the next request, and a cached snapshot that carries the probed
+  revision is served while a moved revision falls back to the owner's own
+  rebuild. No denial, budget hold, scope refusal, epoch mismatch, or policy
+  outcome changed, the credential keeps its own throttle and failure
+  bookkeeping, and the single connection, the single gate, and the WAL mode
+  are untouched.
 - **The public model pages, the comparison, and the statistics page read like the
   reference guide.** A model page now leads with the way back to the directory, the
   model's name, and its author; a fact's value leads its row, its label stays a

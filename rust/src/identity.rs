@@ -1493,6 +1493,48 @@ pub async fn access_state(database: &Database) -> Result<String, IdentityError> 
         .map_err(IdentityError::Database)
 }
 
+/// The access state and, when the caller allows it, the personal credential,
+/// read in one gate acquisition.
+///
+/// The legacy shared key is a server-layer policy: the caller decides
+/// whether the access state it reads permits a personal credential, so this
+/// module never learns which access state means legacy and never widens a
+/// credential check on its own. A caller that must not verify a credential
+/// passes no token, and a caller whose access state refuses one has its
+/// token left unverified exactly as it was before.
+///
+/// The credential keeps its own throttle and failure bookkeeping: a token
+/// that does not resolve is remembered in the failure cache here, in the
+/// same place the standalone verification remembers it.
+pub async fn access_state_and_principal(
+    database: &Database,
+    token: Option<&str>,
+    may_verify_credential: impl Fn(&str) -> bool + Send + 'static,
+) -> Result<(String, Option<AuthenticatedPrincipal>), IdentityError> {
+    let candidate = token.and_then(personal_token_candidate);
+    database
+        .call_with_read_kind(crate::db::ReadKind::Credential, move |connection| {
+            let access_state: String = connection.query_row(
+                "SELECT state FROM user_access_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let principal = match candidate {
+                Some((selector, expected)) if may_verify_credential(&access_state) => {
+                    if failed_token_recently_seen(&expected) {
+                        None
+                    } else {
+                        verify_api_token_principal_with(connection, &selector, &expected)?
+                    }
+                }
+                _ => None,
+            };
+            Ok((access_state, principal))
+        })
+        .await
+        .map_err(IdentityError::Database)
+}
+
 pub async fn enable_managed(database: &Database, actor_id: &str) -> Result<(), IdentityError> {
     let actor_id = actor_id.to_owned();
     let outcome = database
@@ -1782,56 +1824,79 @@ pub async fn verify_api_token_principal(
     database: &Database,
     token: &str,
 ) -> Result<Option<AuthenticatedPrincipal>, IdentityError> {
-    let Some(rest) = token.strip_prefix("epk1_") else {
+    let Some((selector, expected)) = personal_token_candidate(token) else {
         return Ok(None);
     };
-    let Some((selector, _secret)) = rest.split_once('_') else {
+    if failed_token_recently_seen(&expected) {
         return Ok(None);
-    };
+    }
+    let selector_for_db = selector.clone();
+    database
+        .call(move |connection| {
+            verify_api_token_principal_with(connection, &selector_for_db, &expected)
+        })
+        .await
+        .map_err(IdentityError::Database)
+}
+
+/// The selector and digest a personal token resolves to.
+///
+/// The parse is pure: it consults no cache and writes none, so a caller may
+/// decide whether the credential is worth verifying before the token's
+/// failure history is read.
+fn personal_token_candidate(token: &str) -> Option<(String, String)> {
+    let rest = token.strip_prefix("epk1_")?;
+    let (selector, _secret) = rest.split_once('_')?;
     if selector.len() != 16
         || !selector.bytes().all(|byte| byte.is_ascii_hexdigit())
         || token.len() > 128
     {
-        return Ok(None);
+        return None;
     }
-    let failed_digest = digest(token);
-    if failed_token_recently_seen(&failed_digest) {
-        return Ok(None);
-    }
-    let selector = selector.to_owned();
-    let expected = failed_digest.clone();
-    database.call(move |connection| {
-        let stored: Option<(String, String, String, String, i64)> = connection.query_row(
+    Some((selector.to_owned(), digest(token)))
+}
+
+/// The credential verification itself, over a connection the caller holds.
+///
+/// The caller owns the acquisition, so this module keeps the statement and
+/// the failure bookkeeping but never opens a gate of its own.
+fn verify_api_token_principal_with(
+    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    selector: &str,
+    expected_digest: &str,
+) -> Result<Option<AuthenticatedPrincipal>, tokio_rusqlite::rusqlite::Error> {
+    let stored: Option<(String, String, String, String, i64)> = connection
+        .query_row(
             "SELECT c.digest, c.id, c.user_id, c.scopes, u.auth_epoch FROM user_credentials c JOIN users u ON u.id = c.user_id WHERE c.selector = ?1 AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > CURRENT_TIMESTAMP) AND u.state = 'active'",
-            [&selector],
+            [selector],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        ).optional()?;
-        let Some((stored, credential_id, user_id, scopes, auth_epoch)) = stored else {
-            remember_failed_token(&failed_digest);
-            return Ok(None);
-        };
-        let matches = constant_time_equal(stored.as_bytes(), expected.as_bytes());
-        if matches {
-            connection.execute("UPDATE user_credentials SET last_used_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-15 minutes'))", [&selector])?;
-            let scopes = scopes
-                .split(',')
-                .map(str::trim)
-                .filter(|scope| !scope.is_empty())
-                .map(str::to_owned)
-                .collect();
-            Ok(Some(AuthenticatedPrincipal {
-                user_id: Some(user_id),
-                credential_id: Some(credential_id),
-                role: Some("agent".to_owned()),
-                scopes,
-                auth_epoch: Some(auth_epoch),
-                kind: PrincipalKind::AgentToken,
-            }))
-        } else {
-            remember_failed_token(&failed_digest);
-            Ok(None)
-        }
-    }).await.map_err(IdentityError::Database)
+        )
+        .optional()?;
+    let Some((stored, credential_id, user_id, scopes, auth_epoch)) = stored else {
+        remember_failed_token(expected_digest);
+        return Ok(None);
+    };
+    let matches = constant_time_equal(stored.as_bytes(), expected_digest.as_bytes());
+    if matches {
+        connection.execute("UPDATE user_credentials SET last_used_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-15 minutes'))", [selector])?;
+        let scopes = scopes
+            .split(',')
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(Some(AuthenticatedPrincipal {
+            user_id: Some(user_id),
+            credential_id: Some(credential_id),
+            role: Some("agent".to_owned()),
+            scopes,
+            auth_epoch: Some(auth_epoch),
+            kind: PrincipalKind::AgentToken,
+        }))
+    } else {
+        remember_failed_token(expected_digest);
+        Ok(None)
+    }
 }
 
 fn failed_token_recently_seen(token_digest: &str) -> bool {
