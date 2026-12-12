@@ -1,6 +1,6 @@
 # Deployment Capacity Milestone 2 — One Fused Admission Read
 
-Status: ready
+Status: implemented
 
 Repository baseline: `987c8398` (branch `feat/routing-exposure-provider-family-correction`),
 schema head v86. This milestone claims no migration: it reads what already
