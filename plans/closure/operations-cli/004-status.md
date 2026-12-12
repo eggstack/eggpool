@@ -15,7 +15,7 @@ Repository baseline reviewed: b407ea6c0fae08702f9cf68fe039ce4570d1e70a on branch
 Implementation commits or pull requests:
 
 - `4e080fda619988ea6a433d3e9f9b383c6d24c1d7` — the operator cost re-pricing convention boundary: one pure per-row decision, the per-convention counts in the re-pricing summary, and the boundary the operator surface states. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
-- Uncommitted working-tree changes in this change set — the Gemini corrective pass: the decision now covers the two inclusive-prompt protocols, the OpenAI family and Gemini, and the focused target pins the pre-change and canonical Gemini rows. This record does not invent a commit hash for changes that are not yet committed. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
+- `cce60619b4e3b4fb3a0270afde2af61f0bf089a0` — the Gemini corrective pass: the decision now covers the two inclusive-prompt protocols, the OpenAI family and Gemini, the focused target pins the pre-change and canonical Gemini rows, and section 4 records the deliberate-revert evidence for both the decision and the protocol set. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
 ## 1. Executive finding
 
