@@ -1920,6 +1920,35 @@ mod tests {
     }
 
     #[test]
+    fn the_startup_notice_reads_the_posture_the_generation_carries() {
+        // The generation resolves the posture through the same accessor the
+        // notice reads, so the notice cannot name a posture the published
+        // generation does not carry, and the notice and the request path
+        // resolve one policy rather than two.
+        let config = capacity_config("public");
+        let projected = config.capacity().expect("the posture resolves");
+        assert!(
+            projected.is_declared_public(),
+            "the generation carries the declared posture the notice names"
+        );
+        let effective = crate::request::resolve_effective_policy(
+            &config.admission_fairness,
+            None,
+            projected.is_declared_public(),
+        );
+        assert_eq!(
+            declared_public_admission_ceilings(&config),
+            Some((
+                effective
+                    .requests_per_minute_per_principal
+                    .unwrap_or_default(),
+                effective.global_requests_per_minute.unwrap_or_default(),
+            )),
+            "the notice names the ceilings the request path enforces"
+        );
+    }
+
+    #[test]
     fn eggserve_policy_defaults_remain_eggserve_owned() {
         let config = eggserve_runtime_config().expect("valid runtime config");
         assert_eq!(config.body_read_timeout, Duration::from_secs(5 * 60));
