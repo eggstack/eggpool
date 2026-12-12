@@ -3044,6 +3044,30 @@ fn warn_public_listener_posture(config: &config::Config) {
     }
 }
 
+fn should_warn_inherited_capacity_posture(
+    profile: crate::deployment::DeploymentProfile,
+    declaration: crate::deployment::CapacityDeclaration,
+) -> bool {
+    profile.is_operator_public() && declaration == crate::deployment::CapacityDeclaration::Inherited
+}
+
+fn inherited_capacity_notice(config: &config::Config) -> Option<String> {
+    let capacity = config.capacity().ok()?;
+    should_warn_inherited_capacity_posture(config.deployment_profile(), capacity.declaration)
+        .then(|| {
+            format!(
+                "Warning: this operator-public instance inherits its capacity posture; set {} explicitly to declare it.",
+                crate::deployment::capacity_config_key()
+            )
+        })
+}
+
+fn warn_inherited_capacity_posture(config: &config::Config) {
+    if let Some(notice) = inherited_capacity_notice(config) {
+        eprintln!("{notice}");
+    }
+}
+
 fn warn_inert_external_model_info_sources(config: &config::Config) {
     if let Some(notice) = config.model_info.sources.external_source_notice() {
         eprintln!("{notice}");
@@ -3083,6 +3107,7 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     // can see what would qualify before switching profiles. It is a count:
     // no account name, key, or environment value is echoed.
     let attested_accounts = crate::deployment::attested_account_count(&config);
+    let capacity = config.capacity()?;
     let listener_mode = listener_summary(
         &config.server.host,
         !config.security.trusted_proxies.is_empty(),
@@ -3127,9 +3152,11 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let payments_mode = payments_config_line(&config);
     let model_info_sources = model_info_sources_check_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
+        capacity.posture.as_str(),
+        capacity.declaration.as_str(),
         config.server.host,
         config.server.port,
         config.all_accounts().len(),
@@ -3626,6 +3653,9 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
     warn_without_accounts(&config);
+    // This notice is emitted by the foreground invocation before it detaches,
+    // so it reaches an operator on the ordinary, non-verbose serve path.
+    warn_inherited_capacity_posture(&config);
     if args.verbose {
         let digest = config::content_digest(path)?;
         // Detached startup launches this same foreground server path with
@@ -4766,12 +4796,12 @@ fn format_bytes(value: Option<&Value>) -> String {
 mod tests {
     use super::{
         EXIT_VALIDATION, OnboardingKeyAction, PUBLIC_LISTENER_WARNING, apply_onboarding_server_key,
-        format_compact_duration, format_duration, lifecycle_timeout, listener_bind_scope,
-        listener_summary, mutation_error, onboarding_credential_guidance,
+        format_compact_duration, format_duration, inherited_capacity_notice, lifecycle_timeout,
+        listener_bind_scope, listener_summary, mutation_error, onboarding_credential_guidance,
         should_generate_legacy_server_key, should_warn_public_listener, whole_seconds,
     };
     use crate::{
-        deployment::DeploymentProfile,
+        deployment::{CapacityPosture, DeploymentProfile, capacity_inherit_value},
         operations::config_mutation::{self, MutationError},
     };
     use serde_json::json;
@@ -4870,6 +4900,28 @@ mod tests {
             PUBLIC_LISTENER_WARNING,
             "Warning: inference credentials traverse this operator-public listener in clear text; terminate TLS in front of the instance and declare the proxy peer in [security].trusted_proxies."
         );
+    }
+
+    #[test]
+    fn inherited_capacity_notice_is_limited_to_operator_public_profiles() {
+        let mut config = crate::config::Config::default();
+        assert_eq!(inherited_capacity_notice(&config), None);
+
+        for profile in [
+            DeploymentProfile::PublicInvited,
+            DeploymentProfile::PublicPaid,
+        ] {
+            config.deployment.profile = profile.as_str().to_owned();
+            let notice =
+                inherited_capacity_notice(&config).expect("inherited public posture warns");
+            assert!(notice.contains(crate::deployment::capacity_config_key()));
+            assert!(!notice.contains("account"));
+            assert!(!notice.contains("http"));
+
+            config.deployment.capacity = CapacityPosture::Local.as_str().to_owned();
+            assert_eq!(inherited_capacity_notice(&config), None);
+            config.deployment.capacity = capacity_inherit_value().to_owned();
+        }
     }
 
     #[test]

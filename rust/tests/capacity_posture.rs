@@ -1,0 +1,183 @@
+//! Deployment Capacity M001: the capacity posture vocabulary, its fail-closed
+//! public prerequisites, and the operator-visible rendering.
+//!
+//! The posture is a performance statement, never a permission. These tests
+//! assert that a declared public posture is refused when the facts it depends
+//! on are missing, that `inherit` and `local` change nothing, and that the
+//! diagnostics name the configuration key that stands in the way.
+
+use std::{fs, path::Path, process::Command};
+
+use eggpool::config::Config;
+use eggpool::deployment::{
+    CapacityDeclaration, CapacityPosture, ResolvedCapacity, resolve_capacity,
+};
+use tempfile::tempdir;
+
+/// A configuration body with one provider and the named capacity leaf.
+///
+/// The deployment profile stays `local`: the posture is an independent axis,
+/// so the public prerequisites are exercised without dragging the
+/// operator-public profile's own prerequisites into the fixture.
+fn config_body(capacity: &str, accounts: usize, pool_timeout_s: f64, admission: bool) -> String {
+    let mut body = String::new();
+    body.push_str("[deployment]\nprofile = \"local\"\n");
+    if !capacity.is_empty() {
+        body.push_str(&format!("capacity = {capacity:?}\n"));
+    }
+    body.push_str("\n[server]\nhost = \"127.0.0.1\"\nport = 11300\n\n");
+    body.push_str("[database]\npath = \"usage.sqlite3\"\n\n");
+    body.push_str("[providers.provider-a]\nid = \"provider-a\"\n");
+    body.push_str("base_url = \"https://provider-a.invalid/v1\"\n");
+    body.push_str("protocols = [\"openai\"]\n");
+    body.push_str(&format!(
+        "max_connections = 32\npool_timeout_s = {pool_timeout_s}\n\n"
+    ));
+    for index in 0..accounts {
+        body.push_str(&format!(
+            "[[providers.provider-a.accounts]]\nname = \"account-{index}\"\nenabled = true\n\n"
+        ));
+    }
+    body.push_str("[providers.provider-a.auth]\nmode = \"none\"\n");
+    if admission {
+        body.push_str("\n[admission_fairness]\nglobal_requests_per_minute = 1200\n");
+    }
+    body
+}
+
+fn write_config(directory: &Path, body: &str) -> std::path::PathBuf {
+    let path = directory.join("config.toml");
+    fs::write(&path, body).expect("config written");
+    path
+}
+
+/// The combined stdout and stderr of `eggpool check-config`.
+fn check_config(path: &Path) -> (bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_eggpool"))
+        .arg("--config")
+        .arg(path)
+        .arg("check-config")
+        .output()
+        .expect("check-config runs");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), combined)
+}
+
+#[test]
+fn an_absent_capacity_leaf_inherits_the_local_posture() {
+    let directory = tempdir().expect("temporary directory");
+    let path = write_config(directory.path(), &config_body("", 1, 30.0, false));
+    let (success, output) = check_config(&path);
+    assert!(success, "check-config failed: {output}");
+    assert!(
+        output.contains("Capacity posture: local (inherited)"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_declared_local_posture_is_reported_as_declared() {
+    let directory = tempdir().expect("temporary directory");
+    let path = write_config(directory.path(), &config_body("local", 1, 30.0, false));
+    let (success, output) = check_config(&path);
+    assert!(success, "check-config failed: {output}");
+    assert!(
+        output.contains("Capacity posture: local (declared)"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_declared_public_posture_with_satisfied_prerequisites_is_reported_as_declared() {
+    let directory = tempdir().expect("temporary directory");
+    // Two enabled accounts at the default 32 connections reach the 64
+    // connection fan-in the public posture requires.
+    let path = write_config(directory.path(), &config_body("public", 2, 10.0, true));
+    let (success, output) = check_config(&path);
+    assert!(success, "check-config failed: {output}");
+    assert!(
+        output.contains("Capacity posture: public (declared)"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_declared_public_posture_without_enough_fan_in_is_refused() {
+    let directory = tempdir().expect("temporary directory");
+    let path = write_config(directory.path(), &config_body("public", 1, 10.0, true));
+    let (success, output) = check_config(&path);
+    assert!(!success, "a short fan-in must fail: {output}");
+    assert!(
+        output.contains("providers.<id>.max_connections"),
+        "{output}"
+    );
+    assert!(output.contains("64"), "{output}");
+    assert!(
+        output.contains("capacity posture"),
+        "the refusal names the posture: {output}"
+    );
+    assert!(
+        !output.contains("deployment profile"),
+        "the refusal must not send the operator to the profile: {output}"
+    );
+}
+
+#[test]
+fn a_declared_public_posture_with_a_slow_pool_wait_is_refused() {
+    let directory = tempdir().expect("temporary directory");
+    let path = write_config(directory.path(), &config_body("public", 2, 30.0, true));
+    let (success, output) = check_config(&path);
+    assert!(!success, "a slow pool wait must fail: {output}");
+    assert!(output.contains("providers.<id>.pool_timeout_s"), "{output}");
+}
+
+#[test]
+fn a_declared_public_posture_without_an_admission_rate_is_refused() {
+    let directory = tempdir().expect("temporary directory");
+    let path = write_config(directory.path(), &config_body("public", 2, 10.0, false));
+    let (success, output) = check_config(&path);
+    assert!(!success, "a missing admission rate must fail: {output}");
+    assert!(
+        output.contains("[admission_fairness].requests_per_minute_per_principal"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[admission_fairness].global_requests_per_minute"),
+        "{output}"
+    );
+}
+
+#[test]
+fn an_unknown_capacity_value_lists_the_accepted_vocabulary() {
+    let directory = tempdir().expect("temporary directory");
+    let path = write_config(directory.path(), &config_body("datacenter", 1, 30.0, false));
+    let (success, output) = check_config(&path);
+    assert!(!success, "an unknown posture must fail: {output}");
+    assert!(output.contains("inherit"), "{output}");
+    assert!(output.contains("local"), "{output}");
+    assert!(output.contains("public"), "{output}");
+}
+
+#[test]
+fn an_inherited_posture_never_runs_the_public_prerequisites() {
+    let mut config = Config::default();
+    config.deployment.profile = "public-invited".to_owned();
+    // The inherited marker derives the posture from the profile and never
+    // reaches the public prerequisite set, so an operator-public instance
+    // that never writes the leaf keeps starting exactly as it does today.
+    assert_eq!(
+        config.deployment.capacity,
+        eggpool::deployment::capacity_inherit_value()
+    );
+    assert_eq!(
+        resolve_capacity(&config).expect("inherit never fails"),
+        ResolvedCapacity {
+            posture: CapacityPosture::Public,
+            declaration: CapacityDeclaration::Inherited,
+        }
+    );
+}

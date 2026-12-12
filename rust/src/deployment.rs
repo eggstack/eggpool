@@ -17,6 +17,73 @@ use thiserror::Error;
 
 use crate::config::Config;
 
+/// Resolved upstream capacity posture. This is independent of the deployment
+/// profile: the profile describes exposure, while this value describes intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityPosture {
+    Local,
+    Public,
+}
+
+impl CapacityPosture {
+    /// Every accepted resolved posture, in parsing order.
+    pub const ALL: [Self; 2] = [Self::Local, Self::Public];
+
+    /// The canonical spelling used in operator diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Public => "public",
+        }
+    }
+
+    /// Parse one resolved posture. The inherited marker is not a posture.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|posture| posture.as_str() == value)
+    }
+
+    /// Render the resolved posture vocabulary.
+    pub fn accepted_values() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
+/// Whether the posture comes from the deployment profile or an explicit leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityDeclaration {
+    Inherited,
+    Declared,
+}
+
+impl CapacityDeclaration {
+    /// The declaration state used in `check-config`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherited => "inherited",
+            Self::Declared => "declared",
+        }
+    }
+}
+
+/// The effective capacity posture and whether the operator declared it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedCapacity {
+    pub posture: CapacityPosture,
+    pub declaration: CapacityDeclaration,
+}
+
+/// Default value for `[deployment].capacity`; kept here with its vocabulary.
+pub const fn capacity_inherit_value() -> &'static str {
+    "inherit"
+}
+
+/// Configuration key used by diagnostics that invite an explicit declaration.
+pub const fn capacity_config_key() -> &'static str {
+    "[deployment].capacity"
+}
+
 /// Longest operator-supplied profile value echoed in a diagnostic. A profile
 /// is not a secret, but a key pasted into the wrong field must not be printed
 /// verbatim into logs.
@@ -185,6 +252,21 @@ const BILLING_ENDPOINT_PREREQUISITE: &str =
 const BILLING_TOKEN_PREREQUISITE: &str =
     "a resolved `[billing].token` or `[billing].token_env` credential";
 
+/// Minimum enabled-account upstream fan-in for a declared public capacity posture.
+pub const PUBLIC_MIN_UPSTREAM_FAN_IN: usize = 64;
+/// Maximum provider pool wait for a declared public capacity posture.
+pub const PUBLIC_MAX_POOL_TIMEOUT_S: f64 = 10.0;
+
+// `MissingPrerequisite` deliberately retains its existing static diagnostic
+// contract. These schema paths avoid revealing an account or provider secret.
+const CAPACITY_FAN_IN_PREREQUISITE: &str =
+    "providers.<id>.max_connections (at least 64 enabled-account connections required)";
+const CAPACITY_POOL_TIMEOUT_PREREQUISITE: &str =
+    "providers.<id>.pool_timeout_s (maximum 10.0 seconds)";
+const CAPACITY_ADMISSION_RATE_PREREQUISITE: &str = "either
+`[admission_fairness].requests_per_minute_per_principal > 0` or
+`[admission_fairness].global_requests_per_minute > 0`";
+
 /// The number of configured accounts an operator has attested may be
 /// redistributed.
 ///
@@ -210,6 +292,19 @@ pub enum DeploymentProfileError {
         profile: &'static str,
         prerequisite: &'static str,
     },
+    /// A declared capacity posture refused a fact it depends on.
+    ///
+    /// The profile variants above name a deployment profile; this one names
+    /// the posture, so an operator reading the refusal is sent to the
+    /// capacity leaf rather than to a profile that was never at fault.
+    #[error("capacity posture {posture:?} requires {prerequisite}")]
+    MissingCapacityPrerequisite {
+        posture: &'static str,
+        prerequisite: &'static str,
+    },
+    /// An unrecognised capacity posture, listed with the accepted set.
+    #[error("unknown capacity posture {value:?}; accepted values are {accepted}")]
+    UnknownCapacity { value: String, accepted: String },
 }
 
 impl DeploymentProfileError {
@@ -237,6 +332,95 @@ pub fn resolve(value: &str, config: &Config) -> Result<DeploymentProfile, Deploy
         DeploymentProfile::parse(value).ok_or_else(|| DeploymentProfileError::unknown(value))?;
     profile.check_prerequisites(config)?;
     Ok(profile)
+}
+
+/// Resolve the capacity posture independently from the deployment profile.
+///
+/// Inheritance is total and never runs capacity checks. Explicit public intent
+/// is checked at load and candidate validation, while an explicit local value
+/// stays compatible with today's behavior.
+pub fn resolve_capacity(config: &Config) -> Result<ResolvedCapacity, DeploymentProfileError> {
+    let capacity = config.deployment.capacity.as_str();
+    if capacity == capacity_inherit_value() {
+        let posture = if config.deployment_profile().is_operator_public() {
+            CapacityPosture::Public
+        } else {
+            CapacityPosture::Local
+        };
+        return Ok(ResolvedCapacity {
+            posture,
+            declaration: CapacityDeclaration::Inherited,
+        });
+    }
+
+    let posture = CapacityPosture::parse(capacity).ok_or_else(|| {
+        DeploymentProfileError::UnknownCapacity {
+            value: bounded_value(capacity),
+            accepted: format!(
+                "{}, {}",
+                capacity_inherit_value(),
+                CapacityPosture::accepted_values()
+            ),
+        }
+    })?;
+    if posture == CapacityPosture::Public {
+        check_capacity_prerequisites(config)?;
+    }
+    Ok(ResolvedCapacity {
+        posture,
+        declaration: CapacityDeclaration::Declared,
+    })
+}
+
+fn check_capacity_prerequisites(config: &Config) -> Result<(), DeploymentProfileError> {
+    let largest_provider_fan_in = config
+        .providers
+        .values()
+        .filter_map(|provider| {
+            let enabled_accounts = provider
+                .accounts
+                .iter()
+                .filter(|account| account.enabled)
+                .count();
+            (enabled_accounts > 0).then(|| {
+                enabled_accounts
+                    .saturating_mul(usize::try_from(provider.max_connections).unwrap_or(usize::MAX))
+            })
+        })
+        .max()
+        .unwrap_or(0);
+    if largest_provider_fan_in < PUBLIC_MIN_UPSTREAM_FAN_IN {
+        return Err(DeploymentProfileError::MissingCapacityPrerequisite {
+            posture: CapacityPosture::Public.as_str(),
+            prerequisite: CAPACITY_FAN_IN_PREREQUISITE,
+        });
+    }
+
+    for provider in config.providers.values() {
+        let enabled = provider.accounts.iter().any(|account| account.enabled);
+        if enabled && provider.pool_timeout_s > PUBLIC_MAX_POOL_TIMEOUT_S {
+            return Err(DeploymentProfileError::MissingCapacityPrerequisite {
+                posture: CapacityPosture::Public.as_str(),
+                prerequisite: CAPACITY_POOL_TIMEOUT_PREREQUISITE,
+            });
+        }
+    }
+
+    let declared_admission_rate = config
+        .admission_fairness
+        .requests_per_minute_per_principal
+        .is_some_and(|rate| rate > 0)
+        || config
+            .admission_fairness
+            .global_requests_per_minute
+            .is_some_and(|rate| rate > 0);
+    if !declared_admission_rate {
+        return Err(DeploymentProfileError::MissingCapacityPrerequisite {
+            posture: CapacityPosture::Public.as_str(),
+            prerequisite: CAPACITY_ADMISSION_RATE_PREREQUISITE,
+        });
+    }
+    Ok(())
 }
 
 fn bounded_value(value: &str) -> String {
@@ -275,6 +459,28 @@ mod tests {
                 ..ProviderConfig::default()
             },
         );
+        config
+    }
+
+    fn capacity_ready_config(enabled_accounts: usize) -> Config {
+        let mut config = Config::default();
+        let accounts = (0..enabled_accounts)
+            .map(|index| AccountConfig {
+                name: format!("capacity-account-{index}"),
+                ..AccountConfig::default()
+            })
+            .collect();
+        config.providers.insert(
+            "provider".to_owned(),
+            ProviderConfig {
+                id: "provider".to_owned(),
+                max_connections: 32,
+                pool_timeout_s: PUBLIC_MAX_POOL_TIMEOUT_S,
+                accounts,
+                ..ProviderConfig::default()
+            },
+        );
+        config.admission_fairness.global_requests_per_minute = Some(1);
         config
     }
 
@@ -518,5 +724,180 @@ mod tests {
         };
         assert_eq!(echoed.len(), MAX_DIAGNOSTIC_VALUE_BYTES + 3);
         assert!(echoed.ends_with("..."));
+    }
+
+    #[test]
+    fn capacity_vocabulary_round_trips_and_is_exact() {
+        assert_eq!(capacity_inherit_value(), "inherit");
+        assert_eq!(CapacityPosture::accepted_values(), "local, public");
+        assert_eq!(CapacityPosture::parse("inherit"), None);
+        for posture in CapacityPosture::ALL {
+            assert_eq!(CapacityPosture::parse(posture.as_str()), Some(posture));
+        }
+    }
+
+    #[test]
+    fn all_capacity_values_resolve_for_all_profiles() {
+        for profile in DeploymentProfile::ALL {
+            let mut config = capacity_ready_config(2);
+            config.deployment.profile = profile.as_str().to_owned();
+            config.deployment.capacity = capacity_inherit_value().to_owned();
+            assert_eq!(
+                resolve_capacity(&config),
+                Ok(ResolvedCapacity {
+                    posture: if profile.is_operator_public() {
+                        CapacityPosture::Public
+                    } else {
+                        CapacityPosture::Local
+                    },
+                    declaration: CapacityDeclaration::Inherited,
+                })
+            );
+
+            for posture in CapacityPosture::ALL {
+                config.deployment.capacity = posture.as_str().to_owned();
+                assert_eq!(
+                    resolve_capacity(&config),
+                    Ok(ResolvedCapacity {
+                        posture,
+                        declaration: CapacityDeclaration::Declared,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_public_capacity_never_runs_prerequisites() {
+        for profile in [
+            DeploymentProfile::PublicInvited,
+            DeploymentProfile::PublicPaid,
+        ] {
+            let config = Config {
+                deployment: crate::config::DeploymentConfig {
+                    profile: profile.as_str().to_owned(),
+                    capacity: capacity_inherit_value().to_owned(),
+                },
+                ..Config::default()
+            };
+            assert_eq!(
+                resolve_capacity(&config),
+                Ok(ResolvedCapacity {
+                    posture: CapacityPosture::Public,
+                    declaration: CapacityDeclaration::Inherited,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_local_capacity_needs_no_prerequisites() {
+        let mut config = Config::default();
+        config.deployment.capacity = CapacityPosture::Local.as_str().to_owned();
+        assert_eq!(
+            resolve_capacity(&config),
+            Ok(ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: CapacityDeclaration::Declared,
+            })
+        );
+    }
+
+    #[test]
+    fn public_capacity_requires_one_provider_with_sufficient_enabled_fan_in() {
+        let mut config = capacity_ready_config(1);
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        let error = resolve_capacity(&config).expect_err("one default pool is too small");
+        assert_eq!(
+            error,
+            DeploymentProfileError::MissingCapacityPrerequisite {
+                posture: CapacityPosture::Public.as_str(),
+                prerequisite: CAPACITY_FAN_IN_PREREQUISITE,
+            }
+        );
+        let diagnostic = error.to_string();
+        for forbidden in ["capacity-account-0", "api_key", "https://", "secret"] {
+            assert!(!diagnostic.contains(forbidden), "{diagnostic}");
+        }
+
+        let mut satisfied = capacity_ready_config(2);
+        satisfied.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(resolve_capacity(&satisfied).is_ok());
+    }
+
+    #[test]
+    fn public_capacity_checks_pool_timeout_only_for_enabled_providers() {
+        let mut config = capacity_ready_config(2);
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        config
+            .providers
+            .get_mut("provider")
+            .expect("provider exists")
+            .pool_timeout_s = PUBLIC_MAX_POOL_TIMEOUT_S + 1.0;
+        let error = resolve_capacity(&config).expect_err("enabled provider wait is too long");
+        assert_eq!(
+            error,
+            DeploymentProfileError::MissingCapacityPrerequisite {
+                posture: CapacityPosture::Public.as_str(),
+                prerequisite: CAPACITY_POOL_TIMEOUT_PREREQUISITE,
+            }
+        );
+
+        let mut disabled_provider = capacity_ready_config(2);
+        disabled_provider.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        let provider = disabled_provider
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        for account in &mut provider.accounts {
+            account.enabled = false;
+        }
+        provider.pool_timeout_s = PUBLIC_MAX_POOL_TIMEOUT_S + 1.0;
+        disabled_provider.providers.insert(
+            "active".to_owned(),
+            ProviderConfig {
+                id: "active".to_owned(),
+                max_connections: 64,
+                pool_timeout_s: PUBLIC_MAX_POOL_TIMEOUT_S,
+                accounts: vec![AccountConfig::default()],
+                ..ProviderConfig::default()
+            },
+        );
+        assert!(resolve_capacity(&disabled_provider).is_ok());
+    }
+
+    #[test]
+    fn public_capacity_requires_a_positive_declared_admission_rate() {
+        let mut config = capacity_ready_config(2);
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        config.admission_fairness.global_requests_per_minute = None;
+        let error = resolve_capacity(&config).expect_err("no rate is declared");
+        assert_eq!(
+            error,
+            DeploymentProfileError::MissingCapacityPrerequisite {
+                posture: CapacityPosture::Public.as_str(),
+                prerequisite: CAPACITY_ADMISSION_RATE_PREREQUISITE,
+            }
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("requests_per_minute_per_principal")
+        );
+        assert!(error.to_string().contains("global_requests_per_minute"));
+
+        config.admission_fairness.requests_per_minute_per_principal = Some(1);
+        assert!(resolve_capacity(&config).is_ok());
+    }
+
+    #[test]
+    fn unknown_capacity_lists_only_the_accepted_values_and_is_bounded() {
+        let mut config = Config::default();
+        config.deployment.capacity = "other".to_owned();
+        let error = resolve_capacity(&config).expect_err("unknown capacity value is rejected");
+        let DeploymentProfileError::UnknownCapacity { accepted, .. } = error else {
+            panic!("expected the bounded unknown-capacity error");
+        };
+        assert_eq!(accepted, "inherit, local, public");
     }
 }

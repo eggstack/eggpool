@@ -626,6 +626,9 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     // a change cannot be applied to a live instance. Do not "optimize" this
     // to Live.
     ("deployment.profile", ReloadDisposition::RestartRequired),
+    // Capacity posture is fixed for admitted work: an in-flight request must
+    // not observe two postures.
+    ("deployment.capacity", ReloadDisposition::RestartRequired),
     // Email delivery and registration are published-generation facts: the
     // mailer and the route mount are built with the generation, so a change
     // under a running instance is not available. Both sections are inert
@@ -1189,6 +1192,25 @@ mod tests {
         assert_eq!(
             disposition_for("public_stats.model_authors"),
             ReloadDisposition::Live
+        );
+    }
+
+    #[test]
+    fn capacity_posture_changes_require_a_restart() {
+        let old = Config::default();
+        let mut new = old.clone();
+        new.deployment.capacity = crate::deployment::CapacityPosture::Local
+            .as_str()
+            .to_owned();
+
+        let transition = classify_transition(&old, &new).expect("classify transition");
+        let changes = &transition.diff().changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "deployment.capacity");
+        assert_eq!(changes[0].disposition, ReloadDisposition::RestartRequired);
+        assert_eq!(
+            disposition_for("deployment.capacity"),
+            ReloadDisposition::RestartRequired
         );
     }
 }

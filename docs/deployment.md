@@ -105,6 +105,64 @@ authorization decision, not a health signal: the account keeps its health, quota
 rows, and it is excluded before scoring rather than ranked lower. Flipping the key is
 restart-required, so a running instance keeps the eligible set it was published with.
 
+### Capacity posture
+
+`[deployment].capacity` states what capacity the instance is running for. It
+is a second axis beside the deployment profile: the profile says *who* the
+instance serves, and the posture says *what it is sized for*. It defaults to
+`inherit`, which changes nothing.
+
+```toml
+[deployment]
+capacity = "inherit"
+```
+
+| Value | Posture | Prerequisites | Effect on an existing instance |
+|---|---|---|---|
+| `inherit` (default) | from the deployment profile | none | none |
+| `local` | local | none | none |
+| `public` | public | checked, fail closed | only after you opt in |
+
+`inherit` derives the posture from the deployment profile and never refuses to
+start: an operator-public instance that never writes the leaf keeps running
+exactly as it does today. `local` states that the instance fronts a local or
+on-prem model and keeps the generous local defaults - long upstream timeouts,
+a small upstream pool, a tolerant admission wait. `public` states that the
+instance fronts datacenter providers and is sized for sustained volume.
+
+A declared `public` posture is checked at load and refused unless the facts it
+depends on are declared:
+
+- an upstream fan-in of at least 64 live connections reachable through one
+  enabled provider, summed over that provider's enabled accounts
+  (`providers.<id>.max_connections`);
+- an admission wait of at most 10 seconds on every enabled provider
+  (`providers.<id>.pool_timeout_s`);
+- at least one declared admission rate
+  (`[admission_fairness].requests_per_minute_per_principal` or
+  `[admission_fairness].global_requests_per_minute`).
+
+A missing one is refused naming the configuration key rather than starting a
+half-configured instance. The refusal never names an account, a credential,
+or an upstream URL.
+
+`eggpool check-config` prints the resolved posture and whether it was
+declared:
+
+```
+Capacity posture: public (declared)
+```
+
+An operator-public instance whose posture is still inherited prints one
+startup notice naming the key that declares it. The posture is restart-required:
+`eggpool rehash` classifies `deployment.capacity` as a restart, because an
+in-flight request must not observe two postures.
+
+**A posture is intent, not an envelope.** Declaring `public` says the instance
+is sized for public traffic. It is not a measured capacity claim and it is not
+a service-level agreement; measuring what a posture actually carried is a
+separate milestone that needs representative hardware.
+
 ## Public site
 
 Under an operator-public deployment profile, EggPool serves eight fixed stored public pages: the

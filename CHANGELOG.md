@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An instance states its intended capacity, and a declared public posture
+  that is not backed by the facts it needs refuses to start.** The deployment
+  profile says who an instance serves; it did not say what the instance is
+  sized for, so a public deployment inherited the generous local defaults. A
+  new three-valued `[deployment].capacity` leaf carries that intent:
+  `inherit` (the default) takes the posture from the deployment profile and
+  changes nothing, `local` states that the instance fronts a local or
+  on-prem model, and `public` states that it fronts datacenter providers.
+  Only an explicitly declared `public` posture is checked, and it is checked
+  against the facts it depends on — an upstream fan-in of at least 64
+  connections on one enabled provider, an admission wait of at most 10
+  seconds on every enabled provider, and at least one declared admission
+  rate — so a missing one is refused naming the configuration key instead of
+  starting a half-configured instance. `eggpool check-config` states the
+  resolved posture and whether it was declared. The posture is an intent, not
+  a measured envelope: no default, timeout, pool size, admission outcome, or
+  response status moved.
 - **A member's client configuration derives its base-URL root by one rule, and
   the model chooser encodes the model it names.** The member's context used to
   trim trailing slashes off the raw declared origin while the operator's four

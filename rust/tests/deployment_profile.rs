@@ -486,6 +486,14 @@ fn a_paid_profile_serves_a_sitemap_and_canonical_from_its_declared_origin() {
     let directory = tempdir().expect("temporary directory");
     let scenario = directory.path();
     let (path, port) = serve_config_path(scenario, "public-paid", "127.0.0.1", None);
+    let config = load(&path).expect("operator-public config without a capacity leaf loads");
+    assert_eq!(
+        config.capacity().expect("inherited capacity resolves"),
+        eggpool::deployment::ResolvedCapacity {
+            posture: eggpool::deployment::CapacityPosture::Public,
+            declaration: eggpool::deployment::CapacityDeclaration::Inherited,
+        }
+    );
     let runtime_dir = scenario.join("runtime");
     let (child, logs, receiver, reader) = start_serve_until_ready(&path, &runtime_dir);
 

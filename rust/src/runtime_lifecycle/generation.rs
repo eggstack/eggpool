@@ -665,6 +665,10 @@ impl RuntimeGenerationFactory {
         // snapshot, so an operator-public profile can never become a
         // publishable generation without its declared prerequisites.
         let deployment_profile = config.deployment.resolve(&config)?;
+        // The capacity posture is resolved by the same authority that
+        // validates it, so a direct Rust caller cannot publish a generation
+        // whose declared posture was never checked.
+        let _capacity = config.capacity()?;
         let billing_delivery = if deployment_profile == DeploymentProfile::PublicPaid {
             Some(
                 crate::billing::delivery::BillingDeliveryClient::new(&config.billing)

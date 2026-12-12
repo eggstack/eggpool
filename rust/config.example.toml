@@ -11,6 +11,17 @@
 # a half-configured instance. Changing this value requires a restart.
 profile = "local"
 
+# Capacity posture. This is a second axis beside the deployment profile: the
+# profile says who the instance serves, the posture says what it is sized
+# for. `inherit` is the default and changes nothing. `local` states that this
+# instance fronts a local or on-prem model and keeps the generous local
+# defaults. `public` states that this instance fronts datacenter providers
+# and is sized for sustained volume; it is checked at load time against the
+# fan-in, admission wait, and fairness facts a public envelope needs, and a
+# missing one is refused naming the configuration key instead of starting a
+# half-configured instance. Only an explicitly declared `public` posture is
+# checked. Changing this value requires a restart.
+# capacity = "inherit"
 # Public-site branding. There is no on/off switch here: the deployment profile
 # is the switch. Under the default profile this whole section is inert — no
 # public route is mounted and no file in assets_dir is read. Every key below

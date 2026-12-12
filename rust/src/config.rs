@@ -180,6 +180,9 @@ pub struct DeploymentConfig {
     /// Parsed by [`crate::deployment::resolve`]. This module deliberately
     /// repeats no accepted literal: the vocabulary has one owner.
     pub profile: String,
+    /// Resolved by [`crate::deployment::resolve_capacity`]. The default is
+    /// inherited from the selected deployment profile.
+    pub capacity: String,
 }
 
 impl Default for DeploymentConfig {
@@ -188,6 +191,7 @@ impl Default for DeploymentConfig {
             profile: crate::deployment::DeploymentProfile::default()
                 .as_str()
                 .to_owned(),
+            capacity: crate::deployment::capacity_inherit_value().to_owned(),
         }
     }
 }
@@ -2580,6 +2584,13 @@ impl Config {
         crate::deployment::DeploymentProfile::parse(&self.deployment.profile).unwrap_or_default()
     }
 
+    /// Resolve the configured capacity posture. This accessor is deterministic
+    /// and I/O-free; validation and operator diagnostics share the same owner.
+    pub fn capacity(&self) -> Result<crate::deployment::ResolvedCapacity, ConfigError> {
+        crate::deployment::resolve_capacity(self)
+            .map_err(|error| ConfigError::validation(error.to_string()))
+    }
+
     /// Compile the optional virtual-router registry before publishing a
     /// configuration candidate.  Compilation is structural only and never
     /// queries catalog/provider state.
@@ -2703,6 +2714,8 @@ impl Config {
         // profile must never reach account, model, or account-credential work
         // that assumes an ordinary `local` instance.
         self.deployment.resolve(self)?;
+        crate::deployment::resolve_capacity(self)
+            .map_err(|error| ConfigError::validation(error.to_string()))?;
         validate_public_site(&self.public_site)?;
         validate_public_stats(&self.public_stats)?;
         validate_email(&self.email)?;
