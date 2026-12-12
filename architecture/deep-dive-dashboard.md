@@ -84,8 +84,8 @@ generation, reload, and metrics-write facts come from the process-owned
 `RuntimeDiagnosticsSnapshot`. Grouped request dimensions are capped at 100
 keys where grouped projections are available, and hash columns, opaque
 summaries, raw bodies, credentials, and cache keys are never read for these
-views. A provider cache-hit rate remains null
-because its eligible-input denominator is not persisted. Metrics not owned by
+views. The payload publishes no hit-rate figure: it carries the canonical
+cache-read share and nothing named after a hit rate. Metrics not owned by
 the current runtime (such as outbound pool build/request counts) are rendered
 as not collected rather than as zero.
 
@@ -298,7 +298,9 @@ projection and uses the selected embedded theme palette.
 
 Some fields from the retired renderer have no corresponding current source.
 Request-shaping/compression policy, provider cache-hit denominators, account
-budget status, and a missing live account health snapshot remain unavailable.
+budget status, and a missing live account health snapshot remain unavailable;
+with no persisted eligible-input denominator, the payload publishes no
+hit-rate figure at all.
 Model routing priority comes from the active generation's provider
 configuration. Renderers preserve an explicit unknown value;
 they do not infer these facts from request counts, model ordering, or an

@@ -223,7 +223,7 @@ pub(in crate::server::dashboard) fn runtime_metric_card(
             "How many per-provider HTTP clients were built in the provider client pool."
         }
         "Cache-read share" => {
-            "Cache-read share: cache_read_tokens / (uncached input_tokens + cache_read_tokens). Pre-change rows retain their earlier input convention, so mixed historical windows understate the share for those rows."
+            "Cache-read share is cache-read tokens divided by uncached input tokens plus cache-read tokens. Rows written before the canonical input-token convention retain their earlier convention, so mixed windows can understate the share."
         }
         "Cache write/warmup rate" => {
             "Cache write (creation) tokens as a share of eligible input. These populate cache entries and are not cache hits."

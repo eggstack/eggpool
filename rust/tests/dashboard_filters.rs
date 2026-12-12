@@ -195,6 +195,15 @@ async fn dashboard_cache_share_matches_the_canonical_projection_everywhere() {
     let overview_source = include_str!("../src/server/dashboard/render/overview.rs");
     assert!(overview_source.contains("crate::public_stats::cache_read_share_pct"));
     assert!(overview_source.contains("\"cache_read_ratio\": cache_read_ratio(summary)"));
+    // The payload publishes no hit-rate-named key, dead or otherwise.
+    assert!(
+        !cache
+            .as_object()
+            .expect("cache projection is an object")
+            .keys()
+            .any(|key| key.contains("hit_rate")),
+        "the console cache projection publishes a hit-rate-named key: {cache}"
+    );
     database.close().await.expect("database closes");
 }
 
@@ -215,6 +224,34 @@ fn dashboard_cache_share_uses_share_labels_not_hit_rate_labels() {
     assert!(models_source.contains(table_tooltip));
     assert!(!overview_source.contains("hit rate"));
     assert!(!cache_source.contains("hit rate"));
+    let runtime_source = include_str!("../src/server/dashboard/render/runtime.rs");
+    assert!(!runtime_source.contains("hit rate"));
+}
+
+/// The overview card and the cache page's card both publish the share, so both
+/// state the pre-change-row boundary. The plan asked for the boundary to be
+/// stated once; it is stated in one sentence, carried by each surface that
+/// publishes the figure, and this pins the single wording both placements use.
+#[test]
+fn dashboard_boundary_sentence_is_identical_on_both_share_surfaces() {
+    const BOUNDARY: &str = "Rows written before the canonical input-token convention retain their earlier convention, so mixed windows can understate the share.";
+    let surfaces = [
+        (
+            "overview card",
+            include_str!("../src/server/dashboard/render/overview.rs"),
+        ),
+        (
+            "cache page card",
+            include_str!("../src/server/dashboard/render/runtime.rs"),
+        ),
+    ];
+    for (surface, source) in surfaces {
+        assert_eq!(
+            source.matches(BOUNDARY).count(),
+            1,
+            "{surface} must state the boundary once, in the shared wording"
+        );
+    }
 }
 
 /// A model whose per-status group rows straddle the projection's 100-row limit

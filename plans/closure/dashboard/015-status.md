@@ -14,19 +14,20 @@ Repository baseline reviewed: b407ea6c0fae08702f9cf68fe039ce4570d1e70a on branch
 
 Implementation commits or pull requests:
 
-- `725e3840008510f5179321e516a0432cd629f491` — one console cache-read share: the canonical share on every console surface, the share's own labels, and the pre-change-row boundary stated once. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
+- `725e3840008510f5179321e516a0432cd629f491` — one console cache-read share: the canonical share on every console surface, the share's own labels, and one pre-change-row boundary sentence. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
+- Uncommitted working-tree changes in this change set — the audit corrective pass: the always-null `provider_cache_hit_rate` key is gone from the cache-observability payload, both console cards that publish the share carry one boundary sentence, the cache page's label and that sentence are asserted from rendered HTML, and this record's rendered-overview citation is corrected. This record does not invent a commit hash for changes that are not yet committed. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
 ## 1. Executive finding
 
-The console publishes one cache-read share now, and it is no longer called a hit rate.
+The console publishes one cache-read share now, and it is no longer called a hit rate. The payload it reads carries no hit-rate-named key either: the always-null `provider_cache_hit_rate` field is gone.
 
 Before this milestone the console carried a second, different share. The overview page derived its own ratio over a denominator that also counted the cache write, the per-account and the per-model tables derived theirs in SQL over the same denominator, and the cache page published a fourth figure under a row that read "not collected". The two derivations agreed only when no cache write was recorded in the window: a fully cached prompt with a cache write published 100.0% canonically and a smaller figure in the console. The overview card and the table columns also called the figure a hit rate, which the accepted convention forbids.
 
 The console now reads one projection of the canonical rule on every surface that shows the figure. The canonical share is the cache read over the canonical prompt size, the uncached input plus the cache read (rust/crates/eggpool-wire/src/ir.rs:934-946; rust/src/public_stats.rs:793-798). The overview page's helper delegates to that public projection and the summary JSON reads the same helper (rust/src/server/dashboard/render/overview.rs:640-651, :675). The per-account and the per-model rows read the same helper over the summed counters, and the two inline SQL ratio expressions are gone: the two queries carry the summed input and cache-read counters and the ratio columns are computed by the shared helper (rust/src/db/repositories.rs:831-837, :1092, :1100, :1133, :1162, :1167, :1199). The cache page publishes the same figure from the same projection (rust/src/server/dashboard/render/cache.rs:100, :215-218).
 
-The figure is named as a share everywhere it appears: the overview card, the cache page's metric row, and the tooltip beside each console figure state the rule the number follows (rust/src/server/dashboard/render/overview.rs:29-31, :464-468; rust/src/server/dashboard/render/cache.rs:100; rust/src/server/dashboard/render/accounts.rs:35-41; rust/src/server/dashboard/render/models.rs:242).
+The figure is named as a share everywhere it appears: the overview card, the cache page's metric row, and the tooltip beside each console figure state the rule the number follows (rust/src/server/dashboard/render/overview.rs:29-31, :464-468; rust/src/server/dashboard/render/runtime.rs:225-227; rust/src/server/dashboard/render/cache.rs:100; rust/src/server/dashboard/render/accounts.rs:35-41; rust/src/server/dashboard/render/models.rs:242), and the two cards that publish the share carry the pre-change boundary as one identical sentence.
 
-A stored window with a fully cached prompt and a cache write now shows the same percentage on every surface: the canonical share is 100.0% and the overview card, the summary JSON, the per-account column, the per-model column, and the cache projection all report 100.0% (rust/tests/dashboard_filters.rs:131-200).
+A stored window with a fully cached prompt and a cache write now shows the same percentage on every surface: the canonical share is 100.0% and the overview projection, the summary JSON, the per-account column, the per-model column, and the cache projection all report 100.0% (rust/tests/dashboard_filters.rs:131-208). The rendered overview card and its summary JSON are pinned separately, over a 600/300/100 fixture, at 33.3% and 0.333 (rust/src/server/dashboard/tests.rs:319-394), so the HTML and the JSON are compared with each other as well as with the helper.
 
 The console moved to the published number. The public site's published figure and its methodology sentence are unchanged; the console now agrees with them rather than the other way round.
 
@@ -34,17 +35,17 @@ The console moved to the published number. The public site's published figure an
 
 | Requirement | Evidence | Result | Notes |
 |---|---|---|---|
-| The overview card, the summary JSON, the per-account column, the per-model column, and the cache page publish the same share for the same stored rows. | rust/tests/dashboard_filters.rs:131-200 | pass | A stored window with 0 uncached input, 50 cache-read tokens, and 10 cache-write tokens yields 100.0% on all five surfaces; the account and the model ratios equal the overview share exactly. |
+| The overview card, the summary JSON, the per-account column, the per-model column, and the cache page publish the same share for the same stored rows. | rust/tests/dashboard_filters.rs:131-208; rust/src/server/dashboard/tests.rs:319-394 | pass | A stored window with 0 uncached input, 50 cache-read tokens, and 10 cache-write tokens yields 100.0% on all five projections, and the account and the model ratios equal the overview share exactly. The rendered card is the separate pin: over a 600/300/100 fixture the HTML card reads 33.3% and the summary JSON reads 0.333, so the two surfaces are compared with each other as well as with the helper. |
 | The share's denominator is the canonical prompt size, and it is read from the canonical helper rather than re-derived. | rust/src/server/dashboard/render/overview.rs:640-651; rust/src/db/repositories.rs:831-837, :1133, :1199; rust/src/public_stats.rs:793-798 | pass | The two inline SQL ratio expressions are replaced by NULL placeholders and the summed counters are selected instead (rust/src/db/repositories.rs:1092, :1100, :1162, :1167); the overview helper delegates to the public projection. |
-| No console surface calls the share a hit rate. | rust/tests/dashboard_filters.rs:202-225; rust/src/server/dashboard/render/overview.rs:464-468; rust/src/server/dashboard/render/cache.rs:100 | pass | The card title, the cache page's metric row, and the table column tooltips name the share; the regression asserts that neither renderer contains the phrase. |
-| The tooltip beside every console figure states the rule that figure follows. | rust/src/server/dashboard/render/overview.rs:29-31; rust/src/server/dashboard/render/accounts.rs:35-41; rust/src/server/dashboard/render/models.rs:242 | pass | The same sentence appears beside the overview card, the per-account column, and the per-model column, and the cache page's subtext names the same denominator. |
-| The stored-row boundary for pre-change rows is stated once on the console surface. | rust/src/server/dashboard/render/overview.rs:29-31 | pass | The tooltip states that rows written before the canonical convention keep their earlier convention, so a mixed window can understate the share. |
+| No console surface calls the share a hit rate. | rust/tests/dashboard_filters.rs:198-206, :211-229; rust/src/server/dashboard/tests.rs:725-799; rust/src/server/dashboard/render/overview.rs:464-468; rust/src/server/dashboard/render/cache.rs:100; rust/src/db/repositories.rs:1041 | pass | The card title, the cache page's metric row, and the table column tooltips name the share; the source regression asserts that none of the three renderers contains the phrase, the rendered regression asserts that the cache page does not either, and the payload regression asserts that no cache-observability key contains `hit_rate`, so the always-null `provider_cache_hit_rate` field is gone. |
+| The tooltip beside every console figure states the rule that figure follows. | rust/src/server/dashboard/render/overview.rs:29-31; rust/src/server/dashboard/render/runtime.rs:225-227; rust/src/server/dashboard/render/accounts.rs:35-41; rust/src/server/dashboard/render/models.rs:242 | pass | The same rule sentence appears beside the overview card, the cache page's card, the per-account column, and the per-model column, and the cache page's subtext names the same denominator. |
+| The stored-row boundary for pre-change rows is stated in one sentence on the two console surfaces that publish the share. | rust/src/server/dashboard/render/overview.rs:29-31; rust/src/server/dashboard/render/runtime.rs:225-227; rust/tests/dashboard_filters.rs:236-255; rust/src/server/dashboard/tests.rs:725-799 | pass | Both card tooltips carry the identical sentence, one regression asserts that each renderer source states it exactly once, and a rendered regression asserts that both pages emit it. The boundary appears on two cards because both publish the share; section 10 records that deviation from the plan's single-placement wording. |
 | The console figure agrees with the published public figure. | rust/src/public_stats.rs:793-798; rust/tests/public_site_stats_period.rs | pass | The public projection and the published figure are unchanged; the console now reads that projection, so the console moved to the published number. |
-| The existing console unit regression reads the canonical denominator. | rust/src/server/dashboard/tests.rs:312-390 | pass | The stale expectation of 30.0% over the three-counter denominator now reads 33.3% over the canonical prompt size, and the assertion names the canonical rule. |
+| The existing console unit regression reads the canonical denominator. | rust/src/server/dashboard/tests.rs:319-394 | pass | The stale expectation of 30.0% over the three-counter denominator now reads 33.3% over the canonical prompt size, the summary JSON reads 0.333, and the assertions name the canonical rule. |
 | The stale convention comment beside the public weekly model projection is corrected. | rust/src/db/repositories.rs:3156-3162 | pass | The comment now states that newly stored input is uncached while historical input retains its earlier convention. |
 | The embedded frontend assets are byte-stable. | git status --short | pass | The change set contains no CSS, JavaScript, or Chart.js file; only server-rendered text and SQL changed. |
-| No published field name, schema, configuration, dependency, status code, quota fold, settlement amount, tariff, or price changed. | rust/Cargo.toml and rust/Cargo.lock are unchanged; no migration was added | pass | The dashboard query shape, the tariff, and the settlement path are untouched. |
-| The complete serial workspace suite is green at the reviewed tree. | cargo test --manifest-path rust/Cargo.toml --workspace --all-targets -- --test-threads=1 | pass | See section 4. |
+| The milestone's own change set altered no published field name, schema, configuration, dependency, status code, quota fold, settlement amount, tariff, or price. | rust/Cargo.toml and rust/Cargo.lock are unchanged; no migration was added | pass | The dashboard query shape, the tariff, and the settlement path are untouched. The audit corrective pass then removed one always-null console key, `provider_cache_hit_rate`, which section 7 records; no public-site field, stored row, schema, or configuration leaf changed. |
+| The complete serial workspace suite is green at the reviewed tree. | cargo test --manifest-path rust/Cargo.toml --workspace --all-targets -- --test-threads=1 | pass | See section 4; the audit corrective pass re-ran it on the corrective tree. |
 | No dashboard was rendered in a browser. | The focused regressions assert the server-rendered HTML and the projections read from a stored database. | not run | The evidence is the rendered HTML asserted by the unit regression and the stored-row projections. |
 
 ## 3. Production implementation evidence
@@ -55,10 +56,12 @@ The console moved to the published number. The public site's published figure an
 - rust/src/db/repositories.rs:831-837 — one shared helper computes the console ratio over the canonical prompt size by calling the canonical public projection.
 - rust/src/db/repositories.rs:1092, :1162 — the two inline SQL ratio expressions are replaced by NULL placeholders; rust/src/db/repositories.rs:1100, :1167 — the two queries select the summed input and cache-read counters; rust/src/db/repositories.rs:1133, :1199 — the two row projections read the shared helper over those counters.
 - rust/src/server/dashboard/render/accounts.rs:35-41, :172 and rust/src/server/dashboard/render/models.rs:193, :242 — the two table columns carry the canonical ratio and a tooltip that states the rule.
-- rust/src/server/dashboard/render/runtime.rs:225 — the dead tooltip key that named a hit rate is renamed to the share.
+- rust/src/server/dashboard/render/runtime.rs:225-227 — the cache page's card tooltip states the same share rule and the same pre-change boundary sentence as the overview card. The two tooltips live in two separate card renderers, so a regression pins the identical sentence and asserts that each renderer source states it exactly once.
+- rust/src/db/repositories.rs:1041 — the cache-observability payload publishes no `provider_cache_hit_rate` key. The field was always null, no console code read it, and ADR-0037 decision 3 forbids naming the share a hit rate.
 - rust/src/db/repositories.rs:3156-3162 — the comment beside the public weekly model projection now describes the accepted convention instead of the pre-change row shape.
-- rust/src/server/dashboard/tests.rs:312-390 — the stale unit regression is updated to the canonical denominator and to the canonical wording.
-- rust/tests/dashboard_filters.rs:131-225 — two focused regressions: the cross-surface parity regression and the label regression.
+- rust/src/server/dashboard/tests.rs:319-394 — the stale unit regression is updated to the canonical denominator and to the canonical wording.
+- rust/src/server/dashboard/tests.rs:725-799 — a rendered regression reads the cache page's HTML and the overview page's HTML over one stored fixture: the share label and its 33.3% figure appear on the cache page, neither page contains a hit-rate label, and both pages carry the boundary sentence.
+- rust/tests/dashboard_filters.rs:131-255 — three focused regressions: the cross-surface parity regression, which also asserts that no cache-observability key contains `hit_rate`; the label regression; and the regression that pins one boundary wording on the two surfaces that publish the share.
 
 ## 4. Verification executed
 
@@ -106,10 +109,43 @@ That regression compares the per-account, the per-model, and the cache projectio
 
 After each restoration the focused target reported `test result: ok. 1 passed; 0 failed`, and the restored file matched its original byte for byte.
 
+### Audit corrective pass
+
+The audit at baseline `3162f331` recorded four lows against this record and its implementation: a five-surface citation that named a projection test for a figure the rendered page publishes, a boundary sentence the two console cards carried in different words, an always-null `provider_cache_hit_rate` key in the cache-observability payload, and a cache-page label regression that asserted renderer sources rather than a rendered page. All four are corrected in this change set, and the matrix was re-run on the corrective tree.
+
+    cargo test --manifest-path rust/Cargo.toml --test dashboard_filters -- --test-threads=1
+    cargo test --manifest-path rust/Cargo.toml --lib server::dashboard::tests -- --test-threads=1
+    uv run pytest tests/tooling/test_plan_status_consistency.py tests/tooling/test_closure_record_citations.py tests/tooling/test_milestone_identifiers.py tests/tooling/test_public_stats_windows.py -q
+
+Formatting, strict default Clippy, the no-default check, and the no-default Clippy passed. The complete serial workspace run reported 123 test binaries, 1925 passed and 0 failed. The focused dashboard target reported 6 passed and 0 failed, the crate's dashboard tests reported 44 passed and 0 failed, and the guard set reported 37 passed. The tooling suite reported 529 passed and 1 skipped; the formatter reported 111 files already formatted; the linter reported all checks passed; the type checker reported 0 errors; the release-document validation reported a pass over 7 documents.
+
+Two further deliberate-revert demonstrations cover the corrective changes. Each reverted one change, ran the regression that pins it, restored the file, and compared the restored file with its original.
+
+**M015-D — the removed payload key.** `rust/src/db/repositories.rs` was reverted to publish `"provider_cache_hit_rate":Value::Null` again.
+
+    test dashboard_cache_share_matches_the_canonical_projection_everywhere ... FAILED
+    thread 'dashboard_cache_share_matches_the_canonical_projection_everywhere' panicked at rust/tests/dashboard_filters.rs:199
+    assertion failed: the console cache projection publishes a hit-rate-named key
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out
+
+**M015-E — the shared boundary wording.** `rust/src/server/dashboard/render/runtime.rs` was reverted to its earlier sentence.
+
+    assertion `left == right` failed: cache page card must state the boundary once, in the shared wording
+      left: 0
+     right: 1
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out
+
+    thread 'server::dashboard::tests::cache_page_renders_the_share_label_and_the_shared_boundary_sentence' panicked at rust/src/server/dashboard/tests.rs:773
+    assertion failed: the cache page's card does not carry the pre-change boundary sentence
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 538 filtered out
+
+Both restored files matched their originals byte for byte (SHA-256 `23ca369faffbbf2a87b861a77fa571e5f9f4c42363c8c542dee770aa4c1f0f14` and `be1ab089363318d1e9d16d716f1a388522927dec61a7520afcfb59bfa9866b2c`).
+
 ### Results not verified
 
 - The suite total comes from one complete serial run of the reviewed tree. It was not repeated to obtain a second independent total.
 - No dashboard was rendered in a browser, and no client-facing page was observed. The evidence is the server-rendered HTML asserted by the focused unit regression and the projections read from a stored database.
+- The Python-oracle parity harness was not run. Its capture still holds the `provider_cache_hit_rate` key the retired renderer published, so a parity run would record one more expected difference in that payload; the harness is not a passing gate today, as the dashboard M013 record states.
 - Rows written before the canonical convention keep their earlier input convention. This milestone changes no stored row and adds no marker, so a mixed window keeps the boundary ADR-0037 decides.
 
 ## 5. Invariant review
@@ -132,7 +168,7 @@ The console is read-only and this milestone derives nothing that a failure can c
 
 No schema, storage, configuration, protocol, or dependency change. Stored rows are not rewritten and no per-row marker is added, so the pre-change row boundary ADR-0037 decision 5 states applies to the console figures exactly as it applies to the published ones: a window containing pre-change rows understates the share for that portion, and the console says so in one sentence (rust/src/server/dashboard/render/overview.rs:29-31).
 
-The console figure changes only where it was publishing a different number from the canonical share. The cache page's metric row is the one place where the published value itself changes: it carried the literal "not collected" before this milestone and now carries the figure the page's own projection already published, under a label that names the share (rust/src/server/dashboard/render/cache.rs:100). No published field name changes; the column labels keep their meaning, and the metric labels are renamed only where they named a hit rate.
+The cache-observability payload no longer carries `provider_cache_hit_rate`. The key was always null, no console code read it, and it named the share after a hit rate, which ADR-0037 decision 3 forbids. No public-site field, stored row, schema, migration, or configuration leaf changed. The console figure changes only where it was publishing a different number from the canonical share. The cache page's metric row is the one place where the published value itself changes: it carried the literal "not collected" before this milestone and now carries the figure the page's own projection already published, under a label that names the share (rust/src/server/dashboard/render/cache.rs:100). No published field name changes; the column labels keep their meaning, and the metric labels are renamed only where they named a hit rate.
 
 ## 8. Security review
 
@@ -140,20 +176,21 @@ No new endpoint, authority, credential path, or caller-controlled public paramet
 
 ## 9. Documentation and operations
 
-The dashboard deep dive's cache-read paragraph now states the shared projection, the excluded cache write, and the pre-change row boundary (architecture/deep-dive-dashboard.md:341-346). The operator-facing wording lives in the tooltips and the card subtext, which are the console's own documentation of the rule each figure follows. The console exposes no new command, so no runbook or recovery instruction changed. The changelog entry for this milestone is applied in the same change set.
+The dashboard deep dive's cache-read paragraph now states the shared projection, the excluded cache write, and the pre-change row boundary (architecture/deep-dive-dashboard.md:341-346), and its runtime/cache paragraph no longer says a provider cache-hit rate remains null: it states that the payload publishes no hit-rate figure at all (architecture/deep-dive-dashboard.md:86-88). The operator-facing wording lives in the tooltips and the card subtext, which are the console's own documentation of the rule each figure follows. The console exposes no new command, so no runbook or recovery instruction changed. The changelog entry for this milestone is applied in the same change set.
 
 ## 10. Unresolved findings
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
-| low | The per-account and the per-model column tooltips are asserted from the renderer source rather than from a rendered page (rust/tests/dashboard_filters.rs:202-225). | A rename that escaped the source-level assertion would not be caught by that regression; the rendered overview card and its tooltip are asserted separately (rust/src/server/dashboard/tests.rs:378-386). | None for this milestone: the rendered overview card is asserted, and the two table tooltips are asserted at source level. |
+| low | The per-account and the per-model column tooltips are asserted from the renderer source rather than from a rendered page (rust/tests/dashboard_filters.rs:211-229). | A rename in those two renderers that escaped the source-level assertion would not be caught by that regression; the rendered overview card, the rendered cache page, and the boundary sentence are asserted from HTML (rust/src/server/dashboard/tests.rs:725-799). | None for this milestone: the two table tooltips are compile-time constants and are asserted at source level. |
+| low | The pre-change boundary is rendered on two console cards rather than in one place (rust/src/server/dashboard/render/overview.rs:29-31; rust/src/server/dashboard/render/runtime.rs:225-227). | The plan asked for the boundary to be stated once, and a reader meets it on the overview card and on the cache page's card. | None: both cards publish the share, so both must state the caveat, and removing it from either would leave a published figure without it. One regression pins the identical sentence and asserts each surface states it exactly once (rust/tests/dashboard_filters.rs:236-255). |
 | low | The cache page's metric row published the literal "not collected" before this milestone and now publishes the canonical figure (rust/src/server/dashboard/render/cache.rs:100). | An operator reading the cache page sees a number where the page previously stated that the figure was not collected. | None for this milestone: the figure is the canonical share the cache page's own projection already carried, and the row is labelled as the share. |
 | low | A window that mixes rows written before the canonical convention understates the share for those rows (rust/src/server/dashboard/render/overview.rs:29-31). | The console figure for a mixed window is not the canonical share of every row in it. | None for this milestone: ADR-0037 decision 5 decides the boundary, and this milestone adds no backfill and no marker. |
 
 ## 11. Roadmap disposition
 
-Milestone 015 is closed. The overview card, the summary JSON, the per-account column, the per-model column, and the cache page publish the same canonical share; the denominator is the canonical prompt size and it is read from the canonical helper; no console surface calls the share a hit rate; and the tooltip beside each console figure states the rule that figure follows. The dashboard roadmap milestone row reads closed and names this record. The dashboard subsystem's earlier history is unchanged.
+Milestone 015 is closed. The overview card, the summary JSON, the per-account column, the per-model column, and the cache page publish the same canonical share; the denominator is the canonical prompt size and it is read from the canonical helper; no console surface calls the share a hit rate; and the tooltip beside each console figure states the rule that figure follows. The audit corrective pass closes the four lows it recorded: the payload carries no hit-rate-named key, the cache page's label and the boundary sentence are asserted from rendered HTML, and every figure in this record cites the test that pins it. The boundary stays on the two cards that publish the share, which section 10 records. The dashboard roadmap milestone row reads closed and names this record. The dashboard subsystem's earlier history is unchanged.
 
 ## 12. Registry updates
 
-The M015 implementation plan is marked implemented, this closure record carries the disposition closed, the dashboard roadmap milestone row reads closed and names this record, and the registry's dashboard subsystem row, dependency-ready implementation row, and recently-closed row are updated in the same change set. Applied in the same change set as this registration. Beyond the implementation itself, this milestone edited the dashboard renderers, the dashboard query module, the dashboard unit regression, the focused dashboard target, and the dashboard deep dive. No other plan, roadmap, registry, or closure record was edited for this milestone.
+The M015 implementation plan is marked implemented, this closure record carries the disposition closed, the dashboard roadmap milestone row reads closed and names this record, and the registry's dashboard subsystem row, dependency-ready implementation row, and recently-closed row are updated in the same change set. Applied in the same change set as this registration. Beyond the implementation itself, this milestone edited the dashboard renderers, the dashboard query module, the dashboard unit regression, the focused dashboard target, and the dashboard deep dive; the audit corrective pass edited the cache projection, the two card renderers, the crate's dashboard regressions, the focused dashboard target, the dashboard deep dive, the changelog, and this record. No other plan, roadmap, registry, or closure record was edited for this milestone.

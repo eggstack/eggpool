@@ -340,8 +340,8 @@ async fn overview_html_and_summary_json_report_the_same_cache_read_ratio() {
             )?;
             connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
             connection.execute(
-                "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, started_at) \
-                 VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, datetime('now','-1 minute'))",
+                "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_counter_status, started_at) \
+                 VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, 'reported', datetime('now','-1 minute'))",
                 [],
             )?;
             Ok(())
@@ -669,9 +669,11 @@ async fn dashboard_repository_loads_empty_telemetry_views() {
         stats["cache_observability"]["cache_counter_coverage_rate"],
         serde_json::Value::Null
     );
-    assert_eq!(
-        stats["cache_observability"]["provider_cache_hit_rate"],
-        serde_json::Value::Null
+    assert!(
+        stats["cache_observability"]
+            .get("provider_cache_hit_rate")
+            .is_none(),
+        "the cache projection publishes no hit-rate-named key"
     );
     assert_eq!(
         stats["cache_observability"],
@@ -685,7 +687,7 @@ async fn dashboard_repository_loads_empty_telemetry_views() {
             "cache_write_rate":null,"cache_write_tokens_canonical":0,
             "inconsistent_cache_counter_rows":0,"input_tokens_total":0,"output_tokens_total":0,
             "per_account_status":{},"per_model_status":{},"per_protocol_status":{},
-            "provider_cache_hit_rate":null,"requests_total":0,
+            "requests_total":0,
             "total_cache_creation_input_tokens":0,"total_cache_read_input_tokens":0,
             "total_cache_write_input_tokens":0,"total_cached_input_tokens":0,
             "total_requests":0,"transcoded_requests":0
@@ -710,6 +712,88 @@ async fn dashboard_repository_loads_empty_telemetry_views() {
                 "requests_empty_request":0,"requests_not_collected":0,"requests_parse_failure":0,
                 "requests_segmented":0}
         })
+    );
+    database.close().await.expect("database closes");
+}
+
+/// The cache page's metric row names the canonical share, and the two console
+/// surfaces that publish the share carry one pre-change-row boundary
+/// sentence. The label regression asserted the renderer sources only, so a
+/// rendered page could still have shipped the old label; these assertions
+/// read the rendered HTML.
+#[tokio::test]
+async fn cache_page_renders_the_share_label_and_the_shared_boundary_sentence() {
+    const BOUNDARY: &str = "Rows written before the canonical input-token convention retain their earlier convention, so mixed windows can understate the share.";
+    let directory = tempfile::tempdir().expect("temporary dashboard database");
+    let database = crate::db::Database::open(crate::db::DatabaseConfig {
+        path: directory
+            .path()
+            .join("dashboard-labels.sqlite3")
+            .to_string_lossy()
+            .into_owned(),
+        ..crate::db::DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    crate::db::MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations run");
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
+                [],
+            )?;
+            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
+            connection.execute(
+                "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_counter_status, started_at) \
+                 VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, 'reported', datetime('now','-1 minute'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("fixture rows insert");
+
+    let data = crate::db::DashboardRepository::new(&database)
+        .load("24h")
+        .await
+        .expect("dashboard view-model loads");
+    let stats = crate::db::DashboardRepository::new(&database)
+        .observability_stats("24h")
+        .await
+        .expect("cache projection reads");
+    let cache_html = super::render::render_cache_page(&data, &stats, "24h", "Nord");
+    assert!(cache_html.contains("Cache-read share"));
+    // 300 cache-read tokens over the canonical prompt size of 900.
+    assert!(cache_html.contains("33.3%"));
+    assert!(!cache_html.contains("hit rate"));
+    assert!(!cache_html.contains("hit_rate"));
+    assert!(
+        cache_html.contains(BOUNDARY),
+        "the cache page's card does not carry the pre-change boundary sentence"
+    );
+
+    let summary = crate::db::UsageRollupRepository::new(&database)
+        .dashboard_summary_basic("24h")
+        .await
+        .expect("summary reads");
+    let overview_html = super::render_overview(
+        &summary,
+        super::OverviewPage {
+            accounts: &[],
+            page_data: &crate::db::DashboardData::default(),
+            period: "24h",
+            theme: "Nord",
+            refresh_interval_s: 60,
+            show_disabled: false,
+            health_snapshots: &[],
+        },
+    );
+    assert!(
+        overview_html.contains(BOUNDARY),
+        "the overview card does not carry the pre-change boundary sentence"
     );
     database.close().await.expect("database closes");
 }
