@@ -109,6 +109,26 @@ Use stable EggPool subsystem names (see Plan 251 § Initial subsystem
 decomposition). Do not encode dates in filenames unless the document is
 inherently time-bound.
 
+### Milestone identifier form
+
+A milestone number is local to its subsystem, so the same number names a
+different milestone in most subsystems of the tree. A milestone is therefore
+identified by its subsystem and its local number, and a cross-reference names
+the subsystem it points at.
+
+- Inside the document that owns a milestone — its implementation plan, its
+  closure record, its roadmap body, and its roadmap milestone table — the
+  bare `M<NNN>` form is valid and names that milestone.
+- Everywhere else — a cross-reference between subsystems, a registry row, an
+  ADR, a closure record's evidence — the identifier names the subsystem:
+  `<subsystem> M<NNN>`, for example `request-admission-wire M011`.
+- A quoted phrase is evidence of what was written, not a reference the
+  document makes, so a quotation of a defective identifier stays verbatim.
+
+`tests/tooling/test_milestone_identifiers.py` resolves every qualified
+reference against the subsystem it names and rejects an unqualified number
+that belongs to another subsystem.
+
 ## Starting a new workstream
 
 Begin with `subsystems/README.md`, then use the templates and rules in:

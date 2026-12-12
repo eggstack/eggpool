@@ -620,6 +620,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A milestone could be named by a number that belonged to another
+  subsystem, and a closure record could claim more than its evidence
+  supported.** One implementation commit was described by a range that named
+  three milestones across three subsystems, and the coordinator-lifecycle
+  milestone was called by a number that names a milestone in another
+  subsystem, so a reader could not tell which milestone a sentence was
+  about. Two closure records also claimed that a behaviour was unchanged
+  where the same commit had changed it, and that the console published one
+  shared projection where it published three different ratios. A milestone is
+  now identified by its subsystem and its local number: a bare `M<NNN>` is
+  valid only inside the document that owns that milestone, and a
+  cross-reference names the subsystem it points at. The four planning
+  templates and the plan skill state the form, the audited records state
+  what their evidence shows, and two guards keep both true — one resolves
+  every milestone reference against the subsystem it is used in, and one
+  rejects a closed closure record that carries an unresolved high or
+  critical finding or that names an open corrective plan. The historical
+  cross-subsystem references that predate the convention are carried in the
+  guard's own grandfathered list and are recorded as an open sweep item.
 - **A full claim book stopped routing, and a poisoned affinity state could
   strand a flight.** A claim book that reached its 4,096-record cap pruned
   nothing and refused every later selection, and it reported that refusal as

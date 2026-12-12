@@ -20,6 +20,15 @@ Candidate subsystems (see Plan 251; create on demand only):
 
 Kebab-case, stable across roadmap/implementation/closure/registry. No dates.
 
+## Milestone identifier form
+
+A milestone number is local to the subsystem, so the bare `M<NNN>` form is
+valid inside the roadmap that owns the milestone, in its milestone body and in
+its milestone status table. A reference to another subsystem's milestone names
+that subsystem: `<subsystem> M<NNN>`, for example `request-admission-wire
+M011`. A bare number that belongs to another subsystem is ambiguous and is
+rejected by `tests/tooling/test_milestone_identifiers.py`.
+
 ## Required roadmap structure
 
 ```markdown

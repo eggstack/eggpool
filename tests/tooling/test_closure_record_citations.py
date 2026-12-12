@@ -7,9 +7,17 @@ make the evidence ambiguous. Keep these checks here so every new closure record
 uses repository-resolvable evidence and the documented template vocabulary.
 
 The records covered are the public deployment closure records from milestone 35
-through milestone 59, plus the three records written by the M010, M011, and M012
-corrective milestones, so a record written by a later corrective milestone is
-held to the same rules as the ones it corrects.
+through milestone 59, plus the records written by the routing-selection M010,
+request-admission-wire M011, coordinator-lifecycle M001, and planning-governance
+M003 corrective milestones, so a record written by a later corrective milestone
+is held to the same rules as the ones it corrects.
+
+Two closure-claim rules apply to every closure record in the tree, not only to
+the ones listed above: a `closed` record may not carry a high or critical
+finding that is still unresolved, and it may not name a corrective plan that is
+still open. Both rules exist because a record that claims more than its
+evidence supports, or that stays closed while work is outstanding, misdirects
+the next reader.
 """
 
 from __future__ import annotations
@@ -25,6 +33,7 @@ CLOSURE_RECORDS = tuple(
     ROOT / "plans/closure/routing-selection" / "010-status.md",
     ROOT / "plans/closure/request-admission-wire" / "011-status.md",
     ROOT / "plans/closure/coordinator-lifecycle" / "001-status.md",
+    ROOT / "plans/closure/planning-governance" / "003-status.md",
 )
 
 RESULT_VALUES = {"pass", "fail", "partial", "not run"}
@@ -409,3 +418,168 @@ def test_invalid_section_ten_severity_is_rejected() -> None:
     )
     problems = section_ten_severity_problems(sample)
     assert problems, "an out-of-vocabulary section 10 severity was accepted"
+
+
+OPEN_PLAN_STATUSES = ("ready", "active", "blocked", "closing")
+RESOLVED_ACTION_RE = re.compile(r"^resolved\b", re.IGNORECASE)
+PLAN_LINK_RE = re.compile(
+    r"plans/implementation/(?P<subsystem>[A-Za-z0-9\-]+)/(?P<number>\d{3})-[A-Za-z0-9\-]+\.md"
+)
+
+
+def _records() -> list[tuple[str, str, int, str, str]]:
+    """Return (relative path, subsystem, number, disposition, text) per record."""
+    records: list[tuple[str, str, int, str, str]] = []
+    for path in sorted((ROOT / "plans/closure").glob("*/*-status.md")):
+        text = path.read_text(encoding="utf-8")
+        statuses = STATUS_RE.findall(text)
+        disposition = statuses[0].split(":", 1)[1].strip() if statuses else ""
+        number = re.match(r"(\d{3})", path.name)
+        if number is None:
+            continue
+        records.append(
+            (
+                path.relative_to(ROOT).as_posix(),
+                path.parent.name,
+                int(number.group(1)),
+                disposition,
+                text,
+            )
+        )
+    return records
+
+
+def _plan_statuses() -> dict[str, str]:
+    """Return the declared status of every implementation plan."""
+    statuses: dict[str, str] = {}
+    for path in sorted((ROOT / "plans/implementation").glob("*/*.md")):
+        if path.name == "README.md":
+            continue
+        match = re.search(
+            r"^Status:\s*([A-Za-z]+)", path.read_text(encoding="utf-8"), re.MULTILINE
+        )
+        if match is not None:
+            statuses[path.relative_to(ROOT).as_posix()] = match.group(1).casefold()
+    return statuses
+
+
+def _finding_rows(text: str) -> list[tuple[str, str]]:
+    """Return the severity and required action of every finding row."""
+    section = _section_body(text, 10)
+    if section is None:
+        return []
+    rows: list[tuple[str, str]] = []
+    for table in _pipe_tables(section):
+        for row in table:
+            if len(row) < 4 or _is_separator_row(row):
+                continue
+            if row[0].strip().casefold() == "severity":
+                continue
+            rows.append((row[0], row[3]))
+    return rows
+
+
+def unresolved_severity_findings(text: str) -> list[str]:
+    """Report a high or critical finding whose required action is not closed."""
+    problems: list[str] = []
+    for severity, action in _finding_rows(text):
+        value = severity.strip().strip(chr(96)).casefold()
+        if value not in ("high", "critical"):
+            continue
+        if RESOLVED_ACTION_RE.match(action.strip()):
+            continue
+        problems.append(f"a {value} finding without a resolved required action")
+    return problems
+
+
+def open_corrective_plans(
+    text: str, subsystem: str, number: int, statuses: dict[str, str]
+) -> list[str]:
+    """Report a corrective plan the record names that is still open."""
+    problems: list[str] = []
+    for match in PLAN_LINK_RE.finditer(text):
+        if (
+            match.group("subsystem") == subsystem
+            and int(match.group("number")) == number
+        ):
+            continue
+        prefix = (
+            f"plans/implementation/{match.group('subsystem')}/{match.group('number')}-"
+        )
+        for plan, status in sorted(statuses.items()):
+            if not plan.startswith(prefix):
+                continue
+            if status in OPEN_PLAN_STATUSES:
+                problems.append(f"{plan} is {status}")
+    return problems
+
+
+def test_a_closed_record_carries_no_unresolved_high_severity_finding() -> None:
+    """A closed record may not leave a high or critical finding open."""
+    problems = [
+        f"{relative}: {problem}"
+        for relative, _subsystem, _number, disposition, text in _records()
+        if disposition.startswith("closed")
+        for problem in unresolved_severity_findings(text)
+    ]
+    assert not problems, "unresolved high-severity findings:\n" + "\n".join(problems)
+
+
+def test_a_closed_record_names_no_open_corrective_plan() -> None:
+    """A closed record may not name a corrective plan that is still open."""
+    statuses = _plan_statuses()
+    problems = [
+        f"{relative}: {problem}"
+        for relative, subsystem, number, disposition, text in _records()
+        if disposition.startswith("closed")
+        for problem in open_corrective_plans(text, subsystem, number, statuses)
+    ]
+    assert not problems, "open corrective plans in a closed record:\n" + "\n".join(
+        problems
+    )
+
+
+def test_an_unresolved_high_finding_is_rejected() -> None:
+    """A closed record with an open high finding fails the closure-claim rule."""
+    sample = (
+        "Status: closed\n"
+        "## 10. Unresolved findings\n"
+        "| Severity | Finding | Impact | Required action |\n"
+        "| --- | --- | --- | --- |\n"
+        "| high | The figure is wrong | The published number misleads | Fix it |\n"
+    )
+    problems = unresolved_severity_findings(sample)
+    assert problems, "an unresolved high finding was accepted"
+
+
+def test_a_resolved_high_finding_is_accepted() -> None:
+    """A high finding whose required action is resolved is not a defect."""
+    sample = (
+        "Status: closed\n"
+        "## 10. Unresolved findings\n"
+        "| Severity | Finding | Impact | Required action |\n"
+        "| --- | --- | --- | --- |\n"
+        "| high | The figure was wrong | It misled | Resolved by the fix |\n"
+    )
+    assert not unresolved_severity_findings(sample)
+
+
+def test_a_closed_record_naming_an_open_plan_is_rejected() -> None:
+    """A closed record that names a plan still in flight fails the rule."""
+    statuses = {"plans/implementation/request-admission-wire/012-plan.md": "ready"}
+    sample = (
+        "The corrective plan `plans/implementation/request-admission-wire/012-plan.md` "
+        "owns the remaining work.\n"
+    )
+    problems = open_corrective_plans(sample, "routing-selection", 10, statuses)
+    assert problems, "an open corrective plan in a closed record was accepted"
+
+
+def test_a_closed_record_naming_its_own_plan_is_accepted() -> None:
+    """The record's own source plan is not a corrective plan."""
+    statuses = {"plans/implementation/routing-selection/010-plan.md": "implemented"}
+    sample = (
+        "The source plan `plans/implementation/routing-selection/010-plan.md` "
+        "carries the implementation.\n"
+    )
+    assert not open_corrective_plans(sample, "routing-selection", 10, statuses)

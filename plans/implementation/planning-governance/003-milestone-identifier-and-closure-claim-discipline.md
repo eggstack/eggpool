@@ -1,6 +1,6 @@
 # Planning Governance Milestone 003 — Milestone identifier and closure-claim discipline
 
-Status: ready
+Status: implemented
 
 Repository baseline: `b407ea6c0fae08702f9cf68fe039ce4570d1e70a` (the audited tree, before the corrective set was registered)
 
@@ -73,9 +73,11 @@ to M012 corrective implementation"
 `plans/closure/request-admission-wire/011-status.md:17`,
 `plans/closure/coordinator-lifecycle/001-status.md:17`), and a fourth place
 calls the coordinator-lifecycle milestone itself "M012"
-(`plans/closure/coordinator-lifecycle/001-status.md:52`). The coordinator
-lifecycle subsystem has no M012; its milestone is M001. The bare number is
-already ambiguous in the repository: the literal M013 belongs to the public
+(`plans/closure/coordinator-lifecycle/001-status.md:52`). The
+coordinator-lifecycle subsystem owns no milestone 012; its milestone is
+`coordinator-lifecycle M001`. The bare number is
+already ambiguous in the repository: the literal `public-deployment M013`
+belongs to the public
 deployment subsystem (`plans/closure/public-deployment/013-status.md:1`),
 while a reader who was told "M013" could equally mean the coordinator
 lifecycle milestone that the session audited.
@@ -371,7 +373,8 @@ roadmap updates applied in the same commit.
   rules permit; anything else in them stays as it was written.
 - The new guards must be written so that a defect they cannot attribute
   fails as an unattributed finding rather than as a green run.
-- The repository already contains one M013 in another subsystem. Any guard
+- The repository already contains one `public-deployment M013` in another
+  subsystem. Any guard
   that resolves milestone numbers must resolve them per subsystem.
 - Do not touch the wire kernel, the console, or the operator pricing path
   here; each belongs to its own corrective milestone.
