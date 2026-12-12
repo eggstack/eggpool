@@ -1,6 +1,6 @@
 # Deployment Capacity Milestone 3 — Volume-Proportional Retention
 
-Status: ready
+Status: implemented
 
 Repository baseline: `987c8398` (branch `feat/routing-exposure-provider-family-correction`),
 schema head v86. This milestone claims no migration: `idx_requests_started`
