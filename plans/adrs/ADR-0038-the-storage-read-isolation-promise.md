@@ -1,6 +1,6 @@
 # ADR-0038: The storage read-isolation promise
 
-Status: proposed
+Status: accepted
 
 Date: 2026-12-12
 
@@ -48,6 +48,15 @@ The documentation describes the leaf as something it is not:
 - `docs/raspberry-pi.md:95` says "use 2 for a separate stats connection".
 - `docs/opencode-stream-stability.md:115` says "2 is sufficient for
   dashboards; raise to 4 if the dashboard itself lags".
+- `rust/config.sbc.example.toml:31` sets it in the small-computer
+  template, and `docs/deployment.md:1543`, `docs/deployment.md:1566`,
+  `docs/deployment.md:1584`, and `docs/raspberry-pi.md:114` set it in
+  worked examples.
+- `scripts/qualification_sbc.py:1551` reads the key out of a rendered
+  configuration and reports it as `database_worker_threads` in the
+  physical benchmark’s cadence facts, and
+  `tests/tooling/fixtures/qualification/sbc-benchmark.toml:32` and
+  `tests/tooling/test_qualification_sbc.py:415` pin it.
 
 The runtime is one connection, one gate, one worker
 (`architecture/deep-dive-database.md:13`). The console already tells the
@@ -168,7 +177,7 @@ isolated when it is contending with the request path for the same gate.
 
 ## Decision
 
-Proposed: **Option A**, with the compatibility rule stated below. M005
+**Option A** is selected, with the compatibility rule stated below. M005
 implements this decision as written; it does not implement it partly.
 
 1. `database.worker_threads` leaves the configuration surface: the field,
@@ -178,11 +187,12 @@ implements this decision as written; it does not implement it partly.
    WAL with `synchronous = "NORMAL"`. The runtime's storage topology does
    not move.
 3. The loader keeps accepting `database.worker_threads` for one release
-   after the removal. A file that still carries it loads, the leaf is
-   ignored, and the instance prints one bounded startup notice naming the
-   retired key and the release in which it stops being accepted. The
-   tolerated key is removed in a later release by a separate milestone; the
-   notice is the only trace it leaves.
+   after the removal. The removal lands in 0.9.0, so the key is tolerated
+   in 0.9.0 and stops being accepted in 0.9.1. A file that still carries it
+   loads, the leaf is ignored, and the instance prints one bounded startup
+   notice naming the retired key and the release in which it stops being
+   accepted. The tolerated key is removed in 0.9.1 by a separate milestone;
+   the notice is the only trace it leaves.
 4. The console's "Stats DB" card keeps reporting the truth it already
    reports - "shared", "single serialized SQLite owner" - and the operator
    documents point at it as the place the storage topology is described.
@@ -219,7 +229,7 @@ implements this decision as written; it does not implement it partly.
 ### Neutral or deferred
 
 - The database layer's ability to open a `mode=ro` connection
-  (`rust/src/db/connection.rs:449`) stays; it is used by the backup
+  (`rust/src/db/connection.rs:450`) stays; it is used by the backup
   primitive, not by the request path.
 - M005's implementation is bounded to the configuration surface, the
   operator documents, the console card, and the one-release loader
@@ -232,8 +242,9 @@ The configuration surface changes. The database block deserializes with
 `deny_unknown_fields` (`rust/src/config.rs:131`), so a file that still
 carries `database.worker_threads` fails to load the moment the field is
 removed. Decision 3 is what prevents that: the loader tolerates the
-retired key for one release, ignores its value, and prints one bounded
-startup notice. No migration, no schema change, and no stored value is
+retired key in 0.9.0, ignores its value, and prints one bounded startup
+notice naming the key and the 0.9.1 release in which the key stops being
+accepted. No migration, no schema change, and no stored value is
 involved; the change is in the configuration parser and in the operator
 documents.
 
