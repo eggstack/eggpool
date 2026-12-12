@@ -349,7 +349,9 @@ Class: infrastructure
 Objective: resolve the contradiction between the documented read-only
 stats/dashboard connection and the single-gate contract, one way or the other.
 
-Dependencies: a new accepted ADR (hard).
+Dependencies: a new accepted ADR (hard). The draft is
+`plans/adrs/ADR-0038-the-storage-read-isolation-promise.md`; it is proposed,
+not accepted, so the milestone stays blocked until it is.
 
 Deliverable boundary: either a second read-only connection with its own
 ownership, fence, and qualification, or the removal of `worker_threads` and
@@ -463,5 +465,5 @@ ADR or removed from the documentation.
 | 2 | closed | `plans/implementation/deployment-capacity/002-fused-admission-read.md` | `plans/closure/deployment-capacity/002-status.md` | None. |
 | 3 | closed | `plans/implementation/deployment-capacity/003-volume-proportional-retention.md` | `plans/closure/deployment-capacity/003-status.md` | None. |
 | 4 | closed | `plans/implementation/deployment-capacity/004-public-code-owned-admission-defaults.md` | `plans/closure/deployment-capacity/004-status.md` | None. |
-| 5 | blocked | — | — | Hard: a new accepted ADR on storage read isolation. |
+| 5 | blocked | — | — | Hard: a new accepted ADR on storage read isolation; `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` is proposed and not yet accepted. |
 | 6 | blocked | — | — | Hard: `public-deployment` M008, itself blocked on representative hardware. |
