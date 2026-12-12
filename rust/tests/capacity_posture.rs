@@ -14,12 +14,28 @@ use eggpool::deployment::{
 };
 use tempfile::tempdir;
 
+/// Which admission rate the configuration declares.
+///
+/// The posture's own prerequisite asks for one declared admission rate, so
+/// the configuration names either half or neither.
+#[derive(Clone, Copy)]
+enum Admission {
+    None,
+    Global,
+    Principal,
+}
+
 /// A configuration body with one provider and the named capacity leaf.
 ///
 /// The deployment profile stays `local`: the posture is an independent axis,
 /// so the public prerequisites are exercised without dragging the
 /// operator-public profile's own prerequisites into the fixture.
-fn config_body(capacity: &str, accounts: usize, pool_timeout_s: f64, admission: bool) -> String {
+fn config_body(
+    capacity: &str,
+    accounts: usize,
+    pool_timeout_s: f64,
+    admission: Admission,
+) -> String {
     let mut body = String::new();
     body.push_str("[deployment]\nprofile = \"local\"\n");
     if !capacity.is_empty() {
@@ -39,8 +55,14 @@ fn config_body(capacity: &str, accounts: usize, pool_timeout_s: f64, admission: 
         ));
     }
     body.push_str("[providers.provider-a.auth]\nmode = \"none\"\n");
-    if admission {
-        body.push_str("\n[admission_fairness]\nglobal_requests_per_minute = 1200\n");
+    match admission {
+        Admission::None => {}
+        Admission::Global => {
+            body.push_str("\n[admission_fairness]\nglobal_requests_per_minute = 1200\n");
+        }
+        Admission::Principal => {
+            body.push_str("\n[admission_fairness]\nrequests_per_minute_per_principal = 120\n");
+        }
     }
     body
 }
@@ -70,7 +92,7 @@ fn check_config(path: &Path) -> (bool, String) {
 #[test]
 fn an_absent_capacity_leaf_inherits_the_local_posture() {
     let directory = tempdir().expect("temporary directory");
-    let path = write_config(directory.path(), &config_body("", 1, 30.0, false));
+    let path = write_config(directory.path(), &config_body("", 1, 30.0, Admission::None));
     let (success, output) = check_config(&path);
     assert!(success, "check-config failed: {output}");
     assert!(
@@ -82,7 +104,10 @@ fn an_absent_capacity_leaf_inherits_the_local_posture() {
 #[test]
 fn a_declared_local_posture_is_reported_as_declared() {
     let directory = tempdir().expect("temporary directory");
-    let path = write_config(directory.path(), &config_body("local", 1, 30.0, false));
+    let path = write_config(
+        directory.path(),
+        &config_body("local", 1, 30.0, Admission::None),
+    );
     let (success, output) = check_config(&path);
     assert!(success, "check-config failed: {output}");
     assert!(
@@ -96,7 +121,30 @@ fn a_declared_public_posture_with_satisfied_prerequisites_is_reported_as_declare
     let directory = tempdir().expect("temporary directory");
     // Two enabled accounts at the default 32 connections reach the 64
     // connection fan-in the public posture requires.
-    let path = write_config(directory.path(), &config_body("public", 2, 10.0, true));
+    let path = write_config(
+        directory.path(),
+        &config_body("public", 2, 10.0, Admission::Global),
+    );
+    let (success, output) = check_config(&path);
+    assert!(success, "check-config failed: {output}");
+    assert!(
+        output.contains("Capacity posture: public (declared)"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_declared_public_posture_accepts_the_half_the_code_owned_default_supplies() {
+    // The posture's own prerequisite asks for one declared admission rate,
+    // not two. A configuration that names only the per-principal rate is
+    // accepted, because the code-owned public default supplies the
+    // instance-wide half, so the posture and the defaults are proved
+    // together.
+    let directory = tempdir().expect("temporary directory");
+    let path = write_config(
+        directory.path(),
+        &config_body("public", 2, 10.0, Admission::Principal),
+    );
     let (success, output) = check_config(&path);
     assert!(success, "check-config failed: {output}");
     assert!(
@@ -108,7 +156,10 @@ fn a_declared_public_posture_with_satisfied_prerequisites_is_reported_as_declare
 #[test]
 fn a_declared_public_posture_without_enough_fan_in_is_refused() {
     let directory = tempdir().expect("temporary directory");
-    let path = write_config(directory.path(), &config_body("public", 1, 10.0, true));
+    let path = write_config(
+        directory.path(),
+        &config_body("public", 1, 10.0, Admission::Global),
+    );
     let (success, output) = check_config(&path);
     assert!(!success, "a short fan-in must fail: {output}");
     assert!(
@@ -129,7 +180,10 @@ fn a_declared_public_posture_without_enough_fan_in_is_refused() {
 #[test]
 fn a_declared_public_posture_with_a_slow_pool_wait_is_refused() {
     let directory = tempdir().expect("temporary directory");
-    let path = write_config(directory.path(), &config_body("public", 2, 30.0, true));
+    let path = write_config(
+        directory.path(),
+        &config_body("public", 2, 30.0, Admission::Global),
+    );
     let (success, output) = check_config(&path);
     assert!(!success, "a slow pool wait must fail: {output}");
     assert!(output.contains("providers.<id>.pool_timeout_s"), "{output}");
@@ -138,7 +192,10 @@ fn a_declared_public_posture_with_a_slow_pool_wait_is_refused() {
 #[test]
 fn a_declared_public_posture_without_an_admission_rate_is_refused() {
     let directory = tempdir().expect("temporary directory");
-    let path = write_config(directory.path(), &config_body("public", 2, 10.0, false));
+    let path = write_config(
+        directory.path(),
+        &config_body("public", 2, 10.0, Admission::None),
+    );
     let (success, output) = check_config(&path);
     assert!(!success, "a missing admission rate must fail: {output}");
     assert!(
@@ -154,7 +211,10 @@ fn a_declared_public_posture_without_an_admission_rate_is_refused() {
 #[test]
 fn an_unknown_capacity_value_lists_the_accepted_vocabulary() {
     let directory = tempdir().expect("temporary directory");
-    let path = write_config(directory.path(), &config_body("datacenter", 1, 30.0, false));
+    let path = write_config(
+        directory.path(),
+        &config_body("datacenter", 1, 30.0, Admission::None),
+    );
     let (success, output) = check_config(&path);
     assert!(!success, "an unknown posture must fail: {output}");
     assert!(output.contains("inherit"), "{output}");

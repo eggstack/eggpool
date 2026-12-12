@@ -64,6 +64,11 @@ pub struct RuntimeGeneration {
     /// this instead of re-reading raw config, so request-time posture cannot
     /// diverge from the published candidate.
     deployment_profile: DeploymentProfile,
+    /// Resolved once from the candidate configuration, beside the deployment
+    /// profile. The request path reads this projection instead of re-resolving
+    /// the capacity posture per request, so a request cannot observe a
+    /// posture the published generation does not carry.
+    capacity: crate::deployment::ResolvedCapacity,
     /// Resolved once from the candidate configuration. The public surface
     /// renders from this snapshot, so a request never reads configuration or
     /// the operator's filesystem.
@@ -103,12 +108,14 @@ impl RuntimeGeneration {
         finalization: FinalizationSupervisor,
         public_site: Arc<crate::public_site::PublicSiteBranding>,
         billing_delivery: Option<crate::billing::delivery::BillingDeliveryClient>,
+        capacity: crate::deployment::ResolvedCapacity,
     ) -> Self {
         let deployment_profile = config.deployment_profile();
         Self {
             generation_id,
             config,
             deployment_profile,
+            capacity,
             public_site,
             billing_delivery,
             content_digest,
@@ -129,6 +136,16 @@ impl RuntimeGeneration {
     ) -> Arc<Self> {
         let finalization = inference.finalization_supervisor();
         let deployment_profile = config.deployment_profile();
+        // A compatibility constructor does not run the factory's fail-closed
+        // gate, so an unresolvable posture resolves to no declared posture
+        // here: the code-owned public defaults never apply to a generation
+        // whose posture was never checked.
+        let capacity = config
+            .capacity()
+            .unwrap_or(crate::deployment::ResolvedCapacity {
+                posture: crate::deployment::CapacityPosture::Local,
+                declaration: crate::deployment::CapacityDeclaration::Inherited,
+            });
         let billing_delivery = if deployment_profile == DeploymentProfile::PublicPaid {
             crate::billing::delivery::BillingDeliveryClient::new(&config.billing).ok()
         } else {
@@ -138,6 +155,7 @@ impl RuntimeGeneration {
             generation_id,
             config,
             deployment_profile,
+            capacity,
             public_site,
             billing_delivery,
             content_digest,
@@ -157,6 +175,15 @@ impl RuntimeGeneration {
     /// The profile this generation was published under.
     pub fn deployment_profile(&self) -> DeploymentProfile {
         self.deployment_profile
+    }
+
+    /// The capacity posture this generation was published under.
+    ///
+    /// The posture and its declaration are carried as two facts, so a
+    /// consumer can ask whether the posture is a declared public one without
+    /// re-deriving it from the configuration.
+    pub fn capacity(&self) -> crate::deployment::ResolvedCapacity {
+        self.capacity
     }
 
     /// The public-site branding this generation was published with.
@@ -668,7 +695,7 @@ impl RuntimeGenerationFactory {
         // The capacity posture is resolved by the same authority that
         // validates it, so a direct Rust caller cannot publish a generation
         // whose declared posture was never checked.
-        let _capacity = config.capacity()?;
+        let capacity = config.capacity()?;
         let billing_delivery = if deployment_profile == DeploymentProfile::PublicPaid {
             Some(
                 crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
@@ -782,6 +809,7 @@ impl RuntimeGenerationFactory {
             finalization,
             public_site,
             billing_delivery,
+            capacity,
         ));
         Ok(PreparedGeneration::new(
             generation,

@@ -169,8 +169,9 @@ max_tracked_principals = 4096
 
 Each principal's bucket is keyed by its authenticated user ID, so multiple
 agent credentials for one user share the same allowance. The global bucket,
-when configured, intersects the per-user rule. Rates are bounded to 1–60,000
-requests per minute; tracked principal state is bounded to 1–65,536 entries.
+when configured, intersects the per-user rule. The per-principal rate is
+bounded to 1–60,000 requests per minute and the instance-wide rate to
+1–600,000; tracked principal state is bounded to 1–65,536 entries.
 If the state table is full of recently active principals, a new principal is
 rejected with 429 until stale state can be reclaimed; EggPool does not evict a
 live bucket to grant extra traffic. Limiter state resets on restart, while
@@ -183,6 +184,14 @@ short-window allowance in `X-EggPool-Admission-Remaining`, plus the scope and
 60-second window. Malformed or oversized requests consume an admission token
 because the decision is made before body collection. No-rule installations
 take the existing admission path without allocating principal state.
+
+A declared public capacity posture supplies the rate you leave unset: 120
+requests per minute for one principal, and 180,000 a minute across the
+instance. A configured rate always wins, and a member's own rate tier
+narrows the per-principal rate. See
+[Capacity posture](deployment.md#the-code-owned-admission-defaults) for the
+precedence and for the arithmetic that sizes a bucket for a target request
+rate.
 
 ### Coding-agent compatibility
 

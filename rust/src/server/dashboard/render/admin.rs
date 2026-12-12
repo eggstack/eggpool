@@ -593,12 +593,25 @@ pub(in crate::server::dashboard) fn render_plans_admin(
     )
 }
 
+/// The live admission facts the console states.
+///
+/// The posture and the operator's own rates travel together because the
+/// console states the effective ceiling, and the effective ceiling is the
+/// posture applied to the operator's configuration.
+pub(in crate::server::dashboard) struct AdmissionCeiling {
+    /// The capacity posture the active generation was published under.
+    pub capacity: crate::deployment::ResolvedCapacity,
+    /// The operator's own short-window admission rates.
+    pub fairness: crate::config::AdmissionFairnessConfig,
+}
+
 pub(in crate::server::dashboard) fn render_profiles_admin(
     profiles: &[crate::model_policy::PolicyProfileSummary],
     rules: &[crate::model_policy::PolicyProfileRuleSummary],
     csrf: &str,
     prepaid_profile_id: Option<&str>,
     deployment_profile: crate::deployment::DeploymentProfile,
+    admission: &AdmissionCeiling,
     instance_budget_rules: &[crate::instance_budget::InstanceBudgetRule],
 ) -> String {
     let default_profile_id = profiles
@@ -677,6 +690,35 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
     } else {
         String::new()
     };
+    // The effective admission ceiling is never a number only the code knows.
+    // The resolver is the same one the request path uses, so the console
+    // states the ceiling that is actually in force.
+    let public_admission = if admission.capacity.is_declared_public() {
+        let effective = crate::request::resolve_effective_policy(&admission.fairness, None, true);
+        let per_principal_source = if admission
+            .fairness
+            .requests_per_minute_per_principal
+            .is_some()
+        {
+            "operator-configured"
+        } else {
+            "code-owned default"
+        };
+        let global_source = if admission.fairness.global_requests_per_minute.is_some() {
+            "operator-configured"
+        } else {
+            "code-owned default"
+        };
+        format!(
+            "<section class=\"panel\"><h2>Declared public admission ceiling</h2><p>This instance declares the public capacity posture, so the code-owned defaults fill any admission rate the operator left unset: {} requests per minute per principal ({per_principal_source}) and {} requests per minute across the instance ({global_source}). A configured rate always wins and is never replaced, rounded, or lowered; a member's own rate tier narrows the per-principal rate and is never raised by the default.</p><p>The refusal is the instance's existing short-window admission refusal: the same status, the same scope header, and the same retry delay as an operator-configured rate produces.</p></section>",
+            effective
+                .requests_per_minute_per_principal
+                .unwrap_or_default(),
+            effective.global_requests_per_minute.unwrap_or_default(),
+        )
+    } else {
+        String::new()
+    };
     let rows = profiles
         .iter()
         .map(|profile| {
@@ -723,7 +765,7 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
         })
         .collect::<String>();
     format!(
-        "{public_default}<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. The prepaid tier applies to prepaid-funded and free requests; clearing it uses each member's own profile, then the default member profile. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><div class=\"profile-designations\">{default_control}{prepaid_control}</div></section><section class=\"panel\"><h2>Create profile</h2><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' placeholder='inherit'></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
+        "{public_default}{public_admission}<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. The prepaid tier applies to prepaid-funded and free requests; clearing it uses each member's own profile, then the default member profile. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><div class=\"profile-designations\">{default_control}{prepaid_control}</div></section><section class=\"panel\"><h2>Create profile</h2><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' placeholder='inherit'></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
         html_escape(csrf)
     )
 }
@@ -943,13 +985,40 @@ pub(in crate::server::dashboard) fn render_my_usage(
 
 #[cfg(test)]
 mod operator_public_rate_default_tests {
-    use super::render_profiles_admin;
-    use crate::deployment::DeploymentProfile;
+    use super::{AdmissionCeiling, render_profiles_admin};
+    use crate::config::AdmissionFairnessConfig;
+    use crate::deployment::{CapacityDeclaration, CapacityPosture, DeploymentProfile};
+
+    /// The admission facts for the combinations the console distinguishes.
+    fn ceiling(
+        posture: CapacityPosture,
+        declaration: CapacityDeclaration,
+        fairness: &AdmissionFairnessConfig,
+    ) -> AdmissionCeiling {
+        AdmissionCeiling {
+            capacity: crate::deployment::ResolvedCapacity {
+                posture,
+                declaration,
+            },
+            fairness: fairness.clone(),
+        }
+    }
 
     #[test]
     fn public_profiles_show_default_and_readiness_but_local_does_not() {
-        let public =
-            render_profiles_admin(&[], &[], "", None, DeploymentProfile::PublicInvited, &[]);
+        let public = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Local,
+                CapacityDeclaration::Inherited,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
         assert!(public.contains(
             "2 concurrent requests, 30 requests per minute, and 20000 tokens per second"
         ));
@@ -958,7 +1027,102 @@ mod operator_public_rate_default_tests {
         ));
         assert!(public.contains("No spend cap is implied or provisioned"));
 
-        let local = render_profiles_admin(&[], &[], "", None, DeploymentProfile::Local, &[]);
+        let local = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::Local,
+            &ceiling(
+                CapacityPosture::Local,
+                CapacityDeclaration::Inherited,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
         assert!(!local.contains("Operator-public member rate default"));
+    }
+
+    #[test]
+    fn a_declared_public_posture_states_both_effective_admission_ceilings() {
+        let page = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Public,
+                CapacityDeclaration::Declared,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
+        assert!(page.contains("Declared public admission ceiling"));
+        assert!(page.contains("120 requests per minute per principal (code-owned default)"));
+        assert!(
+            page.contains("180000 requests per minute across the instance (code-owned default)")
+        );
+        // The notice states the precedence and names no account, credential,
+        // or upstream URL. The assertion is scoped to the notice, because the
+        // surrounding page legitimately names rate units such as tokens per
+        // second.
+        assert!(page.contains("A configured rate always wins"));
+        let notice = page
+            .split("<h2>Declared public admission ceiling</h2>")
+            .nth(1)
+            .and_then(|rest| rest.split("</section>").next())
+            .expect("the notice section is present");
+        for forbidden in ["api_key", "http://", "https://", "@", "password", "secret"] {
+            assert!(
+                !notice.contains(forbidden),
+                "{forbidden} must not be named by the notice"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_rate_is_stated_as_the_operator_s_own_value() {
+        let configured = AdmissionFairnessConfig {
+            requests_per_minute_per_principal: Some(45),
+            global_requests_per_minute: Some(9_000),
+            ..AdmissionFairnessConfig::default()
+        };
+        let page = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Public,
+                CapacityDeclaration::Declared,
+                &configured,
+            ),
+            &[],
+        );
+        assert!(page.contains("45 requests per minute per principal (operator-configured)"));
+        assert!(
+            page.contains("9000 requests per minute across the instance (operator-configured)")
+        );
+        assert!(!page.contains("120 requests per minute per principal"));
+    }
+
+    #[test]
+    fn an_inherited_public_posture_states_no_admission_ceiling() {
+        let page = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Public,
+                CapacityDeclaration::Inherited,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
+        assert!(!page.contains("Declared public admission ceiling"));
     }
 }

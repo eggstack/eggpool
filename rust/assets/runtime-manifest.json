@@ -26,7 +26,7 @@
       "path": "config/config.example.toml",
       "category": "configuration-template",
       "source": "rust/config.example.toml",
-      "sha256": "747805ec3074b4fa5ea6336473e3c567f6a69d855a6bed221cb0acc047628e0b",
+      "sha256": "0f3acee23166cb2bdcd9527b9443da9c44b874a5a5d70dd3c7c199dc40de6640",
       "identity": "exact"
     },
     {

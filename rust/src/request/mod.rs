@@ -20,7 +20,7 @@ pub use admission::{
     validate_responses_stateless_policy,
 };
 pub(crate) use admission_fairness::{
-    AdmissionFairnessDecision, AdmissionFairnessLimiter, AdmissionFairnessPolicy,
+    AdmissionFairnessDecision, AdmissionFairnessLimiter, resolve_effective_policy,
 };
 pub(crate) use token_rate::{TokenRateDecision, TokenRateLimiter};
 

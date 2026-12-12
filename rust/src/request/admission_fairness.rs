@@ -30,6 +30,67 @@ impl AdmissionFairnessPolicy {
     }
 }
 
+/// Resolve the effective short-window admission policy.
+///
+/// The precedence is stated once, here, because three surfaces read it: the
+/// request path, the startup notice, and the console. The order is:
+///
+/// 1. the operator's configured value wins, and is never overridden,
+///    rounded, or replaced;
+/// 2. the member's own rate tier narrows the per-principal rate the way it
+///    always has, and the code-owned default never raises it;
+/// 3. the code-owned public default fills the rate the operator left unset,
+///    and only for a declared public capacity posture.
+///
+/// A member tier below the code-owned default is therefore not raised by it,
+/// and an instance that did not declare a public posture resolves exactly the
+/// rates it resolved before this function existed.
+pub(crate) fn resolve_effective_policy(
+    configured: &crate::config::AdmissionFairnessConfig,
+    member_rate_per_minute: Option<u32>,
+    declared_public_capacity: bool,
+) -> AdmissionFairnessPolicy {
+    let public_per_principal = declared_public_capacity
+        .then_some(crate::deployment::PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL);
+    let public_global =
+        declared_public_capacity.then_some(crate::deployment::PUBLIC_GLOBAL_REQUESTS_PER_MINUTE);
+    AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: effective_principal_rate(
+            configured.requests_per_minute_per_principal,
+            member_rate_per_minute,
+            public_per_principal,
+        ),
+        global_requests_per_minute: effective_global_rate(
+            configured.global_requests_per_minute,
+            public_global,
+        ),
+        max_tracked_principals: configured.max_tracked_principals,
+    }
+}
+
+/// A member tier narrows the configured instance baseline for one principal
+/// and never widens it. The code-owned default is the last fallback: it
+/// supplies the rate only when neither the operator nor the member supplied
+/// one.
+fn effective_principal_rate(
+    configured: Option<u32>,
+    profile: Option<u32>,
+    fallback: Option<u32>,
+) -> Option<u32> {
+    match (configured, profile) {
+        (Some(configured), Some(profile)) => Some(configured.min(profile)),
+        (Some(configured), None) => Some(configured),
+        (None, Some(profile)) => Some(profile),
+        (None, None) => fallback,
+    }
+}
+
+/// The global rate keeps its own two-step resolution: the operator's value,
+/// then the code-owned default.
+fn effective_global_rate(configured: Option<u32>, fallback: Option<u32>) -> Option<u32> {
+    configured.or(fallback)
+}
+
 /// Result of one authenticated admission decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionFairnessDecision {
@@ -377,5 +438,144 @@ mod tests {
             }
             assert_eq!(limiter.principal_count(), principal_count);
         }
+    }
+
+    /// A configuration carrying the two operator-facing rate leaves.
+    fn fairness_config(
+        per_principal: Option<u32>,
+        global: Option<u32>,
+    ) -> crate::config::AdmissionFairnessConfig {
+        crate::config::AdmissionFairnessConfig {
+            requests_per_minute_per_principal: per_principal,
+            global_requests_per_minute: global,
+            ..crate::config::AdmissionFairnessConfig::default()
+        }
+    }
+
+    #[test]
+    fn an_instance_without_a_declared_public_posture_resolves_exactly_as_before() {
+        let configured = fairness_config(Some(60), Some(600));
+        let resolved = resolve_effective_policy(&configured, Some(10), false);
+        assert_eq!(resolved.requests_per_minute_per_principal, Some(10));
+        assert_eq!(resolved.global_requests_per_minute, Some(600));
+
+        let unset = fairness_config(None, None);
+        let resolved = resolve_effective_policy(&unset, Some(10), false);
+        assert_eq!(
+            resolved.requests_per_minute_per_principal,
+            Some(10),
+            "a profile ceiling enables the bucket when the baseline is unset"
+        );
+        assert_eq!(resolved.global_requests_per_minute, None);
+
+        let resolved = resolve_effective_policy(&unset, None, false);
+        assert_eq!(resolved.requests_per_minute_per_principal, None);
+        assert_eq!(resolved.global_requests_per_minute, None);
+    }
+
+    #[test]
+    fn the_code_owned_public_default_fills_only_what_the_operator_left_unset() {
+        let unset = fairness_config(None, None);
+        let resolved = resolve_effective_policy(&unset, None, true);
+        assert_eq!(
+            resolved.requests_per_minute_per_principal,
+            Some(crate::deployment::PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL)
+        );
+        assert_eq!(
+            resolved.global_requests_per_minute,
+            Some(crate::deployment::PUBLIC_GLOBAL_REQUESTS_PER_MINUTE)
+        );
+
+        let half = fairness_config(Some(45), None);
+        let resolved = resolve_effective_policy(&half, None, true);
+        assert_eq!(resolved.requests_per_minute_per_principal, Some(45));
+        assert_eq!(
+            resolved.global_requests_per_minute,
+            Some(crate::deployment::PUBLIC_GLOBAL_REQUESTS_PER_MINUTE),
+            "the unset half is filled and the declared half is untouched"
+        );
+    }
+
+    #[test]
+    fn the_code_owned_global_default_is_the_capacity_in_force() {
+        // The global backstop is the instance's own envelope, so the test
+        // drives that bucket to exhaustion and reads the refusal scope. The
+        // per-principal rule never becomes the binding constraint because
+        // each request arrives under a distinct principal.
+        let configured = fairness_config(None, None);
+        let policy = resolve_effective_policy(&configured, None, true);
+        let per_principal = policy
+            .requests_per_minute_per_principal
+            .expect("the per-principal default is in force");
+        let global = policy
+            .global_requests_per_minute
+            .expect("the global default is in force");
+        assert_eq!(global, crate::deployment::PUBLIC_GLOBAL_REQUESTS_PER_MINUTE);
+
+        let limiter = Limiter::default();
+        let now = Instant::now();
+        let mut admitted = 0_u32;
+        for index in 0..(global / per_principal) {
+            let principal = format!("principal-{index}");
+            for _ in 0..per_principal {
+                match limiter.admit_at(policy, Some(&principal), now) {
+                    Decision::Allowed { .. } => admitted += 1,
+                    other => panic!("an unexpected decision: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            admitted, global,
+            "the global bucket holds exactly the code-owned capacity"
+        );
+        match limiter.admit_at(policy, Some("principal-after"), now) {
+            Decision::Limited { scope, .. } => assert_eq!(
+                scope, "global",
+                "the exhausted instance-wide bucket refuses with the global scope"
+            ),
+            other => panic!("an unexpected decision: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_explicit_operator_rate_is_never_replaced_by_the_code_owned_default() {
+        let configured = fairness_config(Some(7), Some(9));
+        let resolved = resolve_effective_policy(&configured, None, true);
+        assert_eq!(resolved.requests_per_minute_per_principal, Some(7));
+        assert_eq!(resolved.global_requests_per_minute, Some(9));
+    }
+
+    #[test]
+    fn a_member_tier_wins_over_the_code_owned_default_and_is_never_raised_by_it() {
+        let unset = fairness_config(None, None);
+
+        let below = resolve_effective_policy(&unset, Some(30), true);
+        assert_eq!(
+            below.requests_per_minute_per_principal,
+            Some(30),
+            "a member tier below the default is not raised by it"
+        );
+
+        let above = resolve_effective_policy(&unset, Some(1_000), true);
+        assert_eq!(
+            above.requests_per_minute_per_principal,
+            Some(1_000),
+            "the member's own entitlement wins over the code-owned default"
+        );
+
+        let narrowed = resolve_effective_policy(&fairness_config(Some(5), None), Some(30), true);
+        assert_eq!(
+            narrowed.requests_per_minute_per_principal,
+            Some(5),
+            "the configured baseline and the member tier still intersect"
+        );
+    }
+
+    #[test]
+    fn the_tracked_principal_bound_is_carried_through() {
+        let mut configured = fairness_config(None, None);
+        configured.max_tracked_principals = 17;
+        let resolved = resolve_effective_policy(&configured, None, true);
+        assert_eq!(resolved.max_tracked_principals, 17);
     }
 }

@@ -435,7 +435,15 @@ weekly_microdollars = 30000000
 monthly_microdollars = 60000000
 
 # Optional process-local short-window admission controls. Omitted rates leave
-# that rule disabled. Each configured rate is a 60-second token-bucket capacity.
+# that rule disabled. Each configured rate is a 60-second token-bucket
+# capacity, so the per-minute value divided by 60 is the sustained rate.
+#
+# A declared `public` capacity posture supplies the rate you leave unset: 120
+# requests per minute for one principal, and 180000 requests per minute
+# across the instance. A configured rate always wins and is never replaced,
+# and a member's own rate tier narrows the per-principal rate. Bounds:
+# 1-60000 per principal, 1-600000 across the instance, 1-65536 tracked
+# principals.
 [admission_fairness]
 # requests_per_minute_per_principal = 120
 # global_requests_per_minute = 1200

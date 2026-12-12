@@ -32,6 +32,16 @@ adapts the response, and converges durable state.
   Throttles are 429 with `Retry-After` and
   `short_window_rate_limited`; successful admissions expose bounded remaining
   allowance headers.
+- The effective rates are resolved once, in
+  `request/admission_fairness.rs::resolve_effective_policy`: the operator's
+  configured rate wins, the member's own rate tier narrows the per-principal
+  rate, and a declared public capacity posture
+  (`deployment.rs::ResolvedCapacity::is_declared_public`) supplies the
+  code-owned default for the rate the operator left unset. The posture is
+  projected onto the generation
+  (`runtime_lifecycle/generation.rs::RuntimeGeneration::capacity`), so the
+  request path reads a resolved value and never re-resolves the posture, and a
+  `local` or inherited posture resolves exactly the rates it resolved before.
 - Declared `Content-Length` above the live limit is rejected before polling
   (413); malformed `Content-Length` is 400. A 32 KiB initial
   `RawBodyReservation` is taken against `effective_ceiling()` =

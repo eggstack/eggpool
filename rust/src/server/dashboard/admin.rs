@@ -694,12 +694,25 @@ pub(in crate::server) async fn profiles_page(
             Ok(rules) => rules,
             Err(_) => return degraded("profile administration unavailable"),
         };
+    // The posture and the admission rates are read from the active
+    // generation, so the console states the ceiling that is in force now: the
+    // admission rates are live-reloadable and the posture is restart-required.
+    let lease = match state.runtime.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return degraded("runtime unavailable"),
+    };
+    let admission = AdmissionCeiling {
+        capacity: lease.generation().capacity(),
+        fairness: lease.generation().config().admission_fairness.clone(),
+    };
+    drop(lease);
     let body = render_profiles_admin(
         &profiles,
         &rules,
         &csrf,
         prepaid_profile_id.as_deref(),
         state.server.deployment_profile,
+        &admission,
         &instance_budget_rules,
     );
     dashboard_page_with_body(

@@ -2722,19 +2722,30 @@ impl Config {
         validate_registration(&self.registration)?;
         validate_billing(&self.billing)?;
         validate_payments(&self.payments)?;
-        for (name, rate) in [
+        // The two leaves have different ceilings, because they measure
+        // different things. The per-principal rate is one caller's share of
+        // the instance, so sixty thousand a minute is already an extreme
+        // ceiling for a single caller. The global rate is the instance's own
+        // envelope: a public deployment sized for several thousand requests
+        // per second needs a ceiling the code-owned default sits below, and
+        // the operator must be able to express a larger envelope explicitly.
+        // The code-owned default is therefore never stricter than the
+        // operator's own maximum.
+        for (name, rate, maximum) in [
             (
                 "admission_fairness.requests_per_minute_per_principal",
                 self.admission_fairness.requests_per_minute_per_principal,
+                60_000_u32,
             ),
             (
                 "admission_fairness.global_requests_per_minute",
                 self.admission_fairness.global_requests_per_minute,
+                600_000,
             ),
         ] {
-            if rate.is_some_and(|rate| rate == 0 || rate > 60_000) {
+            if rate.is_some_and(|rate| rate == 0 || rate > maximum) {
                 return Err(ConfigError::validation(format!(
-                    "{name} must be between 1 and 60000 when set"
+                    "{name} must be between 1 and {maximum} when set"
                 )));
             }
         }
@@ -3995,7 +4006,7 @@ mod tests {
         assert!(config.validate().is_ok());
 
         config.admission_fairness.requests_per_minute_per_principal = Some(1);
-        config.admission_fairness.global_requests_per_minute = Some(60_000);
+        config.admission_fairness.global_requests_per_minute = Some(600_000);
         config.admission_fairness.max_tracked_principals = 65_536;
         assert!(config.validate().is_ok());
 
@@ -4003,10 +4014,20 @@ mod tests {
             let mut invalid = Config::default();
             invalid.admission_fairness.requests_per_minute_per_principal = rate;
             assert!(invalid.validate().is_err());
+        }
+        // The global rate carries the instance's envelope, so its ceiling is
+        // higher than one caller's share.
+        for rate in [Some(0), Some(600_001)] {
             let mut invalid = Config::default();
             invalid.admission_fairness.global_requests_per_minute = rate;
             assert!(invalid.validate().is_err());
         }
+        // The code-owned global default must be expressible by an operator,
+        // so the operator's own ceiling is never stricter than it.
+        let mut at_the_ceiling = Config::default();
+        at_the_ceiling.admission_fairness.global_requests_per_minute =
+            Some(crate::deployment::PUBLIC_GLOBAL_REQUESTS_PER_MINUTE);
+        assert!(at_the_ceiling.validate().is_ok());
 
         for limit in [0, 65_537] {
             let mut invalid = Config::default();

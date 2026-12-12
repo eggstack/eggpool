@@ -162,6 +162,49 @@ in-flight request must not observe two postures.
 is sized for public traffic. It is not a measured capacity claim and it is not
 a service-level agreement; measuring what a posture actually carried is a
 separate milestone that needs representative hardware.
+#### The code-owned admission defaults
+
+A declared `public` posture supplies the short-window admission rate you left
+unset. Two code-owned defaults exist:
+
+| Default | Value | Scope |
+|---|---|---|
+| `requests_per_minute_per_principal` | 120 | one caller's share of the instance |
+| `global_requests_per_minute` | 180000 | the instance-wide backstop (3,000 requests a second) |
+
+The precedence is fixed and never inverts:
+
+1. your configured rate wins. It is never replaced, rounded, or lowered.
+2. the member's own rate tier narrows the per-principal rate, and the default
+   never raises it.
+3. the code-owned default fills the rate you left unset, and only for a
+   declared `public` posture.
+
+A declared posture therefore fills exactly the half you did not configure,
+which is what the prerequisite above asks for: one declared admission rate,
+not two. `local` and `inherit` are unchanged - no rate, no ceiling, and no
+refusal moves on an instance that did not declare a public posture.
+
+The refusal is the instance's existing short-window admission refusal: the
+same `429`, the same `X-EggPool-Admission-Scope` header, and the same
+`Retry-After` value a configured rate produces. The default chooses which
+rate applies; it never widens authentication, authorization, model policy,
+budget enforcement, or exposure.
+
+**Sizing a bucket for a target request rate.** Each rate is a 60-second token
+bucket, so its capacity is the per-minute allowance and the sustained rate is
+the capacity divided by 60. A caller you want to sustain at 10 requests a
+second needs `requests_per_minute_per_principal = 600`. An instance you want
+to sustain at 3,000 requests a second needs `global_requests_per_minute =
+180000`. The bucket starts full, so a burst of that size is admitted
+immediately and the sustained rate is what refills it. The per-principal rate
+is bounded to 60,000 a minute and the global rate to 600,000, so both
+code-owned defaults are themselves expressible by an operator.
+
+The effective ceiling is never a number only the code knows: the console
+states both effective values and their source on the profiles page
+(`/profiles`), and a declared public posture prints one startup notice
+naming them.
 
 ### Retention pacing
 

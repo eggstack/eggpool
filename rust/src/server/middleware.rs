@@ -776,15 +776,15 @@ pub(super) async fn admit_inference_body(
         }
         None => None,
     };
-    let per_principal_rate = effective_principal_rate(
-        active_fairness.requests_per_minute_per_principal,
+    // The capacity posture is projected onto the generation, so the request
+    // path reads a resolved value instead of re-resolving the posture. The
+    // precedence between the operator's rate, the member's tier, and the
+    // code-owned public default is stated once, in the resolver.
+    let fairness_policy = crate::request::resolve_effective_policy(
+        active_fairness,
         profile_minute_rate,
+        lease.generation().capacity().is_declared_public(),
     );
-    let fairness_policy = crate::request::AdmissionFairnessPolicy {
-        requests_per_minute_per_principal: per_principal_rate,
-        global_requests_per_minute: active_fairness.global_requests_per_minute,
-        max_tracked_principals: active_fairness.max_tracked_principals,
-    };
     let fairness_headers = match state.admission_fairness.admit_at(
         fairness_policy,
         principal_id.as_deref(),
@@ -941,16 +941,6 @@ fn backpressure_response(surface: crate::wire::ir::ClientSurface, detail: Vec<u8
     response
 }
 
-/// A profile ceiling narrows the configured instance baseline for one
-/// principal and never widens it. `None` on both sides leaves the bucket off.
-fn effective_principal_rate(configured: Option<u32>, profile: Option<u32>) -> Option<u32> {
-    match (configured, profile) {
-        (Some(configured), Some(profile)) => Some(configured.min(profile)),
-        (configured, None) => configured,
-        (None, Some(profile)) => Some(profile),
-    }
-}
-
 fn fairness_limited_response(
     surface: crate::wire::ir::ClientSurface,
     retry_after_seconds: u64,
@@ -1100,10 +1090,9 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeploymentProfile, effective_principal_rate, fixed_key, is_public_model_page_path,
-        is_public_site_path, is_unconditionally_public, legacy_server_key_allowed,
-        personal_credential_allowed, provided_api_key, requires_auth, sign_in_handoff_applies,
-        verify_api_key,
+        DeploymentProfile, fixed_key, is_public_model_page_path, is_public_site_path,
+        is_unconditionally_public, legacy_server_key_allowed, personal_credential_allowed,
+        provided_api_key, requires_auth, sign_in_handoff_applies, verify_api_key,
     };
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -1116,19 +1105,6 @@ mod tests {
         assert!(!legacy_server_key_allowed(Some("admin_initialized")));
         assert!(!legacy_server_key_allowed(Some("managed")));
         assert!(!legacy_server_key_allowed(None));
-    }
-
-    #[test]
-    fn a_profile_minute_ceiling_intersects_the_configured_baseline() {
-        assert_eq!(effective_principal_rate(Some(60), Some(10)), Some(10));
-        assert_eq!(effective_principal_rate(Some(10), Some(60)), Some(10));
-        assert_eq!(effective_principal_rate(Some(60), None), Some(60));
-        assert_eq!(
-            effective_principal_rate(None, Some(10)),
-            Some(10),
-            "a profile ceiling enables the bucket when the baseline is unset"
-        );
-        assert_eq!(effective_principal_rate(None, None), None);
     }
 
     #[test]

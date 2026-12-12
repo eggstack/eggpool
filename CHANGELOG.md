@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A declared public capacity posture supplies the admission rate the operator
+  left unset.** The short-window admission limiter had two operator-facing
+  rate leaves and no default, so an instance that declared the public
+  capacity posture and configured one of them ran with the other rule
+  disabled and a single caller could take the whole instance. A declared
+  public posture now supplies 120 requests per minute for one principal and
+  180,000 a minute across the instance for the half the operator did not
+  configure. A configured rate always wins and is never replaced, rounded, or
+  lowered; a member's own rate tier narrows the per-principal rate and is
+  never raised by the default; `local` and inherited postures are unchanged.
+  The refusal is the instance's existing admission refusal - the same `429`,
+  the same `X-EggPool-Admission-Scope` header, and the same `Retry-After` -
+  and the console and a startup notice state both effective values, so the
+  ceiling is never a number only the code knows. The instance-wide rate's own
+  configurable ceiling moves from 60,000 to 600,000 requests per minute, so
+  the code-owned default is expressible by an operator.
 - **An instance states its intended capacity, and a declared public posture
   that is not backed by the facts it needs refuses to start.** The deployment
   profile says who an instance serves; it did not say what the instance is

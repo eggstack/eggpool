@@ -1318,6 +1318,19 @@ pub async fn run_with_digest(
             "operator-public member rate default applies"
         );
     }
+    // A declared public capacity posture supplies the admission rates the
+    // operator left unset. The notice names the two effective ceilings, so
+    // the number is never one only the code knows. It carries no account,
+    // credential, or upstream URL.
+    if let Some((requests_per_minute_per_principal, global_requests_per_minute)) =
+        declared_public_admission_ceilings(&config)
+    {
+        tracing::info!(
+            requests_per_minute_per_principal,
+            global_requests_per_minute,
+            "declared public capacity posture admission ceiling applies"
+        );
+    }
     let runtime = ServerRuntime::new(process, manager, config).with_control_server(control_server);
     let result = runtime.serve_listener(listener).await.map(|_| ());
     let clear_result = process::clear_pid_if_matches(&pid_path, std::process::id() as i32);
@@ -1326,6 +1339,31 @@ pub async fn run_with_digest(
         (Ok(()), Err(error)) => Err(ServerError::Process(error)),
         (Ok(()), Ok(_)) => Ok(()),
     }
+}
+
+/// The effective admission ceilings a declared public capacity posture
+/// applies.
+///
+/// The two integers are what the startup notice names, so the effective
+/// ceiling is never a number only the code knows. The function returns
+/// `None` for an instance that did not declare a public posture, and it carries
+/// no account, credential, or upstream URL.
+fn declared_public_admission_ceilings(config: &Config) -> Option<(u32, u32)> {
+    let declared = config
+        .capacity()
+        .ok()
+        .is_some_and(|capacity| capacity.is_declared_public());
+    if !declared {
+        return None;
+    }
+    let effective =
+        crate::request::resolve_effective_policy(&config.admission_fairness, None, true);
+    Some((
+        effective
+            .requests_per_minute_per_principal
+            .unwrap_or_default(),
+        effective.global_requests_per_minute.unwrap_or_default(),
+    ))
 }
 
 async fn ensure_start_state(config: &Config) -> Result<(), ServerError> {
@@ -1826,6 +1864,60 @@ async fn shutdown_signal(handle: ServerRuntimeHandle) -> Result<(), SignalError>
 #[cfg(test)]
 mod tests {
     use super::{middleware::is_inference_path, middleware::requires_auth, *};
+    /// A configuration whose capacity posture is the named value.
+    ///
+    /// The posture is an independent axis, so the deployment profile stays
+    /// `local` and the public prerequisites are exercised without the
+    /// operator-public profile's own prerequisites. Two enabled accounts at
+    /// thirty-two connections each reach the sixty-four connection fan-in a
+    /// declared public posture requires.
+    fn capacity_config(posture: &str) -> Config {
+        let mut config = Config::default();
+        config.deployment.capacity = posture.to_owned();
+        config.admission_fairness.global_requests_per_minute = Some(600_000);
+        let mut provider = crate::config::ProviderConfig {
+            id: "provider".to_owned(),
+            base_url: "http://127.0.0.1:1/v1".to_owned(),
+            protocols: vec!["openai".to_owned()],
+            max_connections: 32,
+            pool_timeout_s: 10.0,
+            ..Default::default()
+        };
+        for name in ["account-a", "account-b"] {
+            provider.accounts.push(crate::config::AccountConfig {
+                name: name.to_owned(),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        config.providers.insert("provider".to_owned(), provider);
+        config
+    }
+
+    #[test]
+    fn a_declared_public_posture_names_both_effective_admission_ceilings() {
+        assert_eq!(
+            declared_public_admission_ceilings(&capacity_config("public")),
+            Some((120, 600_000)),
+            "the unset per-principal half is the code-owned default"
+        );
+
+        let mut configured = capacity_config("public");
+        configured
+            .admission_fairness
+            .requests_per_minute_per_principal = Some(45);
+        assert_eq!(
+            declared_public_admission_ceilings(&configured),
+            Some((45, 600_000)),
+            "a configured rate is the one in force"
+        );
+
+        assert_eq!(
+            declared_public_admission_ceilings(&capacity_config("local")),
+            None,
+            "an instance without a declared public posture states no ceiling"
+        );
+    }
 
     #[test]
     fn eggserve_policy_defaults_remain_eggserve_owned() {

@@ -74,6 +74,19 @@ pub struct ResolvedCapacity {
     pub declaration: CapacityDeclaration,
 }
 
+impl ResolvedCapacity {
+    /// Whether this is a declared public capacity posture.
+    ///
+    /// An inherited posture never qualifies, however public the deployment
+    /// profile is: an existing operator-public instance keeps its current
+    /// behaviour until the operator writes the leaf. This is the one
+    /// condition under which the code-owned admission defaults apply.
+    pub const fn is_declared_public(&self) -> bool {
+        matches!(self.posture, CapacityPosture::Public)
+            && matches!(self.declaration, CapacityDeclaration::Declared)
+    }
+}
+
 /// Default value for `[deployment].capacity`; kept here with its vocabulary.
 pub const fn capacity_inherit_value() -> &'static str {
     "inherit"
@@ -256,6 +269,27 @@ const BILLING_TOKEN_PREREQUISITE: &str =
 pub const PUBLIC_MIN_UPSTREAM_FAN_IN: usize = 64;
 /// Maximum provider pool wait for a declared public capacity posture.
 pub const PUBLIC_MAX_POOL_TIMEOUT_S: f64 = 10.0;
+
+/// The code-owned short-window admission ceiling for one caller on a declared
+/// public capacity posture.
+///
+/// This is the fairness share one principal may take of the instance. It is
+/// deliberately far below the global backstop: the global rate is the
+/// instance's capacity, and this is the share of it that one caller gets.
+///
+/// The value applies only where the operator configured no rate and the
+/// member's own tier supplies none either. An explicit operator value is
+/// never overridden by it.
+pub const PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL: u32 = 120;
+
+/// The code-owned instance-wide short-window admission backstop for a
+/// declared public capacity posture.
+///
+/// 180,000 requests per minute is 3,000 requests per second, the order of
+/// magnitude a public deployment is sized for, so the default bounds a
+/// runaway without throttling the intended load. An operator that wants a
+/// different envelope configures it explicitly.
+pub const PUBLIC_GLOBAL_REQUESTS_PER_MINUTE: u32 = 180_000;
 
 // `MissingPrerequisite` deliberately retains its existing static diagnostic
 // contract. These schema paths avoid revealing an account or provider secret.
@@ -899,5 +933,57 @@ mod tests {
             panic!("expected the bounded unknown-capacity error");
         };
         assert_eq!(accepted, "inherit, local, public");
+    }
+
+    #[test]
+    fn the_public_admission_defaults_have_their_documented_values() {
+        assert_eq!(PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL, 120);
+        assert_eq!(PUBLIC_GLOBAL_REQUESTS_PER_MINUTE, 180_000);
+        // The global backstop is the instance's capacity and the per-principal
+        // value is one caller's share of it: fifteen hundred callers reach the
+        // instance's own envelope.
+        assert_eq!(
+            PUBLIC_GLOBAL_REQUESTS_PER_MINUTE,
+            PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL * 1_500
+        );
+    }
+
+    #[test]
+    fn only_a_declared_public_posture_qualifies_for_the_code_owned_defaults() {
+        let declared_public = ResolvedCapacity {
+            posture: CapacityPosture::Public,
+            declaration: CapacityDeclaration::Declared,
+        };
+        assert!(declared_public.is_declared_public());
+
+        for capacity in [
+            ResolvedCapacity {
+                posture: CapacityPosture::Public,
+                declaration: CapacityDeclaration::Inherited,
+            },
+            ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: CapacityDeclaration::Declared,
+            },
+            ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: CapacityDeclaration::Inherited,
+            },
+        ] {
+            assert!(
+                !capacity.is_declared_public(),
+                "{capacity:?} does not qualify"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inherited_public_posture_never_qualifies() {
+        let mut config = Config::default();
+        config.deployment.profile = DeploymentProfile::PublicInvited.as_str().to_owned();
+        config.deployment.capacity = capacity_inherit_value().to_owned();
+        let capacity = resolve_capacity(&config).expect("an inherited posture resolves");
+        assert_eq!(capacity.posture, CapacityPosture::Public);
+        assert!(!capacity.is_declared_public());
     }
 }

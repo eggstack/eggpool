@@ -138,13 +138,13 @@ use crate::theme::*;
 use crate::user_budget::USAGE_ROW_CAP;
 pub(in crate::server) use format::{format_microdollar_usd, html_escape};
 use render::{
-    DASHBOARD_TABLE_OPEN, MemberVocabulary, UserAdminFacts, dashboard_page_with_body,
-    dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
-    render_dashboard_page_body, render_invitations_admin, render_member_upstream,
-    render_model_detail, render_my_usage, render_offering_admin, render_overview,
-    render_plans_admin, render_profiles_admin, render_routing_policy, render_site_admin,
-    render_site_page_editor, render_site_pages_admin, render_usage_admin, render_users_admin,
-    summary_json,
+    AdmissionCeiling, DASHBOARD_TABLE_OPEN, MemberVocabulary, UserAdminFacts,
+    dashboard_page_with_body, dashboard_query_inputs, dashboard_standalone_page,
+    member_standalone_page, render_dashboard_page_body, render_invitations_admin,
+    render_member_upstream, render_model_detail, render_my_usage, render_offering_admin,
+    render_overview, render_plans_admin, render_profiles_admin, render_routing_policy,
+    render_site_admin, render_site_page_editor, render_site_pages_admin, render_usage_admin,
+    render_users_admin, summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};

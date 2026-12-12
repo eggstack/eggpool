@@ -159,6 +159,12 @@ def test_capacity_vocabulary_has_one_owner() -> None:
         "rust/src/config_reload_policy.rs",
         "rust/src/deployment.rs",
         "rust/src/runtime.rs",
+        # The generation projects the resolved posture, so the request path
+        # reads a resolved value instead of re-resolving it per request.
+        "rust/src/runtime_lifecycle/generation.rs",
+        # The console states the effective admission ceiling, so it reads
+        # the same resolved posture rather than re-deriving one.
+        "rust/src/server/dashboard/render/admin.rs",
     ], f"unexpected capacity vocabulary owners: {owners!r}"
 
 
@@ -186,3 +192,31 @@ def test_the_example_configuration_documents_the_capacity_leaf() -> None:
     example = (RUST / "config.example.toml").read_text(encoding="utf-8")
     assert "[deployment]" in example
     assert '# capacity = "inherit"' in example
+
+
+def public_admission_defaults() -> dict[str, int]:
+    """The two code-owned public admission defaults, read from their owner.
+
+    The constants live in `rust/src/deployment.rs`; the template states the
+    same decimal values so an operator reads the number the instance will
+    use instead of discovering it at runtime.
+    """
+    owner = (RUST_SRC / "deployment.rs").read_text(encoding="utf-8")
+    values: dict[str, int] = {}
+    for name in (
+        "PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL",
+        "PUBLIC_GLOBAL_REQUESTS_PER_MINUTE",
+    ):
+        match = re.search(rf"pub const {name}: u32 = ([\d_]+);", owner)
+        assert match, f"{name} must be a u32 constant in rust/src/deployment.rs"
+        values[name] = int(match.group(1).replace("_", ""))
+    return values
+
+
+def test_the_example_configuration_documents_the_public_admission_defaults() -> None:
+    example = (RUST / "config.example.toml").read_text(encoding="utf-8")
+    assert "[admission_fairness]" in example
+    for name, value in public_admission_defaults().items():
+        assert re.search(rf"(?<![\d]){value}(?![\d])", example), (
+            f"the template must document the code-owned default {name}={value}"
+        )
