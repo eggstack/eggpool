@@ -102,7 +102,7 @@ fn reasoning_projection(reasoning: &eggpool::wire::ir::ReasoningIntent) -> Value
 fn usage_projection(usage: Option<&CanonicalUsage>) -> Value {
     usage.map_or(Value::Null, |usage| {
         json!({
-            "prompt_tokens": usage.input_tokens.unwrap_or(0),
+            "prompt_tokens": usage.prompt_tokens_for_target().unwrap_or(0),
             "completion_tokens": usage.output_tokens.unwrap_or(0),
             "total_tokens": usage.total_tokens.unwrap_or(0),
             "cache_creation_tokens": usage
@@ -1194,9 +1194,14 @@ fn usage_zero_missing_and_cache_status_match_the_python_contract() {
         ),
         (
             "anthropic_reported_cache",
-            json!({"input_tokens":10,"output_tokens":2,
-            "cache_read_input_tokens":3,"cache_creation_input_tokens":1}),
+            json!({"input_tokens":7,"output_tokens":2,"cache_read_input_tokens":3}),
             eggpool::wire::UsageProtocol::Anthropic,
+        ),
+        (
+            "gemini_reported_cache",
+            json!({"total_input_tokens":10,"total_output_tokens":2,"total_tokens":12,
+            "cachedContentTokenCount":3}),
+            eggpool::wire::UsageProtocol::Gemini,
         ),
         (
             "explicit_zero",
@@ -1220,6 +1225,10 @@ fn usage_zero_missing_and_cache_status_match_the_python_contract() {
         let expected_case = &expected["usage"][name];
         assert_eq!(actual.input_tokens, expected_case["input_tokens"].as_u64());
         assert_eq!(
+            actual.input_tokens_reported,
+            expected_case["input_tokens_reported"].as_u64()
+        );
+        assert_eq!(
             actual.output_tokens,
             expected_case["output_tokens"].as_u64()
         );
@@ -1236,7 +1245,45 @@ fn usage_zero_missing_and_cache_status_match_the_python_contract() {
             actual.cache_creation_input_tokens,
             expected_case["cache_creation_input_tokens"].as_u64()
         );
+        let expected_status = match expected_case["cache_counter_status"]
+            .as_str()
+            .expect("fixture cache-counter status")
+        {
+            "reported" => eggpool::wire::ir::CacheCounterStatus::Reported,
+            "not_reported" => eggpool::wire::ir::CacheCounterStatus::NotReported,
+            "unknown_format" => eggpool::wire::ir::CacheCounterStatus::UnknownFormat,
+            other => panic!("unexpected cache-counter status {other}"),
+        };
+        let accounting = actual.accounting();
+        assert_eq!(actual.cache_counter_status, expected_status);
+        assert_eq!(
+            accounting.prompt_tokens,
+            expected_case["prompt_tokens"].as_u64()
+        );
+        assert_eq!(accounting.total_tokens, actual.total_tokens);
+        assert_eq!(
+            accounting.quota_tokens,
+            expected_case["quota_tokens"].as_u64().unwrap()
+        );
+        assert_eq!(
+            accounting.cache_read_share_pct,
+            expected_case["cache_read_share_pct"].as_f64()
+        );
     }
+    let pre_correction = &expected["usage_pre_correction"];
+    assert_eq!(pre_correction["openai_reported_cache"]["quota_tokens"], 15);
+    assert_eq!(
+        expected["usage"]["openai_reported_cache"]["quota_tokens"],
+        12
+    );
+    assert_eq!(
+        pre_correction["openai_reported_cache"]["cache_read_share_pct"],
+        23.1
+    );
+    assert_eq!(
+        expected["usage"]["openai_reported_cache"]["cache_read_share_pct"],
+        30.0
+    );
 }
 
 #[test]

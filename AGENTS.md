@@ -197,9 +197,13 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   only, and the thirty-day period publishes estimated time-to-first-token
   percentiles. Do not turn the week into a seven-day request scan or move the
   day's SQL onto the aggregate store. No query parameter changes a granularity,
-  a series bound, a threshold, or a figure beyond the period. Cache share is
-  cache-read over input plus cache-read, defined once in
-  `public_stats.rs::cache_read_share_pct`, and is never called a hit rate.
+  a series bound, a threshold, or a figure beyond the period. Newly stored
+  `input_tokens` excludes cache reads, so cache-read share is cache reads over
+  canonical prompt tokens (uncached input plus cache reads). The ratio is
+  derived once in `eggpool-wire`'s `CanonicalUsage` and projected by
+  `public_stats.rs::cache_read_share_pct`. Historical rows retain their earlier
+  input convention and can understate a mixed-window share. Never call this a
+  hit rate.
 - The public statistics page is interactive and runs no program (ADR-0028). The
   metric control is a native radio group over the four already-published
   metrics - requests, errors, input tokens, output tokens - and the stylesheet

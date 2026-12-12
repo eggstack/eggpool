@@ -1012,6 +1012,14 @@ impl DashboardRepository {
             let compressible_candidates=cell(21);
             let input_tokens=cell(22); let output_tokens=cell(23);
             let native_cache_observed=cell(24); let cache_read_rows=cell(25);
+            let prompt_tokens = input_tokens.max(0).saturating_add(read.max(0));
+            let cache_read_share = if prompt_tokens == 0 {
+                Value::Null
+            } else {
+                serde_json::json!(crate::public_stats::cache_read_share_pct(
+                    read, input_tokens
+                ))
+            };
             // The transcoding counts and the per-direction breakdown come from
             // the single owner the CLI command also reads, so the dashboard
             // and `eggpool stats transcoding` never report two derivations.
@@ -1023,7 +1031,7 @@ impl DashboardRepository {
             let per_account_status = cache_status_breakdown(connection, &period, "CAST(account_id AS TEXT)")?;
             let per_model_cache_status = cache_status_breakdown(connection, &period, "model_id")?;
             let per_protocol_status = cache_status_breakdown(connection, &period, "COALESCE(provider_id,'unknown') || '->' || COALESCE(upstream_protocol,'unknown')")?;
-            let cache=serde_json::json!({"by_status":{"not_reported":not_reported,"reported":reported,"unknown_format":unknown},"cache_benefited_request_rate":ratio(cache_read_rows,total),"cache_benefited_requests":cache_read_rows,"cache_counter_coverage_rate":ratio(reported,total),"cache_counter_not_reported_requests":not_reported,"cache_counter_reported_requests":reported,"cache_counter_unknown_requests":unknown,"cache_eligible_input_tokens":read+write+cached,"cache_eligible_requests":reported,"cache_hit_ratio_known_only":ratio(read,read+write),"cache_read_tokens_canonical":read,"cache_write_rate":ratio(write,read+write),"cache_write_tokens_canonical":write,"inconsistent_cache_counter_rows":0,"input_tokens_total":input_tokens,"output_tokens_total":output_tokens,"per_account_status":per_account_status,"per_model_status":per_model_cache_status,"per_protocol_status":per_protocol_status,"provider_cache_hit_rate":Value::Null,"requests_total":total,"total_cache_creation_input_tokens":write,"total_cache_read_input_tokens":read,"total_cache_write_input_tokens":write,"total_cached_input_tokens":cached,"total_requests":total,"transcoded_requests":transcoded});
+            let cache=serde_json::json!({"by_status":{"not_reported":not_reported,"reported":reported,"unknown_format":unknown},"cache_benefited_request_rate":ratio(cache_read_rows,total),"cache_benefited_requests":cache_read_rows,"cache_counter_coverage_rate":ratio(reported,total),"cache_counter_not_reported_requests":not_reported,"cache_counter_reported_requests":reported,"cache_counter_unknown_requests":unknown,"cache_eligible_input_tokens":prompt_tokens,"cache_eligible_requests":reported,"cache_read_share_pct":cache_read_share,"cache_read_tokens_canonical":read,"cache_write_rate":ratio(write,read+write),"cache_write_tokens_canonical":write,"inconsistent_cache_counter_rows":0,"input_tokens_total":input_tokens,"output_tokens_total":output_tokens,"per_account_status":per_account_status,"per_model_status":per_model_cache_status,"per_protocol_status":per_protocol_status,"provider_cache_hit_rate":Value::Null,"requests_total":total,"total_cache_creation_input_tokens":write,"total_cache_read_input_tokens":read,"total_cache_write_input_tokens":write,"total_cached_input_tokens":cached,"total_requests":total,"transcoded_requests":transcoded});
             let mut per_model = serde_json::Map::new();
             // One row per model with the status split pivoted into columns.
             // Grouping by `(model_id, segmentation_status)` and applying the

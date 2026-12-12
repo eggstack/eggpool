@@ -316,9 +316,10 @@ threshold, or figure.
   a figure from the open-ended band is a lower bound, and the resolution does not bound it.
 
 Neither traffic projection selects an account, cost column, cost per session, or request identity.
-The cache read share is cache-read tokens divided by input tokens plus cache-read tokens; it is not
-called a hit rate, because providers disagree about whether an input count already includes a
-cache read. The page adds a one-sentence summary, a freshness line naming when figures were
+The cache read share is cache-read tokens divided by canonical prompt tokens (uncached input tokens
+plus cache-read tokens); it is not called a hit rate. Rows written before the canonical convention
+already include cache reads in their input count, so a mixed window understates the share for those
+rows. The page adds a one-sentence summary, a freshness line naming when figures were
 generated, and an inline SVG chart titled “Traffic by hour” for request-backed periods or
 “Traffic by day” for aggregate-backed periods, stacked by model across the selected period's
 buckets with traffic.

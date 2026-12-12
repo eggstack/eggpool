@@ -93,6 +93,13 @@ pub(super) async fn embeddings(
 ) -> Response {
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
     let response_request_id = proxy_request_id.clone();
+    if let Some(response) = content_encoding_refusal(
+        &headers,
+        ClientSurface::ChatCompletions,
+        &response_request_id,
+    ) {
+        return response;
+    }
     let country = request_country(peer.as_ref(), &headers, &state.server);
     let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
         crate::coordinator::execute_embeddings_attributed_with_context(
@@ -181,6 +188,9 @@ pub(super) async fn handle_finite_compact(
         .map(str::to_owned);
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
     let response_request_id = proxy_request_id.clone();
+    if let Some(response) = content_encoding_refusal(&headers, surface, &response_request_id) {
+        return response;
+    }
     let incoming = filtered_incoming_headers(&headers);
     let country = request_country(peer.as_ref(), &headers, &state.server);
     let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
@@ -260,6 +270,9 @@ pub(super) async fn handle_inference(
         .map(str::to_owned);
     let proxy_request_id = crate::coordinator::new_proxy_request_id();
     let response_request_id = proxy_request_id.clone();
+    if let Some(response) = content_encoding_refusal(&headers, surface, &response_request_id) {
+        return response;
+    }
     let incoming = filtered_incoming_headers(&headers);
     let country = request_country(peer.as_ref(), &headers, &state.server);
     let execution = crate::coordinator::PublicationInput::with_client_country(country, async {
@@ -536,10 +549,23 @@ pub(super) fn surface_for_path(path: &str) -> ClientSurface {
     }
 }
 
-/// Incoming headers forwarded toward provider selection, minus credentials
-/// and hop-by-hop framing. The session header is hashed, never forwarded.
+fn content_encoding_refusal(
+    headers: &HeaderMap,
+    surface: ClientSurface,
+    request_id: &str,
+) -> Option<Response> {
+    let admission_error = crate::request::admission::validate_content_encoding(headers).err()?;
+    let error = crate::coordinator::EndpointError::from(admission_error);
+    let status = error.status();
+    let detail = crate::coordinator::endpoint_error_body_for(surface, &error);
+    Some(error_body_response_with_proxy_request_id(
+        status, surface, detail, request_id,
+    ))
+}
+/// Incoming headers forwarded toward provider selection, minus credentials,
+/// coding declarations, and hop-by-hop framing. The session header is hashed, never forwarded.
 pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
-    const BLOCKED: [&str; 14] = [
+    const BLOCKED: [&str; 15] = [
         "authorization",
         "proxy-authorization",
         "x-api-key",
@@ -547,6 +573,7 @@ pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
         "cookie2",
         "host",
         "content-length",
+        "content-encoding",
         "x-eggpool-route-session",
         "x-eggpool-request-id",
         "x-proxy-request-id",
@@ -617,6 +644,22 @@ mod tests {
         assert_eq!(
             outgoing.get("x-allowed").expect("allowed header"),
             "forwarded"
+        );
+    }
+
+    #[test]
+    fn prefilter_drops_content_encoding_claim() {
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert(
+            "content-encoding",
+            http::HeaderValue::from_static("identity"),
+        );
+
+        let outgoing = filtered_incoming_headers(&incoming);
+
+        assert!(
+            outgoing.get("content-encoding").is_none(),
+            "content encoding is request-local"
         );
     }
 

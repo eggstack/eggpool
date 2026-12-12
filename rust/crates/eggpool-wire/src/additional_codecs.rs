@@ -1334,7 +1334,28 @@ fn encode_responses_response(
     );
     result.insert("output".into(), Value::Array(output));
     if let Some(usage) = &response.usage {
-        result.insert("usage".into(), json!({"input_tokens":usage.input_tokens, "output_tokens":usage.output_tokens, "total_tokens":usage.total_tokens}));
+        let accounting = usage.accounting();
+        let mut usage_value = Map::new();
+        if let Some(tokens) = usage.prompt_tokens_for_target() {
+            usage_value.insert("input_tokens".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = usage.output_tokens {
+            usage_value.insert("output_tokens".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = accounting.total_tokens.or(usage.total_tokens) {
+            usage_value.insert("total_tokens".into(), Value::from(tokens));
+        }
+        let mut input_details = Map::new();
+        if let Some(tokens) = usage.cache_read_input_tokens {
+            input_details.insert("cached_tokens".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = usage.cache_write_input_tokens {
+            input_details.insert("cache_write_tokens".into(), Value::from(tokens));
+        }
+        if !input_details.is_empty() {
+            usage_value.insert("input_tokens_details".into(), Value::Object(input_details));
+        }
+        result.insert("usage".into(), Value::Object(usage_value));
     }
     Ok(CodecOutput::new(Value::Object(result)))
 }
@@ -1364,7 +1385,21 @@ fn encode_generate_content_response(
     let mut result = Map::new();
     result.insert("candidates".into(), json!([{"content":{"role":"model", "parts":parts}, "finishReason":response.finish_reason.clone().unwrap_or_else(||"STOP".into())}]));
     if let Some(usage) = &response.usage {
-        result.insert("usageMetadata".into(), json!({"promptTokenCount":usage.input_tokens, "candidatesTokenCount":usage.output_tokens, "totalTokenCount":usage.total_tokens}));
+        let accounting = usage.accounting();
+        let mut usage_metadata = Map::new();
+        if let Some(tokens) = usage.prompt_tokens_for_target() {
+            usage_metadata.insert("promptTokenCount".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = usage.output_tokens {
+            usage_metadata.insert("candidatesTokenCount".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = accounting.total_tokens.or(usage.total_tokens) {
+            usage_metadata.insert("totalTokenCount".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = usage.cache_read_input_tokens {
+            usage_metadata.insert("cachedContentTokenCount".into(), Value::from(tokens));
+        }
+        result.insert("usageMetadata".into(), Value::Object(usage_metadata));
     }
     Ok(CodecOutput::new(Value::Object(result)))
 }
@@ -1402,7 +1437,21 @@ fn encode_interactions_response(
     );
     result.insert("steps".into(), Value::Array(steps));
     if let Some(usage) = &response.usage {
-        result.insert("usage".into(), json!({"total_input_tokens":usage.input_tokens, "total_output_tokens":usage.output_tokens, "total_tokens":usage.total_tokens}));
+        let accounting = usage.accounting();
+        let mut usage_value = Map::new();
+        if let Some(tokens) = usage.prompt_tokens_for_target() {
+            usage_value.insert("total_input_tokens".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = usage.output_tokens {
+            usage_value.insert("total_output_tokens".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = accounting.total_tokens.or(usage.total_tokens) {
+            usage_value.insert("total_tokens".into(), Value::from(tokens));
+        }
+        if let Some(tokens) = usage.cache_read_input_tokens {
+            usage_value.insert("cachedContentTokenCount".into(), Value::from(tokens));
+        }
+        result.insert("usage".into(), Value::Object(usage_value));
     }
     Ok(CodecOutput::new(Value::Object(result)))
 }
@@ -1424,24 +1473,54 @@ fn decode_usage(
     };
     match protocol {
         UsageProtocol::Openai => {
-            usage.input_tokens = token(
+            let reported_prompt_tokens = token(
                 object
                     .get("input_tokens")
                     .or_else(|| object.get("prompt_tokens")),
             );
+            usage.input_tokens_reported = reported_prompt_tokens;
             usage.output_tokens = token(
                 object
                     .get("output_tokens")
                     .or_else(|| object.get("completion_tokens")),
             );
             usage.total_tokens = token(object.get("total_tokens"));
+            if let Some(details) = object
+                .get("input_tokens_details")
+                .or_else(|| object.get("prompt_tokens_details"))
+                .and_then(Value::as_object)
+            {
+                usage.cache_read_input_tokens = token(details.get("cached_tokens"));
+                usage.cache_write_input_tokens = token(details.get("cache_write_tokens"));
+                if details.contains_key("cached_tokens")
+                    || details.contains_key("cache_write_tokens")
+                {
+                    usage.cache_counter_status = CacheCounterStatus::Reported;
+                }
+            }
+            if usage.cache_read_input_tokens.is_none() {
+                usage.cache_read_input_tokens = token(object.get("cache_read_input_tokens"));
+            }
+            if usage.cache_read_input_tokens.is_some()
+                || usage.cache_write_input_tokens.is_some()
+                || object.contains_key("cache_read_input_tokens")
+            {
+                usage.cache_counter_status = CacheCounterStatus::Reported;
+            }
+            usage.input_tokens = CanonicalUsage::uncached_input_tokens(
+                reported_prompt_tokens,
+                usage.cache_read_input_tokens,
+            )
+            .map_err(|_| response_error("usage.input_tokens_details.cached_tokens"))?;
+            usage.cached_input_tokens = usage.cached_input_total();
         }
         UsageProtocol::Gemini => {
-            usage.input_tokens = token(
+            let reported_prompt_tokens = token(
                 object
                     .get("total_input_tokens")
                     .or_else(|| object.get("promptTokenCount")),
             );
+            usage.input_tokens_reported = reported_prompt_tokens;
             usage.output_tokens = token(
                 object
                     .get("total_output_tokens")
@@ -1452,10 +1531,25 @@ fn decode_usage(
                     .get("total_tokens")
                     .or_else(|| object.get("totalTokenCount")),
             );
+            usage.cache_read_input_tokens = token(object.get("cachedContentTokenCount"));
+            if usage.cache_read_input_tokens.is_some()
+                || object.contains_key("cachedContentTokenCount")
+            {
+                usage.cache_counter_status = CacheCounterStatus::Reported;
+            }
+            usage.input_tokens = CanonicalUsage::uncached_input_tokens(
+                reported_prompt_tokens,
+                usage.cache_read_input_tokens,
+            )
+            .map_err(|_| response_error("usageMetadata.cachedContentTokenCount"))?;
+            usage.cached_input_tokens = usage.cached_input_total();
         }
     }
-    if usage.total_tokens.is_none() {
-        usage.total_tokens = sum_tokens(usage.input_tokens, usage.output_tokens);
+    if usage.total_tokens.is_none()
+        || usage.total_tokens == Some(0)
+            && (usage.input_tokens.unwrap_or(0) != 0 || usage.output_tokens.unwrap_or(0) != 0)
+    {
+        usage.total_tokens = usage.accounting().total_tokens;
     }
     Ok(Some(usage))
 }
@@ -1595,13 +1689,6 @@ fn valid_prompt_breakpoint(value: Option<&Value>) -> bool {
 
 fn token(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64)
-}
-fn sum_tokens(left: Option<u64>, right: Option<u64>) -> Option<u64> {
-    match (left, right) {
-        (Some(left), Some(right)) => left.checked_add(right),
-        (Some(value), None) | (None, Some(value)) => Some(value),
-        (None, None) => None,
-    }
 }
 fn compact_json(object: &Map<String, Value>) -> String {
     serde_json::to_string(object).unwrap_or_else(|_| "{}".into())

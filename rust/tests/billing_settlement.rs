@@ -980,7 +980,7 @@ async fn paid_provider_fixture(listener: TcpListener) {
         assert_ne!(read, 0, "provider request body ends early");
         request.extend_from_slice(&buffer[..read]);
     }
-    let body = br#"{"id":"chatcmpl-paid","object":"chat.completion","model":"attribution-model","choices":[{"index":0,"message":{"role":"assistant","content":"settled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    let body = br#"{"id":"chatcmpl-paid","object":"chat.completion","model":"attribution-model","choices":[{"index":0,"message":{"role":"assistant","content":"settled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":3}}}"#;
     let head = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
@@ -1044,7 +1044,7 @@ async fn a_paid_profile_settles_one_completed_request_while_delivery_is_unreacha
             model_id: PAID_MODEL.to_owned(),
             input_price: 3_000_000,
             output_price: 12_000_000,
-            cache_read_price: 0,
+            cache_read_price: 1_000_000,
             cache_write_price: 0,
             free: false,
         },
@@ -1177,14 +1177,14 @@ async fn a_paid_profile_settles_one_completed_request_while_delivery_is_unreacha
         .await
         .expect("exactly one settlement is committed with the request");
     assert_eq!(
-        settled.0, 15,
-        "three microdollars for the input token plus twelve for the output token"
+        settled.0, 48,
+        "7 uncached input tokens, 3 cache-read tokens, and 2 output tokens are priced once"
     );
-    assert_eq!((settled.1, settled.2), (1, 1));
+    assert_eq!((settled.1, settled.2), (7, 2));
     assert_eq!(
         (settled.3, settled.4),
-        (0, 0),
-        "no cached token is reported, and no cache price is applied"
+        (3, 0),
+        "the cached tokens are settled in their separate cache-read component"
     );
     assert_eq!(settled.5, 0, "a priced path is not free");
     assert_eq!(

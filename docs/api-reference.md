@@ -267,8 +267,11 @@ its freshness because its rows are flushed periodically. The cache is keyed by
 period; its sixty-second lifetime and single-flight refresh are unchanged, as
 is the read budget of sixty admissions per peer IP in sixty seconds.
 
-The cache-read share is cache-read tokens divided by input tokens plus
-cache-read tokens, and is never called a hit rate. The native metric radio
+The cache-read share is cache-read tokens divided by canonical prompt tokens
+(uncached input tokens plus cache-read tokens), and is never called a hit
+rate. Rows written before the canonical convention already include cache
+reads in their input count, so a mixed window understates the share for those
+rows. The native metric radio
 group still chooses among requests, errors, input tokens, and output tokens
 for the chart; it changes no URL state and does not select a period. The
 chart's aligned table carries every published figure as text, and its pointer

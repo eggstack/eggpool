@@ -784,14 +784,17 @@ pub fn latency_histogram_percentiles(
     })
 }
 
-/// Cache reads as a share of input plus cache reads, rounded to one decimal.
+/// Cache reads as a share of prompt tokens, rounded to one decimal.
 ///
-/// The denominator adds the two because providers disagree about whether an
-/// input count already contains a cache read. This is the ratio the page
-/// states, and it is never called a hit rate.
+/// Newly stored `input_tokens` excludes cache reads, so prompt size is
+/// uncached input plus cache reads. Historical rows keep their original
+/// counter meaning and therefore understate this share for their portion of a
+/// mixed window. The figure is never called a hit rate.
 pub fn cache_read_share_pct(cache_read: i64, input: i64) -> f64 {
-    let total = input.max(0).saturating_add(cache_read.max(0));
-    share_pct(cache_read.max(0), total)
+    crate::wire::ir::CanonicalUsage::cache_read_share_pct_for_counts(
+        u64::try_from(input.max(0)).unwrap_or_default(),
+        u64::try_from(cache_read.max(0)).unwrap_or_default(),
+    )
 }
 
 /// The change of one figure against the same figure a period earlier.
@@ -2237,9 +2240,8 @@ mod tests {
         assert_eq!(share_pct(10, 10), 100.0);
         assert_eq!(share_pct(1, 3), 33.3);
         assert_eq!(share_pct(-1, 10), 0.0);
-        // Cache reads are compared with input plus cache reads, not with
-        // input alone: providers disagree about whether input already
-        // contains a cache read.
+        // Cache reads are divided by the canonical prompt size: uncached
+        // input plus cache reads.
         assert_eq!(cache_read_share_pct(0, 0), 0.0);
         assert_eq!(cache_read_share_pct(50, 50), 50.0);
         assert_eq!(cache_read_share_pct(25, 75), 25.0);

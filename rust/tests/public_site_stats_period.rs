@@ -498,6 +498,40 @@ fn month_model_rows(
 }
 
 #[tokio::test]
+async fn request_period_cache_read_share_uses_canonical_prompt_tokens() {
+    let (_directory, database) = database().await;
+    let account_id = insert_catalog(&database).await;
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO requests(
+                    account_id, model_id, status, input_tokens, output_tokens,
+                    cache_read_tokens, cache_counter_status, started_at)
+                 VALUES (?1, 'period-alpha', 'completed', 7, 2, 3, 'reported',
+                    datetime('now', '-30 minutes'))",
+                params![account_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("canonical request fixture inserts");
+
+    let stats = UsageRollupRepository::new(&database)
+        .public_stats_for_period(PublicPeriod::OneHour, &BTreeMap::new())
+        .await
+        .expect("request-backed period projection is available");
+    assert_eq!(stats.totals.input_tokens, 7);
+    assert_eq!(stats.totals.cache_read_tokens, 3);
+    assert_eq!(stats.totals.cache_read_share_pct, 30.0);
+    let model = stats
+        .models
+        .iter()
+        .find(|model| model.model_id == "period-alpha")
+        .expect("model projection exists");
+    assert_eq!(model.cache_read_share_pct, 30.0);
+}
+
+#[tokio::test]
 async fn period_totals_and_model_rows_match_legacy_24h_week_and_month_projections() {
     let (_directory, database) = database().await;
     insert_projection_data(&database).await;

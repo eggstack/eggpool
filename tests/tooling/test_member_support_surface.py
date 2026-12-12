@@ -22,7 +22,12 @@ RUST_SRC = ROOT / "rust" / "src"
 MEMBER_SURFACE = RUST_SRC / "server" / "member_surface.rs"
 CONTENT = RUST_SRC / "public_site_content.rs"
 MIGRATION = (
-    ROOT / "rust" / "assets" / "db" / "migrations" / "0086_public_site_support_contact.sql"
+    ROOT
+    / "rust"
+    / "assets"
+    / "db"
+    / "migrations"
+    / "0086_public_site_support_contact.sql"
 )
 
 # The operator facts the member page must not publish.
@@ -34,6 +39,7 @@ FORBIDDEN = (
     "account_id",
     "api_key",
 )
+
 
 def _blank_literals(source: str) -> str:
     """The source with every string literal's contents blanked out.
@@ -118,9 +124,7 @@ def test_the_member_support_page_names_no_provider_account_or_count() -> None:
     for name in ("support_body", "member_support_page", "console_support_body"):
         body = _item_body(source, name)
         for token in FORBIDDEN:
-            assert token not in body, (
-                f"the member support page must not name {token}"
-            )
+            assert token not in body, f"the member support page must not name {token}"
 
 
 def test_the_member_service_state_is_an_allowlisted_projection() -> None:

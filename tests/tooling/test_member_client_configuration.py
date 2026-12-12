@@ -32,6 +32,7 @@ LAN_RESOLVERS = ("detect_lan_ip", "resolve_advertised_base_url")
 # The operator's own command-line tools. They belong to the operator.
 OPERATOR_COMMANDS = ("configsetup", "configremote")
 
+
 def _blank_literals(source: str) -> str:
     """The source with every string literal's contents blanked out.
 
@@ -129,7 +130,7 @@ def _doc_sections(topic: str) -> dict[str, str]:
     return sections
 
 
-def test_the_clients_topic_never_presents_the_operator_command_as_the_readers_path() -> None:
+def test_the_clients_topic_hides_the_operator_command_from_the_reader_path() -> None:
     """The operator's command appears only in the section that marks it."""
     topic = _doc_topic(DOCS.read_text(encoding="utf-8"), "clients")
     sections = _doc_sections(topic)
@@ -169,12 +170,8 @@ def test_the_member_snippet_context_carries_no_resolved_key() -> None:
     """The narrow context holds a credential reference, never a key."""
     source = INTEGRATIONS.read_text(encoding="utf-8")
     struct = _item_body(source, "SnippetContext")
-    assert "api_key" not in struct, (
-        "the snippet context carries no resolved key"
-    )
-    constant = re.search(
-        r"pub const MEMBER_API_KEY_ENV:\s*&str\s*=\s*([^;]+);", source
-    )
+    assert "api_key" not in struct, "the snippet context carries no resolved key"
+    constant = re.search(r"pub const MEMBER_API_KEY_ENV:\s*&str\s*=\s*([^;]+);", source)
     assert constant is not None, "the member key environment variable is named once"
     assert "EGGPOOL_API_KEY" in constant.group(1), (
         "the member key environment variable is EGGPOOL_API_KEY"

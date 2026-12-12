@@ -589,10 +589,14 @@ async fn global_retry_and_settlement_count_one_logical_request() {
             &retry.identity,
             FinalizationData {
                 outcome: FinalizationOutcome::Completed,
-                input_tokens: 30,
+                input_tokens: 27,
                 output_tokens: 12,
+                cache_read_tokens: 3,
+                cache_counter_status: Some("reported".into()),
+                cache_read_input_tokens: Some(3),
                 input_tokens_reported: Some(30),
                 output_tokens_reported: Some(12),
+                total_tokens_reported: Some(42),
                 cost_microdollars: 21,
                 provider_cost_microdollars: Some(21),
                 ..FinalizationData::default()
@@ -609,8 +613,9 @@ async fn global_retry_and_settlement_count_one_logical_request() {
         .await
         .expect("bounded instance usage reads succeed");
     assert_eq!(usage.len(), 2);
-    // Both attempts fold into one logical request: 10+5 failed, 30+12
-    // terminal; provider-reported cost 4 + 21.
+    // Both attempts fold into one logical request: 10+5 failed, then a
+    // 30-token prompt (27 uncached + 3 cache-read) and 12 output tokens;
+    // provider-reported cost 4 + 21.
     assert!(usage.iter().all(|bucket| bucket.request_count == 1
         && bucket.token_count == 57
         && bucket.cost_microdollars == 25));

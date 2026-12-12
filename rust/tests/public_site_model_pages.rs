@@ -280,7 +280,7 @@ async fn model_pages_comparison_and_sitemap_obey_the_public_boundary() {
         assert!(alpha.contains(window), "the page labels {window}: {alpha}");
     }
     for definition in [
-        "Cache reads divided by input tokens plus cache reads.",
+        "Cache reads divided by canonical prompt tokens: uncached input plus cache reads, where rows written before this convention keep their earlier input count so a mixed window understates the share for those rows.",
         "The median time to first token from requests in the trailing request-backed day.",
         "The model&#x27;s tokens in the published week compared with the same seven-day window one period earlier",
     ] {

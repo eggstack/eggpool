@@ -719,7 +719,7 @@ pub async fn recompute_costs(
     apply: bool,
 ) -> Result<CostSummary, DatabaseError> {
     let limit = limit.map(|value| i64::from(value.min(MAX_OPERATOR_ROWS)));
-    let rows: Vec<CostRow> = database.call(move |connection| { let sql = "SELECT id,model_id,provider_id,exactness,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_microdollars,provider_cost_microdollars,reserved_microdollars,raw_usage_json FROM requests WHERE status!='pending' ORDER BY started_at DESC,id DESC"; let sql = if limit.is_some() { format!("{sql} LIMIT ?1") } else { sql.into() }; let mut statement = connection.prepare(&sql)?; let mapper = |row: &tokio_rusqlite::rusqlite::Row<'_>| CostRow::from_row(row); match limit { Some(limit) => statement.query_map([limit], mapper)?.collect(), None => statement.query_map([], mapper)?.collect() } }).await?;
+    let rows: Vec<CostRow> = database.call(move |connection| { let sql = "SELECT id,model_id,provider_id,exactness,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_microdollars,provider_cost_microdollars,reserved_microdollars FROM requests WHERE status!='pending' ORDER BY started_at DESC,id DESC"; let sql = if limit.is_some() { format!("{sql} LIMIT ?1") } else { sql.into() }; let mut statement = connection.prepare(&sql)?; let mapper = |row: &tokio_rusqlite::rusqlite::Row<'_>| CostRow::from_row(row); match limit { Some(limit) => statement.query_map([limit], mapper)?.collect(), None => statement.query_map([], mapper)?.collect() } }).await?;
     let mut summary = CostSummary {
         scanned: rows.len(),
         updated: 0,
@@ -795,7 +795,7 @@ pub async fn repair_costs(
     let query_provider = provider.clone();
     let query_since = since.clone();
     let rows: Vec<CostRow> = database.call(move |connection| {
-        let sql = "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.local_cost_microdollars,r.local_cost_exactness,a.name,r.raw_usage_json FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR COALESCE(r.provider_id,'') LIKE '%'||?1||'%' OR COALESCE(a.name,'') LIKE '%'||?1||'%') AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,-1)";
+        let sql = "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.local_cost_microdollars,r.local_cost_exactness,a.name FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR COALESCE(r.provider_id,'') LIKE '%'||?1||'%' OR COALESCE(a.name,'') LIKE '%'||?1||'%') AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,-1)";
         let mut statement = connection.prepare(sql)?;
         statement.query_map(params![query_provider, query_since, limit], CostRow::from_repair_row)?.collect()
     }).await?;
@@ -1005,11 +1005,8 @@ async fn price_cost(
     let Some((input, output, cache_read, cache_write)) = snapshot else {
         return Ok(None);
     };
-    let regular_input = if usage_includes_cached_input(row.raw_usage.as_deref()) {
-        (row.input_tokens - row.cache_read - row.cache_write).max(0)
-    } else {
-        row.input_tokens.max(0)
-    };
+    // Finalized input tokens use the shared uncached-input convention.
+    let regular_input = row.input_tokens.max(0);
     let mut cost = 0_i64;
     let categories = [
         (regular_input, input, 3_000_000_i64),
@@ -1056,14 +1053,6 @@ fn fallback_cost(input_tokens: i64, output_tokens: i64) -> i64 {
         + (output_tokens.max(0) as i128 * 15_000_000_i128))
         / 1_000_000)
         .min(250_000_000_i128) as i64
-}
-
-fn usage_includes_cached_input(raw_usage: Option<&str>) -> bool {
-    raw_usage
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.get("prompt_tokens_details").cloned())
-        .and_then(|value| value.as_object().cloned())
-        .is_some_and(|details| details.contains_key("cached_tokens"))
 }
 
 fn repair_reason(row: &CostRow) -> Option<String> {
@@ -1131,7 +1120,6 @@ struct CostRow {
     local_cost: Option<i64>,
     local_exactness: Option<String>,
     account_name: Option<String>,
-    raw_usage: Option<String>,
 }
 impl CostRow {
     fn from_row(row: &tokio_rusqlite::rusqlite::Row<'_>) -> tokio_rusqlite::rusqlite::Result<Self> {
@@ -1155,7 +1143,6 @@ impl CostRow {
             local_cost: None,
             local_exactness: None,
             account_name: None,
-            raw_usage: row.get(12)?,
         })
     }
     fn from_repair_row(
@@ -1165,7 +1152,6 @@ impl CostRow {
         value.local_cost = row.get(12)?;
         value.local_exactness = row.get(13)?;
         value.account_name = row.get(14)?;
-        value.raw_usage = row.get(15)?;
         Ok(value)
     }
     fn tokens(&self) -> i64 {

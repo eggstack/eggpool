@@ -36,6 +36,7 @@ FORBIDDEN_COLUMNS = (
     "stable_prefix_hash",
 )
 
+
 def _blank_literals(source: str) -> str:
     """The source with every string literal's contents blanked out.
 
@@ -117,9 +118,7 @@ def test_the_member_request_query_selects_no_forbidden_column() -> None:
     """The one user-scoped read names its columns."""
     body = _item_body(IDENTITY.read_text(encoding="utf-8"), "recent_user_requests")
     for column in FORBIDDEN_COLUMNS:
-        assert column not in body, (
-            f"the member request query must not select {column}"
-        )
+        assert column not in body, f"the member request query must not select {column}"
 
 
 def test_the_member_request_query_keeps_the_logical_predicate() -> None:
@@ -138,8 +137,8 @@ def test_the_member_request_table_keeps_its_values_whole() -> None:
     )
     css = BRANDING.read_text(encoding="utf-8")
     assert (
-        ".site-request-log th,.site-request-log td{overflow-wrap:normal;word-break:normal}"
-        in css
+        ".site-request-log th,.site-request-log td"
+        "{overflow-wrap:normal;word-break:normal}" in css
     ), "a value in the member's request table must not break inside a word"
 
 
@@ -147,6 +146,4 @@ def test_the_member_request_page_renders_no_forbidden_column() -> None:
     """The rendered row carries the named columns and nothing else."""
     body = _item_body(MEMBER_SURFACE.read_text(encoding="utf-8"), "request_log_body")
     for column in FORBIDDEN_COLUMNS:
-        assert column not in body, (
-            f"the member request page must not render {column}"
-        )
+        assert column not in body, f"the member request page must not render {column}"

@@ -245,10 +245,14 @@ async fn concurrent_last_request_reservations_cannot_over_admit() {
     };
     let final_data = FinalizationData {
         outcome: FinalizationOutcome::Completed,
-        input_tokens: 30,
+        input_tokens: 27,
         output_tokens: 12,
+        cache_read_tokens: 3,
+        cache_counter_status: Some("reported".into()),
+        cache_read_input_tokens: Some(3),
         input_tokens_reported: Some(30),
         output_tokens_reported: Some(12),
+        total_tokens_reported: Some(42),
         cost_microdollars: 21,
         provider_cost_microdollars: Some(21),
         ..FinalizationData::default()

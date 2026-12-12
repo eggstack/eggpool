@@ -41,6 +41,8 @@ pub enum ClaimError {
     ActiveOwnershipUnderflow { account_name: String },
     #[error("claim book is poisoned; new claims are refused until restart")]
     Poisoned,
+    #[error("claim book is at its retention cap and no retained record was releasable")]
+    CapacityExhausted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,6 +457,13 @@ pub(crate) fn is_claim_book_poisoned() -> bool {
     CLAIM_BOOK_POISONED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The poison flag is process-wide, so the poison regression test restores
+/// it afterwards: one poisoned book must not refuse claims in another test.
+#[cfg(test)]
+fn reset_claim_book_poison_flag() {
+    CLAIM_BOOK_POISONED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(crate) fn publish(
     book: &Arc<Mutex<ClaimBook>>,
     mut claim: SelectionClaim,
@@ -471,7 +480,13 @@ pub(crate) fn publish(
     // without bound.
     prune_terminal_claims(&mut state);
     if state.claims.len() >= CLAIM_RECORD_HARD_CAP {
-        return Err(ClaimError::Poisoned);
+        // Capacity, not poison: the book is healthy, but every retained
+        // record is still owed a reservation, so the refusal carries its
+        // own outcome instead of the poison outcome.
+        tracing::warn!(
+            "claim book is at its retention cap; new claims are refused until a retained record settles"
+        );
+        return Err(ClaimError::CapacityExhausted);
     }
     // Fail closed on ID exhaustion: saturating would reuse `u64::MAX` and
     // overwrite the live claim while still incrementing `active_requests`.
@@ -505,7 +520,10 @@ pub(crate) fn publish(
     Ok(claim)
 }
 
-/// Upper bound on retained claim records.
+/// Upper bound on retained claim records and shared threshold read by the
+/// `publish` guard and `prune_terminal_claims`: both engage at
+/// `claims.len() >= CLAIM_RECORD_HARD_CAP`, so a full book is pruned before
+/// publication refuses it.
 const CLAIM_RECORD_HARD_CAP: usize = 4_096;
 
 /// Alias used by the prune regression tests.
@@ -514,7 +532,7 @@ const CLAIM_RECORD_HARD_CAP_TEST: usize = CLAIM_RECORD_HARD_CAP;
 
 fn prune_terminal_claims(book: &mut ClaimBook) {
     for _ in 0..book.terminal_order.len() {
-        if book.claims.len() <= CLAIM_RECORD_HARD_CAP {
+        if book.claims.len() < CLAIM_RECORD_HARD_CAP {
             break;
         }
         let Some(id) = book.terminal_order.pop_front() else {
@@ -553,8 +571,15 @@ pub(crate) fn claim_ids(book: &Arc<Mutex<ClaimBook>>) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{Arc, Mutex},
+    };
+
     use super::{
-        CLAIM_RECORD_HARD_CAP_TEST, ClaimBook, ClaimState, OwnedClaim, prune_terminal_claims,
+        CLAIM_RECORD_HARD_CAP_TEST, ClaimBook, ClaimError, ClaimState, OwnedClaim, RoutingPlan,
+        SelectionClaim, SelectionSnapshot, claim_ids, is_claim_book_poisoned,
+        prune_terminal_claims, publish, reset_claim_book_poison_flag,
     };
 
     fn seed(book: &mut ClaimBook, id: u64, state: ClaimState, converted: bool, released: bool) {
@@ -605,5 +630,104 @@ mod tests {
             "settled claims must be reclaimed, saw {} before",
             before
         );
+    }
+
+    fn test_claim(book: Arc<Mutex<ClaimBook>>) -> SelectionClaim {
+        SelectionClaim::new(
+            1,
+            "test-account".into(),
+            "test-provider".into(),
+            "test-model".into(),
+            "test-model".into(),
+            None,
+            0,
+            false,
+            0,
+            0,
+            false,
+            SelectionSnapshot::from_plan(RoutingPlan {
+                requested_model_id: "test-model".into(),
+                requested_provider_id: None,
+                requested_protocol: None,
+                request_surface: "test".into(),
+                eligible_account_names: Vec::new(),
+                candidates: Vec::new(),
+                exclusions: Vec::new(),
+                fairness: None,
+                catalog_version: 0,
+                health_version: 0,
+            }),
+            book,
+            crate::quota::QuotaEstimator::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn publish_reclaims_full_settled_book_and_refuses_full_book_with_owed_reservations() {
+        let settled_book = super::book();
+        {
+            let mut state = settled_book.lock().unwrap();
+            for id in 0..CLAIM_RECORD_HARD_CAP_TEST as u64 {
+                seed(&mut state, id, ClaimState::Released, true, true);
+            }
+        }
+
+        let published = publish(&settled_book, test_claim(settled_book.clone()))
+            .expect("publish must reclaim a settled record at the cap");
+        assert!(published.id() > 0);
+        assert!(claim_ids(&settled_book) <= CLAIM_RECORD_HARD_CAP_TEST);
+
+        let owed_book = super::book();
+        {
+            let mut state = owed_book.lock().unwrap();
+            for id in 0..CLAIM_RECORD_HARD_CAP_TEST as u64 {
+                seed(&mut state, id, ClaimState::Released, true, false);
+            }
+        }
+
+        assert!(
+            matches!(
+                publish(&owed_book, test_claim(owed_book.clone())),
+                Err(ClaimError::CapacityExhausted)
+            ),
+            "a full book with outstanding converted reservations must still refuse publication"
+        );
+        assert_eq!(claim_ids(&owed_book), CLAIM_RECORD_HARD_CAP_TEST);
+    }
+
+    /// A poisoned book still refuses every later publish with the poison
+    /// outcome, so the capacity outcome cannot weaken the fail-closed
+    /// behaviour a poisoned lock already had.
+    #[test]
+    fn poisoned_book_still_refuses_publication_with_the_poison_outcome() {
+        let poisoned = super::book();
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let poisoned_result = catch_unwind(AssertUnwindSafe(|| {
+            let _held = poisoned.lock().unwrap();
+            panic!("intentional claim book mutex poison");
+        }));
+        std::panic::set_hook(previous_hook);
+        assert!(
+            poisoned_result.is_err(),
+            "the claim book mutex must be poisoned"
+        );
+
+        let error = publish(&poisoned, test_claim(poisoned.clone()))
+            .expect_err("a poisoned book refuses every publish");
+        assert!(
+            matches!(error, ClaimError::Poisoned),
+            "a poisoned book must report poison, saw {error:?}"
+        );
+        assert!(
+            is_claim_book_poisoned(),
+            "poison must stay operator-visible"
+        );
+
+        // The flag is process-wide: restore it so no later test in this
+        // binary inherits a poisoned book.
+        reset_claim_book_poison_flag();
+        assert!(!is_claim_book_poisoned());
     }
 }

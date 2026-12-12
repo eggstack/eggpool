@@ -85,7 +85,9 @@ def test_no_eggpool_document_is_served_without_a_referrer() -> None:
 def test_an_opaque_origin_is_not_a_trusted_origin() -> None:
     """The origin check reads only an origin it can compare."""
     source = AUTH.read_text(encoding="utf-8")
-    assert 'matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")' in source, (
+    assert (
+        'matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")' in source
+    ), (
         "the origin parser must accept only an absolute http(s) origin, so an "
         "opaque origin is refused rather than trusted"
     )

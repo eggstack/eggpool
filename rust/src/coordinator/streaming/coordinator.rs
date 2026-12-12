@@ -279,6 +279,7 @@ impl StreamingCoordinator {
                         &request.proxy_request_id,
                         attempt_number.saturating_sub(1).max(1),
                         true,
+                        false,
                     );
                     let upstream_protocol = identity.upstream_protocol.clone();
                     // Oversize bodies are dropped instead of truncated: a 512
@@ -595,6 +596,30 @@ impl StreamingCoordinator {
                     }
                 },
             };
+            if filter_response_headers(&upstream.headers, false).is_none() {
+                let failure = self
+                    .pre_handoff_content_coding_terminal(
+                        &published,
+                        &identity,
+                        &candidate.profile,
+                        attempt_number,
+                        upstream.status,
+                        alternate_wire_available,
+                        request_bytes,
+                        &request,
+                        &mut attempt_number,
+                        &mut preferred_account,
+                        &mut excluded_accounts,
+                        &mut last_failure,
+                        upstream.upstream_request_id.clone(),
+                        upstream.headers_elapsed,
+                    )
+                    .await?;
+                if let Some(execution) = failure {
+                    return Ok(execution);
+                }
+                continue;
+            }
             // Phase 2: upstream headers accepted, downstream not started.
             // Only 2xx starts a live stream; 3xx (redirects are disabled in
             // transport) and other non-2xx terminalize here.
@@ -665,6 +690,7 @@ impl StreamingCoordinator {
                                 &request.proxy_request_id,
                                 attempt_number,
                                 true,
+                                identity.client_protocol != identity.upstream_protocol,
                             );
                             let data = self.success_data(
                                 &identity,
@@ -758,6 +784,7 @@ impl StreamingCoordinator {
                                 &request.proxy_request_id,
                                 attempt_number,
                                 true,
+                                false,
                             );
                             let upstream_fault =
                                 matches!(upstream.status.as_u16(), 408 | 425 | 429 | 500..=599);
@@ -1023,15 +1050,17 @@ impl StreamingCoordinator {
             };
             let passthrough = !is_event_stream(&upstream.headers);
             let prefetched_len = prefetched.as_ref().map_or(0, Bytes::len);
+            let transcoded = identity.client_protocol != protocol_for_surface(candidate.surface());
+            let body_is_eggpool_generated = !passthrough && transcoded;
             let headers = self.client_headers(
                 upstream.status,
                 &upstream.headers,
                 &request.proxy_request_id,
                 attempt_number,
                 passthrough,
+                body_is_eggpool_generated,
             );
             let completion_policy = self.completion_policy_for(&identity.provider_id);
-            let transcoded = identity.client_protocol != protocol_for_surface(candidate.surface());
             let data = self.stream_open_data(
                 upstream_protocol,
                 transcoded,
@@ -1076,6 +1105,98 @@ impl StreamingCoordinator {
                 request_start,
             ));
         }
+    }
+
+    /// A provider content-coding claim cannot be forwarded for a native body.
+    /// Classify it as the existing fatal provider-response failure before any
+    /// client response or stream is committed.
+    #[allow(clippy::too_many_arguments)]
+    async fn pre_handoff_content_coding_terminal(
+        &self,
+        published: &PublishedAttempt,
+        identity: &FinalizationIdentity,
+        profile: &ConfiguredWireProfile,
+        attempt_number: u32,
+        upstream_status: StatusCode,
+        alternate_wire_available: bool,
+        request_bytes: usize,
+        request: &StreamRequest,
+        next_attempt: &mut u32,
+        preferred_account: &mut Option<String>,
+        excluded_accounts: &mut BTreeSet<String>,
+        last_failure: &mut Option<(FailureEffects, Option<StatusCode>, String)>,
+        upstream_request_id: Option<String>,
+        headers_elapsed: Duration,
+    ) -> Result<Option<StreamingExecution>, StreamingCoordinatorError> {
+        let status = StatusCode::BAD_GATEWAY;
+        let observation = self.observation(
+            identity,
+            profile,
+            attempt_number,
+            FailureSource::ProviderResponse,
+            Some(upstream_status),
+            Some(FailureCategory::Fatal),
+            None,
+            alternate_wire_available,
+            "response_decode",
+            false,
+        );
+        let (effects, first) = self.decide(&observation)?;
+        *last_failure = Some((
+            effects.clone(),
+            Some(status),
+            identity.upstream_protocol.clone(),
+        ));
+        if first {
+            self.apply_effects(&published.claim, &effects).await;
+        }
+        if self.should_retry(&effects) {
+            self.cleanup_failed_attempt(
+                published,
+                self.retry_cleanup_data(
+                    identity,
+                    &identity.upstream_protocol,
+                    &effects,
+                    Some(status),
+                    upstream_request_id,
+                    headers_elapsed,
+                    request_bytes,
+                    0,
+                ),
+            )
+            .await?;
+            self.prepare_next(
+                next_attempt,
+                preferred_account,
+                excluded_accounts,
+                identity,
+                &effects,
+            );
+            return Ok(None);
+        }
+        let headers = StreamClientHeaders {
+            status,
+            headers: self.error_headers(&request.proxy_request_id, attempt_number),
+        };
+        let data = self.failure_data(
+            identity,
+            &identity.upstream_protocol,
+            &effects,
+            Some(status),
+            upstream_request_id,
+            headers_elapsed,
+            request_bytes,
+            0,
+            false,
+        );
+        Ok(Some(self.pending_terminal(
+            identity.clone(),
+            Some(published.claim.clone()),
+            headers,
+            Some(self.error_body(request.client_surface, effects.client_outcome.as_str())),
+            data,
+            StreamPhase::Closed,
+        )))
     }
 
     /// Pre-handoff transport failure: classify through C005, retry with
@@ -1500,7 +1621,9 @@ impl StreamingCoordinator {
                 .cache_write_input_tokens
                 .or(usage.cache_creation_input_tokens)
                 .map(|value| bounded_i64(Some(value))),
-            input_tokens_reported: usage.input_tokens.map(|value| bounded_i64(Some(value))),
+            input_tokens_reported: usage
+                .input_tokens_reported
+                .map(|value| bounded_i64(Some(value))),
             output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
             total_tokens_reported: usage.total_tokens.map(|value| bounded_i64(Some(value))),
             transcoded: identity.client_protocol != identity.upstream_protocol,
@@ -1655,8 +1778,10 @@ impl StreamingCoordinator {
         proxy_request_id: &str,
         attempt_number: u32,
         passthrough: bool,
+        body_is_eggpool_generated: bool,
     ) -> StreamClientHeaders {
-        let mut filtered = filter_response_headers(headers);
+        let mut filtered = filter_response_headers(headers, body_is_eggpool_generated)
+            .expect("provider coding was validated before client response construction");
         if !filtered
             .iter()
             .any(|(name, _)| name == http::header::CONTENT_TYPE)

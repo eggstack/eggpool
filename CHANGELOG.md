@@ -620,6 +620,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A full claim book stopped routing, and a poisoned affinity state could
+  strand a flight.** A claim book that reached its 4,096-record cap pruned
+  nothing and refused every later selection, and it reported that refusal as
+  a poisoned mutex rather than as capacity. The pruner and the publish guard
+  now share one threshold, so a book at the cap reclaims what is releasable
+  before it refuses, and a book with nothing releasable reports a distinct
+  capacity exhaustion instead of the poison outcome. The flight guard now
+  releases the flight it owns under a poisoned affinity state, matching the
+  module's other lock sites. The cap, the retention policy, the claim
+  lifecycle vocabulary, and the pending-claim protocol are unchanged. The
+  exported `ClaimError` enum gains a `CapacityExhausted` variant, so an
+  external embedder that matches it exhaustively must add an arm; no
+  in-repo code matches it exhaustively and the HTTP surface does not expose
+  it.
+
+- **One token-accounting convention now feeds quota, settlement, the published
+  cache-read share, and the console telemetry.** The canonical usage type
+  stated no convention, so a provider's cached prompt was counted twice by
+  quota and billed at both the input price and the cache-read price, while
+  another provider's cache read was counted once as ordinary input and never
+  at the cache-read price. The convention is now stated once in the wire
+  kernel and derived once, and every consumer reads that one derivation. A
+  transcoded response carries the target protocol's own counters. Rows
+  written before the change keep the counters they were written with, so a
+  mixed historical window understates the published share for those rows. No
+  migration, configuration leaf, tariff, or price changed.
+
+- **A provider's content-coding claim could reach a client beside a body the
+  transport cannot decode.** The response path removed the claim from the
+  header while leaving the encoded body untouched, and the request path
+  accepted a body declaring a coding the pinned transport does not decode. A
+  request declaring a non-identity coding is now refused before any provider
+  attempt, and a provider response declaring one fails before its body is
+  read or before a stream is committed. Native responses stay byte-identical,
+  and the existing header filtering and the streaming commit point are
+  unchanged.
+
 - **The newest day of the published week could not be highlighted, and the
   aligned table's total could not be reconciled with the window.** The
   chart-to-table cross-highlight stopped at the seventh daily bucket, while a

@@ -282,6 +282,26 @@ pub struct StaticRoutingFacts {
     pub now: i64,
 }
 
+pub(crate) fn validate_content_encoding(headers: &http::HeaderMap) -> Result<(), AdmissionError> {
+    let identity_only = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+            })
+        });
+    if identity_only {
+        Ok(())
+    } else {
+        Err(AdmissionError::UnsupportedContent {
+            kind: "content-encoding".to_owned(),
+        })
+    }
+}
+
 pub fn admit_request(
     raw_body: &[u8],
     options: AdmissionOptions,

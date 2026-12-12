@@ -521,3 +521,61 @@ async fn metrics_immediate_mode_flushes_through_the_same_boundary() {
     assert_eq!(coalescer.snapshot().total_flushed, 1);
     database.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn operator_repricing_uses_uncached_input_and_separate_cache_read() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let database = database(&directory.path().join("cached-pricing.sqlite3")).await;
+    database
+        .with_transaction(|connection| {
+            connection.execute(
+                "INSERT INTO providers (provider_id, base_url, protocols)
+                 VALUES ('cached-provider', 'https://provider.invalid', '[]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO accounts (name, api_key_env, enabled, weight, provider_id)
+                 VALUES ('cached-account', 'CACHED_KEY', 1, 1.0, 'cached-provider')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO models (model_id, protocol, provider_id)
+                 VALUES ('cached-model', 'openai', 'cached-provider')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO model_price_snapshots (
+                    model_id, provider_id, input_price_per_1k, output_price_per_1k,
+                    input_per_million_microdollars, output_per_million_microdollars,
+                    cache_read_per_million_microdollars)
+                 VALUES ('cached-model', 'cached-provider', 0.003, 0.012,
+                    3000000, 12000000, 1000000)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO requests (
+                    account_id, model_id, provider_id, status, input_tokens,
+                    input_tokens_reported, output_tokens, cache_read_tokens,
+                    cache_read_input_tokens, cache_counter_status, cost_microdollars,
+                    exactness, protocol, upstream_protocol, started_at)
+                 VALUES (1, 'cached-model', 'cached-provider', 'completed', 7, 10,
+                    2, 3, 3, 'reported', 999, 'estimated', 'openai', 'openai',
+                    datetime('now', '-1 minute'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("canonical cached pricing fixture inserts");
+
+    let summary = operator::recompute_costs(&database, None, false)
+        .await
+        .expect("dry cached repricing");
+    assert_eq!(summary.updated, 1);
+    assert_eq!(summary.changes.len(), 1);
+    assert_eq!(
+        summary.changes[0].new_cost, 48,
+        "7 uncached input + 3 cache-read + 2 output are priced in separate components"
+    );
+    database.close().await.expect("close");
+}

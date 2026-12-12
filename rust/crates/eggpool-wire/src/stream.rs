@@ -851,6 +851,10 @@ impl UsageAccumulator {
         self.present = true;
         self.complete |= complete;
         self.value.input_tokens = add_optional(self.value.input_tokens, incoming.input_tokens);
+        self.value.input_tokens_reported = add_optional(
+            self.value.input_tokens_reported,
+            incoming.input_tokens_reported,
+        );
         self.value.output_tokens = add_optional(self.value.output_tokens, incoming.output_tokens);
         self.value.total_tokens = add_optional(self.value.total_tokens, incoming.total_tokens);
         self.value.cached_input_tokens =
@@ -893,6 +897,10 @@ impl UsageAccumulator {
         self.present = true;
         self.complete |= complete;
         replace_present(&mut self.value.input_tokens, incoming.input_tokens);
+        replace_present(
+            &mut self.value.input_tokens_reported,
+            incoming.input_tokens_reported,
+        );
         replace_present(&mut self.value.output_tokens, incoming.output_tokens);
         replace_present(&mut self.value.total_tokens, incoming.total_tokens);
         replace_present(
@@ -1054,11 +1062,12 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
     };
     match protocol {
         UsageProtocol::Openai => {
-            usage.input_tokens = token(
+            let reported_prompt_tokens = token(
                 object
                     .get("prompt_tokens")
                     .or_else(|| object.get("input_tokens")),
             );
+            usage.input_tokens_reported = reported_prompt_tokens;
             usage.output_tokens = token(
                 object
                     .get("completion_tokens")
@@ -1067,19 +1076,32 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
             usage.total_tokens = token(object.get("total_tokens"));
             if let Some(details) = object
                 .get("prompt_tokens_details")
+                .or_else(|| object.get("input_tokens_details"))
                 .and_then(Value::as_object)
             {
                 usage.cache_read_input_tokens = token(details.get("cached_tokens"));
-                usage.cached_input_tokens = usage.cache_read_input_tokens;
                 usage.cache_write_input_tokens = token(details.get("cache_write_tokens"));
+                if details.contains_key("cached_tokens")
+                    || details.contains_key("cache_write_tokens")
+                {
+                    usage.cache_counter_status = CacheCounterStatus::Reported;
+                }
             }
             if usage.cache_read_input_tokens.is_none() {
                 usage.cache_read_input_tokens = token(object.get("cache_read_input_tokens"));
-                usage.cached_input_tokens = usage.cache_read_input_tokens;
             }
-            if usage.cache_read_input_tokens.is_some() || usage.cache_write_input_tokens.is_some() {
+            if usage.cache_read_input_tokens.is_some()
+                || usage.cache_write_input_tokens.is_some()
+                || object.contains_key("cache_read_input_tokens")
+            {
                 usage.cache_counter_status = CacheCounterStatus::Reported;
             }
+            usage.input_tokens = CanonicalUsage::uncached_input_tokens(
+                reported_prompt_tokens,
+                usage.cache_read_input_tokens,
+            )
+            .ok()?;
+            usage.cached_input_tokens = usage.cached_input_total();
             if let Some(details) = object
                 .get("completion_tokens_details")
                 .and_then(Value::as_object)
@@ -1088,10 +1110,10 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
             }
             if usage.total_tokens.is_none()
                 || (usage.total_tokens == Some(0)
-                    && (usage.input_tokens.unwrap_or(0) != 0
+                    && (reported_prompt_tokens.unwrap_or(0) != 0
                         || usage.output_tokens.unwrap_or(0) != 0))
             {
-                usage.total_tokens = add_optional(usage.input_tokens, usage.output_tokens);
+                usage.total_tokens = usage.accounting().total_tokens;
             }
         }
         UsageProtocol::Anthropic => {
@@ -1100,6 +1122,7 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
                     .get("input_tokens")
                     .or_else(|| object.get("prompt_tokens")),
             );
+            usage.input_tokens_reported = usage.input_tokens;
             usage.output_tokens = token(
                 object
                     .get("output_tokens")
@@ -1109,25 +1132,22 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
             usage.cache_creation_input_tokens = token(object.get("cache_creation_input_tokens"));
             if usage.cache_read_input_tokens.is_some()
                 || usage.cache_creation_input_tokens.is_some()
+                || object.contains_key("cache_read_input_tokens")
+                || object.contains_key("cache_creation_input_tokens")
             {
                 usage.cache_counter_status = CacheCounterStatus::Reported;
-                usage.cached_input_tokens = add_optional(
-                    usage.cache_read_input_tokens,
-                    usage.cache_creation_input_tokens,
-                );
-                usage.cache_write_input_tokens = usage.cache_creation_input_tokens;
             }
-            usage.total_tokens = add_optional(
-                add_optional(usage.input_tokens, usage.output_tokens),
-                usage.cached_input_tokens,
-            );
+            usage.cache_write_input_tokens = usage.cache_creation_input_tokens;
+            usage.cached_input_tokens = usage.cached_input_total();
+            usage.total_tokens = usage.accounting().total_tokens;
         }
         UsageProtocol::Gemini => {
-            usage.input_tokens = token(
+            let reported_prompt_tokens = token(
                 object
                     .get("total_input_tokens")
                     .or_else(|| object.get("promptTokenCount")),
             );
+            usage.input_tokens_reported = reported_prompt_tokens;
             usage.output_tokens = token(
                 object
                     .get("total_output_tokens")
@@ -1138,8 +1158,20 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
                     .get("total_tokens")
                     .or_else(|| object.get("totalTokenCount")),
             );
+            usage.cache_read_input_tokens = token(object.get("cachedContentTokenCount"));
+            if usage.cache_read_input_tokens.is_some()
+                || object.contains_key("cachedContentTokenCount")
+            {
+                usage.cache_counter_status = CacheCounterStatus::Reported;
+            }
+            usage.input_tokens = CanonicalUsage::uncached_input_tokens(
+                reported_prompt_tokens,
+                usage.cache_read_input_tokens,
+            )
+            .ok()?;
+            usage.cached_input_tokens = usage.cached_input_total();
             if usage.total_tokens.is_none() {
-                usage.total_tokens = add_optional(usage.input_tokens, usage.output_tokens);
+                usage.total_tokens = usage.accounting().total_tokens;
             }
         }
     }
@@ -1161,6 +1193,65 @@ pub fn normalize_usage(value: Option<&Value>, protocol: UsageProtocol) -> Option
 
 fn token(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64)
+}
+
+fn stream_usage_value(adapter: StreamAdapterKind, payload: &Map<String, Value>) -> Option<&Value> {
+    match adapter {
+        StreamAdapterKind::OpenaiChatSse => payload.get("usage"),
+        StreamAdapterKind::OpenaiResponsesSse => object(payload.get("response"))
+            .and_then(|response| response.get("usage"))
+            .or_else(|| payload.get("usage")),
+        StreamAdapterKind::AnthropicMessagesSse => object(payload.get("message"))
+            .and_then(|message| message.get("usage"))
+            .or_else(|| payload.get("usage")),
+        StreamAdapterKind::GeminiInteractionsSse => object(payload.get("interaction"))
+            .and_then(|interaction| interaction.get("usage"))
+            .or_else(|| payload.get("usage")),
+        StreamAdapterKind::GeminiGenerateContentSse => payload.get("usageMetadata"),
+    }
+}
+
+fn validate_usage_prompt(value: &Value, protocol: UsageProtocol) -> Result<(), CodecError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    let (reported_prompt, cache_read) = match protocol {
+        UsageProtocol::Openai => {
+            let details = object
+                .get("prompt_tokens_details")
+                .or_else(|| object.get("input_tokens_details"))
+                .and_then(Value::as_object);
+            (
+                token(
+                    object
+                        .get("prompt_tokens")
+                        .or_else(|| object.get("input_tokens")),
+                ),
+                details
+                    .and_then(|details| token(details.get("cached_tokens")))
+                    .or_else(|| token(object.get("cache_read_input_tokens"))),
+            )
+        }
+        UsageProtocol::Anthropic => (
+            token(
+                object
+                    .get("input_tokens")
+                    .or_else(|| object.get("prompt_tokens")),
+            ),
+            token(object.get("cache_read_input_tokens")),
+        ),
+        UsageProtocol::Gemini => (
+            token(
+                object
+                    .get("total_input_tokens")
+                    .or_else(|| object.get("promptTokenCount")),
+            ),
+            token(object.get("cachedContentTokenCount")),
+        ),
+    };
+    CanonicalUsage::uncached_input_tokens(reported_prompt, cache_read)
+        .map(|_| ())
+        .map_err(|_| CodecError::new(CodecReasonCode::MalformedProviderEvent))
 }
 
 fn canonical_event(event_type: CanonicalEventType) -> CanonicalEvent {
@@ -1209,6 +1300,18 @@ fn decode_stream_event_into<S: CanonicalEventSink>(
         .ok_or_else(|| CodecError::new(CodecReasonCode::MalformedProviderEvent))?;
     let (payload, marker) = payload_value(frame)?;
     let name = event_name(frame_object, &payload);
+    let usage_protocol = match adapter {
+        StreamAdapterKind::OpenaiChatSse | StreamAdapterKind::OpenaiResponsesSse => {
+            UsageProtocol::Openai
+        }
+        StreamAdapterKind::AnthropicMessagesSse => UsageProtocol::Anthropic,
+        StreamAdapterKind::GeminiInteractionsSse | StreamAdapterKind::GeminiGenerateContentSse => {
+            UsageProtocol::Gemini
+        }
+    };
+    if let Some(value) = stream_usage_value(adapter, &payload) {
+        validate_usage_prompt(value, usage_protocol)?;
+    }
     if marker.as_deref().is_some_and(is_openai_done) {
         if adapter == StreamAdapterKind::OpenaiChatSse {
             events.push(canonical_event(CanonicalEventType::ResponseComplete));
@@ -1700,9 +1803,14 @@ fn usage_value(usage: &CanonicalUsage, protocol: UsageProtocol) -> Value {
     let mut out = Map::new();
     match protocol {
         UsageProtocol::Openai => {
-            put_token(&mut out, "prompt_tokens", usage.input_tokens);
+            let accounting = usage.accounting();
+            put_token(&mut out, "prompt_tokens", usage.prompt_tokens_for_target());
             put_token(&mut out, "completion_tokens", usage.output_tokens);
-            put_token(&mut out, "total_tokens", usage.total_tokens);
+            put_token(
+                &mut out,
+                "total_tokens",
+                accounting.total_tokens.or(usage.total_tokens),
+            );
             let mut details = Map::new();
             put_token(&mut details, "cached_tokens", usage.cache_read_input_tokens);
             put_token(
@@ -1725,13 +1833,29 @@ fn usage_value(usage: &CanonicalUsage, protocol: UsageProtocol) -> Value {
             put_token(
                 &mut out,
                 "cache_creation_input_tokens",
-                usage.cache_creation_input_tokens,
+                usage
+                    .cache_write_input_tokens
+                    .or(usage.cache_creation_input_tokens),
             );
         }
         UsageProtocol::Gemini => {
-            put_token(&mut out, "total_input_tokens", usage.input_tokens);
+            let accounting = usage.accounting();
+            put_token(
+                &mut out,
+                "total_input_tokens",
+                usage.prompt_tokens_for_target(),
+            );
             put_token(&mut out, "total_output_tokens", usage.output_tokens);
-            put_token(&mut out, "total_tokens", usage.total_tokens);
+            put_token(
+                &mut out,
+                "total_tokens",
+                accounting.total_tokens.or(usage.total_tokens),
+            );
+            put_token(
+                &mut out,
+                "cachedContentTokenCount",
+                usage.cache_read_input_tokens,
+            );
         }
     }
     Value::Object(out)
@@ -2485,12 +2609,7 @@ pub fn encode_client_event(
 /// and, when known, the final usage, then `message_stop`.
 fn anthropic_terminator(stop_reason: &str, usage: Option<&CanonicalUsage>) -> Vec<u8> {
     let usage = usage.map_or(Value::Object(Map::new()), |usage| {
-        json!({
-            "input_tokens": usage.input_tokens.unwrap_or(0),
-            "output_tokens": usage.output_tokens.unwrap_or(0),
-            "cache_read_input_tokens": usage.cache_read_input_tokens.unwrap_or(0),
-            "cache_creation_input_tokens": usage.cache_creation_input_tokens.unwrap_or(0),
-        })
+        usage_value(usage, UsageProtocol::Anthropic)
     });
     let mut delta = Map::new();
     if !stop_reason.is_empty() {
@@ -2562,16 +2681,7 @@ fn encode_chat_event(event: &CanonicalEvent) -> Result<Vec<u8>, CodecError> {
     if event.event_type == CanonicalEventType::Usage
         && let Some(usage) = &event.usage
     {
-        payload.insert(
-            "usage".into(),
-            json!({
-                "prompt_tokens": usage.input_tokens.unwrap_or(0),
-                "completion_tokens": usage.output_tokens.unwrap_or(0),
-                "total_tokens": usage.total_tokens.unwrap_or(0),
-                "cache_creation_tokens": usage.cache_write_input_tokens.unwrap_or(0),
-                "cache_read_tokens": usage.cache_read_input_tokens.unwrap_or(0),
-            }),
-        );
+        payload.insert("usage".into(), usage_value(usage, UsageProtocol::Openai));
     }
     Ok(sse(None, &Value::Object(payload)))
 }
@@ -2633,7 +2743,7 @@ fn encode_anthropic_event(event: &CanonicalEvent) -> Result<Vec<u8>, CodecError>
         CanonicalEventType::Usage => {
             return Ok(sse(
                 Some("message_delta"),
-                &json!({"type":"message_delta","usage":event.usage.as_ref().map(|u| json!({"input_tokens":u.input_tokens.unwrap_or(0),"output_tokens":u.output_tokens.unwrap_or(0),"cache_read_input_tokens":u.cache_read_input_tokens.unwrap_or(0),"cache_creation_input_tokens":u.cache_creation_input_tokens.unwrap_or(0)})).unwrap_or(Value::Object(Map::new()))}),
+                &json!({"type":"message_delta","usage":event.usage.as_ref().map(|usage| usage_value(usage, UsageProtocol::Anthropic)).unwrap_or(Value::Object(Map::new()))}),
             ));
         }
         // The production Python Messages codec emits generic canonical event

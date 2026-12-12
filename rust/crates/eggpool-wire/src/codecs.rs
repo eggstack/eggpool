@@ -1459,7 +1459,8 @@ fn decode_usage(
     };
     match protocol {
         UsageProtocol::Openai => {
-            usage.input_tokens = token(object.get("prompt_tokens"));
+            let reported_prompt_tokens = token(object.get("prompt_tokens"));
+            usage.input_tokens_reported = reported_prompt_tokens;
             usage.output_tokens = token(object.get("completion_tokens"));
             usage.total_tokens = token(object.get("total_tokens"));
             if let Some(details) = object
@@ -1467,8 +1468,15 @@ fn decode_usage(
                 .and_then(Value::as_object)
             {
                 usage.cache_read_input_tokens = token(details.get("cached_tokens"));
-                usage.cached_input_tokens = usage.cache_read_input_tokens;
                 usage.cache_write_input_tokens = token(details.get("cache_write_tokens"));
+                if details.contains_key("cached_tokens")
+                    || details.contains_key("cache_write_tokens")
+                {
+                    usage.cache_counter_status = CacheCounterStatus::Reported;
+                }
+            }
+            if usage.cache_read_input_tokens.is_none() {
+                usage.cache_read_input_tokens = token(object.get("cache_read_input_tokens"));
             }
             if usage.cache_read_input_tokens.is_some()
                 || usage.cache_write_input_tokens.is_some()
@@ -1476,11 +1484,13 @@ fn decode_usage(
                 || object.contains_key("cache_read_input_tokens")
             {
                 usage.cache_counter_status = CacheCounterStatus::Reported;
-                if usage.cache_read_input_tokens.is_none() {
-                    usage.cache_read_input_tokens = token(object.get("cache_read_input_tokens"));
-                    usage.cached_input_tokens = usage.cache_read_input_tokens;
-                }
             }
+            usage.input_tokens = CanonicalUsage::uncached_input_tokens(
+                reported_prompt_tokens,
+                usage.cache_read_input_tokens,
+            )
+            .map_err(|_| response_error("usage.prompt_tokens_details.cached_tokens"))?;
+            usage.cached_input_tokens = usage.cached_input_total();
             if let Some(details) = object
                 .get("completion_tokens_details")
                 .and_then(Value::as_object)
@@ -1489,31 +1499,28 @@ fn decode_usage(
             }
             if usage.total_tokens.is_none()
                 || usage.total_tokens == Some(0)
-                    && (usage.input_tokens.unwrap_or(0) != 0
+                    && (reported_prompt_tokens.unwrap_or(0) != 0
                         || usage.output_tokens.unwrap_or(0) != 0)
             {
-                usage.total_tokens = sum_tokens(usage.input_tokens, usage.output_tokens);
-                if usage.total_tokens.is_none() && usage.cached_input_tokens.is_some() {
-                    usage.total_tokens = usage.cached_input_tokens;
-                }
+                usage.total_tokens = usage.accounting().total_tokens;
             }
         }
         UsageProtocol::Anthropic => {
             usage.input_tokens = token(object.get("input_tokens"));
+            usage.input_tokens_reported = usage.input_tokens;
             usage.output_tokens = token(object.get("output_tokens"));
             usage.cache_read_input_tokens = token(object.get("cache_read_input_tokens"));
             usage.cache_creation_input_tokens = token(object.get("cache_creation_input_tokens"));
             if usage.cache_read_input_tokens.is_some()
                 || usage.cache_creation_input_tokens.is_some()
+                || object.contains_key("cache_read_input_tokens")
+                || object.contains_key("cache_creation_input_tokens")
             {
                 usage.cache_counter_status = CacheCounterStatus::Reported;
-                usage.cached_input_tokens = sum_tokens(
-                    usage.cache_read_input_tokens,
-                    usage.cache_creation_input_tokens,
-                );
-                usage.cache_write_input_tokens = usage.cache_creation_input_tokens;
             }
-            usage.total_tokens = sum_tokens(usage.input_tokens, usage.output_tokens);
+            usage.cache_write_input_tokens = usage.cache_creation_input_tokens;
+            usage.cached_input_tokens = usage.cached_input_total();
+            usage.total_tokens = usage.accounting().total_tokens;
         }
     }
     Ok(Some(usage))
@@ -1523,19 +1530,16 @@ fn token(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64)
 }
 
-fn sum_tokens(left: Option<u64>, right: Option<u64>) -> Option<u64> {
-    match (left, right) {
-        (Some(left), Some(right)) => left.checked_add(right),
-        (Some(value), None) | (None, Some(value)) => Some(value),
-        (None, None) => None,
-    }
-}
-
 fn encode_openai_usage(usage: &CanonicalUsage) -> Value {
     let mut out = Map::new();
-    insert_token(&mut out, "prompt_tokens", usage.input_tokens);
+    let accounting = usage.accounting();
+    insert_token(&mut out, "prompt_tokens", usage.prompt_tokens_for_target());
     insert_token(&mut out, "completion_tokens", usage.output_tokens);
-    insert_token(&mut out, "total_tokens", usage.total_tokens);
+    insert_token(
+        &mut out,
+        "total_tokens",
+        accounting.total_tokens.or(usage.total_tokens),
+    );
     let mut prompt_details = Map::new();
     insert_token(
         &mut prompt_details,

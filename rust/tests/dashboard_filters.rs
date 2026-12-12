@@ -94,6 +94,37 @@ async fn blank_timeseries_filters_mean_no_filter() {
     database.close().await.expect("database closes");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cache_observability_uses_shared_canonical_read_share() {
+    let directory = tempfile::tempdir().expect("temporary dashboard database");
+    let database = open_database(&directory, "cache-share").await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO requests(
+                    account_id, model_id, status, started_at, input_tokens,
+                    output_tokens, cache_read_tokens, cache_counter_status)
+                 VALUES (1, 'model-a', 'completed', datetime('now','-1 minute'),
+                    7, 2, 3, 'reported')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("canonical cache fixture inserts");
+
+    let stats = DashboardRepository::new(&database)
+        .observability_stats("24h")
+        .await
+        .expect("observability stats project");
+    let cache = &stats["cache_observability"];
+    assert_eq!(cache["input_tokens_total"].as_i64(), Some(7));
+    assert_eq!(cache["cache_read_tokens_canonical"].as_i64(), Some(3));
+    assert_eq!(cache["cache_eligible_input_tokens"].as_i64(), Some(10));
+    assert_eq!(cache["cache_read_share_pct"].as_f64(), Some(30.0));
+    database.close().await.expect("database closes");
+}
+
 /// A model whose per-status group rows straddle the projection's 100-row limit
 /// used to be reported with only part of its traffic: the limit was applied to
 /// `(entity, status)` groups instead of to whole entities.

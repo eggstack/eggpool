@@ -763,6 +763,21 @@ impl DurableFinalizer {
                 }
             }
 
+            let budget_usage = crate::wire::ir::CanonicalUsage {
+                input_tokens: data.input_tokens_reported.map(|_| {
+                    u64::try_from(data.input_tokens.max(0)).unwrap_or_default()
+                }),
+                cache_read_input_tokens: data
+                    .cache_read_input_tokens
+                    .and_then(|value| u64::try_from(value.max(0)).ok()),
+                ..crate::wire::ir::CanonicalUsage::default()
+            };
+            let budget_input_tokens = budget_usage
+                .accounting()
+                .prompt_tokens
+                .or(budget_usage.input_tokens)
+                .and_then(|value| i64::try_from(value).ok())
+                .unwrap_or_default();
             crate::user_budget::record_attempt_and_maybe_settle(
                 connection,
                 crate::user_budget::BudgetAttemptSettlement {
@@ -770,7 +785,7 @@ impl DurableFinalizer {
                     attempt_id: identity.attempt_id,
                     attempt_transitioned: attempt_changed == 1,
                     terminalize_request,
-                    input_tokens: data.input_tokens,
+                    input_tokens: budget_input_tokens,
                     output_tokens: data.output_tokens,
                     cost_microdollars: data.cost_microdollars,
                     provider_reported_microdollars: data.provider_cost_microdollars,
@@ -795,7 +810,7 @@ impl DurableFinalizer {
                     attempt_id: identity.attempt_id,
                     attempt_transitioned: attempt_changed == 1,
                     terminalize_request,
-                    input_tokens: data.input_tokens,
+                    input_tokens: budget_input_tokens,
                     output_tokens: data.output_tokens,
                     cost_microdollars: data.cost_microdollars,
                     provider_reported_microdollars: data.provider_cost_microdollars,

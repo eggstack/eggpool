@@ -3150,7 +3150,7 @@ fn render_model_methodology() -> String {
         ),
         (
             "Cache read share",
-            "Cache reads divided by input tokens plus cache reads.",
+            "Cache reads divided by canonical prompt tokens: uncached input plus cache reads, where rows written before this convention keep their earlier input count so a mixed window understates the share for those rows.",
         ),
         (
             "Average latency",
@@ -4039,7 +4039,7 @@ fn render_stats_methodology() -> String {
         ),
         (
             "Cache read share",
-            "Cache read share is cache-read tokens over input tokens plus cache-read tokens.",
+            "Cache read share is cache-read tokens over canonical prompt tokens (uncached input plus cache-read tokens), and rows written before this convention keep their earlier input count, so a mixed window understates the share for those rows.",
         ),
         (
             "Average latency",

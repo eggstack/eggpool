@@ -843,6 +843,7 @@ impl FiniteCoordinator {
                         body.clone(),
                         &request.proxy_request_id,
                         attempt_number.saturating_sub(1).max(1),
+                        false,
                     );
                     let upstream_protocol = identity.upstream_protocol.clone();
                     let provider_bytes = body.len();
@@ -1370,6 +1371,66 @@ impl FiniteCoordinator {
                     ));
                 }
             };
+            if filter_response_headers(&upstream.headers, false).is_none() {
+                let failure_status = StatusCode::BAD_GATEWAY;
+                let observation = self.observation(
+                    &identity,
+                    &candidate.profile,
+                    attempt_number,
+                    FailureSource::ProviderResponse,
+                    Some(upstream.status),
+                    Some(FailureCategory::Fatal),
+                    None,
+                    alternate_wire_available,
+                    "response_decode",
+                );
+                let (effects, first) = self.decide(&observation)?;
+                if first {
+                    self.apply_effects(&published.claim, &effects).await;
+                }
+                if self.should_retry(&effects) {
+                    self.cleanup_failed_attempt(
+                        &published,
+                        self.retry_cleanup_data(
+                            &identity,
+                            upstream_protocol,
+                            &effects,
+                            Some(failure_status),
+                            upstream.upstream_request_id.clone(),
+                            upstream.headers_elapsed,
+                            request_bytes,
+                            0,
+                        ),
+                    )
+                    .await?;
+                    self.prepare_next(
+                        &mut attempt_number,
+                        &mut preferred_account,
+                        &mut excluded_accounts,
+                        &identity,
+                        &effects,
+                    );
+                    continue;
+                }
+                let response = self.error_response(
+                    request.client_surface,
+                    &request.proxy_request_id,
+                    attempt_number,
+                    failure_status,
+                    "upstream error",
+                );
+                let data = self.failure_data(
+                    &identity,
+                    upstream_protocol,
+                    &effects,
+                    Some(failure_status),
+                    upstream.upstream_request_id.clone(),
+                    upstream.headers_elapsed,
+                    request_bytes,
+                    0,
+                );
+                return Ok(self.pending_terminal(identity, Some(published.claim), response, data));
+            }
             let body = match upstream
                 .body
                 .read_to_bytes(self.max_provider_body_bytes)
@@ -1573,6 +1634,7 @@ impl FiniteCoordinator {
                             client_body,
                             &request.proxy_request_id,
                             attempt_number,
+                            true,
                         );
                         let data = self.success_data(
                             &identity,
@@ -1663,6 +1725,7 @@ impl FiniteCoordinator {
                             body.clone(),
                             &request.proxy_request_id,
                             attempt_number,
+                            false,
                         );
                         let upstream_fault =
                             matches!(upstream.status.as_u16(), 408 | 425 | 429 | 500..=599);
@@ -1795,6 +1858,7 @@ impl FiniteCoordinator {
                         body.clone(),
                         &request.proxy_request_id,
                         attempt_number,
+                        false,
                     );
                     let data = self.failure_data(
                         &identity,
@@ -1885,6 +1949,7 @@ impl FiniteCoordinator {
                     decoded.body.clone(),
                     &request.proxy_request_id,
                     attempt_number,
+                    false,
                 );
                 let data = self.success_data(
                     &identity,
@@ -1985,6 +2050,7 @@ impl FiniteCoordinator {
                         client_body,
                         &request.proxy_request_id,
                         attempt_number,
+                        identity.client_protocol != identity.upstream_protocol,
                     );
                     let data = self.success_data(
                         &identity,
@@ -2091,6 +2157,7 @@ impl FiniteCoordinator {
                         body.clone(),
                         &request.proxy_request_id,
                         attempt_number,
+                        false,
                     );
                     let upstream_fault =
                         matches!(upstream.status.as_u16(), 408 | 425 | 429 | 500..=599);
@@ -2366,7 +2433,9 @@ impl FiniteCoordinator {
                 .cache_write_input_tokens
                 .or(usage.cache_creation_input_tokens)
                 .map(|value| bounded_i64(Some(value))),
-            input_tokens_reported: usage.input_tokens.map(|value| bounded_i64(Some(value))),
+            input_tokens_reported: usage
+                .input_tokens_reported
+                .map(|value| bounded_i64(Some(value))),
             output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
             total_tokens_reported: usage.total_tokens.map(|value| bounded_i64(Some(value))),
             transcoded: identity.client_protocol != identity.upstream_protocol,
@@ -2488,8 +2557,10 @@ impl FiniteCoordinator {
         body: Bytes,
         proxy_request_id: &str,
         attempt_number: u32,
+        body_is_eggpool_generated: bool,
     ) -> FiniteClientResponse {
-        let mut headers = filter_response_headers(headers);
+        let mut headers = filter_response_headers(headers, body_is_eggpool_generated)
+            .expect("provider coding was validated before client response construction");
         if !headers
             .iter()
             .any(|(name, _)| name == http::header::CONTENT_TYPE)
@@ -2539,6 +2610,7 @@ impl FiniteCoordinator {
             Bytes::from(body),
             proxy_request_id,
             attempt_number,
+            false,
         )
     }
 }
@@ -2672,13 +2744,22 @@ const RESPONSE_INTERNAL_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "x-api-key",
-    "content-encoding",
     "content-length",
     "set-cookie",
     "cookie",
 ];
 
-pub fn filter_response_headers(headers: &HeaderMap) -> ClientResponseHeaders {
+/// Filter the provider header set for the client-facing body. A native body
+/// can retain an absent or identity coding claim, but a non-identity claim is
+/// not forwardable without decoding. EggPool-produced bodies are identity, so
+/// their provider coding claim is removed only on that path.
+pub fn filter_response_headers(
+    headers: &HeaderMap,
+    body_is_eggpool_generated: bool,
+) -> Option<ClientResponseHeaders> {
+    if !body_is_eggpool_generated && !content_encoding_is_identity(headers) {
+        return None;
+    }
     let connection_tokens = headers
         .get_all(http::header::CONNECTION)
         .iter()
@@ -2686,16 +2767,33 @@ pub fn filter_response_headers(headers: &HeaderMap) -> ClientResponseHeaders {
         .flat_map(|value| value.split(','))
         .map(|value| value.trim().to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
+    Some(
+        headers
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.as_str();
+                !HOP_BY_HOP_HEADERS.contains(&name)
+                    && !RESPONSE_INTERNAL_HEADERS.contains(&name)
+                    && !(body_is_eggpool_generated
+                        && name == http::header::CONTENT_ENCODING.as_str())
+                    && !connection_tokens.contains(name)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+fn content_encoding_is_identity(headers: &HeaderMap) -> bool {
     headers
+        .get_all(http::header::CONTENT_ENCODING)
         .iter()
-        .filter(|(name, _)| {
-            let name = name.as_str();
-            !HOP_BY_HOP_HEADERS.contains(&name)
-                && !RESPONSE_INTERNAL_HEADERS.contains(&name)
-                && !connection_tokens.contains(name)
+        .all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+            })
         })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
 }
 
 fn protocol_for_surface(surface: WireSurface) -> &'static str {

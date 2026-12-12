@@ -223,7 +223,7 @@ pub(in crate::server::dashboard) fn runtime_metric_card(
             "How many per-provider HTTP clients were built in the provider client pool."
         }
         "Provider cache hit rate" => {
-            "Protocol-aware cache hit rate: cache_read_tokens / cache_eligible_input_tokens. For OpenAI-compatible providers the denominator is total billed prompt tokens; for Anthropic it is fresh input + cache read + cache creation. Cache writes/creation are warmup, not hits."
+            "Cache-read share: cache_read_tokens / (uncached input_tokens + cache_read_tokens). Pre-change rows retain their earlier input convention, so mixed historical windows understate the share for those rows."
         }
         "Cache write/warmup rate" => {
             "Cache write (creation) tokens as a share of eligible input. These populate cache entries and are not cache hits."

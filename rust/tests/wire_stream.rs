@@ -452,6 +452,101 @@ fn usage_normalization_distinguishes_omitted_unknown_and_zero() {
 }
 
 #[test]
+fn cached_usage_normalizes_and_streams_project_without_zero_filling() {
+    let examples = [
+        (
+            UsageProtocol::Openai,
+            json!({
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 3}
+            }),
+            10,
+        ),
+        (
+            UsageProtocol::Anthropic,
+            json!({"input_tokens": 7, "output_tokens": 2, "cache_read_input_tokens": 3}),
+            7,
+        ),
+        (
+            UsageProtocol::Gemini,
+            json!({
+                "promptTokenCount": 10, "candidatesTokenCount": 2,
+                "totalTokenCount": 12, "cachedContentTokenCount": 3
+            }),
+            10,
+        ),
+    ];
+    for (protocol, payload, reported_input) in examples {
+        let usage = normalize_usage(Some(&payload), protocol).expect("usage exists");
+        assert_eq!(usage.input_tokens, Some(7));
+        assert_eq!(usage.input_tokens_reported, Some(reported_input));
+        assert_eq!(usage.output_tokens, Some(2));
+        assert_eq!(usage.cache_read_input_tokens, Some(3));
+        assert_eq!(usage.accounting().prompt_tokens, Some(10));
+        assert_eq!(usage.accounting().total_tokens, Some(12));
+        assert_eq!(usage.accounting().quota_tokens, 12);
+        assert_eq!(usage.accounting().cache_read_share_pct, Some(30.0));
+        assert_eq!(
+            usage.cache_counter_status,
+            eggpool::wire::ir::CacheCounterStatus::Reported
+        );
+    }
+
+    let usage = normalize_usage(
+        Some(&json!({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12})),
+        UsageProtocol::Openai,
+    )
+    .expect("provider usage exists");
+    assert_eq!(usage.cache_read_input_tokens, None);
+    assert_eq!(
+        usage.cache_counter_status,
+        eggpool::wire::ir::CacheCounterStatus::NotReported
+    );
+    assert_eq!(usage.accounting().prompt_tokens, None);
+    assert_eq!(
+        normalize_usage(
+            Some(&json!({"prompt_tokens": 2, "prompt_tokens_details": {"cached_tokens": 3}})),
+            UsageProtocol::Openai,
+        ),
+        None,
+        "stream normalization rejects impossible cached counts"
+    );
+
+    let mut usage_event = event(CanonicalEventType::Usage);
+    usage_event.usage = Some(
+        normalize_usage(
+            Some(&json!({
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 3}
+            })),
+            UsageProtocol::Openai,
+        )
+        .unwrap(),
+    );
+    let encoded_chat = encode_client_event(ClientSurface::ChatCompletions, &usage_event).unwrap();
+    let chat_encoded = String::from_utf8(encoded_chat).unwrap();
+    let chat_data = chat_encoded
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("Chat usage frame has data");
+    let chat: Value = serde_json::from_str(chat_data).unwrap();
+    assert_eq!(chat["usage"]["prompt_tokens"], 10);
+    assert_eq!(chat["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+    assert!(chat["usage"].get("cache_read_tokens").is_none());
+
+    usage_event.usage.as_mut().unwrap().input_tokens = Some(7);
+    let encoded_messages = encode_client_event(ClientSurface::Messages, &usage_event).unwrap();
+    let messages_encoded = String::from_utf8(encoded_messages).unwrap();
+    let messages_data = messages_encoded
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("Messages usage frame has data");
+    let messages: Value = serde_json::from_str(messages_data).unwrap();
+    assert_eq!(messages["usage"]["input_tokens"], 7);
+    assert_eq!(messages["usage"]["cache_read_input_tokens"], 3);
+}
+
+#[test]
 fn client_event_encoding_preserves_surface_terminal_and_tool_grammar() {
     let mut text = eggpool::wire::ir::CanonicalEvent {
         event_type: CanonicalEventType::TextDelta,

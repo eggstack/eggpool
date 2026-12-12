@@ -145,6 +145,40 @@ fn facts() -> RoutingRequestFacts {
 }
 
 #[tokio::test]
+async fn completed_quota_uses_uncached_input_and_counts_cache_reads_once() {
+    let (router, estimator) = fixture();
+    let claim = router
+        .select_and_claim(&facts(), &BTreeSet::new())
+        .await
+        .expect("claim succeeds")
+        .expect("candidate exists");
+    let payload = serde_json::json!({
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "total_tokens": 12,
+        "prompt_tokens_details": {"cached_tokens": 3}
+    });
+    let usage =
+        eggpool::wire::normalize_usage(Some(&payload), eggpool::wire::UsageProtocol::Openai)
+            .expect("provider usage normalizes");
+
+    router.record_usage(&claim, &usage);
+
+    let mut quota = estimator
+        .get_account_quota(claim.account_name())
+        .expect("quota account exists");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after epoch")
+        .as_secs_f64();
+    assert_eq!(
+        quota.get_persisted_tokens(eggpool::quota::QuotaWindowName::FiveHour, now),
+        12,
+        "7 uncached input + 3 cache-read + 2 output, not the 15-token raw sum"
+    );
+}
+
+#[tokio::test]
 async fn claim_publishes_pending_load_and_rollback_is_idempotent() {
     let (router, estimator) = fixture();
     let empty = BTreeSet::new();

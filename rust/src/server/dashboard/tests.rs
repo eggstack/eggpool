@@ -678,7 +678,7 @@ async fn dashboard_repository_loads_empty_telemetry_views() {
             "cache_counter_coverage_rate":null,"cache_counter_not_reported_requests":0,
             "cache_counter_reported_requests":0,"cache_counter_unknown_requests":0,
             "cache_eligible_input_tokens":0,"cache_eligible_requests":0,
-            "cache_hit_ratio_known_only":null,"cache_read_tokens_canonical":0,
+            "cache_read_share_pct":null,"cache_read_tokens_canonical":0,
             "cache_write_rate":null,"cache_write_tokens_canonical":0,
             "inconsistent_cache_counter_rows":0,"input_tokens_total":0,"output_tokens_total":0,
             "per_account_status":{},"per_model_status":{},"per_protocol_status":{},

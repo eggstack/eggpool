@@ -627,13 +627,11 @@ const LOCAL_HEADERS: &[&str] = &[
     "content-length",
     "cookie",
     "cookie2",
-    // Content coding is request-local negotiation, not a forwarded client
-    // preference. The pinned transport has no compiled-in decoder and only
-    // advertises codings it can decode, so a forwarded `Accept-Encoding` is
-    // the sole way a provider is asked for a body EggPool cannot decode —
-    // while the response path strips `content-encoding`, leaving the client
-    // to parse compressed bytes as its documented format.
+    // Content coding stays request-local: admission rejects non-identity
+    // `Content-Encoding`, while `Accept-Encoding` is never forwarded to ask a
+    // provider for a coding EggPool cannot decode.
     "accept-encoding",
+    "content-encoding",
     "x-eggpool-route-session",
 ];
 
@@ -838,10 +836,8 @@ mod tests {
 
     #[test]
     fn forwarded_headers_never_negotiate_a_content_coding_eggpool_cannot_decode() {
-        // The pinned transport has no compiled-in decoder, so a forwarded
-        // `Accept-Encoding` is the only way a provider is asked to compress.
-        // The response path strips `content-encoding`, so the client would
-        // parse compressed bytes as its documented format.
+        // `Accept-Encoding` remains local, so EggPool never asks the provider
+        // for a response coding it cannot decode.
         let mut incoming = HeaderMap::new();
         incoming.insert(
             http::header::ACCEPT_ENCODING,
@@ -855,6 +851,21 @@ mod tests {
             "client content coding preference reached the provider"
         );
         assert_eq!(headers.get("x-request-id").expect("request id"), "req-1");
+    }
+
+    #[test]
+    fn forwarded_headers_never_copy_content_encoding() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let mut headers = HeaderMap::new();
+        add_forwarded_headers(&mut headers, &incoming).expect("forwarded headers");
+        assert!(
+            headers.get(http::header::CONTENT_ENCODING).is_none(),
+            "client content coding claim reached the provider"
+        );
     }
 
     #[test]
@@ -930,6 +941,7 @@ mod tests {
             "host",
             "content-length",
             "accept-encoding",
+            "content-encoding",
             "x-eggpool-route-session",
             "connection",
             "keep-alive",
@@ -958,6 +970,7 @@ mod tests {
             "host",
             "content-length",
             "accept-encoding",
+            "content-encoding",
             "x-eggpool-route-session",
             "connection",
             "keep-alive",

@@ -233,6 +233,32 @@ server/Axum
   (capacity 32), holding the lease in the body task; terminal usage flows
   through `usage_metric_event` without bodies or secrets.
 
+## 7. Response content coding
+
+- The inbound half is request-local. `server/inference.rs::filtered_incoming_headers`
+  drops `content-encoding` from the header set forwarded toward provider
+  selection, and `request/admission.rs::validate_content_encoding` refuses any
+  non-identity declaration before an attempt is prepared, through the existing
+  `AdmissionError::UnsupportedContent` shape. EggPool never asks a provider to
+  interpret bytes by a declaration EggPool did not produce.
+- The outbound half has one owner: `coordinator/finite.rs::filter_response_headers`,
+  which the finite path and the streaming path both call. A provider body is
+  forwardable only when its declared coding is absent or `identity`. A
+  non-identity claim is not forwardable without decoding, and EggPool ships no
+  response decoder, so the attempt fails in the existing typed vocabulary
+  instead of handing the client bytes that do not match the claim.
+- On the finite path the check runs before the client response is built: a
+  refused coding becomes a `FailureCategory::Fatal` attempt failure answered
+  with `502`, subject to the existing retry and failover policy, and no
+  provider body reaches the client. On the streaming path the same check runs
+  in the pre-handoff phase through `pre_handoff_content_coding_terminal`, so
+  the failure lands before the downstream-not-started boundary and no client
+  stream begins.
+- A body EggPool produced (transcoded or compacted) is identity, so the
+  provider's coding claim is removed on that path only. `content-encoding` is
+  not in `RESPONSE_INTERNAL_HEADERS`, so a native body's own absent or identity
+  claim is preserved rather than stripped by a blanket rule.
+
 ## Invariants
 
 - One bounded parse per request; virtual/provider-qualified mutation reuses
@@ -249,6 +275,9 @@ server/Axum
   exactly once and only when the EggPool-owned `model` field changes.
 - Compact production input is private and single-owner; public
   `FiniteRequest` shapes stay compatibility surfaces.
+- A content-coding claim is either true or refused: an inbound non-identity
+  claim never reaches a provider, and a non-identity provider claim never
+  reaches a client. The single owner is `filter_response_headers`.
 
 ## Verification
 
@@ -260,4 +289,6 @@ cargo test --manifest-path rust/Cargo.toml --test terminal_detail_redaction -- -
 cargo test --manifest-path rust/Cargo.toml --test coordinator_failure -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test wire_stream -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test codex_responses_compat -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test coordinator_c007 -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test server_transport -- --test-threads=1
 ```

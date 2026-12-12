@@ -810,6 +810,12 @@ pub enum CacheCounterStatus {
     UnknownFormat,
 }
 
+/// Provider-neutral usage counters. `input_tokens` is the uncached input and
+/// excludes `cache_read_input_tokens`; `cached_input_tokens` is the total
+/// cache read plus cache write, and is absent unless both components are
+/// known. `total_tokens` is prompt size (uncached input plus cache read) plus
+/// output. `input_tokens_reported` retains the provider's own prompt/input
+/// count beside the normalized value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalUsage {
     pub input_tokens: Option<u64>,
@@ -821,6 +827,110 @@ pub struct CanonicalUsage {
     pub cache_write_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub cache_counter_status: CacheCounterStatus,
+    /// Input or prompt count exactly as reported by the provider.
+    pub input_tokens_reported: Option<u64>,
+}
+
+/// The shared, pure derivation read by quota, billing, budgets, and usage
+/// projections. Absent component counters remain absent in the source type;
+/// `quota_tokens` retains the quota reader's existing zero-for-missing and
+/// saturating fold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanonicalUsageAccounting {
+    pub prompt_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub quota_tokens: u64,
+    pub cache_read_share_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheReadExceedsPrompt;
+
+impl CanonicalUsage {
+    /// Normalize a provider prompt count to the uncached-input convention.
+    /// If the cache-read counter is absent, preserve the provider count as the
+    /// available input value and leave the cache counter absent.
+    pub fn uncached_input_tokens(
+        reported_prompt_tokens: Option<u64>,
+        cache_read_input_tokens: Option<u64>,
+    ) -> Result<Option<u64>, CacheReadExceedsPrompt> {
+        match (reported_prompt_tokens, cache_read_input_tokens) {
+            (Some(prompt), Some(cache_read)) => prompt
+                .checked_sub(cache_read)
+                .map(Some)
+                .ok_or(CacheReadExceedsPrompt),
+            (reported, None) => Ok(reported),
+            (None, Some(_)) => Ok(None),
+        }
+    }
+
+    /// The cached-input total when both the cache-read and the cache-write
+    /// counter are present.
+    ///
+    /// A missing counter keeps the total absent: the canonical derivation
+    /// never substitutes zero for an unreported counter.
+    pub(crate) fn cached_input_total(&self) -> Option<u64> {
+        self.cache_read_input_tokens
+            .zip(self.cache_write_input_tokens)
+            .and_then(|(read, write)| read.checked_add(write))
+    }
+
+    /// Prompt count for an outbound protocol that counts cached input in its input total.
+    /// Prefer the canonical sum; when cache detail is absent, preserve only the
+    /// provider's reported count without manufacturing a cache counter.
+    pub fn prompt_tokens_for_target(&self) -> Option<u64> {
+        self.accounting()
+            .prompt_tokens
+            .or(self.input_tokens_reported)
+    }
+
+    pub fn accounting(&self) -> CanonicalUsageAccounting {
+        let prompt_tokens = self
+            .input_tokens
+            .zip(self.cache_read_input_tokens)
+            .and_then(|(input, cache_read)| input.checked_add(cache_read));
+        let total_tokens = prompt_tokens.and_then(|prompt| {
+            self.output_tokens
+                .and_then(|output| prompt.checked_add(output))
+        });
+        let quota_tokens = [
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_input_tokens,
+            self.cache_write_input_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(0_u64, u64::saturating_add);
+        let cache_read_share_pct =
+            self.cache_read_input_tokens
+                .zip(prompt_tokens)
+                .map(|(cache_read, prompt)| {
+                    if prompt == 0 {
+                        0.0
+                    } else {
+                        ((cache_read as f64 / prompt as f64) * 1000.0).round() / 10.0
+                    }
+                });
+        CanonicalUsageAccounting {
+            prompt_tokens,
+            total_tokens,
+            quota_tokens,
+            cache_read_share_pct,
+        }
+    }
+
+    /// Derive a published cache-read share for already-aggregated,
+    /// non-negative stored counters. The caller supplies the summed cache-read
+    /// count explicitly; historical rows retain their written convention.
+    pub fn cache_read_share_pct_for_counts(input_tokens: u64, cache_read_tokens: u64) -> f64 {
+        let prompt_tokens = input_tokens.saturating_add(cache_read_tokens);
+        if prompt_tokens == 0 {
+            0.0
+        } else {
+            ((cache_read_tokens as f64 / prompt_tokens as f64) * 1000.0).round() / 10.0
+        }
+    }
 }
 
 impl Default for CanonicalUsage {
@@ -835,6 +945,7 @@ impl Default for CanonicalUsage {
             cache_write_input_tokens: None,
             reasoning_tokens: None,
             cache_counter_status: CacheCounterStatus::UnknownFormat,
+            input_tokens_reported: None,
         }
     }
 }

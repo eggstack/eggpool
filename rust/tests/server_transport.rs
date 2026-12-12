@@ -1365,9 +1365,22 @@ async fn stalled_stream_reader_is_forced_closed_before_shared_resources() {
 
 /// Compact fixture provider: accepts one finite upstream request and returns
 /// deterministic remote-compaction replacement material.
-async fn compact_fixture_provider(listener: TcpListener) -> std::io::Result<()> {
+struct CompactProviderObserver {
+    contacts: Arc<std::sync::atomic::AtomicUsize>,
+    captured: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Vec<u8>)>,
+}
+
+async fn compact_fixture_provider(
+    listener: TcpListener,
+    observer: Option<CompactProviderObserver>,
+) -> std::io::Result<()> {
     loop {
         let (mut stream, _) = listener.accept().await?;
+        if let Some(observer) = observer.as_ref() {
+            observer
+                .contacts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut request = Vec::new();
         let mut header_end = None;
         while header_end.is_none() {
@@ -1409,6 +1422,12 @@ async fn compact_fixture_provider(listener: TcpListener) -> std::io::Result<()> 
                 ));
             }
             request.extend_from_slice(&buffer[..read]);
+        }
+        if let Some(observer) = observer.as_ref() {
+            let _ = observer.captured.send((
+                request[..header_end].to_vec(),
+                request[header_end..header_end + content_length].to_vec(),
+            ));
         }
         let payload = br#"{"id":"resp-compact-1","object":"response","model":"compact-fixture","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"compact checkpoint summary"}]}],"usage":{"input_tokens":12,"output_tokens":4,"total_tokens":16}}"#;
         let head = format!(
@@ -1528,7 +1547,7 @@ async fn compact_route_shares_generation_admission_and_returns_compact_result() 
         .await
         .expect("bind loopback compact provider");
     let provider_address = provider_listener.local_addr().expect("provider address");
-    let provider = tokio::spawn(compact_fixture_provider(provider_listener));
+    let provider = tokio::spawn(compact_fixture_provider(provider_listener, None));
 
     let (_directory, database, runtime) = compact_capable_runtime(provider_address).await;
     let handle = runtime.handle();
@@ -1565,6 +1584,98 @@ async fn compact_route_shares_generation_admission_and_returns_compact_result() 
     )
     .await;
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+
+    assert!(handle.request_shutdown(ShutdownReason::Requested));
+    let report = tokio::time::timeout(Duration::from_secs(6), task)
+        .await
+        .expect("transport shutdown is bounded")
+        .expect("server task joins")
+        .expect("server shuts down cleanly");
+    assert!(report.database_closed);
+    provider.abort();
+    database
+        .close()
+        .await
+        .expect("database close is idempotent");
+}
+
+#[tokio::test]
+async fn content_encoding_is_rejected_before_provider_contact_and_identity_is_local() {
+    let provider_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind loopback provider");
+    let provider_address = provider_listener.local_addr().expect("provider address");
+    let provider_contacts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (captured_tx, mut captured_rx) = tokio::sync::mpsc::unbounded_channel();
+    let provider = tokio::spawn(compact_fixture_provider(
+        provider_listener,
+        Some(CompactProviderObserver {
+            contacts: Arc::clone(&provider_contacts),
+            captured: captured_tx,
+        }),
+    ));
+
+    let (_directory, database, runtime) = compact_capable_runtime(provider_address).await;
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind HTTP listener");
+    let address = listener.local_addr().expect("listener address");
+    let task = tokio::spawn(async move { runtime.serve_listener(listener).await });
+    let body = br#"{"model":"compact-fixture","input":"history to compact"}"#;
+    let build_request = |encoding: Option<&str>| {
+        let encoding_header = encoding
+            .map(|value| format!("Content-Encoding: {value}\r\n"))
+            .unwrap_or_default();
+        let mut raw = format!(
+            "POST /v1/responses/compact HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-key-transport\r\nContent-Type: application/json\r\n{encoding_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    };
+
+    let response = request(address, &build_request(Some("gzip"))).await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(
+        response.contains("Request could not be admitted") && response.contains("upstream_error"),
+        "refusal keeps the generic admission error shape: {response}"
+    );
+    assert_eq!(
+        provider_contacts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "gzip is refused before any provider connection"
+    );
+
+    for encoding in [None, Some("identity")] {
+        let response = request(address, &build_request(encoding)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.contains("compact checkpoint summary"),
+            "{response}"
+        );
+        let (forwarded_headers, forwarded_body) =
+            tokio::time::timeout(Duration::from_secs(2), captured_rx.recv())
+                .await
+                .expect("provider captures the admitted request")
+                .expect("provider capture channel remains open");
+        assert_eq!(
+            forwarded_body, body,
+            "JSON body remains byte-for-byte unchanged"
+        );
+        assert!(
+            !String::from_utf8_lossy(&forwarded_headers)
+                .to_ascii_lowercase()
+                .contains("content-encoding:"),
+            "content-encoding stays local"
+        );
+    }
+    assert_eq!(
+        provider_contacts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "absent and identity requests each reach the provider"
+    );
 
     assert!(handle.request_shutdown(ShutdownReason::Requested));
     let report = tokio::time::timeout(Duration::from_secs(6), task)

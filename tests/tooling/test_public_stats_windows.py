@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUST_SRC = ROOT / "rust" / "src"
 REPOSITORIES = RUST_SRC / "db" / "repositories.rs"
 PUBLIC_STATS = RUST_SRC / "public_stats.rs"
+WIRE_IR = ROOT / "rust" / "crates" / "eggpool-wire" / "src" / "ir.rs"
 SURFACE = RUST_SRC / "server" / "public_site.rs"
 CONFIG = RUST_SRC / "config.rs"
 
@@ -134,7 +135,16 @@ def test_the_cache_share_denominator_is_defined_once() -> None:
     stats = PUBLIC_STATS.read_text(encoding="utf-8")
     body = stats.split("pub fn cache_read_share_pct(", 1)[1].split("\n}\n", 1)[0]
     assert "input" in body, "the cache share must name its input denominator"
-    assert "saturating_add" in body, "the denominator must be bounded"
+    assert "cache_read_share_pct_for_counts" in body, (
+        "the public projection must use the one shared derivation"
+    )
+    ir = WIRE_IR.read_text(encoding="utf-8")
+    assert ir.count("pub fn cache_read_share_pct_for_counts(") == 1, (
+        "the ratio must be derived in exactly one place"
+    )
+    shared = ir.split("pub fn cache_read_share_pct_for_counts(", 1)[1]
+    shared = shared.split("\n    }\n", 1)[0]
+    assert "saturating_add" in shared, "the denominator must be bounded"
     surface = SURFACE.read_text(encoding="utf-8")
     assert "cache_read_share_pct" in surface, (
         "the page must render the defined ratio rather than recompute it"

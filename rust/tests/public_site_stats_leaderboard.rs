@@ -427,7 +427,7 @@ async fn the_page_states_how_its_figures_are_collected() {
         ),
         (
             "Cache read share",
-            "Cache read share is cache-read tokens over input tokens plus cache-read tokens.",
+            "Cache read share is cache-read tokens over canonical prompt tokens (uncached input plus cache-read tokens), and rows written before this convention keep their earlier input count, so a mixed window understates the share for those rows.",
         ),
         (
             "Average latency",

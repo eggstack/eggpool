@@ -271,7 +271,11 @@ fn cross_wire_request_and_response_use_canonical_identity() {
         chat_response["choices"][0]["message"]["tool_calls"][0]["id"],
         "toolu-1"
     );
-    assert_eq!(chat_response["usage"]["prompt_tokens"], Value::from(4));
+    assert_eq!(chat_response["usage"]["prompt_tokens"], Value::from(6));
+    assert_eq!(
+        chat_response["usage"]["prompt_tokens_details"]["cached_tokens"],
+        Value::from(2)
+    );
 }
 
 #[test]
@@ -616,4 +620,159 @@ fn provider_errors_and_blocked_gemini_responses_never_become_success() {
         malformed.unwrap_err().reason,
         eggpool::wire::CodecReasonCode::MalformedProviderResponse
     );
+}
+
+#[test]
+fn cached_usage_is_canonical_and_projects_to_each_target_protocol() {
+    let openai = OpenAiChatCodec
+        .decode_response(
+            &json!({
+                "id": "chat-usage",
+                "model": "model-a",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                    "prompt_tokens_details": {"cached_tokens": 3}
+                }
+            }),
+            200,
+        )
+        .expect("OpenAI usage decodes")
+        .value;
+    let DecodedProviderPayload::Response(openai) = openai else {
+        panic!("expected OpenAI success response")
+    };
+    let openai_usage = openai.usage.as_ref().expect("OpenAI usage exists");
+    assert_eq!(openai_usage.input_tokens, Some(7));
+    assert_eq!(openai_usage.input_tokens_reported, Some(10));
+    assert_eq!(openai_usage.cache_read_input_tokens, Some(3));
+    assert_eq!(openai_usage.total_tokens, Some(12));
+    assert_eq!(
+        openai_usage.cache_counter_status,
+        eggpool::wire::ir::CacheCounterStatus::Reported
+    );
+
+    let anthropic = AnthropicMessagesCodec
+        .decode_response(
+            &json!({
+                "id": "msg-usage", "type": "message", "role": "assistant",
+                "model": "claude-test", "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 7, "output_tokens": 2, "cache_read_input_tokens": 3}
+            }),
+            200,
+        )
+        .expect("Anthropic usage decodes")
+        .value;
+    let DecodedProviderPayload::Response(anthropic) = anthropic else {
+        panic!("expected Anthropic success response")
+    };
+    let anthropic_usage = anthropic.usage.as_ref().expect("Anthropic usage exists");
+    assert_eq!(anthropic_usage.input_tokens, Some(7));
+    assert_eq!(anthropic_usage.input_tokens_reported, Some(7));
+    assert_eq!(anthropic_usage.cache_read_input_tokens, Some(3));
+    assert_eq!(anthropic_usage.total_tokens, Some(12));
+    assert_eq!(
+        anthropic_usage.cache_counter_status,
+        eggpool::wire::ir::CacheCounterStatus::Reported
+    );
+
+    let gemini = GeminiGenerateContentCodec
+        .decode_response(
+            &json!({
+                "responseId": "gemini-usage", "modelVersion": "gemini-test",
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "done"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": 10, "candidatesTokenCount": 2,
+                    "totalTokenCount": 12, "cachedContentTokenCount": 3
+                }
+            }),
+            200,
+        )
+        .expect("Gemini usage decodes")
+        .value;
+    let DecodedProviderPayload::Response(gemini) = gemini else {
+        panic!("expected Gemini success response")
+    };
+    let gemini_usage = gemini.usage.as_ref().expect("Gemini usage exists");
+    assert_eq!(gemini_usage.input_tokens, Some(7));
+    assert_eq!(gemini_usage.input_tokens_reported, Some(10));
+    assert_eq!(gemini_usage.cache_read_input_tokens, Some(3));
+    assert_eq!(gemini_usage.total_tokens, Some(12));
+    assert_eq!(
+        gemini_usage.cache_counter_status,
+        eggpool::wire::ir::CacheCounterStatus::Reported
+    );
+
+    let openai_target = OpenAiChatCodec
+        .encode_response(&anthropic, ClientSurface::ChatCompletions)
+        .expect("Anthropic usage projects to OpenAI")
+        .value;
+    assert_eq!(openai_target["usage"]["prompt_tokens"], 10);
+    assert_eq!(
+        openai_target["usage"]["prompt_tokens_details"]["cached_tokens"],
+        3
+    );
+    let responses_target = OpenAiResponsesCodec
+        .encode_response(&anthropic, ClientSurface::Responses)
+        .expect("cached usage projects to Responses")
+        .value;
+    assert_eq!(responses_target["usage"]["input_tokens"], 10);
+    assert_eq!(
+        responses_target["usage"]["input_tokens_details"]["cached_tokens"],
+        3
+    );
+    let anthropic_target = AnthropicMessagesCodec
+        .encode_response(&openai, ClientSurface::Messages)
+        .expect("OpenAI usage projects to Anthropic")
+        .value;
+    assert_eq!(anthropic_target["usage"]["input_tokens"], 7);
+    assert_eq!(anthropic_target["usage"]["cache_read_input_tokens"], 3);
+    let gemini_target = GeminiGenerateContentCodec
+        .encode_native_response(&gemini)
+        .expect("canonical usage projects to Gemini")
+        .value;
+    assert_eq!(gemini_target["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(gemini_target["usageMetadata"]["cachedContentTokenCount"], 3);
+
+    let no_cache = OpenAiChatCodec
+        .decode_response(
+            &json!({
+                "id": "chat-no-cache", "model": "model-a",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            }),
+            200,
+        )
+        .expect("usage without a cache counter decodes")
+        .value;
+    let DecodedProviderPayload::Response(no_cache) = no_cache else {
+        panic!("expected response")
+    };
+    let no_cache_usage = no_cache.usage.as_ref().expect("usage exists");
+    assert_eq!(no_cache_usage.cache_read_input_tokens, None);
+    assert_eq!(
+        no_cache_usage.cache_counter_status,
+        eggpool::wire::ir::CacheCounterStatus::NotReported
+    );
+    let responses_without_cache = OpenAiResponsesCodec
+        .encode_response(&no_cache, ClientSurface::Responses)
+        .expect("reported prompt count projects without cache detail")
+        .value;
+    assert_eq!(responses_without_cache["usage"]["input_tokens"], 10);
+    assert!(
+        responses_without_cache["usage"]
+            .get("input_tokens_details")
+            .is_none()
+    );
+    assert!(OpenAiChatCodec
+        .decode_response(
+            &json!({
+                "id": "chat-malformed", "model": "model-a",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 3}}
+            }),
+            200,
+        )
+        .is_err(), "a cached subset larger than the prompt is malformed");
 }

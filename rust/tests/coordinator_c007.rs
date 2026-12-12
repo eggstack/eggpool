@@ -28,7 +28,8 @@ use eggpool::{
     coordinator::{
         AttemptBuilder, DownstreamResult, DurableFinalizer, FinalizationSupervisor,
         FiniteCoordinator, FiniteRequest, PublicationService, ResponseHandoffState, RetryPolicy,
-        WireResolver, WireResolverConfig, filter_response_headers,
+        StreamRequest, StreamingCoordinator, WireResolver, WireResolverConfig,
+        filter_response_headers,
     },
     db::{Account, Database, DatabaseConfig, MigrationRunner},
     providers::ProviderClientPool,
@@ -306,6 +307,7 @@ struct Fixture {
     router: RoutingRouter,
     estimator: QuotaEstimator,
     coordinator: FiniteCoordinator,
+    streaming_coordinator: StreamingCoordinator,
     supervisor: FinalizationSupervisor,
 }
 
@@ -418,11 +420,28 @@ async fn build_fixture(
         EligibilityPolicy::default(),
     );
     let clients = ProviderClientPool::from_config(&config).expect("client pool");
+    let streaming_clients = ProviderClientPool::from_config(&config).expect("stream client pool");
     let wire = WireRuntime::embedded().expect("wire runtime");
     let attempts = AttemptBuilder::new(clients, wire.clone());
+    let streaming_attempts = AttemptBuilder::new(streaming_clients, wire.clone());
     let publication = PublicationService::new(database.clone());
     let finalizer = DurableFinalizer::new(database.clone());
     let supervisor = FinalizationSupervisor::new(finalizer);
+    let streaming_coordinator = StreamingCoordinator::new(
+        router.clone(),
+        PublicationService::new(database.clone()),
+        streaming_attempts,
+        wire.clone(),
+        WireResolver::new(WireResolverConfig {
+            min_negotiation_interval: Duration::ZERO,
+            ..Default::default()
+        }),
+        provider_profiles.clone(),
+        providers.clone(),
+        CredentialStore::default(),
+        supervisor.clone(),
+        retry_policy,
+    );
     let coordinator = FiniteCoordinator::new(
         router.clone(),
         publication,
@@ -443,6 +462,7 @@ async fn build_fixture(
         router,
         estimator,
         coordinator,
+        streaming_coordinator,
         supervisor,
     }
 }
@@ -463,6 +483,32 @@ fn finite_request(client: ClientSurface, proxy_id: &str) -> FiniteRequest {
         },
     )
     .expect("admission succeeds")
+}
+
+fn stream_request(proxy_id: &str) -> StreamRequest {
+    let body = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": MODEL,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .expect("stream request serializes"),
+    );
+    StreamRequest::new(
+        proxy_id,
+        body,
+        HeaderMap::new(),
+        ClientSurface::ChatCompletions,
+        StaticRoutingFacts {
+            known_provider_ids: BTreeSet::new(),
+            requested_protocol: None,
+            transcode_protocols: Vec::new(),
+            catalog_stale_after_s: None,
+            capability_policy: BTreeMap::new(),
+            now: 0,
+        },
+    )
+    .expect("stream admission succeeds")
 }
 
 async fn db_request_row(
@@ -991,10 +1037,11 @@ async fn finite_cancellation_after_handoff_marks_downstream_started() {
 
 #[tokio::test]
 async fn finite_header_filtering_drops_hop_by_hop_and_internal_headers() {
+    let provider_body = Bytes::from_static(b"native response bytes");
     let headers: HeaderMap = [
         ("connection", "x-nominated"),
         ("transfer-encoding", "chunked"),
-        ("content-encoding", "gzip"),
+        ("content-encoding", "identity"),
         ("content-length", "4"),
         ("authorization", "Bearer upstream-secret"),
         ("x-api-key", "upstream-secret"),
@@ -1010,7 +1057,8 @@ async fn finite_header_filtering_drops_hop_by_hop_and_internal_headers() {
         )
     })
     .collect();
-    let filtered = filter_response_headers(&headers);
+    let filtered =
+        filter_response_headers(&headers, true).expect("EggPool-generated body is identity-coded");
     let names: Vec<String> = filtered
         .iter()
         .map(|(name, _)| name.as_str().to_owned())
@@ -1028,8 +1076,224 @@ async fn finite_header_filtering_drops_hop_by_hop_and_internal_headers() {
     ] {
         assert!(!names.contains(&dropped.to_owned()), "drops {dropped}");
     }
+    assert_eq!(provider_body.as_ref(), b"native response bytes");
+    let native = filter_response_headers(&headers, false)
+        .expect("identity-coded native response is allowed");
+    assert!(
+        native
+            .iter()
+            .any(|(name, value)| { name == http::header::CONTENT_ENCODING && value == "identity" })
+    );
+    let mut coded = headers.clone();
+    coded.insert(
+        http::header::CONTENT_ENCODING,
+        HeaderValue::from_static("gzip"),
+    );
+    assert!(filter_response_headers(&coded, false).is_none());
     // Debug output never carries secret values.
     assert!(!format!("{filtered:?}").contains("upstream-secret"));
+}
+
+#[tokio::test]
+async fn finite_non_identity_provider_coding_fails_before_returning_body() {
+    let provider_body = upstream_success_body(WireSurface::OpenaiChatCompletions);
+    let server = LocalProvider::start(vec![(
+        200,
+        vec![("content-encoding".to_owned(), "gzip".to_owned())],
+        provider_body.clone(),
+    )]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+    )
+    .await;
+    let proxy_id = "proxy-coded-finite";
+    let execution = fixture
+        .coordinator
+        .execute(finite_request(ClientSurface::ChatCompletions, proxy_id))
+        .await
+        .expect("coded provider response becomes a typed terminal failure");
+    assert_eq!(server.count(), 1, "fatal coding failure is not retried");
+    assert_eq!(execution.response.status, StatusCode::BAD_GATEWAY);
+    assert!(!execution.handoff_started());
+    assert_ne!(execution.response.body.as_ref(), provider_body.as_slice());
+    execution.mark_started();
+    let result = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("coded response failure finalizes");
+    assert!(result.progress.completed);
+    let (status, _, _, _, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "error");
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn stream_non_identity_provider_coding_fails_before_stream_commit() {
+    let provider_body = b"coded provider stream bytes".to_vec();
+    let server = LocalProvider::start(vec![(
+        200,
+        vec![
+            ("content-type".to_owned(), "text/event-stream".to_owned()),
+            ("content-encoding".to_owned(), "gzip".to_owned()),
+        ],
+        provider_body.clone(),
+    )]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+    )
+    .await;
+    let proxy_id = "proxy-coded-stream";
+    let execution = fixture
+        .streaming_coordinator
+        .execute(stream_request(proxy_id))
+        .await
+        .expect("coded stream response becomes a pre-handoff failure");
+    assert_eq!(server.count(), 1, "fatal coding failure is not retried");
+    assert!(!execution.is_stream(), "no provider stream is committed");
+    assert_eq!(execution.headers.status, StatusCode::BAD_GATEWAY);
+    assert!(!execution.handoff_started());
+    assert_ne!(
+        execution.error_body.as_deref(),
+        Some(provider_body.as_slice())
+    );
+    execution.mark_started();
+    let result = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("coded stream failure finalizes");
+    assert!(result.progress.completed);
+    let (status, _, _, _, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "error");
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn finite_generated_body_removes_provider_coding_claim() {
+    let mut native_identity_headers = HeaderMap::new();
+    native_identity_headers.insert(
+        http::header::CONTENT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    let native_identity = filter_response_headers(&native_identity_headers, false)
+        .expect("native identity claim is permitted");
+    assert!(
+        native_identity
+            .iter()
+            .any(|(name, value)| { name == http::header::CONTENT_ENCODING && value == "identity" })
+    );
+    let provider_body = upstream_success_body(WireSurface::OpenaiChatCompletions);
+    let server = LocalProvider::start(vec![(
+        200,
+        vec![("content-encoding".to_owned(), "identity".to_owned())],
+        provider_body.clone(),
+    )]);
+    let fixture = build_fixture(
+        "anthropic",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+    )
+    .await;
+    let proxy_id = "proxy-generated-body";
+    let execution = fixture
+        .coordinator
+        .execute(finite_request(ClientSurface::Messages, proxy_id))
+        .await
+        .expect("cross-protocol response adapts");
+    assert_eq!(execution.response.status, StatusCode::OK);
+    assert!(!execution.response.body.is_empty());
+    assert_ne!(execution.response.body.as_ref(), provider_body.as_slice());
+    assert!(
+        execution
+            .response
+            .headers
+            .iter()
+            .all(|(name, _)| { name != http::header::CONTENT_ENCODING })
+    );
+    execution.mark_started();
+    execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("adapted response finalizes");
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn finite_native_uncoded_response_preserves_body_bytes() {
+    let mut native_identity_headers = HeaderMap::new();
+    native_identity_headers.insert(
+        http::header::CONTENT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    let native_identity = filter_response_headers(&native_identity_headers, false)
+        .expect("native identity claim is permitted");
+    assert!(
+        native_identity
+            .iter()
+            .any(|(name, value)| { name == http::header::CONTENT_ENCODING && value == "identity" })
+    );
+    let provider_body = upstream_success_body(WireSurface::OpenaiChatCompletions);
+    let server = LocalProvider::start(vec![(200, Vec::new(), provider_body.clone())]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+    )
+    .await;
+    let execution = fixture
+        .coordinator
+        .execute(finite_request(
+            ClientSurface::ChatCompletions,
+            "proxy-native-body",
+        ))
+        .await
+        .expect("native response executes");
+    assert_eq!(execution.response.status, StatusCode::OK);
+    assert_eq!(execution.response.body.as_ref(), provider_body.as_slice());
+    assert!(
+        execution
+            .response
+            .headers
+            .iter()
+            .all(|(name, _)| { name != http::header::CONTENT_ENCODING })
+    );
+    execution.mark_started();
+    execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("native response finalizes");
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
 }
 
 #[tokio::test]
