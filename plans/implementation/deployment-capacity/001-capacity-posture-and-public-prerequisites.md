@@ -1,6 +1,6 @@
 # Deployment Capacity Milestone 1 — Capacity Posture and Public Prerequisites
 
-Status: ready
+Status: implemented
 
 Repository baseline: `987c8398` (branch `feat/routing-exposure-provider-family-correction`),
 schema head v86. This milestone claims no migration: it adds no storage.
