@@ -1289,6 +1289,7 @@ fn retention_policy() -> RetentionCleanupPolicy {
         max_rows_per_batch: 500,
         max_batches: 5,
         max_tick_duration: Duration::from_secs(5),
+        target_rows_per_tick: 2_500,
     }
 }
 

@@ -163,6 +163,41 @@ is sized for public traffic. It is not a measured capacity claim and it is not
 a service-level agreement; measuring what a posture actually carried is a
 separate milestone that needs representative hardware.
 
+### Retention pacing
+
+The retention tick runs on `[metrics].cleanup_interval_s` (default: once a
+day) and retires history under two controls:
+
+- `[metrics].cleanup_max_rows_per_pass` (default: 5,000) is the row target
+  one tick retires. The tick deletes eligible rows until it reaches the
+  target, until the eligible set is empty, or until the maintenance time
+  budget elapses.
+- `[maintenance].max_rows_per_batch` and `[maintenance].max_batches_per_tick`
+  keep one batch small and one tick bounded; the target raises the batch
+  count when the operator asks for more rows than one pass retires.
+
+Size the target against the volume the instance writes, not against the
+volume it stores:
+
+```
+rows retired per day = cleanup_max_rows_per_pass x (86400 / cleanup_interval_s)
+rows written per day  = requests per day x rows each request writes
+```
+
+Each inference request writes a request row, an attempt row, a reservation
+row, and a routing-decision row, so four rows per request is the figure to
+multiply by. An instance that writes 2,000 requests a minute writes about
+11.5 million rows a day; at the default target and a daily tick, that
+instance needs a target of roughly 12 million rows and a shorter interval,
+not a larger database.
+
+A tick never selects a pending request, a request that still holds an active
+reservation, or a consumed registration row: the consumed row is the durable
+address-to-member link password recovery follows. The console's runtime page
+states how many rows the last tick retired, how old the oldest retained
+request is, and whether the tick stopped on a bound (its row target or the
+time budget) rather than on an empty eligible set.
+
 ## Public site
 
 Under an operator-public deployment profile, EggPool serves eight fixed stored public pages: the

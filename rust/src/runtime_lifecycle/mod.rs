@@ -15,10 +15,12 @@ mod lease;
 mod manager;
 mod process;
 mod recovery;
+mod retention;
 
 pub use diagnostics::{
     ActiveGenerationDiagnostics, PublicationDiagnostics, ReloadDiagnosticRecord, ReloadDiagnostics,
-    RuntimeDiagnosticCounters, RuntimeDiagnosticsSnapshot, ShutdownDiagnostics, TaskDiagnostics,
+    RetentionStatus, RuntimeDiagnosticCounters, RuntimeDiagnosticsSnapshot, ShutdownDiagnostics,
+    TaskDiagnostics,
 };
 pub use generation::{
     CandidateAbortReport, CandidateOwnership, CandidateTransferError, GenerationBuildError,
@@ -35,6 +37,7 @@ pub use manager::{
 };
 pub use process::ProcessRuntime;
 pub use recovery::{StartupRecoveryError, StartupRecoveryReport};
+pub use retention::RetentionStatusStore;
 
 pub(crate) use diagnostics::{
     RuntimeDiagnosticState, bounded_strings, bounded_text, digest_prefix, format_reload_category,

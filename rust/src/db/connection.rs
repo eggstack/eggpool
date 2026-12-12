@@ -17,6 +17,8 @@ use tokio_rusqlite::{Connection as AsyncConnection, Error as AsyncSqliteError};
 type SqliteConnection = tokio_rusqlite::rusqlite::Connection;
 type SqliteError = tokio_rusqlite::rusqlite::Error;
 
+use tokio_rusqlite::rusqlite::OptionalExtension;
+
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
     pub path: String,
@@ -43,13 +45,23 @@ pub struct RetentionCleanupPolicy {
     pub max_rows_per_batch: u32,
     pub max_batches: u32,
     pub max_tick_duration: Duration,
+    /// The rows one tick retires before it stops.
+    ///
+    /// The target governs how many batches a tick runs. The time budget is
+    /// what actually bounds the tick.
+    pub target_rows_per_tick: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetentionCleanupReport {
     pub batches_completed: u32,
     pub rows_changed: u64,
+    /// The tick stopped on the batch bound or the time budget.
     pub budget_exhausted: bool,
+    /// The tick retired at least the configured row target.
+    pub target_reached: bool,
+    /// A batch changed nothing, so the eligible set is empty.
+    pub exhausted: bool,
 }
 
 impl Default for DatabaseConfig {
@@ -1445,13 +1457,26 @@ impl Database {
         policy: RetentionCleanupPolicy,
     ) -> Result<RetentionCleanupReport, DatabaseError> {
         let row_limit = i64::from(policy.max_rows_per_batch.max(1));
-        let batch_limit = policy.max_batches.max(1);
+        let batch_limit = retention_batch_limit(&policy);
+        let target = policy.target_rows_per_tick;
+        let tick_budget = policy.max_tick_duration.max(Duration::from_millis(1));
         let started = Instant::now();
         let mut report = RetentionCleanupReport::default();
 
-        while report.batches_completed < batch_limit
-            && started.elapsed() < policy.max_tick_duration.max(Duration::from_millis(1))
-        {
+        if target == 0 {
+            // A zero target asks for no retirement. The tick retires nothing
+            // and reports neither a reached target nor an exhausted set.
+            return Ok(report);
+        }
+
+        let mut exhausted = false;
+        loop {
+            if report.batches_completed >= batch_limit
+                || started.elapsed() >= tick_budget
+                || report.rows_changed >= target
+            {
+                break;
+            }
             let changed = self
                 .with_transaction(move |connection| {
                     let mut changed = 0_u64;
@@ -1463,10 +1488,11 @@ impl Database {
                         policy.request_days,
                         row_limit,
                     )?;
-                    changed += delete_old(
+                    changed += delete_old_ordered(
                         connection,
                         "requests",
                         "id",
+                        "started_at, id",
                         // `reservations.request_id` is a foreign key into
                         // `requests(id)`, so a request may only be deleted once
                         // it has no remaining reservation rows. Deleting the
@@ -1570,13 +1596,36 @@ impl Database {
             report.rows_changed = report.rows_changed.saturating_add(changed);
             report.batches_completed = report.batches_completed.saturating_add(1);
             if changed == 0 {
+                // No table held an eligible row any more: the eligible set is
+                // empty and the tick has nothing left to retire.
+                exhausted = true;
                 break;
             }
             tokio::task::yield_now().await;
         }
-        report.budget_exhausted = report.batches_completed >= batch_limit
-            || started.elapsed() >= policy.max_tick_duration.max(Duration::from_millis(1));
+        report.target_reached = report.rows_changed >= target;
+        report.exhausted = exhausted;
+        report.budget_exhausted = !exhausted
+            && (report.batches_completed >= batch_limit || started.elapsed() >= tick_budget);
         Ok(report)
+    }
+
+    /// The oldest retained request's start.
+    ///
+    /// The read is an indexed `LIMIT 1` lookup through `idx_requests_started`.
+    /// It never counts the table, so the projection stays cheap on a store
+    /// that holds a long request history.
+    pub async fn oldest_retained_request_at(&self) -> Result<Option<String>, DatabaseError> {
+        self.call(|connection| {
+            connection
+                .query_row(
+                    "SELECT started_at FROM requests ORDER BY started_at LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })
+        .await
     }
 
     async fn configure(&self) -> Result<(), DatabaseError> {
@@ -2099,6 +2148,21 @@ fn elapsed_us(started_at: Instant) -> u64 {
     started_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
 }
 
+/// The number of batches one tick may run.
+///
+/// The configured batch count is the floor: a tick always gets the passes the
+/// operator asked for. The row target raises it, because a target larger than
+/// one pass can retire needs more passes to reach it, and the time budget is
+/// what actually bounds the tick.
+fn retention_batch_limit(policy: &RetentionCleanupPolicy) -> u32 {
+    let per_batch = u64::from(policy.max_rows_per_batch.max(1));
+    let needed = policy.target_rows_per_tick.div_ceil(per_batch);
+    policy
+        .max_batches
+        .max(1)
+        .max(u32::try_from(needed).unwrap_or(u32::MAX))
+}
+
 fn delete_old(
     connection: &mut SqliteConnection,
     table: &str,
@@ -2107,9 +2171,36 @@ fn delete_old(
     retain_days: u64,
     limit: i64,
 ) -> Result<u64, SqliteError> {
+    delete_old_ordered(
+        connection,
+        table,
+        id_column,
+        id_column,
+        predicate,
+        retain_days,
+        limit,
+    )
+}
+
+/// Delete rows under a retention window, oldest first by the stated order.
+///
+/// The order column is the one the table's index provides, so the selection
+/// is an indexed range and a bounded number of rows rather than a scan of the
+/// whole table. The request table orders by `started_at, id`, which is the
+/// order `idx_requests_started` already carries: the oldest history goes
+/// first, and the row identifier keeps the order stable within one instant.
+fn delete_old_ordered(
+    connection: &mut SqliteConnection,
+    table: &str,
+    id_column: &str,
+    order_column: &str,
+    predicate: &str,
+    retain_days: u64,
+    limit: i64,
+) -> Result<u64, SqliteError> {
     let modifier = format!("-{} days", retain_days.max(1));
     let sql = format!(
-        "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {predicate} ORDER BY {id_column} LIMIT ?2)"
+        "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {predicate} ORDER BY {order_column} LIMIT ?2)"
     );
     let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![modifier, limit])?;
     Ok(changed as u64)

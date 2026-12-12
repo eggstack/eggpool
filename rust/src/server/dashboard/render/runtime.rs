@@ -25,6 +25,21 @@ pub(in crate::server::dashboard) fn render_runtime_page(
             .map(html_escape)
             .unwrap_or_else(|| "not collected".to_owned())
     };
+    let flag = |path: &[&str]| -> String {
+        path.iter()
+            .fold(&diag, |value, key| &value[*key])
+            .as_bool()
+            .map(|value| if value { "yes" } else { "no" })
+            .unwrap_or("—")
+            .to_owned()
+    };
+    let optional_state = |path: &[&str]| -> String {
+        match path.iter().fold(&diag, |value, key| &value[*key]) {
+            Value::String(value) => html_escape(value),
+            Value::Null => "none".to_owned(),
+            _ => "not collected".to_owned(),
+        }
+    };
     let tasks = diagnostics
         .map(|snapshot| {
             snapshot
@@ -108,6 +123,29 @@ pub(in crate::server::dashboard) fn render_runtime_page(
         runtime_metric_card("Sync", "not collected", "synchronous mode unavailable"),
         runtime_metric_card("Stats DB", "shared", "single serialized SQLite owner"),
     );
+    // The retention projection is absent until a tick has run, so the
+    // cards appear only once the operator has a figure to read.
+    let retention_cards = match diag.get("retention") {
+        Some(Value::Object(_)) => format!(
+            "<section class=\"cards\">{}{}{}</section>",
+            runtime_metric_card(
+                "Retention last tick",
+                &metric(&["retention", "rows_deleted_last_tick"]),
+                "rows retired by the last retention tick"
+            ),
+            runtime_metric_card(
+                "Oldest retained request",
+                &optional_state(&["retention", "oldest_retained_request_at"]),
+                "oldest request still retained"
+            ),
+            runtime_metric_card(
+                "Retention behind",
+                &flag(&["retention", "behind"]),
+                "the last tick stopped on a bound"
+            ),
+        ),
+        _ => String::new(),
+    };
     let routing_cards = format!(
         "<section class=\"cards\">{}{}{}{}</section>",
         runtime_metric_card(
@@ -183,7 +221,7 @@ pub(in crate::server::dashboard) fn render_runtime_page(
         metric(&["metrics", "total_dropped"]),
     );
     format!(
-        "<h2>Runtime</h2><p class=\"sub\">Process-level diagnostics for the running EggPool instance.</p>{server_cards}{memory_cards}<section class=\"panel\"><h3>Background tasks</h3>{task_rows}</section>{database_cards}{routing_cards}{network_cards}{transcoding_panel}{runtime_snapshot}{reload_cards}<section class=\"panel\"><h3>Health states</h3><p class=\"empty\">No health state data.</p></section>",
+        "<h2>Runtime</h2><p class=\"sub\">Process-level diagnostics for the running EggPool instance.</p>{server_cards}{memory_cards}<section class=\"panel\"><h3>Background tasks</h3>{task_rows}</section>{database_cards}{retention_cards}{routing_cards}{network_cards}{transcoding_panel}{runtime_snapshot}{reload_cards}<section class=\"panel\"><h3>Health states</h3><p class=\"empty\">No health state data.</p></section>",
     )
 }
 
@@ -209,6 +247,13 @@ pub(in crate::server::dashboard) fn runtime_metric_card(
         "WAL" => "SQLite write-ahead log size and whether WAL mode is active.",
         "Sync" => "SQLite synchronous mode and whether the primary DB connection is live.",
         "Stats DB" => "Whether stats use a separate SQLite connection.",
+        "Retention last tick" => {
+            "Rows the last retention tick retired under the configured row target."
+        }
+        "Oldest retained request" => "The start time of the oldest request still retained.",
+        "Retention behind" => {
+            "Whether the last retention tick stopped on a bound rather than on an empty eligible set."
+        }
         "Pending requests" => "Requests still in progress. Subtext shows the oldest pending age.",
         "Active reservations" => "Active quota or spend reservations for in-flight work.",
         "In-flight requests" => "Requests currently active against upstream providers.",

@@ -576,6 +576,12 @@ timeseries_bucket_s = 300
 trace_sample_rate = 0.05
 aggregate_only = true
 rollup_retain_days = 90
+# How often the retention tick runs, and how many rows one tick retires.
+# The tick deletes eligible history until it reaches its row target, until
+# the eligible set is empty, or until the maintenance time budget elapses.
+# Size the target against the rows the instance writes: rows per tick x ticks
+# per day must cover the rows each request writes (a request row, an attempt
+# row, a reservation row, and a routing-decision row).
 cleanup_interval_s = 86400
 cleanup_max_rows_per_pass = 5000
 

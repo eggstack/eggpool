@@ -573,6 +573,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A retention tick retires the rows it was told to retire, and the console
+  says whether it kept up.** `[metrics].cleanup_max_rows_per_pass` was parsed,
+  validated, and classified as restart-required, and no runtime code read it:
+  the operator-facing size of a retention pass did nothing, and the
+  effective size came from the maintenance budget instead, so an instance
+  whose history grew faster than four bounded batches could retire grew
+  without bound. A tick now carries a row target and stops when it reaches
+  the target, when the eligible set is empty, or when the maintenance time
+  budget elapses; the target raises the batch count so one batch stays small
+  and the time budget stays the real bound. The request selection is ordered
+  by `started_at` rather than by the row identifier, so it rides the index
+  that already exists and retires the genuinely oldest history first. The
+  runtime page gains three cards — the rows the last tick retired, the
+  oldest request still retained, and whether the tick stopped on a bound
+  rather than on an empty eligible set — and the oldest retained request is
+  an indexed `LIMIT 1` lookup, never a count. What is retained and for how
+  long is unchanged: a pending request, a request that still holds an
+  active reservation, and a consumed registration row are still never
+  selected.
 - **A managed request reads its admission facts in two acquisitions instead of
   four.** The access state, the member policy's revision, the routing policy's
   revision, and the funding-source facts were four separate gate acquisitions,

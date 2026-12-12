@@ -126,7 +126,9 @@ def test_the_public_surface_is_gated_before_the_access_state_read() -> None:
     body = middleware.split("pub(super) async fn authenticate", 1)[-1]
     early = body.find("is_public_site_path(&path)")
     positions = [
-        body.find(marker) for marker in ACCESS_STATE_READ_MARKERS if body.find(marker) != -1
+        body.find(marker)
+        for marker in ACCESS_STATE_READ_MARKERS
+        if body.find(marker) != -1
     ]
     assert early != -1, "authenticate must return early for a public site path"
     assert positions, "authenticate must still read the access state"
