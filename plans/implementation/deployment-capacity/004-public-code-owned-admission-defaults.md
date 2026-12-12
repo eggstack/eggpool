@@ -1,6 +1,6 @@
 # Deployment Capacity Milestone 4 — Public Code-Owned Admission Defaults
 
-Status: ready
+Status: implemented
 
 Repository baseline: the deployment-capacity M001 closure commit on branch
 `feat/routing-exposure-provider-family-correction`, schema head v86. This
