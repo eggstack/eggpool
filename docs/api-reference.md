@@ -396,7 +396,7 @@ not a signed-in operator is served the public home page there, and a signed-in
 operator session still receives the overview. Pages render server-side HTML;
 chart APIs are `/api/stats/summary`, `/api/timeseries`, and
 `/api/timeseries/grouped`. Runtime/cache statistics are also available from
-the five dashboard-gated `/api/stats/{transcoding,cache-observability,canonical-request-segmentation,cache-stability,request-shaping}` routes. Ratios are null when their denominator is not measured, and the cache projection publishes no hit-rate figure: its only cache ratio is the canonical cache-read share, whose denominator is the persisted canonical prompt size. The dashboard is public
+the five dashboard-gated `/api/stats/{transcoding,cache-observability,canonical-request-segmentation,cache-stability,request-shaping}` routes. Ratios are null when their denominator is not measured, and the cache projection publishes no hit-rate figure: its cache-read ratio is the canonical share, whose denominator is the persisted canonical prompt size. The dashboard is public
 and read-only by default (`[dashboard].public = true`): browsers render pages
 without an API key. Set `public = false` (or `eggpool dashboard public --off`)
 to require the key there too.
