@@ -105,7 +105,7 @@ pub(in crate::server) async fn models_page(
 
 pub(in crate::server) async fn model_detail_page(
     State(state): State<AppState>,
-    Extension(session): Extension<crate::web_session::Principal>,
+    session: Option<Extension<crate::web_session::Principal>>,
     AxumPath(model_id): AxumPath<String>,
     Query(query): Query<PeriodQuery>,
     headers: HeaderMap,
@@ -129,12 +129,18 @@ pub(in crate::server) async fn model_detail_page(
         crate::operations::operator::list_compact_model_observations(&state.database, model_id)
             .await
             .unwrap_or_default();
-    // The operator's facts form is offered to an administrator only, and
-    // it carries the session's own request token.
-    let facts_form = super::admin::admin_only(&session).then(|| {
-        crate::web_session::csrf_cookie_value(&headers)
-            .filter(|token| crate::web_session::verify_csrf(&session, token))
-            .unwrap_or_default()
+    // The operator's facts form is offered to an administrator only, and it
+    // carries the session's own request token. The page itself is part of the
+    // dashboard the public read-only mode serves, so it renders without a
+    // session rather than refusing: the session decides only whether the form
+    // is offered. Extracting it mandatorily made the page answer
+    // "missing request extension" on exactly the requests this mode allows.
+    let facts_form = session.as_ref().and_then(|Extension(session)| {
+        super::admin::admin_only(session).then(|| {
+            crate::web_session::csrf_cookie_value(&headers)
+                .filter(|token| crate::web_session::verify_csrf(session, token))
+                .unwrap_or_default()
+        })
     });
     let body = render_model_detail(
         model_id,
