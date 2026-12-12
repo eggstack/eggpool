@@ -1198,6 +1198,11 @@ fn usage_zero_missing_and_cache_status_match_the_python_contract() {
             eggpool::wire::UsageProtocol::Anthropic,
         ),
         (
+            "anthropic_cache_creation",
+            json!({"input_tokens":7,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":1}),
+            eggpool::wire::UsageProtocol::Anthropic,
+        ),
+        (
             "gemini_reported_cache",
             json!({"total_input_tokens":10,"total_output_tokens":2,"total_tokens":12,
             "cachedContentTokenCount":3}),
@@ -1245,6 +1250,10 @@ fn usage_zero_missing_and_cache_status_match_the_python_contract() {
             actual.cache_creation_input_tokens,
             expected_case["cache_creation_input_tokens"].as_u64()
         );
+        assert_eq!(
+            actual.cache_write_input_tokens,
+            expected_case["cache_write_input_tokens"].as_u64()
+        );
         let expected_status = match expected_case["cache_counter_status"]
             .as_str()
             .expect("fixture cache-counter status")
@@ -1271,6 +1280,11 @@ fn usage_zero_missing_and_cache_status_match_the_python_contract() {
         );
     }
     let pre_correction = &expected["usage_pre_correction"];
+    assert_eq!(
+        pre_correction["missing_fields"]["prompt_tokens"],
+        Value::Null
+    );
+    assert_eq!(expected["usage"]["missing_fields"]["prompt_tokens"], 2);
     assert_eq!(pre_correction["openai_reported_cache"]["quota_tokens"], 15);
     assert_eq!(
         expected["usage"]["openai_reported_cache"]["quota_tokens"],

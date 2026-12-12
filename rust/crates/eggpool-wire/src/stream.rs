@@ -881,7 +881,11 @@ impl UsageAccumulator {
     }
 
     fn value(&self) -> Option<CanonicalUsage> {
-        self.present.then(|| self.value.clone())
+        self.present.then(|| {
+            let mut value = self.value.clone();
+            value.total_tokens = value.accounting().total_tokens;
+            value
+        })
     }
 
     /// Fold a usage frame that restates cumulative counters.
@@ -1108,13 +1112,6 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
             {
                 usage.reasoning_tokens = token(details.get("reasoning_tokens"));
             }
-            if usage.total_tokens.is_none()
-                || (usage.total_tokens == Some(0)
-                    && (reported_prompt_tokens.unwrap_or(0) != 0
-                        || usage.output_tokens.unwrap_or(0) != 0))
-            {
-                usage.total_tokens = usage.accounting().total_tokens;
-            }
         }
         UsageProtocol::Anthropic => {
             usage.input_tokens = token(
@@ -1139,7 +1136,6 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
             }
             usage.cache_write_input_tokens = usage.cache_creation_input_tokens;
             usage.cached_input_tokens = usage.cached_input_total();
-            usage.total_tokens = usage.accounting().total_tokens;
         }
         UsageProtocol::Gemini => {
             let reported_prompt_tokens = token(
@@ -1170,11 +1166,9 @@ fn usage_from(value: Option<&Value>, protocol: UsageProtocol) -> Option<Canonica
             )
             .ok()?;
             usage.cached_input_tokens = usage.cached_input_total();
-            if usage.total_tokens.is_none() {
-                usage.total_tokens = usage.accounting().total_tokens;
-            }
         }
     }
+    usage.total_tokens = usage.accounting().total_tokens;
     Some(usage)
 }
 
@@ -1215,7 +1209,10 @@ fn validate_usage_prompt(value: &Value, protocol: UsageProtocol) -> Result<(), C
     let Some(object) = value.as_object() else {
         return Ok(());
     };
+    // Anthropic's reported input already excludes cache reads; its cache
+    // counter is additive, not a subset that must fit inside the input count.
     let (reported_prompt, cache_read) = match protocol {
+        UsageProtocol::Anthropic => return Ok(()),
         UsageProtocol::Openai => {
             let details = object
                 .get("prompt_tokens_details")
@@ -1232,14 +1229,6 @@ fn validate_usage_prompt(value: &Value, protocol: UsageProtocol) -> Result<(), C
                     .or_else(|| token(object.get("cache_read_input_tokens"))),
             )
         }
-        UsageProtocol::Anthropic => (
-            token(
-                object
-                    .get("input_tokens")
-                    .or_else(|| object.get("prompt_tokens")),
-            ),
-            token(object.get("cache_read_input_tokens")),
-        ),
         UsageProtocol::Gemini => (
             token(
                 object
@@ -1806,11 +1795,7 @@ fn usage_value(usage: &CanonicalUsage, protocol: UsageProtocol) -> Value {
             let accounting = usage.accounting();
             put_token(&mut out, "prompt_tokens", usage.prompt_tokens_for_target());
             put_token(&mut out, "completion_tokens", usage.output_tokens);
-            put_token(
-                &mut out,
-                "total_tokens",
-                accounting.total_tokens.or(usage.total_tokens),
-            );
+            put_token(&mut out, "total_tokens", accounting.total_tokens);
             let mut details = Map::new();
             put_token(&mut details, "cached_tokens", usage.cache_read_input_tokens);
             put_token(
@@ -1846,11 +1831,7 @@ fn usage_value(usage: &CanonicalUsage, protocol: UsageProtocol) -> Value {
                 usage.prompt_tokens_for_target(),
             );
             put_token(&mut out, "total_output_tokens", usage.output_tokens);
-            put_token(
-                &mut out,
-                "total_tokens",
-                accounting.total_tokens.or(usage.total_tokens),
-            );
+            put_token(&mut out, "total_tokens", accounting.total_tokens);
             put_token(
                 &mut out,
                 "cachedContentTokenCount",

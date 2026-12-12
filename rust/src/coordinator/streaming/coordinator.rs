@@ -1625,7 +1625,10 @@ impl StreamingCoordinator {
                 .input_tokens_reported
                 .map(|value| bounded_i64(Some(value))),
             output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
-            total_tokens_reported: usage.total_tokens.map(|value| bounded_i64(Some(value))),
+            total_tokens_reported: usage
+                .accounting()
+                .total_tokens
+                .map(|value| bounded_i64(Some(value))),
             transcoded: identity.client_protocol != identity.upstream_protocol,
             upstream_protocol: Some(identity.upstream_protocol.clone()),
             latency_ms: duration_i64(total_elapsed),

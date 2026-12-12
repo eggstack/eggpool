@@ -876,7 +876,7 @@ impl CanonicalUsage {
     }
 
     /// Prompt count for an outbound protocol that counts cached input in its input total.
-    /// Prefer the canonical sum; when cache detail is absent, preserve only the
+    /// Prefer the canonical sum; when no input count is known, preserve only the
     /// provider's reported count without manufacturing a cache counter.
     pub fn prompt_tokens_for_target(&self) -> Option<u64> {
         self.accounting()
@@ -884,15 +884,23 @@ impl CanonicalUsage {
             .or(self.input_tokens_reported)
     }
 
+    /// Derive the prompt as the uncached input plus the cache read, and the
+    /// total as that prompt plus the output.
+    ///
+    /// A cache counter that was not reported contributes no count of its own:
+    /// the derivation never fabricates one and the counter stays absent on the
+    /// canonical usage. The provider's own reported total is used only when
+    /// the canonical inputs cannot derive one.
     pub fn accounting(&self) -> CanonicalUsageAccounting {
         let prompt_tokens = self
             .input_tokens
-            .zip(self.cache_read_input_tokens)
-            .and_then(|(input, cache_read)| input.checked_add(cache_read));
-        let total_tokens = prompt_tokens.and_then(|prompt| {
-            self.output_tokens
-                .and_then(|output| prompt.checked_add(output))
-        });
+            .and_then(|input| input.checked_add(self.cache_read_input_tokens.unwrap_or(0)));
+        let total_tokens = prompt_tokens
+            .and_then(|prompt| {
+                self.output_tokens
+                    .and_then(|output| prompt.checked_add(output))
+            })
+            .or(self.total_tokens);
         let quota_tokens = [
             self.input_tokens,
             self.output_tokens,

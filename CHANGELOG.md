@@ -620,6 +620,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A valid cached Anthropic stream failed as a malformed provider event, and a provider that reports no cache counter lost its token total.** The streaming usage validation required the reported prompt count to contain the cache read. That holds for the OpenAI-family and Gemini reports and does not hold for Anthropic, whose reported input count already excludes the cache read, so a cache-heavy Anthropic response failed the whole stream before any client byte was produced while the finite path accepted the same traffic. The canonical derivation also zipped the prompt size with the cache read, so an unreported cache counter erased the prompt size and the total with it and the client-facing payload lost a total the pre-correction code published. The Anthropic arm now applies the Anthropic rule, the OpenAI-family and Gemini arms keep their containment check, and one total-token rule is stated in the wire kernel and read by the finite decoder, the streaming decoder, the outbound projection, and the persisted reported total.
 - **A milestone could be named by a number that belonged to another
   subsystem, and a closure record could claim more than its evidence
   supported.** One implementation commit was described by a range that named

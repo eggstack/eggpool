@@ -502,7 +502,19 @@ fn cached_usage_normalizes_and_streams_project_without_zero_filling() {
         usage.cache_counter_status,
         eggpool::wire::ir::CacheCounterStatus::NotReported
     );
-    assert_eq!(usage.accounting().prompt_tokens, None);
+    assert_eq!(usage.accounting().prompt_tokens, Some(10));
+    assert_eq!(usage.accounting().total_tokens, Some(12));
+    let mut no_cache_event = event(CanonicalEventType::Usage);
+    no_cache_event.usage = Some(usage);
+    let encoded_no_cache = encode_client_event(ClientSurface::ChatCompletions, &no_cache_event)
+        .expect("no-cache usage projects");
+    let no_cache_text = String::from_utf8(encoded_no_cache).expect("no-cache event UTF-8");
+    let no_cache_data = no_cache_text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("Chat usage frame has data");
+    let no_cache_payload: Value = serde_json::from_str(no_cache_data).unwrap();
+    assert_eq!(no_cache_payload["usage"]["total_tokens"], 12);
     assert_eq!(
         normalize_usage(
             Some(&json!({"prompt_tokens": 2, "prompt_tokens_details": {"cached_tokens": 3}})),
@@ -544,6 +556,51 @@ fn cached_usage_normalizes_and_streams_project_without_zero_filling() {
     let messages: Value = serde_json::from_str(messages_data).unwrap();
     assert_eq!(messages["usage"]["input_tokens"], 7);
     assert_eq!(messages["usage"]["cache_read_input_tokens"], 3);
+}
+
+#[test]
+fn anthropic_stream_accepts_cache_read_larger_than_input_and_completes() {
+    let source = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-cache\",\"model\":\"m\",",
+        "\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"cache_read_input_tokens\":3}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut decoder = StreamEventDecoder::new(StreamAdapterKind::AnthropicMessagesSse);
+    let mut events = decoder
+        .push(source.as_bytes())
+        .expect("Anthropic usage is additive");
+    let (final_events, summary) = decoder.finish().expect("complete stream");
+    events.extend(final_events);
+
+    assert_eq!(summary.outcome, StreamTerminalOutcome::Success);
+    assert_eq!(
+        summary.evidence,
+        Some(TerminalEvidence::AnthropicMessageStop)
+    );
+    assert!(events.iter().any(|event| event.usage.is_some()));
+    let usage = summary.usage.expect("folded Anthropic usage");
+    assert_eq!(usage.input_tokens, Some(2));
+    assert_eq!(usage.input_tokens_reported, Some(2));
+    assert_eq!(usage.cache_read_input_tokens, Some(3));
+    assert_eq!(usage.output_tokens, Some(4));
+    assert_eq!(usage.accounting().prompt_tokens, Some(5));
+    assert_eq!(usage.total_tokens, Some(9));
+}
+
+#[test]
+fn openai_stream_still_rejects_cache_read_larger_than_prompt() {
+    let mut decoder = StreamEventDecoder::new(StreamAdapterKind::OpenaiChatSse);
+    let error = decoder
+        .push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n")
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        eggpool::wire::StreamError::MalformedEvent(_)
+    ));
 }
 
 #[test]

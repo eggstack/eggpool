@@ -1342,7 +1342,7 @@ fn encode_responses_response(
         if let Some(tokens) = usage.output_tokens {
             usage_value.insert("output_tokens".into(), Value::from(tokens));
         }
-        if let Some(tokens) = accounting.total_tokens.or(usage.total_tokens) {
+        if let Some(tokens) = accounting.total_tokens {
             usage_value.insert("total_tokens".into(), Value::from(tokens));
         }
         let mut input_details = Map::new();
@@ -1393,7 +1393,7 @@ fn encode_generate_content_response(
         if let Some(tokens) = usage.output_tokens {
             usage_metadata.insert("candidatesTokenCount".into(), Value::from(tokens));
         }
-        if let Some(tokens) = accounting.total_tokens.or(usage.total_tokens) {
+        if let Some(tokens) = accounting.total_tokens {
             usage_metadata.insert("totalTokenCount".into(), Value::from(tokens));
         }
         if let Some(tokens) = usage.cache_read_input_tokens {
@@ -1445,7 +1445,7 @@ fn encode_interactions_response(
         if let Some(tokens) = usage.output_tokens {
             usage_value.insert("total_output_tokens".into(), Value::from(tokens));
         }
-        if let Some(tokens) = accounting.total_tokens.or(usage.total_tokens) {
+        if let Some(tokens) = accounting.total_tokens {
             usage_value.insert("total_tokens".into(), Value::from(tokens));
         }
         if let Some(tokens) = usage.cache_read_input_tokens {
@@ -1545,12 +1545,7 @@ fn decode_usage(
             usage.cached_input_tokens = usage.cached_input_total();
         }
     }
-    if usage.total_tokens.is_none()
-        || usage.total_tokens == Some(0)
-            && (usage.input_tokens.unwrap_or(0) != 0 || usage.output_tokens.unwrap_or(0) != 0)
-    {
-        usage.total_tokens = usage.accounting().total_tokens;
-    }
+    usage.total_tokens = usage.accounting().total_tokens;
     Ok(Some(usage))
 }
 

@@ -1,6 +1,6 @@
 # Request Admission and Wire Milestone 012 — Canonical usage boundary cases: Anthropic stream validation and total-token availability
 
-Status: ready
+Status: implemented
 
 Repository baseline: `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`
 

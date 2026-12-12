@@ -2,7 +2,8 @@ use eggpool::wire::ir::ClientSurface;
 use eggpool::wire::{
     AnthropicMessagesCodec, ConfiguredWireProfile, DecodedProviderPayload,
     GeminiGenerateContentCodec, GeminiInteractionsCodec, OpenAiChatCodec, OpenAiResponsesCodec,
-    WireCodec, WireCodecId, WireProfileDefinition, WireSurface, builtin_codec_instance,
+    StreamAdapterKind, StreamEventDecoder, WireCodec, WireCodecId, WireProfileDefinition,
+    WireSurface, builtin_codec_instance,
 };
 use serde_json::{Value, json};
 
@@ -676,6 +677,22 @@ fn cached_usage_is_canonical_and_projects_to_each_target_protocol() {
         anthropic_usage.cache_counter_status,
         eggpool::wire::ir::CacheCounterStatus::Reported
     );
+    let anthropic_stream = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-usage\",\"model\":\"claude-test\",",
+        "\"usage\":{\"input_tokens\":7,\"output_tokens\":2,\"cache_read_input_tokens\":3}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut stream_decoder = StreamEventDecoder::new(StreamAdapterKind::AnthropicMessagesSse);
+    stream_decoder
+        .push(anthropic_stream.as_bytes())
+        .expect("Anthropic stream usage decodes");
+    let (_, stream_summary) = stream_decoder.finish().expect("Anthropic stream completes");
+    let stream_usage = stream_summary.usage.as_ref().expect("stream usage exists");
+    assert_eq!(stream_usage, anthropic_usage);
+    assert_eq!(stream_usage.total_tokens, Some(12));
+    assert_eq!(stream_usage.accounting().total_tokens, Some(12));
 
     let gemini = GeminiGenerateContentCodec
         .decode_response(
@@ -760,6 +777,7 @@ fn cached_usage_is_canonical_and_projects_to_each_target_protocol() {
         .expect("reported prompt count projects without cache detail")
         .value;
     assert_eq!(responses_without_cache["usage"]["input_tokens"], 10);
+    assert_eq!(responses_without_cache["usage"]["total_tokens"], 12);
     assert!(
         responses_without_cache["usage"]
             .get("input_tokens_details")

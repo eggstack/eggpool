@@ -182,6 +182,11 @@ async fn canonical_usage_agrees_across_quota_settlement_public_share_and_console
             Some(10),
             "{protocol_name} prompt size"
         );
+        assert_eq!(
+            accounting.total_tokens,
+            Some(12),
+            "{protocol_name} canonical total"
+        );
 
         let amount = amount_microdollars(&price, settlement_tokens(&usage))
             .expect("canonical settlement amount computes");
@@ -269,6 +274,9 @@ fn settlement_prices_reported_cache_reads_once_for_each_protocol() {
         .expect("Gemini usage without cache detail normalizes");
     assert_eq!(usage.cache_counter_status, CacheCounterStatus::NotReported);
     assert_eq!(usage.cache_read_input_tokens, None);
+    assert_eq!(usage.accounting().prompt_tokens, Some(10));
+    assert_eq!(usage.total_tokens, Some(12));
+    assert_eq!(usage.accounting().total_tokens, Some(12));
     assert!(!has_required_counts(&price, reported_counts(&usage)));
 }
 

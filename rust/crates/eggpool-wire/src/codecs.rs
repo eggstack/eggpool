@@ -1497,13 +1497,6 @@ fn decode_usage(
             {
                 usage.reasoning_tokens = token(details.get("reasoning_tokens"));
             }
-            if usage.total_tokens.is_none()
-                || usage.total_tokens == Some(0)
-                    && (reported_prompt_tokens.unwrap_or(0) != 0
-                        || usage.output_tokens.unwrap_or(0) != 0)
-            {
-                usage.total_tokens = usage.accounting().total_tokens;
-            }
         }
         UsageProtocol::Anthropic => {
             usage.input_tokens = token(object.get("input_tokens"));
@@ -1520,9 +1513,9 @@ fn decode_usage(
             }
             usage.cache_write_input_tokens = usage.cache_creation_input_tokens;
             usage.cached_input_tokens = usage.cached_input_total();
-            usage.total_tokens = usage.accounting().total_tokens;
         }
     }
+    usage.total_tokens = usage.accounting().total_tokens;
     Ok(Some(usage))
 }
 
@@ -1535,11 +1528,7 @@ fn encode_openai_usage(usage: &CanonicalUsage) -> Value {
     let accounting = usage.accounting();
     insert_token(&mut out, "prompt_tokens", usage.prompt_tokens_for_target());
     insert_token(&mut out, "completion_tokens", usage.output_tokens);
-    insert_token(
-        &mut out,
-        "total_tokens",
-        accounting.total_tokens.or(usage.total_tokens),
-    );
+    insert_token(&mut out, "total_tokens", accounting.total_tokens);
     let mut prompt_details = Map::new();
     insert_token(
         &mut prompt_details,
