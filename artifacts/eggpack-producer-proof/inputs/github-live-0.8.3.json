@@ -1,0 +1,51 @@
+{
+  "tag_name": "v0.8.3",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "eggpool-0.8.3-linux-aarch64",
+      "digest": "sha256:e3f4c640c76050065b00913ffdf6b63269406952823700783d11734a18d4aef1"
+    },
+    {
+      "name": "eggpool-0.8.3-linux-x86_64",
+      "digest": "sha256:8477068b2a06a083574eb6b16ac5bf82c53df4bf6980b5850dbd25b297cea2fd"
+    },
+    {
+      "name": "eggpool-0.8.3-macos-aarch64",
+      "digest": "sha256:3e501d19561e62c892b95ff069905ae98d007edf40bd271cbf2b3c2f5de19b7e"
+    },
+    {
+      "name": "eggpool-0.8.3-release-manifest.json",
+      "digest": "sha256:25091500a7b561cee720912ef8a789e9394e899bf189de09ebd9df688f8196a0"
+    },
+    {
+      "name": "eggpool-connect-0.8.3-linux-aarch64",
+      "digest": "sha256:350cd062072f1d649ab4a11b875c20a92f04ecadce5e7607b4929d0121c5bee1"
+    },
+    {
+      "name": "eggpool-connect-0.8.3-linux-x86_64",
+      "digest": "sha256:c6d34fbbbfdb1761ad9f678aff38892987325aa8057a2b41dc00778d0cc5e9a2"
+    },
+    {
+      "name": "eggpool-connect-0.8.3-macos-aarch64",
+      "digest": "sha256:903cc631e6a2e97485b439350ca1efcc0dc01131ab691d260b365ee45e256d22"
+    },
+    {
+      "name": "eggpool-connect-0.8.3-windows-x86_64.exe",
+      "digest": "sha256:017a5e8d9f32680791f91ed35ffde6d21aa6f847bd3ff5e6ee60c22ba42dbb94"
+    },
+    {
+      "name": "eggpool-connect.ps1",
+      "digest": "sha256:709d297ab7f1b9b3917b495d6b5f56a1f11c7c96aeb3bf17cfe108e781812d23"
+    },
+    {
+      "name": "eggpool-connect.sh",
+      "digest": "sha256:00c797512be370d25e550b214db8c3d37ef50c2e6d47ed8a72164ea8c042753d"
+    },
+    {
+      "name": "SHA256SUMS",
+      "digest": "sha256:a5f208c153794f176e077f645d892f8417cd381e0d956876a4466e2289e94e6b"
+    }
+  ]
+}

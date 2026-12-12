@@ -1,0 +1,2 @@
+Administrator admin created.
+Credential plaintext withheld because stdout is not a TTY. Reissue with `eggpool users token USER --show-secret` on a secure console.

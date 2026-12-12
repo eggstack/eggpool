@@ -1,0 +1,8 @@
+[package]
+name = "probe-e"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+eggfetch-core = { version = "=0.3.0", default-features = false, features = ["native-http1", "tls-rustls"] }
+eggup-eggfetch = "=0.2.1"

@@ -383,6 +383,56 @@ Deferred work:
 
 - Backfilling stored rows. The record decides whether a marker or a stated
   boundary is used; nothing is rewritten in place.
+### Milestone 012 — Canonical usage boundary cases
+
+Class: invariant
+
+Objective:
+
+Two boundary cases of the canonical usage convention, corrected so that a
+valid Anthropic streaming response never fails a stream and that one
+total-token rule applies to every protocol.
+
+Dependencies:
+
+- Hard: none. ADR-0037 is accepted and decides both points. This milestone
+  corrects the code to that decision; it does not reopen the record.
+- Soft: the dashboard corrective milestone, which owns the console share, and
+  the operations-cli corrective milestone, which owns the operator re-pricing
+  boundary. Neither is a precondition for this one.
+
+Deliverable boundary:
+
+- The Anthropic branch of the streaming usage validation applies the
+  Anthropic rule, in which the reported input count already excludes the
+  cache read; the OpenAI-family and Gemini containment checks are unchanged.
+- One total-token rule is stated on the canonical type and read by the finite
+  decoder, the streaming decoder, and the outbound projection.
+- The observation fixture records the pre-correction value of every case
+  whose value changes, and the Anthropic cache-creation case is asserted.
+
+User or operator value:
+
+A cached Anthropic stream completes instead of failing, and a provider that
+reports no cache counter still returns a total.
+
+Exit conditions:
+
+- A streaming Anthropic frame whose cache read exceeds its input count
+  decodes and completes the stream.
+- An OpenAI-family or Gemini frame whose cache read exceeds its reported
+  prompt count still fails closed.
+- The finite and streaming paths publish the same canonical total for the
+  same provider usage object.
+- The observation fixture covers every changed value, and the Anthropic
+  creation counter is asserted.
+- Default and no-default workspace suites pass.
+
+Deferred work:
+
+- Nothing from M011 is reopened by this milestone. The console share and the
+  operator re-pricing boundary belong to their own corrective milestones.
+
 ## 11. Completion definition
 
 M001 is closed on its recorded body-admission evidence. M002–M005 are closed on the extraction, fidelity/provenance, and cleanup evidence recorded in their closure files. Explicit user direction reopened the roadmap for M006, the bounded external semantic-producer consumer contract. M006 now preserves EggPool behavior while exposing a source-neutral canonical origin, consumer-oriented encode/options seam, bounded completed-tool-call accumulation, source-isolated consumer evidence, and immutable downstream pin `f05b18b7358d9a4125d1e20c491151eec265e403`; the roadmap is closed again.
@@ -401,6 +451,19 @@ content-coding finding moved to the coordinator-lifecycle roadmap, whose M001
 owns the client-facing response contract; the request-side counterpart of
 that rule is consumed by this subsystem's admission path and ingress filter.
 
+A second audit at baseline `b407ea6c` then found four boundary cases of that
+correction: a valid cached Anthropic streaming response fails its usage frame
+as a malformed provider event, a provider that reports no cache counter
+yields no client-facing total, the console publishes a second cache-read
+share under a hit-rate label, and the operator re-pricing path prices a row
+written under the earlier convention as though it carried the current one. The
+two wire-kernel cases are M012. The console share belongs to the dashboard
+roadmap's M015, the operator boundary to the operations-cli roadmap's M004,
+and the milestone-identifier and closure-claim defects to the
+planning-governance roadmap's M003. M011 is therefore no longer closed: its
+closure record reads corrective pass required and its milestone row reads
+closing.
+
 ## 12. Milestone status
 
 | Milestone | Status | Implementation plan | Closure record | Blockers |
@@ -415,7 +478,8 @@ that rule is consumed by this subsystem's admission path and ingress filter.
 | 008 — remote compaction capability contract | closed | `plans/implementation/request-admission-wire/008-remote-compaction-capability-contract.md` | `plans/closure/request-admission-wire/008-status.md` | none; ADR-0003 accepted |
 | 009 — terminal detail redaction coverage correction | closed | `plans/implementation/request-admission-wire/009-terminal-detail-redaction-coverage-correction.md` | `plans/closure/request-admission-wire/009-status.md` | none |
 | 010 — provider family identity and surface vocabulary disposition | closed | `plans/implementation/request-admission-wire/010-provider-family-identity-and-surface-vocabulary-disposition.md` | `plans/closure/request-admission-wire/010-status.md` | none; closed. The Gemini rejection work package was refuted at implementation time and the plan records the revised disposition. |
-| 011 — canonical usage cache accounting | closed | `plans/implementation/request-admission-wire/011-canonical-usage-cache-accounting.md` | `plans/closure/request-admission-wire/011-status.md` | none; ADR-0037 accepted. Implemented and closed at baseline `ef9e8975`. |
+| 011 — canonical usage cache accounting | closing | `plans/implementation/request-admission-wire/011-canonical-usage-cache-accounting.md` | `plans/closure/request-admission-wire/011-status.md` | none; ADR-0037 accepted. Implemented at baseline `ef9e8975`; the audit at baseline `b407ea6c` found four boundary cases, so the milestone is not closed and the record reads corrective pass required. |
+| 012 — canonical usage boundary cases | ready | `plans/implementation/request-admission-wire/012-canonical-usage-boundary-cases.md` | — | none; ADR-0037 is accepted and decides both boundary cases. |
 
 
 ## 13. Wire-kernel extraction extension

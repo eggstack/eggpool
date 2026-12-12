@@ -1,6 +1,6 @@
 # Dashboard Parity Roadmap
 
-Status: closed
+Status: active
 
 Long-term references:
 
@@ -503,6 +503,58 @@ artifact are recorded against the subsystem rather than carried by a new
 milestone: both need hardware, and the recorded evidence must come from a real
 run. Neither reopens the subsystem.
 
+### Milestone 015 — One console cache-read share
+
+Class: invariant
+
+Objective:
+
+One cache-read share in the console. The overview card, the per-account
+table, the per-model table, and the cache page publish the canonical share,
+read from the canonical derivation, and the console stops calling a share a
+hit rate.
+
+Dependencies:
+
+- Hard: none. ADR-0037 is accepted and decides the convention and the
+  denominator. The audit at baseline `b407ea6c` is the evidence this
+  milestone is written against.
+- Soft: the request-admission-wire corrective milestone, which owns the
+  wire-kernel boundary cases. Neither is a precondition for this one.
+
+Deliverable boundary:
+
+- Every console surface reads the canonical share over the canonical prompt
+  size and derives no second ratio.
+- The card title, the card subtext, the tooltip, and the cache page's metric
+  label name the share rather than a hit rate.
+- The stale convention comment beside the public weekly model projection is
+  corrected.
+- No published field name, schema, configuration, dependency, or frontend
+  asset changes.
+
+User or operator value:
+
+An operator reads the same cache share on every console page, and it means
+the same thing there as it does on the published surface.
+
+Exit conditions:
+
+- The overview card, the per-account column, the per-model column, and the
+  cache page show the same share for the same stored rows.
+- The share's denominator is the canonical prompt size, read from the
+  canonical helper rather than re-derived.
+- No console string calls the share a hit rate, and each console figure's
+  tooltip states the rule that figure follows.
+- The stored-row boundary for pre-change rows is stated once on the console
+  surface.
+- The full workspace and tooling suites pass.
+
+Deferred work:
+
+- The published share and the public methodology are unchanged; the console
+  is brought into line with them, not the other way round.
+
 ## 12. Milestone status
 
 | Milestone | Status | Implementation plan | Closure record | Blockers |
@@ -521,6 +573,7 @@ run. Neither reopens the subsystem.
 | 012 | closed | plans/implementation/dashboard/012-lifecycle-closure-and-documentation-polish.md | plans/closure/dashboard/012-status.md | M001-M011 closed; terminal planning/docs cleanup only; no production or oracle change. |
 | 013 | closed | plans/implementation/dashboard/013-observation-projection-derivation-reconciliation.md | plans/closure/dashboard/013-status.md | none |
 | 014 | closed | plans/implementation/dashboard/014-operator-surface-presentation-and-accessibility-corrective.md | plans/closure/dashboard/014-status.md | None. The intentional frontend change the asset-stability invariant requires; the oracle divergence record stays accurate with a reason per divergence. |
+| 015 | ready | plans/implementation/dashboard/015-console-cache-read-share-unification.md | — | None. ADR-0037 is accepted and decides the convention and the denominator; the audit at baseline `b407ea6c` is the evidence the milestone is written against. |
 
 M001-M013 are closed. M008 corrected the post-merge strict-CI failure without
 reopening accepted dashboard parity dispositions.
@@ -561,6 +614,15 @@ enforced by a shared opening tag, the status pills are theme-derived and
 clear 4.5:1 in all fifty bundled themes where all fifty previously failed,
 the chart surface terminates, the accessibility surface is in place, and the
 retired frontend is gone with a guard that fails on reintroduction. The
-subsystem closes. The paired browser disposition and the stale on-prem
+subsystem closed there. The paired browser disposition and the stale on-prem
 browser reference artifact are recorded against the subsystem: both need
 hardware, and the recorded evidence must come from a real run.
+
+M015 reopens the subsystem on the audit evidence gathered at baseline
+`b407ea6c`. The console publishes a cache-read share that is not the
+canonical one: the cache page reads the shared projection, the per-account
+and per-model tables compute their own ratio in SQL with the cache write
+inside the denominator, and the overview card derives a third ratio in Rust
+and labels it a hit rate. The milestone is one share, one derivation, and no
+hit-rate label, and it leaves the published figure, the shipped assets, and
+the oracle divergence record unchanged.

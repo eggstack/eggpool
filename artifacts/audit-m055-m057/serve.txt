@@ -1,0 +1,3 @@
+Server spawned (PID 40964).
+  Log: /Users/davidbowman/projects/gorouter/.worktrees/feat-auto-20261114-af958a2f/artifacts/audit-m055-m057/home/.local/state/eggpool/eggpool.log
+  PID file: /Users/davidbowman/projects/gorouter/.worktrees/feat-auto-20261114-af958a2f/artifacts/audit-m055-m057/home/.local/state/eggpool/eggpool.pid

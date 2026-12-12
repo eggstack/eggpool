@@ -1,0 +1,8 @@
+schema_version = 1
+
+[targets."aarch64-apple-darwin".smoke]
+selector = { kind = "direct" }
+argv = ["--version"]
+timeout_ms = 5000
+stdout_limit = 1024
+stderr_limit = 1024

@@ -1,0 +1,4 @@
+schema_version = 1
+
+[targets]
+"aarch64-apple-darwin" = [{ selector = { kind = "direct" }, package = "eggpool", binary = "eggpool" }]

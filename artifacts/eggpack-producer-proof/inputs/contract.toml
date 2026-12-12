@@ -1,0 +1,17 @@
+schema_version = 1
+
+[product]
+id = "eggpool"
+display_name = "EggPool"
+
+[[targets]]
+triple = "aarch64-apple-darwin"
+aliases = ["macos-arm64"]
+
+[targets.asset]
+kind = "direct"
+asset = "eggpool-{version}-macos-aarch64"
+install = "eggpool"
+
+[targets.checksum]
+sidecar = "{asset}.sha256"

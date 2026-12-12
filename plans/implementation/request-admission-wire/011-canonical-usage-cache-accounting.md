@@ -2,6 +2,8 @@
 
 Status: implemented
 
+Corrective pass: `plans/implementation/request-admission-wire/012-canonical-usage-boundary-cases.md` — an independent audit at baseline `b407ea6c` found four boundary cases of this milestone's correction: a valid cached Anthropic streaming response fails its usage frame as a malformed provider event, a provider that reports no cache counter yields no client-facing total, the console publishes a second cache-read share under a hit-rate label, and the operator re-pricing path prices a row written under the earlier convention as though it carried the current one. The two wire-kernel cases are corrected by that milestone; the console share belongs to the dashboard M015 and the operator boundary to the operations-cli M004. This plan's own work is implemented; the closure record's disposition is corrective pass required until the corrective milestones close.
+
 Repository baseline: `5628614ad3530d7fb60e964ab8220c523a1da8a8`
 
 Source roadmap:

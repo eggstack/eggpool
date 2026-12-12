@@ -1,0 +1,1 @@
+Configuration validation failed: deployment profile "public-invited" requires a `[registration].base_url` absolute http(s) URL

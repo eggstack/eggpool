@@ -301,6 +301,53 @@ Deferred work:
 - `rust/src/runtime.rs` size reduction.
 - Process-supervision redesign owned by `rust/src/runtime_lifecycle/`.
 
+### Milestone 004 — Operator cost re-pricing convention boundary
+
+Class: invariant
+
+Objective:
+
+The operator's cost re-pricing prices every stored row under the convention
+that row was written with, so a cached token is billed once, and the operator
+surface states the boundary of the figure it reports.
+
+Dependencies:
+
+- Hard: none. ADR-0037 is accepted and decides the convention and the
+  boundary rule. The audit at baseline `b407ea6c` is the evidence this
+  milestone is written against.
+
+Deliverable boundary:
+
+- One per-row convention decision, owned by this subsystem, reads stored facts
+  the runtime populates.
+- The priced counter follows that decision, and the applied amount is the
+  corrected amount.
+- The re-pricing summary reports how many rows were priced under each
+  convention, and the operator surface states the boundary in one sentence.
+- No tariff, price snapshot, settlement arithmetic, quota fold, schema,
+  migration, configuration leaf, or dependency changes.
+
+User or operator value:
+
+A re-pricing run corrects a row instead of over-billing it, and the operator
+can see which rows the reported total covers.
+
+Exit conditions:
+
+- A row written before the convention change is re-priced with its cached
+  tokens counted once.
+- A row written after it is re-priced exactly as before this milestone, and an
+  Anthropic-shaped row is never under-priced.
+- The summary reports the per-convention counts and the operator surface
+  states the boundary.
+- The full workspace and tooling suites pass.
+
+Deferred work:
+
+- No backfill, no stored marker, and no migration; ADR-0037 decision 5
+  forbids them here.
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: none. Neither milestone introduces or alters a migration.
@@ -360,9 +407,17 @@ before closure.
 
 ## 11. Completion definition
 
-This roadmap closes when M001 and M002 are closed with correctness evidence.
-No operator-facing CLI contract may regress, and the offline and online status
-projections must remain schema-identical.
+This roadmap closes when M001 and M002 are closed with correctness evidence,
+and when M004's operator re-pricing correction is closed. No operator-facing
+CLI contract may regress, and the offline and online status projections must
+remain schema-identical.
+
+M004 was registered after the audit at baseline `b407ea6c`, which found that
+the operator re-pricing path applies the current token convention to every
+stored row and writes the result back, so a row written under the earlier
+convention has its cached tokens counted twice. The milestone is the
+per-row convention decision, the corrected priced counter, and the stated
+boundary.
 
 ## 12. Milestone status
 
@@ -371,3 +426,4 @@ projections must remain schema-identical.
 | 001 — operator status projection fidelity | closed | plans/implementation/operations-cli/001-operator-status-projection-fidelity.md | plans/closure/operations-cli/001-status.md | none |
 | 002 — local process lifecycle safety | closed | plans/implementation/operations-cli/002-local-process-lifecycle-safety.md | plans/closure/operations-cli/002-status.md | none; closed through M003 |
 | 003 — watchdog start-guard ownership correction | closed | plans/implementation/operations-cli/003-watchdog-start-guard-ownership-correction.md | plans/closure/operations-cli/003-status.md | none |
+| 004 — operator cost re-pricing convention boundary | ready | plans/implementation/operations-cli/004-operator-cost-repricing-convention-boundary.md | — | none; ADR-0037 is accepted and decides the convention and the boundary rule. The audit at baseline `b407ea6c` is the evidence the milestone is written against. |

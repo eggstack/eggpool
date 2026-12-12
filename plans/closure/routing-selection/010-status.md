@@ -14,8 +14,9 @@ Repository baseline reviewed: `5628614ad3530d7fb60e964ab8220c523a1da8a8` on bran
 
 Implementation commits or pull requests:
 
-- `ef9e897594d303bdd96c66a1d952f41351b02ac5` — the M010 to M012 corrective
-  implementation, committed on branch
+- `ef9e897594d303bdd96c66a1d952f41351b02ac5` — the implementation commit
+  that carries the routing-selection M010, the request-admission-wire M011,
+  and the coordinator-lifecycle M001 change sets, committed on branch
   `feat/routing-exposure-provider-family-correction`. The baseline reviewed
   for this milestone is `5628614ad3530d7fb60e964ab8220c523a1da8a8`.
 
