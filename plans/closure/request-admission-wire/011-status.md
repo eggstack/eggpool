@@ -14,7 +14,7 @@ Repository baseline reviewed: 5628614ad3530d7fb60e964ab8220c523a1da8a8 on branch
 
 Implementation commits or pull requests:
 
-- The M011 implementation change set is present as uncommitted working-tree changes at the reviewed baseline. No implementation commit or pull request was supplied; this record does not invent one.
+- `ef9e897594d303bdd96c66a1d952f41351b02ac5` — the M010 to M012 corrective implementation, which carries the M011 change set. The baseline reviewed for this milestone is `5628614ad3530d7fb60e964ab8220c523a1da8a8`.
 
 ## 1. Executive finding
 

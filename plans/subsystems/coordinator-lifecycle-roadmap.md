@@ -294,4 +294,4 @@ transport, wire codec, dependency, or configuration change.
 
 | Milestone | Status | Implementation plan | Closure record | Blockers |
 |---|---|---|---|---|
-| 001 — Content-coding integrity | closed | `plans/implementation/coordinator-lifecycle/001-content-coding-integrity.md` | `plans/closure/coordinator-lifecycle/001-status.md` | none |
+| 001 — Content-coding integrity | closed | `plans/implementation/coordinator-lifecycle/001-content-coding-integrity.md` | `plans/closure/coordinator-lifecycle/001-status.md` | none. Implemented and closed at baseline `ef9e8975`. |

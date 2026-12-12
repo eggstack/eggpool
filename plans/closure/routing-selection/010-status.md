@@ -14,10 +14,10 @@ Repository baseline reviewed: `5628614ad3530d7fb60e964ab8220c523a1da8a8` on bran
 
 Implementation commits or pull requests:
 
-- The implementation change set for this milestone is uncommitted in the
-  working tree at baseline `5628614ad3530d7fb60e964ab8220c523a1da8a8` on branch
-  `feat/routing-exposure-provider-family-correction`. The implementing commit
-  is named here once the change set is committed.
+- `ef9e897594d303bdd96c66a1d952f41351b02ac5` — the M010 to M012 corrective
+  implementation, committed on branch
+  `feat/routing-exposure-provider-family-correction`. The baseline reviewed
+  for this milestone is `5628614ad3530d7fb60e964ab8220c523a1da8a8`.
 
 ## 1. Executive finding
 
