@@ -19,6 +19,8 @@ Implementation commits or pull requests:
 
 - `69a4f26022401472c1d62bc6dd15849fe0966739` — the parity-run record: the report's Rust identity renders repository-relative, section 4 states what the harness run established and what it could not measure, and the oracle capture is verified unchanged.
 
+- `38a2494c5eeb75c42d95398b1a3db8678db5e476` — the console model page reads the session optionally, so a public or key-bearing dashboard request renders it instead of answering `500 Missing request extension`; `rust/tests/dashboard_public_model_page.rs` is the router regression, and section 4 records the parity run that found the defect.
+
 ## 1. Executive finding
 
 The console publishes one cache-read share now, and it is no longer called a hit rate. The payload it reads carries no hit-rate-named key either: the always-null `provider_cache_hit_rate` field is gone.
