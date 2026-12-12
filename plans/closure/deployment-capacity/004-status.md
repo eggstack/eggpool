@@ -31,6 +31,10 @@ Implementation commits or pull requests:
   `rust/tests/public_admission_defaults.rs`, the tooling guards in
   `tests/tooling/test_deployment_profile_vocabulary.py`, the operator
   template, the runtime asset manifest, and the documentation files.
+- `ae8e0d0a` — the end-to-end console evidence for M004: the profiles page of
+  a running instance under a declared public posture is asserted to state the
+  effective ceiling, and the startup notice is asserted to read the posture
+  the generation carries.
 - The commit that carries this record also carries the implementation plan's
   status change, the roadmap row, and the registry rows.
 
@@ -55,6 +59,9 @@ applies and never creates a second limiter or a second refusal vocabulary.
 `local` and inherited postures resolve exactly the rates they resolved
 before, and the four concurrency authorities ADR-0013 decision 7 protects are
 untouched.
+
+The console statement is proved twice: as rendered output, and on the page a
+running instance serves under a declared public posture.
 
 Four deviations and one interpretation are recorded here.
 
@@ -127,8 +134,8 @@ which is where it is exercised.
 | `local` and `inherit` are unchanged | rust/src/request/admission_fairness.rs:456 | pass | Without a declared public posture the resolver returns exactly what it returned before: the member tier alone, the operator value alone, and no rate at all. The router-level target at rust/tests/public_admission_defaults.rs:368 shows the same configuration refusing nothing across one hundred and fifty requests. |
 | The code-owned per-principal default is the rate in force on the request path | rust/tests/public_admission_defaults.rs:348 | pass | An instance that declares the posture and configures only the instance-wide rate is refused at the hundred and twenty-first request with the principal scope, which is the code-owned default of one hundred and twenty and not the operator's value. |
 | The refusal is the existing refusal: the same status, the same scope header, the same `Retry-After` | rust/tests/public_admission_defaults.rs:288 | pass | The router-level driver reads the scope header from the response and asserts the retry delay is present. No second refusal vocabulary and no second limiter were added. |
-| The console states both effective values and their source, and names no account, credential, or upstream URL | rust/src/server/dashboard/render/admin.rs:1047 | pass | The page states both values with their source, and the test asserts the page names no `api_key`, URL, address, or token. |
-| The startup notice states both effective values | rust/src/server/mod.rs:1351 | pass | One function produces the notice's two integers; the test at rust/src/server/mod.rs:1898 shows 120 and 600000 for a declared posture, the configured value where one exists, and nothing for an instance that did not declare one. |
+| The console states both effective values and their source, and names no account, credential, or upstream URL | rust/src/server/dashboard/render/admin.rs:1047 | pass | The render unit test states both values with their source and asserts the page names no `api_key`, URL, address, or token. The end-to-end test at rust/tests/on_prem_admin_ui.rs:3123 renders the same page in a running instance under a declared public posture and reads the same two values off the page. |
+| The startup notice states both effective values | rust/src/server/mod.rs:1351 | pass | One function produces the notice's two integers; the test at rust/src/server/mod.rs:1898 shows 120 and 600000 for a declared posture, the configured value where one exists, and nothing for an instance that did not declare one. The test at rust/src/server/mod.rs:1923 shows the notice resolves the posture through the same accessor the generation factory uses and names the ceilings the request path enforces. |
 | The member's own entitlement wins over the code-owned default | rust/src/request/admission_fairness.rs:549 | pass | A member tier of thirty is not raised to the default of one hundred and twenty, a member tier of one thousand is not lowered to it, and the configured baseline and the member tier still intersect. |
 | Only a declared public posture qualifies | rust/src/deployment.rs:952 | pass | The predicate is true for a declared public posture and false for an inherited public posture, a declared local posture, and an inherited local posture. |
 | The code-owned global capacity is the capacity in force | rust/src/request/admission_fairness.rs:500 | pass | The global bucket is driven to exhaustion with distinct principals so the per-principal rule never binds, and the refusal names the global scope at exactly one hundred and eighty thousand admissions. |
@@ -170,6 +177,10 @@ which is where it is exercised.
   `requests_per_minute_per_principal=120` and
   `global_requests_per_minute=180000`. It carries no account, credential,
   or upstream URL.
+- The notice and the request path read one posture: the notice resolves it
+  through `Config::capacity`, the accessor the generation factory uses, and
+  the test at `rust/src/server/mod.rs:1923` shows the notice names the
+  ceilings the request path enforces.
 - The console statement: `rust/src/server/dashboard/render/admin.rs:696`
   renders the section, and `rust/src/server/dashboard/render/admin.rs:601`
   is the `AdmissionCeiling` bundle the page reads. The rendered statement
@@ -181,6 +192,12 @@ which is where it is exercised.
   default). A configured rate always wins and is never replaced, rounded, or
   lowered; a member's own rate tier narrows the per-principal rate and is
   never raised by the default."
+- The console evidence is end-to-end as well as a render: the test at
+  `rust/tests/on_prem_admin_ui.rs:3123` starts an instance whose
+  configuration declares the public capacity posture, signs an
+  administrator in, reads `/profiles`, and asserts the page states the
+  code-owned per-principal default and the operator's own instance-wide
+  rate with their two sources.
 - The configuration bound: `rust/src/config.rs:2741` validates the two rate
   leaves against their own ceilings — 60,000 a minute for one principal and
   600,000 a minute across the instance — and the message names the leaf and
@@ -204,6 +221,8 @@ cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --no-defa
 cargo test --manifest-path rust/Cargo.toml --workspace --all-targets --no-fail-fast -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test public_admission_defaults -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test capacity_posture -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test on_prem_admin_ui -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --lib server::tests -- --test-threads=1
 uv run ruff format --check scripts/ tests/tooling/
 uv run ruff check scripts/ tests/tooling/
 uv run pyright scripts/
@@ -215,7 +234,7 @@ git diff --check
 ### Results
 
 The workspace run exited 0 over the committed tree. Its 127 test binaries
-reported `test result: ok`; the whole workspace reported 1,977 passed with 0
+reported `test result: ok`; the whole workspace reported 1,979 passed with 0
 failed and 2 ignored. The two ignored tests are pre-existing,
 environment-gated qualifications - a manual file-backed dashboard
 time-to-first-token query-plan run and a live Ollama embedding run - and
@@ -225,7 +244,11 @@ not hide another's.
 
 The focused targets were run separately as well. `public_admission_defaults`
 passed 4 tests with 0 failed, and `capacity_posture` passed 9 tests with 0
-failed, the latter including the posture-and-defaults interaction test.
+failed, the latter including the posture-and-defaults interaction test. The
+console evidence's own target, `on_prem_admin_ui`, passed 25 tests with 0
+failed, including the end-to-end ceiling test, and the library's
+`server::tests` group passed 8 tests with 0 failed, including the
+notice-agreement test.
 
 Strict Clippy reported no finding on the default feature set and on the
 `--no-default-features` set, the `--no-default-features` check compiled clean,
@@ -277,6 +300,10 @@ per-principal default.
   routing selection lock are unchanged, and ADR-0013 decision 7 is
   preserved.
 - Diagnostics are secret-free and bounded: two integers and a scope name.
+- The notice and the request path read one posture. The startup notice
+  resolves the posture through the same accessor the generation factory
+  uses, so a running instance cannot observe a posture the notice did not
+  name, and the console reads the published generation's posture.
 - The posture stays restart-required. No reload row was added and no
   configuration leaf was added, so the reload policy's table and the
   compatibility oracle fixture are unchanged.
