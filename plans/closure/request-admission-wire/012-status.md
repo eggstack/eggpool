@@ -14,7 +14,7 @@ Repository baseline reviewed: b407ea6c0fae08702f9cf68fe039ce4570d1e70a on branch
 
 Implementation commits or pull requests:
 
-- The M012 implementation change set is present as uncommitted working-tree changes at the reviewed baseline. No implementation commit or pull request was supplied; this record does not invent one.
+- `2078f679d8574ad300ab12bc8a7c878c3f9a3e14` — the canonical usage boundary cases: the Anthropic streaming validation arm, one total-token rule in the wire kernel, the three persistence points that store the reported total, and the two observation fixtures. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
 ## 1. Executive finding
 

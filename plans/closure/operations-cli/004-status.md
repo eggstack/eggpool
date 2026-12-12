@@ -14,7 +14,7 @@ Repository baseline reviewed: b407ea6c0fae08702f9cf68fe039ce4570d1e70a on branch
 
 Implementation commits or pull requests:
 
-- The M004 implementation change set is present as uncommitted working-tree changes at the reviewed baseline. No implementation commit or pull request was supplied; this record does not invent one.
+- `4e080fda619988ea6a433d3e9f9b383c6d24c1d7` — the operator cost re-pricing convention boundary: one pure per-row decision, the per-convention counts in the re-pricing summary, and the boundary the operator surface states. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
 ## 1. Executive finding
 
@@ -40,7 +40,7 @@ The summary now reports how many rows were priced under each convention, and the
 | A row written after the convention change is priced as though its input count did not contain the cache read. | rust/tests/operations_o007.rs:607-663 | pass | The canonical row's re-priced amount is unchanged at 48 and is counted under the canonical convention. |
 | An Anthropic-shaped row is priced without subtracting a cache read it never contained, in both eras. | rust/tests/operations_o007.rs:724-771 | pass | Both the pre-change and the post-change Anthropic rows price at 48 and are counted under the canonical convention. |
 | The priced counter follows the decision, and the applied update writes the corrected amount while the dry run reports the same amount. | rust/src/operations/operator.rs:1066-1120; rust/tests/operations_o007.rs:665-721 | pass | The dry run reports 48 and writes no stored row; the applied run reports 48 and stores 48. |
-| The fallback estimation path uses the same decided counter. | rust/src/operations/operator.rs:1088-1096; rust/tests/operations_o007.rs:854-884 | pass | The estimation is computed from the decided counter, so the pre-change row is estimated on 7 uncached input tokens. The plan's acceptance evidence also expected a row with no price snapshot to be estimated; this milestone does not estimate such a row and skips it as before, so that part of the statement is not supported by the evidence. |
+| The fallback estimation path uses the same decided counter. | rust/src/operations/operator.rs:1088-1096; rust/tests/operations_o007.rs:854-884 | partial | The estimation is computed from the decided counter, so the pre-change row is estimated on 7 uncached input tokens. The plan's acceptance evidence also expected a row with no price snapshot to be estimated; this milestone does not estimate such a row and skips it as before, so that part of the statement is not supported by the evidence. |
 | The re-pricing summary reports how many rows were priced under each convention. | rust/src/operations/operator.rs:759-760; rust/tests/operations_o007.rs:806-852 | pass | A mixed window reports one pre-change row and one canonical row. |
 | The operator surface names the boundary. | rust/src/runtime.rs:2065, :2143-2158; docs/cli-reference.md:54 | pass | The JSON payload carries both counts and the boundary sentence, and the human output prints them. |
 | The command's existing output fields, its exit codes, and its dry-run behaviour are unchanged. | rust/src/runtime.rs:2065; rust/src/operations/operator.rs:716-790 | pass | The payload gains three fields and changes no existing field's meaning; the dry run writes no stored row (rust/tests/operations_o007.rs:886-927). |
@@ -76,7 +76,7 @@ All commands were run locally on branch feat/routing-exposure-provider-family-co
     uv run ruff check scripts/ tests/tooling/
     uv run pytest tests/tooling/ -q --tb=short --maxfail=1
 
-Formatting, strict default Clippy, the no-default check, and the no-default Clippy passed. The focused operator target reported 15 passed and 0 failed. The complete serial workspace run reported 123 test binaries, 1921 passed and 0 failed.
+Formatting, strict default Clippy, the no-default check, and the no-default Clippy passed. The focused operator target reported 15 passed and 0 failed. The complete serial workspace run reported 123 test binaries, 1921 passed and 0 failed. The tooling suite reported 529 passed and 1 skipped; the formatter reported 111 files already formatted; the linter reported all checks passed; the type checker reported 0 errors; the release-document validation reported a pass over 7 documents.
 
 ### Deliberate-revert evidence
 

@@ -14,7 +14,7 @@ Repository baseline reviewed: b407ea6c0fae08702f9cf68fe039ce4570d1e70a on branch
 
 Implementation commits or pull requests:
 
-- The M015 implementation change set is present as uncommitted working-tree changes at the reviewed baseline. No implementation commit or pull request was supplied; this record does not invent one.
+- `725e3840008510f5179321e516a0432cd629f491` — one console cache-read share: the canonical share on every console surface, the share's own labels, and the pre-change-row boundary stated once. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
 ## 1. Executive finding
 
@@ -76,7 +76,7 @@ All commands were run locally on branch feat/routing-exposure-provider-family-co
     uv run ruff check scripts/ tests/tooling/
     uv run pytest tests/tooling/ -q --tb=short --maxfail=1
 
-Formatting, strict default Clippy, the no-default check, and the no-default Clippy passed. The focused dashboard target reported 5 passed and 0 failed. The complete serial workspace run reported 123 test binaries, 1921 passed and 0 failed.
+Formatting, strict default Clippy, the no-default check, and the no-default Clippy passed. The focused dashboard target reported 5 passed and 0 failed. The complete serial workspace run reported 123 test binaries, 1921 passed and 0 failed. The tooling suite reported 529 passed and 1 skipped; the formatter reported 111 files already formatted; the linter reported all checks passed; the type checker reported 0 errors; the release-document validation reported a pass over 7 documents.
 
 ### Deliberate-revert evidence
 

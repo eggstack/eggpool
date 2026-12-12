@@ -14,7 +14,7 @@ Repository baseline reviewed: `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`
 
 Implementation commits or pull requests:
 
-- (this commit) — the milestone identifier and closure-claim discipline: the canonical identifier form in the four planning templates and in the plan skill, the corrected audited records and the citation guard's own prose, the two guards, and this milestone's own cross-references.
+- `a3d44f33fe9f56ca2d171bfc957e98de6e62d55f` — the milestone identifier and closure-claim discipline: the canonical identifier form in the four planning templates and in the plan skill, the corrected audited records and the citation guard's own prose, the two guards, and this milestone's own cross-references. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
 ## 1. Executive finding
 
