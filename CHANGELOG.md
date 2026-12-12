@@ -589,6 +589,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`database.worker_threads` is retired, and the documents stop promising a
+  read-only stats connection the instance never had.** The leaf was parsed,
+  validated, classified as restart-required, and documented as "Read-only
+  stats DB connections", but no runtime code read it: the instance has one
+  connection, one serialized SQLite gate, and one worker, which the console's
+  runtime page already reports as the "Stats DB" card. The leaf, its default,
+  its reload row, its operator-template entries, and every operator passage that
+  described it are gone. The loader still accepts the key for the 0.9.0 release
+  so an existing operator file keeps loading, ignores the value, and reports the
+  key once at startup and on `eggpool check-config` together with the 0.9.1
+  release in which the key stops being accepted. The storage topology did not
+  move: one connection, one serialized gate, one worker.
 - **A retention tick retires the rows it was told to retire, and the console
   says whether it kept up.** `[metrics].cleanup_max_rows_per_pass` was parsed,
   validated, and classified as restart-required, and no runtime code read it:

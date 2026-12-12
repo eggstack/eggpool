@@ -112,13 +112,13 @@ For OpenCode-style workloads, budget these limits:
   completions or extended thinking.
 - `pool_timeout_s`: 60 s. Anything shorter causes spurious 502s
   during burst startup.
-- `database.worker_threads`: 2 is sufficient for dashboards; raise
-  to 4 if the dashboard itself lags.
 
 Keep `server.threads = 1`; there is one Tokio current-thread runtime. The event loop
 multiplexes dashboard work and active streams; connection-pool sizing is
 controlled by the provider connection-pool settings. Adding workers multiplies the
-connection budget per upstream IP and is not supported.
+connection budget per upstream IP and is not supported. SQLite is not a budgeted
+axis here: the runtime keeps one read/write connection behind one serialized
+gate, reported as the "Stats DB" card on the console's runtime page.
 
 ## Closure validation
 

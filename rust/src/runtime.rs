@@ -3068,6 +3068,39 @@ fn warn_inherited_capacity_posture(config: &config::Config) {
     }
 }
 
+/// The notice for a retired configuration key that the loader still accepts.
+///
+/// The key is ignored, so the notice names the key and the release in which
+/// the key stops being accepted. It never echoes the configured value.
+fn retired_configuration_notice(config: &config::Config) -> Option<String> {
+    config.database.retired_worker_threads.is_some().then(|| {
+        format!(
+            "Warning: {} is retired and ignored; it stops being accepted in {}.",
+            config::RETIRED_WORKER_THREADS_KEY,
+            config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE,
+        )
+    })
+}
+
+fn warn_retired_configuration_keys(config: &config::Config) {
+    if let Some(notice) = retired_configuration_notice(config) {
+        eprintln!("{notice}");
+    }
+}
+
+/// The `check-config` line for the retired configuration keys a file carries.
+fn retired_configuration_check_line(config: &config::Config) -> String {
+    if config.database.retired_worker_threads.is_some() {
+        format!(
+            "{} (retired, ignored; no longer accepted after {})",
+            config::RETIRED_WORKER_THREADS_KEY,
+            config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE
+        )
+    } else {
+        "none".to_owned()
+    }
+}
+
 fn warn_inert_external_model_info_sources(config: &config::Config) {
     if let Some(notice) = config.model_info.sources.external_source_notice() {
         eprintln!("{notice}");
@@ -3151,8 +3184,9 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let accounting_mode = accounting_config_line(&config);
     let payments_mode = payments_config_line(&config);
     let model_info_sources = model_info_sources_check_line(&config);
+    let retired_keys = retired_configuration_check_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Retired keys: {retired_keys}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
         capacity.posture.as_str(),
@@ -3656,6 +3690,7 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     // This notice is emitted by the foreground invocation before it detaches,
     // so it reaches an operator on the ordinary, non-verbose serve path.
     warn_inherited_capacity_posture(&config);
+    warn_retired_configuration_keys(&config);
     if args.verbose {
         let digest = config::content_digest(path)?;
         // Detached startup launches this same foreground server path with
@@ -4798,6 +4833,7 @@ mod tests {
         EXIT_VALIDATION, OnboardingKeyAction, PUBLIC_LISTENER_WARNING, apply_onboarding_server_key,
         format_compact_duration, format_duration, inherited_capacity_notice, lifecycle_timeout,
         listener_bind_scope, listener_summary, mutation_error, onboarding_credential_guidance,
+        retired_configuration_check_line, retired_configuration_notice,
         should_generate_legacy_server_key, should_warn_public_listener, whole_seconds,
     };
     use crate::{
@@ -4924,6 +4960,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_retired_configuration_notice_names_the_key_and_the_release() {
+        let mut config = crate::config::Config::default();
+        assert_eq!(retired_configuration_notice(&config), None);
+
+        config.database.retired_worker_threads = Some(7);
+        let notice = retired_configuration_notice(&config).expect("the retired key is reported");
+        assert!(notice.contains(crate::config::RETIRED_WORKER_THREADS_KEY));
+        assert!(notice.contains(crate::config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE));
+        assert!(!notice.contains('7'));
+    }
+
+    #[test]
+    fn the_retired_configuration_check_line_reports_a_clean_file() {
+        let config = crate::config::Config::default();
+        assert_eq!(retired_configuration_check_line(&config), "none");
+
+        let mut carrying = crate::config::Config::default();
+        carrying.database.retired_worker_threads = Some(7);
+        let line = retired_configuration_check_line(&carrying);
+        assert!(line.contains(crate::config::RETIRED_WORKER_THREADS_KEY));
+        assert!(line.contains(crate::config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE));
+        assert!(!line.contains('7'));
+    }
     #[test]
     fn interruption_bypasses_validation_exit_code() {
         let error = mutation_error(MutationError::Interrupted, EXIT_VALIDATION);

@@ -127,6 +127,20 @@ impl Default for UpstreamConfig {
     }
 }
 
+/// A retired configuration key.
+///
+/// The leaf has left the configuration surface, but the loader accepts the
+/// key for one release so an existing operator file still loads. The value is
+/// never read: the key is ignored, and the instance reports it once at
+/// startup and on `eggpool check-config`.
+pub const RETIRED_WORKER_THREADS_KEY: &str = "database.worker_threads";
+
+/// The release in which the retired key stops being accepted.
+///
+/// The removal lands in 0.9.0, so the key is tolerated in 0.9.0 and stops
+/// being accepted in 0.9.1.
+pub const RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DatabaseConfig {
@@ -134,7 +148,11 @@ pub struct DatabaseConfig {
     pub busy_timeout_ms: u32,
     pub wal: bool,
     pub synchronous: String,
-    pub worker_threads: u8,
+    /// Retired: the key is accepted for one release, ignored, and never
+    /// read. It is excluded from the serialized shape, so it is not a schema
+    /// path and the reload policy carries no row for it.
+    #[serde(skip_serializing, rename = "worker_threads")]
+    pub retired_worker_threads: Option<u8>,
     pub journal_size_limit: Option<u64>,
 }
 impl Default for DatabaseConfig {
@@ -144,7 +162,7 @@ impl Default for DatabaseConfig {
             busy_timeout_ms: 5000,
             wal: true,
             synchronous: "NORMAL".into(),
-            worker_threads: 1,
+            retired_worker_threads: None,
             journal_size_limit: None,
         }
     }

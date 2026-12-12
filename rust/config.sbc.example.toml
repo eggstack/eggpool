@@ -28,7 +28,8 @@ path = "usage.sqlite3"
 busy_timeout_ms = 10000
 wal = true
 synchronous = "NORMAL"
-worker_threads = 1
+# One read/write SQLite connection behind one serialized gate, with one
+# worker. The console's runtime page reports that as the "Stats DB" card.
 # Bound WAL file size after checkpoints to 64 MiB.  Constrains
 # microSD storage consumption without aggressive checkpoint tuning.
 journal_size_limit = 67108864

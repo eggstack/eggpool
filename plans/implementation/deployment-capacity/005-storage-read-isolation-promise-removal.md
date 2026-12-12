@@ -1,9 +1,13 @@
 # Deployment Capacity Milestone 5 — The removal of the storage read-isolation promise
 
-Status: ready
+Status: implemented
 
-Repository baseline: `b485a854` (branch
-`feat/routing-exposure-provider-family-correction`), schema head v86.
+Repository baseline: `49bb064d` (branch
+`feat/routing-exposure-provider-family-correction`), the commit that registers
+this plan, schema head v86. The accepted decision it implements is
+`plans/adrs/ADR-0038-the-storage-read-isolation-promise.md`, committed as
+`4d63b346`; the earlier `b485a854` baseline was that commit before the local
+history rewrite and is no longer reachable.
 
 Source roadmap:
 

@@ -1548,9 +1548,6 @@ def benchmark_cadence_facts(content: str) -> dict[str, Any]:
         ),
         "database_wal": _cadence_scalar(content, "database", "wal"),
         "database_synchronous": _cadence_scalar(content, "database", "synchronous"),
-        "database_worker_threads": _cadence_scalar(
-            content, "database", "worker_threads"
-        ),
         "models_refresh_interval_s": _cadence_scalar(
             content, "models", "refresh_interval_s"
         ),

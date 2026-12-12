@@ -617,10 +617,6 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("database.path", ReloadDisposition::RestartRequired),
     ("database.synchronous", ReloadDisposition::RestartRequired),
     ("database.wal", ReloadDisposition::RestartRequired),
-    (
-        "database.worker_threads",
-        ReloadDisposition::RestartRequired,
-    ),
     // Exposure posture is a startup decision: the published generation
     // carries the resolved profile and server adapters read it from there, so
     // a change cannot be applied to a live instance. Do not "optimize" this

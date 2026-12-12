@@ -204,11 +204,9 @@ path = "usage.sqlite3"
 busy_timeout_ms = 5000
 wal = true
 synchronous = "NORMAL"
-# The lean default keeps one primary read/write connection; set worker_threads
-# = 2 to opt into a separate read-only stats/dashboard connection for
-# file-backed SQLite when dashboard isolation is worth the extra connection
-# and thread.
-worker_threads = 1
+# The runtime owns one read/write SQLite connection behind one serialized
+# gate, with one worker. The console's runtime page reports that as the
+# "Stats DB" card.
 # Optional: bound WAL file size after checkpoints (bytes).  ``None``/omitted
 # uses the SQLite default (unbounded).  A sensible SBC value is 67108864
 # (64 MiB).  See architecture/deep-dive-database.md for durability notes.

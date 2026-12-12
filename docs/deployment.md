@@ -1540,7 +1540,6 @@ dashboard responsiveness under request load.
 threads = 1
 
 [database]
-worker_threads = 1
 wal = true
 synchronous = "NORMAL"
 
@@ -1562,9 +1561,6 @@ For extremely constrained devices or in-memory test databases.
 [server]
 threads = 1
 
-[database]
-worker_threads = 1
-
 [routing.trace]
 mode = "off"
 sample_rate = 0.0
@@ -1579,9 +1575,6 @@ request access logging is required.
 
 ```toml
 [server]
-
-[database]
-worker_threads = 1
 
 [routing.trace]
 mode = "all"
@@ -1620,7 +1613,7 @@ To temporarily enable traces for diagnostics, set `mode = "sampled"` or
 
 | Symptom | Likely cause | Knob to adjust |
 |---|---|---|
-| Dashboard loads slowly under request load | DB lock contention | Set `database.worker_threads = 2` explicitly |
+| Dashboard loads slowly under request load | DB lock contention on the single SQLite owner | Reduce request-path write pressure; the console's "Stats DB" card reports the single owner |
 | Dashboard still slow | Insufficient concurrency | Check dashboard telemetry; ensure connection pool and maintenance budgets are adequate for your workload |
 | High write volume / microSD wear | Routing trace writes | Set `routing.trace.mode = "off"` |
 | Background tasks cluster at minute boundaries | Task scheduling | Default is staggered (internal `TaskSpec::initial_delay_s` classes, not an operator config key) |
@@ -2083,10 +2076,10 @@ keeping up:
 2. Check that `busy_timeout_ms` is sufficient (default 5000ms; raise
    to 10000ms on Raspberry Pi).
 3. Run `PRAGMA wal_checkpoint(TRUNCATE)` manually to reclaim space.
-4. If WAL growth is persistent, consider increasing
-   `database.worker_threads` only when the configured database mode supports
-   the additional read capacity; `server.threads` does not control SQLite
-   contention.
+4. If WAL growth is persistent, confirm WAL mode is still active
+   (`wal_mode_live` in `eggpool runtime-status`); `server.threads` does not
+   control SQLite contention, and the runtime keeps one read/write connection
+   behind one serialized gate.
 
 ### Upstream read timeout
 

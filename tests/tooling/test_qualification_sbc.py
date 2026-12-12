@@ -412,7 +412,6 @@ def test_q008_benchmark_fixture_uses_low_wear_steady_state_cadence() -> None:
     assert "access_log = false" in text
     assert "threads = 1" in text
     assert 'synchronous = "NORMAL"' in text
-    assert "worker_threads = 1" in text
     assert "aggregate_only = true" in text
     assert "max_buffered_events = 250" in text
     assert "event_loop_lag_enabled = false" in text
