@@ -110,6 +110,9 @@ It must not own, and must not create a second authority for:
 - M003: retention becomes deletion-driven under the existing cadence, so a
   sustained-volume instance retires history up to a stated target and reports
   when it cannot keep up.
+- M007: the M001–M004 closure evidence is corrected to what was verified, the
+  retention index guard reads the shipped statement, and the roadmap records
+  the implementation resolutions the four closed milestones carry.
 
 ### Polish
 
@@ -133,6 +136,10 @@ It must not own, and must not create a second authority for:
 - Reopening `public-deployment` M008 or `routing-policy-capacity` M003.
 
 ## 4. Current state
+
+The state below is the audit baseline at `987c8398`. M002 and M003 changed two
+of these facts; the M007 corrective records the implementation resolutions that
+replace the superseded statements in this section and in §5 to §7.
 
 The runtime is deliberately single-writer and essentially single-core, and
 four measured facts bound it:
@@ -239,6 +246,7 @@ milestones and apply to `local` too.
 | `routing-policy-capacity` M003 → M004 | interface | The public admission default must reuse that milestone's overflow vocabulary rather than invent a second one. |
 | `public-deployment` M008 → M006 | hard | Measurement reuses its harness and cannot precede it. |
 | M001 → M004 | hard | A declared posture must exist before code-owned defaults can key off it. |
+| M001–M004 → M007 | hard | The evidence and the roadmap statements being corrected belong to those records; the corrective cannot precede their closure. |
 | new ADR → M005 | hard | Storage read isolation is a topology decision. |
 | M001 → M006 | soft | Qualification cells are labelled by posture, so measurement is clearer once M001 lands. |
 | M002, M003 | none | Independent of every other milestone. |
@@ -386,6 +394,33 @@ with the client-concurrency ceiling stated and no SLA language.
 
 Deferred work: any envelope claim beyond the measured cells.
 
+### Milestone 7 — Closure evidence and roadmap reconciliation (corrective)
+
+Class: infrastructure
+
+Objective: make the four closed milestones' records state exactly what their
+evidence shows, and make this roadmap state the design the four milestones
+shipped.
+
+Dependencies: M001–M004 (hard, closed).
+
+Deliverable boundary: the two closure-record matrix cells corrected to the
+evidence they carry; one per-denial outcome-equivalence test; one
+pending-request-with-active-reservation test; a retention index guard that
+reads the shipped statement; the M001/M002 ignored-test counts and the M004
+command list corrected; one `Implementation resolutions (M001–M004)` block in
+this roadmap; and one tooling guard. No production behavior changes.
+
+User or operator value: a reviewer or operator reads the evidence the code
+actually supports, and the roadmap's design statements match the shipped
+runtime.
+
+Exit conditions: every corrected cell is supported by a cited test or a cited
+code path; the roadmap's resolutions name the shipped design; no production
+behavior moved; the full serial matrix passes.
+
+Deferred work: none.
+
 ## 8. Cross-cutting requirements
 
 **Configuration and reload.** `[deployment].capacity` is restart-required,
@@ -467,3 +502,4 @@ ADR or removed from the documentation.
 | 4 | closed | `plans/implementation/deployment-capacity/004-public-code-owned-admission-defaults.md` | `plans/closure/deployment-capacity/004-status.md` | None. |
 | 5 | blocked | — | — | Hard: a new accepted ADR on storage read isolation; `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` is proposed and not yet accepted. |
 | 6 | blocked | — | — | Hard: `public-deployment` M008, itself blocked on representative hardware. |
+| 7 | ready | `plans/implementation/deployment-capacity/007-closure-evidence-and-roadmap-reconciliation.md` | — | None; M001–M004 are closed. |
