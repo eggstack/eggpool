@@ -17,6 +17,8 @@ Implementation commits or pull requests:
 - `725e3840008510f5179321e516a0432cd629f491` — one console cache-read share: the canonical share on every console surface, the share's own labels, and one pre-change-row boundary sentence. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 - `585ce42b535f1967047852e115b318061da5f69f` — the audit corrective pass: the always-null `provider_cache_hit_rate` key is gone from the cache-observability payload, both console cards that publish the share carry one boundary sentence, the cache page's label and that sentence are asserted from rendered HTML, this record's rendered-overview citation is corrected, and section 4 records the corrective-pass matrix and the two deliberate reverts. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
+- `69a4f26022401472c1d62bc6dd15849fe0966739` — the parity-run record: the report's Rust identity renders repository-relative, section 4 states what the harness run established and what it could not measure, and the oracle capture is verified unchanged.
+
 ## 1. Executive finding
 
 The console publishes one cache-read share now, and it is no longer called a hit rate. The payload it reads carries no hit-rate-named key either: the always-null `provider_cache_hit_rate` field is gone.
