@@ -21,8 +21,8 @@ resolves against that commit.
 
 Implementation commits or pull requests:
 
-- The commit that carries this record carries the implementation: the
-  retired leaf and its one-release tolerance in `rust/src/config.rs`, the
+- `46406c3e` — the commit that carries this record: the retired leaf and its
+  one-release tolerance in `rust/src/config.rs`, the
   removed reload row in `rust/src/config_reload_policy.rs`, the bounded
   startup notice and the `check-config` line in `rust/src/runtime.rs`, the
   focused integration target `rust/tests/retired_configuration_keys.rs`,

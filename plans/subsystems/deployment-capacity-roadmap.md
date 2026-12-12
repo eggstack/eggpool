@@ -19,12 +19,17 @@ Related ADRs:
   keeps the single SQLite gate, the streaming bridge, the `current_thread`
   runtime, and the routing selection lock behind measurements taken under
   the profile that motivates a change, plus a separate accepted decision.
-  This roadmap does not request any of those four changes; M005 is the only
-  milestone that could, and it is blocked on a new ADR.
+  This roadmap does not request any of those four changes; M005 was the only
+  milestone that could, and its accepted decision (ADR-0038) moved none of
+  them.
 - `plans/adrs/ADR-0016-member-directed-spend-order-and-funding-source-rate-tiers.md`
   (accepted) governs the funding-source prediction M002 fuses into one read.
   The fusion preserves its decision; it changes when the read happens, not
   what it decides.
+- `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` (accepted)
+  resolves M005: Option A retires `database.worker_threads` and the sentence
+  that promises a read-only stats/dashboard connection, so the single
+  connection, the single gate, and the single worker stand.
 
 ## 1. Purpose and ownership boundary
 
@@ -137,9 +142,10 @@ It must not own, and must not create a second authority for:
 
 ## 4. Current state
 
-The state below is the audit baseline at `987c8398`. M002 and M003 changed two
-of these facts; the M007 corrective records the implementation resolutions that
-replace the superseded statements in this section and in §5 to §7.
+The state below is the audit baseline at `987c8398`. M002, M003, and M005 each
+changed a fact it states; the M007 corrective records the implementation
+resolutions that replace the superseded statements in this section and in §5 to
+§7, and M005 retired the `worker_threads` leaf and the promise it carried.
 
 The runtime is deliberately single-writer and essentially single-core, and
 four measured facts bound it:
@@ -195,7 +201,8 @@ silently fixed:
   stats/dashboard connection". No runtime code reads it, and
   `DatabaseConfig::from(&config::DatabaseConfig)` does not carry it, so the
   documented isolation does not exist. Removing that promise, or implementing
-  it, is a storage-topology decision (M005).
+  it, was a storage-topology decision (M005), and M005 retired the leaf and the
+  promise; this bullet describes the baseline at `987c8398`.
 - Retention runs once a day with a bounded batch budget
   (`[metrics].cleanup_interval_s` default 86,400; `[maintenance]` 500 rows per
   batch and 4 batches per tick), while each request writes a request row, an
@@ -292,7 +299,7 @@ design, or change a closure disposition.
 | `public-deployment` M008 → M006 | hard | Measurement reuses its harness and cannot precede it. |
 | M001 → M004 | hard | A declared posture must exist before code-owned defaults can key off it. |
 | M001–M004 → M007 | hard | The evidence and the roadmap statements being corrected belong to those records; the corrective cannot precede their closure. |
-| new ADR → M005 | hard | Storage read isolation is a topology decision. |
+| new ADR → M005 | hard (discharged) | Storage read isolation is a topology decision; ADR-0038 is accepted and M005 is closed. |
 | M001 → M006 | soft | Qualification cells are labelled by posture, so measurement is clearer once M001 lands. |
 | M002, M003 | none | Independent of every other milestone. |
 

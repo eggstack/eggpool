@@ -17,9 +17,10 @@ changed no runtime code.
 
 Implementation commits or pull requests:
 
-- The commit that carries this record carries the implementation plan's status
-  change, the roadmap row, and the registry rows. It changes no runtime
-  behavior.
+- `26020d6a` — the commit that carries this record: the implementation plan's
+  status change, the four corrected closure records, the roadmap row and its
+  resolutions block, the registry rows, and the new tests. It changes no
+  runtime behavior.
 
 ## 1. Executive finding
 

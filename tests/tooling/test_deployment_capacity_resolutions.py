@@ -11,6 +11,11 @@ instance's existing limiter. The roadmap carries one
 A roadmap that quietly returns to the superseded design is the same defect
 under a new name, so this guard fails when the block disappears, when a
 resolution is dropped, or when a superseded statement comes back.
+
+The roadmap's current-state section is a dated baseline, so it may keep
+describing the retired leaf as long as it names M005 as the milestone that
+superseded it, and it may not describe the closed milestone as blocked on the
+decision it now implements.
 """
 
 from pathlib import Path
@@ -105,3 +110,28 @@ def test_the_roadmap_carries_no_superseded_statement() -> None:
         "the roadmap states a design the closed milestones replaced:\n"
         + "\n".join(offenders)
     )
+
+
+def test_the_roadmap_does_not_call_a_closed_milestone_blocked() -> None:
+    """Milestone 5 is closed under an accepted decision, not blocked."""
+    roadmap = _roadmap()
+    assert "M005 is the only milestone that could, and it is blocked" not in roadmap
+    assert "blocked on a new ADR" not in roadmap
+
+
+def test_the_current_state_note_names_the_milestone_that_retired_the_leaf() -> None:
+    """The dated baseline names every milestone that superseded a fact."""
+    roadmap = _roadmap()
+    start = roadmap.index("The state below is the audit baseline")
+    end = roadmap.index("## 5. Target architecture")
+    note = roadmap[start:end]
+    assert "M005 retired the leaf and the promise" in note, (
+        "the current-state note must name M005 as the milestone that retired the leaf"
+    )
+
+
+def test_the_related_adrs_name_the_accepted_decision() -> None:
+    """The decision milestone 5 implements is listed with the others."""
+    roadmap = _roadmap()
+    header = roadmap[: roadmap.index("## 1. Purpose and ownership boundary")]
+    assert "plans/adrs/ADR-0038-the-storage-read-isolation-promise.md" in header
