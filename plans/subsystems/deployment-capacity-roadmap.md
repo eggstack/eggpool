@@ -1,0 +1,467 @@
+# Deployment Capacity Roadmap
+
+Status: active
+
+Long-term references:
+
+- `plans/000-long-term-specification.md#2-end-state-invariants-normative`
+- `plans/000-long-term-specification.md#5-performance-posture` (the evidence
+  gate: structural concurrency boundaries change only against comparable
+  measurements taken under the deployment that motivates the change)
+- `plans/000-long-term-specification.md#6-non-goals` (no hosted service, no
+  multi-node clustering, no second HTTP or retry owner)
+- `plans/002-long-term-roadmap.md#phase-6--optional-operator-public-deployment-opt-in-profiles`
+
+Related ADRs:
+
+- `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`
+  (accepted). Decision 6 keeps public ingress operator-owned. Decision 7
+  keeps the single SQLite gate, the streaming bridge, the `current_thread`
+  runtime, and the routing selection lock behind measurements taken under
+  the profile that motivates a change, plus a separate accepted decision.
+  This roadmap does not request any of those four changes; M005 is the only
+  milestone that could, and it is blocked on a new ADR.
+- `plans/adrs/ADR-0016-member-directed-spend-order-and-funding-source-rate-tiers.md`
+  (accepted) governs the funding-source prediction M002 fuses into one read.
+  The fusion preserves its decision; it changes when the read happens, not
+  what it decides.
+
+## 1. Purpose and ownership boundary
+
+Two legitimate EggPool deployments need opposite performance defaults. A
+local instance fronting a self-hosted or on-prem model needs generous
+timeouts, a small upstream pool, and a tolerant admission wait, because the
+model is slower than a datacenter API and a cold local model may take
+minutes to answer. A public instance fronting datacenter providers needs the
+opposite: a wide upstream pool, a short admission wait that fails fast
+instead of stalling, fairness between strangers, and a storage path that
+keeps up with sustained volume.
+
+Today one set of defaults serves both, and it is deliberately tuned for the
+first. That choice is correct for `local` and wrong for a public deployment,
+but the deployment profile cannot express it: `local`, `public-invited`, and
+`public-paid` describe *exposure and entitlement*, not *intended capacity*.
+
+This subsystem owns the capacity axis:
+
+- The **capacity posture** vocabulary and its resolution, extending the
+  single profile authority in `rust/src/deployment.rs`.
+- The public posture's **fail-closed capacity prerequisites**, following the
+  existing `MissingPrerequisite` pattern that already refuses a public
+  profile by naming the missing configuration key.
+- The **code-owned admission defaults** a *declared* public posture applies
+  where the operator configured none, following the
+  `with_operator_public_member_rate_defaults` precedent in
+  `rust/src/model_policy.rs`.
+- **Unconditional request-path read amplification** reductions in
+  `rust/src/server/middleware.rs`, `rust/src/model_policy.rs`,
+  `rust/src/routing_policy.rs`, and `rust/src/coordinator/endpoints.rs`.
+- **Volume-proportional retention pacing** in `rust/src/db/connection.rs`
+  and its supervised task in `rust/src/task_supervisor.rs`.
+
+It must not own, and must not create a second authority for:
+
+- concurrency caps, bounded queues, and time-based overflow —
+  `routing-policy-capacity` M003 owns that vocabulary and is already planned;
+- open-stream scale measurement and the Q008 harness — `public-deployment`
+  M008 owns it;
+- SQLite topology, a second connection, or WAL/journal policy — the
+  `persistence` roadmap owns the storage contract, and a second connection
+  needs a new ADR (M005);
+- upstream protocol selection, including HTTP/2 multiplexing — the
+  `provider-transport` roadmap owns the transport profile;
+- the deployment profile's own prerequisite set, which ships as it is.
+
+## 2. Work classification
+
+### Invariants
+
+- A `local` instance's performance envelope is unchanged: no default, pool
+  size, timeout, admission decision, or response status moves because of this
+  roadmap. M003 is the one deliberate exception in kind: it changes when
+  eligible history is deleted, on every profile, while the retention windows
+  and the never-delete rules stay exactly as they are.
+- One authority for the vocabulary. Only `rust/src/deployment.rs` parses,
+  resolves, or renders the posture; no second module matches its literals.
+- A posture is a performance statement, never a permission. It cannot widen
+  authentication, authorization, model policy, budget enforcement, or a
+  fail-closed read.
+- A prerequisite is attached to an **explicit declaration**, never to an
+  inherited posture, so upgrading an existing public instance cannot make it
+  refuse to start.
+- No capacity claim without measurement under the posture that motivates it.
+- Diagnostics are secret-free and bounded: a posture names configuration keys
+  and counts, never an account, key, or upstream URL.
+
+### Capabilities
+
+- M001: an operator declares `[deployment].capacity = "public"` and the
+  instance either reports the resolved posture with the facts that satisfy it,
+  or refuses to start naming the configuration key that is missing or short.
+- M001: `eggpool check-config` and the startup warning report the resolved
+  posture, whether it was declared or inherited, and why a public posture is
+  not in effect.
+
+### Infrastructure
+
+- M002: one fused admission read replaces the access-state read, the two
+  policy-revision reads, and the funding-source read on the hot path, without
+  caching a security decision across requests.
+- M003: retention becomes deletion-driven under the existing cadence, so a
+  sustained-volume instance retires history up to a stated target and reports
+  when it cannot keep up.
+
+### Polish
+
+- Bounded growth diagnostics: the rows one tick retired and the age of the
+  oldest retained request are reportable from the operator surface once M003
+  lands.
+
+## 3. Non-goals
+
+- Raising or lowering the downstream transport ceiling (`max_connections`,
+  `max_in_flight_requests`) or the request-body budget.
+- Changing the streaming mpsc bridge, the routing selection lock, or the
+  `current_thread` runtime. ADR-0013 decision 7 governs those, and M005 is
+  the only milestone that would even ask.
+- Adding an HTTP/2 or multiplexed upstream profile.
+- Any multi-node, clustered, or load-balanced deployment model. Scaling out
+  today means independent instances with independent identity stores, and
+  this roadmap does not change that.
+- A capacity **guarantee**. A posture expresses intent and defaults; a
+  measured envelope is not an SLA.
+- Reopening `public-deployment` M008 or `routing-policy-capacity` M003.
+
+## 4. Current state
+
+The runtime is deliberately single-writer and essentially single-core, and
+four measured facts bound it:
+
+- The process runs Tokio's `current_thread` runtime (`rust/src/main.rs`), and
+  `[server].threads` is retained for compatibility only
+  (`rust/src/config.rs::ServerConfig`).
+- Downstream transport admits at most 1024 connections and 1024 in-flight
+  requests and drops above that (`rust/src/server/mod.rs`,
+  `eggserve_runtime_config`).
+- One SQLite connection sits behind one semaphore gate with one worker
+  (`rust/src/db/connection.rs`), so reads and writes from inference, the
+  console, the public site, public statistics, and maintenance share one
+  serialization point.
+- Each provider account owns a distinct client whose physical admission caps
+  live connections at `providers.<id>.max_connections` (default 32) and waits
+  `pool_timeout_s` (default 30) before failing
+  (`rust/src/providers/transport.rs::build_eggfetch_client`). With HTTP/1.1
+  only, one in-flight generation holds one connection per account.
+
+On the hot path a managed inference request performs, in order, an access
+state read (`rust/src/identity.rs::access_state`), a credential verification
+read (`rust/src/identity.rs::verify_api_token_principal`), a model-policy
+revision read (`rust/src/model_policy.rs::snapshot`), an optional
+funding-source read (`rust/src/server/middleware.rs::predicted_funding_source`),
+a routing-policy revision read (`rust/src/routing_policy.rs::snapshot`), then
+the publication and finalization transactions. Five reads and two writes per
+request, serialized through the one gate.
+
+The committed evidence is:
+
+- `plans/closure/on-prem-concurrency-performance/002-status.md`: 36.5 to
+  341.3 req/s across the nine-cell ordinary-server matrix, p95 59–88 ms,
+  44–46 MiB peak RSS, and a 60-request gate-wait diagnostic at p50/p95/max
+  0/1/1 µs. Throughput is flat between 8 and 16 client workers while p95
+  rises, which is the shape of a serialized bottleneck; the diagnostic is
+  too small to say whether the reactor or the storage worker owns it.
+- `plans/closure/on-prem-concurrency-performance/001-status.md`: four-way
+  p95 8,579 ms on microSD versus 10 ms with the database on tmpfs, and
+  3,331–4,944 ms versus 4 ms when only the SQLite files move.
+- `plans/closure/persistence/004-status.md`, `007-pi5-qualification.md`, and
+  `008-status.md`: checkpoint retunes, a dedicated checkpointer, and
+  PERSIST/EXTRA were each rejected on physical evidence. The single
+  gate/worker and WAL/NORMAL remain the production contract.
+
+Two smaller facts belong to this audit and are recorded here rather than
+silently fixed:
+
+- `[database].worker_threads` is parsed, validated, restart-required
+  (`rust/src/config_reload_policy.rs`), and documented in
+  `rust/config.example.toml` as opting into "a separate read-only
+  stats/dashboard connection". No runtime code reads it, and
+  `DatabaseConfig::from(&config::DatabaseConfig)` does not carry it, so the
+  documented isolation does not exist. Removing that promise, or implementing
+  it, is a storage-topology decision (M005).
+- Retention runs once a day with a bounded batch budget
+  (`[metrics].cleanup_interval_s` default 86,400; `[maintenance]` 500 rows per
+  batch and 4 batches per tick), while each request writes a request row, an
+  attempt row, a reservation row, and a routing-decision row. The budget
+  retires at most 500 rows per table per batch, so a day of sustained traffic
+  outgrows it and the day window that public statistics scans grows with it
+  (M003).
+
+## 5. Target architecture
+
+**One resolution, projected once.** `Config::validate` resolves the
+deployment profile through `DeploymentConfig::resolve` today and, in the same
+place, a `ResolvedCapacity { posture, declared }`. The value is stored on the resolved
+configuration and projected onto `ServerState` and the generation, exactly as
+the deployment profile is. Validation, `eggpool check-config`, and generation
+construction keep calling the same function, so a value that loads cannot be
+rejected later for a different reason.
+
+**Three-valued declaration, two-valued behavior.** The leaf is
+`[deployment].capacity = "inherit" | "local" | "public"`, default
+`inherit`. Behavior has two states (`Local`, `Public`); declaration is a
+separate fact (`Inherited`, `Declared`). `inherit` derives the posture from
+the deployment profile and never triggers a prerequisite or a new code-owned
+default. Only an explicit `public` does both. Consequences:
+
+| Value | Posture | Prerequisites | Public code-owned defaults | Effect on an existing instance |
+|---|---|---|---|---|
+| `local` | Local | none | none | none |
+| `inherit` (default) | from profile | none | none | none |
+| `public` | Public | checked, fail closed | applied where unset | only after the operator opts in |
+
+**Prerequisites name keys, never accounts.** A declared public posture
+requires: an upstream fan-in of at least 64 live connections reachable through
+one enabled provider (summed over its enabled accounts), an admission wait
+(`pool_timeout_s`) of at most 10 seconds on every enabled provider, and at
+least one declared admission rate (`[admission_fairness].requests_per_minute_per_principal`
+or `.global_requests_per_minute`). Each refusal reuses
+`DeploymentProfileError::MissingPrerequisite` with the exact key.
+
+**Unconditional work does not wait for the posture.** Read fusion and
+retention pacing are correct on every instance, so they land as their own
+milestones and apply to `local` too.
+
+## 6. Dependency graph
+
+| Edge | Kind | Meaning |
+|---|---|---|
+| `public-deployment` M001 → M001 | hard | The profile authority this axis extends exists and is closed. |
+| `routing-policy-capacity` M003 → M004 | interface | The public admission default must reuse that milestone's overflow vocabulary rather than invent a second one. |
+| `public-deployment` M008 → M006 | hard | Measurement reuses its harness and cannot precede it. |
+| M001 → M004 | hard | A declared posture must exist before code-owned defaults can key off it. |
+| new ADR → M005 | hard | Storage read isolation is a topology decision. |
+| M001 → M006 | soft | Qualification cells are labelled by posture, so measurement is clearer once M001 lands. |
+| M002, M003 | none | Independent of every other milestone. |
+
+## 7. Milestones
+
+### Milestone 1 — Capacity posture vocabulary, public prerequisites, and diagnostics
+
+Class: capability
+
+Objective: an operator can declare a capacity posture, and a declared public
+posture is accepted only when the fan-in, admission wait, and fairness facts
+it depends on are declared.
+
+Dependencies: `public-deployment` M001 (hard, closed).
+
+Deliverable boundary: `[deployment].capacity` with three accepted values;
+`ResolvedCapacity` on the resolved configuration; the prerequisite set; the
+`check-config` line and the startup warning; a template update. No request-path
+behavior changes in this milestone.
+
+User or operator value: the posture is visible and truthful, and a public
+instance cannot silently run the local envelope while claiming public
+capacity.
+
+Exit conditions: the vocabulary has one owner; `local` and `inherit` are
+byte-identical in behavior to today; a declared public posture with default
+pool settings refuses to start naming the key; the diagnostic distinguishes
+declared from inherited.
+
+Deferred work: any posture-dependent default that changes a request decision.
+
+### Milestone 2 — One fused admission read
+
+Class: infrastructure
+
+Objective: the managed hot path acquires the gate once for its admission
+facts instead of four times, without caching a security decision.
+
+Dependencies: none hard; interface on the ambient admission context in
+`rust/src/coordinator/`.
+
+Deliverable boundary: one `Database::call` returning access state, model-policy
+revision, routing-policy revision, and the funding-source facts the request
+already reads; consumers take them from one owned value for the life of the
+request. Credential verification stays its own read.
+
+User or operator value: less serialized work per request at no change in
+authorization semantics.
+
+Exit conditions: a focused test shows one admission read per managed request
+and no change to any denial, budget, or policy outcome.
+
+Deferred work: credential-verification caching, which needs a durable
+revocation revision and a separate decision.
+
+### Milestone 3 — Volume-proportional retention
+
+Class: infrastructure
+
+Objective: retention retires history up to a stated row target under the
+existing cadence, and reports when that target cannot keep up with the
+volume the instance produces.
+
+Dependencies: none.
+
+Deliverable boundary: a deletion target per tick instead of a fixed batch
+count, sourced from the existing `[metrics].cleanup_max_rows_per_pass`, and a
+bounded growth diagnostic that never counts the whole table. No schema change:
+`idx_requests_started` already exists.
+
+User or operator value: an instance running for months keeps a bounded
+request history and a day window that stays cheap to scan.
+
+Exit conditions: a synthetic high-volume run retires at least the inserted
+volume, converges, and never selects a pending request, an active reservation,
+or a consumed registration row.
+
+Deferred work: any archival or export path.
+
+### Milestone 4 — Public code-owned admission defaults
+
+Class: capability
+
+Objective: a declared public posture applies a code-owned fairness default
+where the operator configured none, so one caller cannot consume the instance.
+
+Dependencies: M001 (hard); `routing-policy-capacity` M003 (interface).
+
+Deliverable boundary: default per-principal and global short-window rates for
+a declared public posture, resolved once per request beside the member rate
+tier, stated in the console and in a secret-free startup notice. An explicit
+operator value always wins; `local` and `inherit` are unchanged.
+
+User or operator value: fairness between strangers exists without the
+operator having to discover four configuration keys.
+
+Exit conditions: the default is applied only on a declared public posture;
+the console states it; a configured value is never overridden.
+
+Deferred work: overflow and queue semantics, which stay with
+`routing-policy-capacity` M003.
+
+### Milestone 5 — Storage read isolation, or the removal of its promise
+
+Class: infrastructure
+
+Objective: resolve the contradiction between the documented read-only
+stats/dashboard connection and the single-gate contract, one way or the other.
+
+Dependencies: a new accepted ADR (hard).
+
+Deliverable boundary: either a second read-only connection with its own
+ownership, fence, and qualification, or the removal of `worker_threads` and
+the sentence that promises it. This milestone may not be implemented before
+that decision.
+
+User or operator value: the configuration stops promising isolation it does
+not provide.
+
+Exit conditions: the accepted decision is implemented as written and the
+`persistence` roadmap records the outcome.
+
+Deferred work: none.
+
+### Milestone 6 — Posture-labelled capacity qualification
+
+Class: polish
+
+Objective: the measured envelope is reported per capacity posture, on
+hardware that can represent a public deployment.
+
+Dependencies: `public-deployment` M008 (hard, blocked on hardware); M001 (soft).
+
+Deliverable boundary: posture-labelled cells in the existing qualification
+report, generated by the existing harness. No new runner.
+
+User or operator value: a public operator can read what a public posture
+actually carried.
+
+Exit conditions: at least one cell per posture on representative hardware,
+with the client-concurrency ceiling stated and no SLA language.
+
+Deferred work: any envelope claim beyond the measured cells.
+
+## 8. Cross-cutting requirements
+
+**Configuration and reload.** `[deployment].capacity` is restart-required,
+exactly like `deployment.profile`. Provider leaves it depends on
+(`providers.<id>.max_connections`, `pool_timeout_s`) are already live, so a
+reload that would leave a declared public posture unsatisfied must fail
+validation rather than publish a generation that contradicts its own
+declaration.
+
+**Storage and migration.** M001–M003 add no migration and no table. M002
+changes which reads happen, not what is stored. M003 changes pacing only.
+
+**Security and authorization.** No milestone may cache, precompute, or reuse an
+authorization, credential, or budget decision beyond the request that read it.
+M002 fuses reads inside one request; it does not share them across requests.
+
+**Concurrency, cancellation, and recovery.** The fused admission read is taken
+after authentication and before the body is read, holds the gate for one short
+call, and is dropped with the request. Retention keeps its existing rule that
+no batch may select a pending request, an active reservation, or a consumed
+registration row.
+
+**Observability.** The posture appears in `eggpool check-config` and in the
+startup warning when a declared public posture is not in effect. M003 adds one
+bounded retention projection. No new metric label multiplies cardinality.
+
+**Docs and operations.** `docs/deployment.md` states the posture, its
+prerequisites, and the front-proxy expectation. `rust/config.example.toml`
+documents the leaf and stops promising the connection that does not exist once
+M005 lands.
+
+## 9. Verification strategy
+
+Pure resolution and prerequisite tests as Rust unit tests over `Config`
+literals. Router-level tests for the request-path milestone, following
+`rust/tests/dashboard_public_model_page.rs` for the harness shape. A database
+counting seam behind the existing `test-support` feature for the read-count
+assertion, with the `qualification-db-diagnostics` feature as the end-to-end
+corroboration where it is available. Retention pacing is a database test with a
+synthetic row population and a convergence assertion, not a timing assertion.
+Rust suites run serially (`--test-threads=1`). Measurement cells reuse
+`scripts/qualification_sbc.py` and are never asserted in CI.
+
+## 10. Risks and decision points
+
+- **Posture sprawl.** A second axis beside the deployment profile is only
+  justified if it stays three-valued and one-owned. If review finds the leaf
+  is becoming a third configuration authority for the same facts, stop and
+  fold it into the profile instead.
+- **Prerequisite rigidity.** A declared public posture that refuses to start
+  is a deliberate trade. The mitigation is that `inherit` is the default and
+  the refusal names the key, never the account.
+- **Wrong owner for read isolation.** A second SQLite connection contradicts a
+  recorded disposition. M005 exists to force that decision into an ADR instead
+  of an implementation plan.
+- **Measurement without hardware.** M006 stays blocked until
+  `public-deployment` M008 has representative hardware. No local run is
+  evidence for a public envelope.
+- **Retention is not archival.** M003 deletes; if an operator needs history
+  beyond the retention window, that is an export capability this roadmap does
+  not provide.
+
+## 11. Completion definition
+
+Every milestone is closed through its own record, `local`'s performance
+envelope is proven unchanged (M003's universal retention pacing excepted), a
+declared public posture is proven fail-closed and stated in the operator
+surface, the fused read is proven not to change any decision, and the
+storage read-isolation contradiction is either implemented under an accepted
+ADR or removed from the documentation.
+
+## 12. Milestone status
+
+| Milestone | Status | Implementation plan | Closure record | Blockers |
+|---|---|---|---|---|
+| 1 | ready | `plans/implementation/deployment-capacity/001-capacity-posture-and-public-prerequisites.md` | — | None; `public-deployment` M001 is closed. |
+| 2 | ready | `plans/implementation/deployment-capacity/002-fused-admission-read.md` | — | None. |
+| 3 | ready | `plans/implementation/deployment-capacity/003-volume-proportional-retention.md` | — | None. |
+| 4 | blocked | — | — | Hard: M001. Interface: `routing-policy-capacity` M003 overflow vocabulary. No implementation plan written yet. |
+| 5 | blocked | — | — | Hard: a new accepted ADR on storage read isolation. |
+| 6 | blocked | — | — | Hard: `public-deployment` M008, itself blocked on representative hardware. |
