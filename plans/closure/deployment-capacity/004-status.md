@@ -214,20 +214,18 @@ git diff --check
 
 ### Results
 
-The workspace run exited 0. Its 127 test binaries reported `test result: ok`;
-the whole workspace reported 1,976 passed with 0 failed and 2 ignored. The two
-ignored tests are pre-existing, environment-gated qualifications - a manual
-file-backed dashboard time-to-first-token query-plan run and a live Ollama
-embedding run - and neither is in this milestone's scope. No target reported
-a failure, a panic, or an error, and the run used `--no-fail-fast` so one
-target's failure could not hide another's.
+The workspace run exited 0 over the committed tree. Its 127 test binaries
+reported `test result: ok`; the whole workspace reported 1,977 passed with 0
+failed and 2 ignored. The two ignored tests are pre-existing,
+environment-gated qualifications - a manual file-backed dashboard
+time-to-first-token query-plan run and a live Ollama embedding run - and
+neither is in this milestone's scope. No target reported a failure, a panic,
+or an error, and the run used `--no-fail-fast` so one target's failure could
+not hide another's.
 
-The focused targets were run separately. `public_admission_defaults` passed 4
-tests with 0 failed, and `capacity_posture` passed 9 tests with 0 failed. The
-`capacity_posture` target was re-run after the posture-and-defaults
-interaction test was added, so its nine tests include the one the workspace
-run's binary predated; the other 126 binaries are the ones the workspace run
-executed.
+The focused targets were run separately as well. `public_admission_defaults`
+passed 4 tests with 0 failed, and `capacity_posture` passed 9 tests with 0
+failed, the latter including the posture-and-defaults interaction test.
 
 Strict Clippy reported no finding on the default feature set and on the
 `--no-default-features` set, the `--no-default-features` check compiled clean,
@@ -235,8 +233,9 @@ and `cargo fmt --check` was clean.
 
 The tooling suite passed 538 tests with 1 skipped. Ruff reported 0 errors and
 112 files already formatted, Pyright reported 0 errors over `scripts/`, the
-release-document validator reported `status: pass` over seven documents, and
-the whitespace check was clean.
+release-document validator reported `status: pass` over seven documents, the
+runtime-package-boundary validator reported `status: pass`, and the
+whitespace check was clean.
 
 ### What was not verified
 
