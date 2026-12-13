@@ -150,6 +150,10 @@ set and is now closed. M008 had a hard dependency on the acceptance of
 milestone implements a public compatibility contract and the decision about
 what that contract is is the ADR. The ADR is accepted and M008 is now closed.
 
+M013 has no hard dependency. It consumes the closed M001 resource-admission
+primitive, the shipped per-principal admission limiter, and the resolved
+capacity posture, and it changes no wire, protocol, or generation ownership.
+
 ## 7. Milestones
 
 ### Milestone 001 — Inference body resource admission hardening
@@ -433,6 +437,37 @@ Deferred work:
 - Nothing from M011 is reopened by this milestone. The console share and the
   operator re-pricing boundary belong to their own corrective milestones.
 
+### Milestone 013 — Principal-scoped raw-body admission
+
+Class: invariant
+
+Objective: bound each attributed principal’s retained admission bytes under a
+declared public posture, while retaining a separate finite process-wide bound.
+Global exhaustion can still refuse any principal; unattributed traffic shares
+a bounded fallback identity.
+
+Dependencies: M001 and `deployment-capacity` M001 (hard, closed).
+`deployment-capacity` M008 is independent and owns its own sizing diagnostic.
+
+Deliverable boundary: a code-owned public aggregate ceiling and bounded
+principal accounting including internal selector reservations, with defined
+refusals and exact release; no new configuration leaf. Declared public uses
+a 512 MiB aggregate ceiling and a 64 MiB per-user ceiling; the independent
+live per-request maximum does not guarantee admission.
+`local` and `inherit` retain existing behavior and transport ceilings.
+
+User or operator value: one attributed member is bounded by its share instead
+of monopolizing all public admission bytes, subject to global contention.
+
+Exit conditions: separate principal and global exhaustion are tested, including
+resource refusals below the configured request maximum; accounting remains
+bounded and releases on all termination paths; selector requests and reload
+are covered; local and inherited behavior remain unchanged.
+
+Deferred work: runtime and downstream transport concurrency belongs to
+`deployment-capacity` M009 and ADR-0039; queueing and overflow belong to
+`routing-policy-capacity` M003.
+
 ## 11. Completion definition
 
 M001 is closed on its recorded body-admission evidence. M002–M005 are closed on the extraction, fidelity/provenance, and cleanup evidence recorded in their closure files. Explicit user direction reopened the roadmap for M006, the bounded external semantic-producer consumer contract. M006 now preserves EggPool behavior while exposing a source-neutral canonical origin, consumer-oriented encode/options seam, bounded completed-tool-call accumulation, source-isolated consumer evidence, and immutable downstream pin `f05b18b7358d9a4125d1e20c491151eec265e403`; the roadmap is closed again.
@@ -480,6 +515,7 @@ closing.
 | 010 — provider family identity and surface vocabulary disposition | closed | `plans/implementation/request-admission-wire/010-provider-family-identity-and-surface-vocabulary-disposition.md` | `plans/closure/request-admission-wire/010-status.md` | none; closed. The Gemini rejection work package was refuted at implementation time and the plan records the revised disposition. |
 | 011 — canonical usage cache accounting | closing | `plans/implementation/request-admission-wire/011-canonical-usage-cache-accounting.md` | `plans/closure/request-admission-wire/011-status.md` | none; ADR-0037 accepted. Implemented at baseline `ef9e8975`; the audit at baseline `b407ea6c` found four boundary cases, so the milestone is not closed and the record reads corrective pass required. |
 | 012 — canonical usage boundary cases | closed | `plans/implementation/request-admission-wire/012-canonical-usage-boundary-cases.md` | `plans/closure/request-admission-wire/012-status.md` | none; ADR-0037 is accepted and decides both boundary cases. Implemented and closed at baseline `2078f679`. |
+| 013 — principal-scoped raw-body admission | closed | `plans/implementation/request-admission-wire/013-principal-scoped-body-admission.md` | `plans/closure/request-admission-wire/013-status.md` | None; resource admission and capacity posture prerequisites are closed. |
 
 
 ## 13. Wire-kernel extraction extension

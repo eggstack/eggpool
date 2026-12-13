@@ -19,9 +19,9 @@ Related ADRs:
   keeps the single SQLite gate, the streaming bridge, the `current_thread`
   runtime, and the routing selection lock behind measurements taken under
   the profile that motivates a change, plus a separate accepted decision.
-  This roadmap does not request any of those four changes; M005 was the only
-  milestone that could, and its accepted decision (ADR-0038) moved none of
-  them.
+  M005 resolved storage isolation without moving any of them; M009 ran that
+  comparison and closed with a negative outcome, so no runtime flavor and no
+  transport ceiling changed (ADR-0040).
 - `plans/adrs/ADR-0016-member-directed-spend-order-and-funding-source-rate-tiers.md`
   (accepted) governs the funding-source prediction M002 fuses into one read.
   The fusion preserves its decision; it changes when the read happens, not
@@ -30,6 +30,12 @@ Related ADRs:
   resolves M005: Option A retires `database.worker_threads` and the sentence
   that promises a read-only stats/dashboard connection, so the single
   connection, the single gate, and the single worker stand.
+- `plans/adrs/ADR-0039-public-serving-concurrency-is-a-capacity-fact.md`
+  (accepted) sets a conditional principle for public serving concurrency.
+  M009 owned the evidence-gated comparison and any justified implementation;
+  it ran the comparison and found no justified implementation, so the shipped
+  runtime and ceilings remain (ADR-0040); M008 is a diagnostic, not a
+  measurement or transport change.
 
 ## 1. Purpose and ownership boundary
 
@@ -127,11 +133,11 @@ It must not own, and must not create a second authority for:
 
 ## 3. Non-goals
 
-- Raising or lowering the downstream transport ceiling (`max_connections`,
-  `max_in_flight_requests`) or the request-body budget.
+- Changing the request-body budget, which belongs to `request-admission-wire`
+  M013. M009 may consider a posture-scoped transport ceiling and runtime only
+  after the evidence and review required by ADR-0013 and ADR-0039.
 - Changing the streaming mpsc bridge, the routing selection lock, or the
-  `current_thread` runtime. ADR-0013 decision 7 governs those, and M005 is
-  the only milestone that would even ask.
+  single SQLite gate; those remain outside M009.
 - Adding an HTTP/2 or multiplexed upstream profile.
 - Any multi-node, clustered, or load-balanced deployment model. Scaling out
   today means independent instances with independent identity stores, and
@@ -160,11 +166,11 @@ four measured facts bound it:
   (`rust/src/db/connection.rs`), so reads and writes from inference, the
   console, the public site, public statistics, and maintenance share one
   serialization point.
-- Each provider account owns a distinct client whose physical admission caps
-  live connections at `providers.<id>.max_connections` (default 32) and waits
-  `pool_timeout_s` (default 30) before failing
-  (`rust/src/providers/transport.rs::build_eggfetch_client`). With HTTP/1.1
-  only, one in-flight generation holds one connection per account.
+- Direct accounts of a provider share its direct client; an account with a
+  resolved proxy uses its own client. Each client has the provider-configured
+  connection cap and pool timeout. HTTP/1.1 requests consume connections;
+  the prerequisite accounting is not a physical-connection count
+  (`rust/src/providers/client_pool.rs`).
 
 On the hot path a managed inference request takes two gate acquisitions before
 publication instead of the four always-on reads plus the optional funding
@@ -236,8 +242,9 @@ default. Only an explicit `public` does both. Consequences:
 | `public` | Public | checked, fail closed | applied where unset | only after the operator opts in |
 
 **Prerequisites name keys, never accounts.** A declared public posture
-requires: an upstream fan-in of at least 64 live connections reachable through
-one enabled provider (summed over its enabled accounts), an admission wait
+requires: a prerequisite accounting figure of at least 64, computed as enabled
+accounts times the configured connection cap for one provider (not a count of
+reachable physical connections), an admission wait
 (`pool_timeout_s`) of at most 10 seconds on every enabled provider, and at
 least one declared admission rate (`[admission_fairness].requests_per_minute_per_principal`
 or `.global_requests_per_minute`). Each refusal names the exact key through a capacity-specific variant -
@@ -302,6 +309,10 @@ design, or change a closure disposition.
 | new ADR → M005 | hard (discharged) | Storage read isolation is a topology decision; ADR-0038 is accepted and M005 is closed. |
 | M001 → M006 | soft | Qualification cells are labelled by posture, so measurement is clearer once M001 lands. |
 | M002, M003 | none | Independent of every other milestone. |
+| M001 → M008 | hard | A declared posture is the only condition under which the diagnostic states anything. |
+| `public-deployment` M008 → M008 | soft | The diagnostic is assumption-based and does not depend on hardware. |
+| `public-deployment` M008 → M009 | hard (partially discharged) | The controlled candidate comparison needed the existing-runtime baseline and representative hardware. M008 is still `blocked` on representative hardware, so M009 collected its own comparable labeled baseline under an explicitly declared public posture; the comparison ran on a virtualised Linux guest, which is why no public envelope is published. |
+| ADR-0039 → M009 | hard (discharged) | The decision accepts the principle while retaining the measurement gate. |
 
 ## 7. Milestones
 
@@ -476,6 +487,62 @@ behavior moved; the full serial matrix passes.
 
 Deferred work: none.
 
+### Milestone 8 — Declared envelope concurrency diagnostics
+
+Class: polish
+
+Objective: show an assumption-labeled rate-to-concurrency estimate alongside
+the prerequisite accounting figure, without presenting either as measured
+or guaranteed physical capacity.
+
+Dependencies: M001 (hard, closed); `public-deployment` M008 (soft).
+
+Deliverable boundary: a public-only, secret-free diagnostic in check-config
+and the startup notice, with an explicit assumption and correctly qualified
+fan-in accounting; documentation and guards. No new refusal, configuration
+leaf, transport limit or runtime change.
+
+Exit conditions: the diagnostic uses the effective rate and states its
+assumption and limits; `local` and `inherit` remain unchanged.
+
+Deferred work: runtime and transport concurrency — M009, which ran the
+comparison and closed with a negative outcome (ADR-0040), so nothing shipped;
+raw-body accounting — `request-admission-wire` M013.
+
+### Milestone 9 — Evidence-gated public serving concurrency
+
+Class: capability
+
+Objective: compare an isolated candidate against the existing runtime under
+a declared public capacity posture, and ship a narrowly justified change only
+after comparable evidence and review.
+
+Dependencies: `public-deployment` M008 (hard, blocked on representative
+hardware); accepted ADR-0039 (hard, discharged). A posture-labeled baseline
+and reviewed candidate evidence are required before any production change.
+
+Deliverable boundary: the controlled comparison, security and lifecycle
+review, and, only if supported, a single coherent public runtime/transport
+projection. The SQLite gate, streaming bridge, routing lock and local/inherit
+behavior remain unchanged.
+
+Exit conditions: reproducible qualified comparison, explicit go/no-go, and,
+if shipped, matching production evidence and full compatibility checks. A
+negative outcome must not be represented as a shipped capability.
+
+Implementation resolution: the comparison was run under an explicitly
+declared public posture, with a posture-labeled baseline collected by the
+milestone because `public-deployment` M008 is still blocked, and the evidence
+supports no runtime flavor and no ceiling change. Nothing shipped, the
+prototyped implementation was reverted, and the outcome is recorded in
+`plans/adrs/ADR-0040-public-serving-concurrency-supports-no-change.md` and
+`plans/closure/deployment-capacity/009-status.md`. The constraint the
+experiment identified is the provider fan-in, not the transport ceiling: the
+server's observed peak open streams stayed at or below 34 against a
+32-connection fan-in, and the shipped ceilings refused nothing.
+
+Deferred work: caps and queueing remain `routing-policy-capacity` M003.
+
 ## 8. Cross-cutting requirements
 
 **Configuration and reload.** `[deployment].capacity` is restart-required,
@@ -558,3 +625,5 @@ ADR or removed from the documentation.
 | 5 | closed | `plans/implementation/deployment-capacity/005-storage-read-isolation-promise-removal.md` | `plans/closure/deployment-capacity/005-status.md` | None. |
 | 6 | blocked | — | — | Hard: `public-deployment` M008, itself blocked on representative hardware. |
 | 7 | closed | `plans/implementation/deployment-capacity/007-closure-evidence-and-roadmap-reconciliation.md` | `plans/closure/deployment-capacity/007-status.md` | None; M001–M004 are closed. |
+| 8 | closed | `plans/implementation/deployment-capacity/008-declared-envelope-concurrency-diagnostics.md` | `plans/closure/deployment-capacity/008-status.md` | None; M001 is closed. |
+| 9 | closed | `plans/implementation/deployment-capacity/009-evidence-gated-public-serving-concurrency.md` | `plans/closure/deployment-capacity/009-status.md` | None; the comparison ran and closed with a negative outcome: no runtime flavor and no transport ceiling changed (ADR-0040), and the implementation was reverted. The retained evidence is under `artifacts/qualification/deployment-capacity-m009/`. |
