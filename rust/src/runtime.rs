@@ -3068,6 +3068,25 @@ fn warn_inherited_capacity_posture(config: &config::Config) {
     }
 }
 
+fn declared_capacity_scenario_line(
+    config: &config::Config,
+    capacity: &crate::deployment::ResolvedCapacity,
+) -> Option<String> {
+    let scenario = crate::deployment::declared_capacity_scenario(config, capacity)?;
+    let second_suffix = if scenario.scenario_seconds == 1 {
+        ""
+    } else {
+        "s"
+    };
+    Some(format!(
+        "Declared-public scenario (not a measurement): effective global admission rate = {} requests/minute; scenario duration assumption = {} second{} (illustrative); scenario concurrency = {} requests.",
+        scenario.effective_global_requests_per_minute,
+        scenario.scenario_seconds,
+        second_suffix,
+        scenario.scenario_concurrency
+    ))
+}
+
 /// The notice for a retired configuration key that the loader still accepts.
 ///
 /// The key is ignored, so the notice names the key and the release in which
@@ -3197,6 +3216,9 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         config.database.path,
         digest
     );
+    if let Some(line) = declared_capacity_scenario_line(&config, &capacity) {
+        println!("  {line}");
+    }
     if local {
         println!("Outbound metadata and update sources are off.");
     }
@@ -3692,6 +3714,11 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     warn_inherited_capacity_posture(&config);
     warn_retired_configuration_keys(&config);
     if args.verbose {
+        if let Ok(capacity) = config.capacity()
+            && let Some(line) = declared_capacity_scenario_line(&config, &capacity)
+        {
+            println!("  {line}");
+        }
         let digest = config::content_digest(path)?;
         // Detached startup launches this same foreground server path with
         // `--verbose`, so the warning is written once to the server log.
@@ -4958,6 +4985,59 @@ mod tests {
             assert_eq!(inherited_capacity_notice(&config), None);
             config.deployment.capacity = capacity_inherit_value().to_owned();
         }
+    }
+
+    #[test]
+    fn declared_capacity_scenario_line_is_limited_to_explicit_public_posture() {
+        let mut config = crate::config::Config::default();
+        config.admission_fairness.global_requests_per_minute = Some(1_200);
+        let declared_public = crate::deployment::ResolvedCapacity {
+            posture: CapacityPosture::Public,
+            declaration: crate::deployment::CapacityDeclaration::Declared,
+        };
+        assert_eq!(
+            super::declared_capacity_scenario_line(&config, &declared_public),
+            Some(
+                "Declared-public scenario (not a measurement): effective global admission rate = 1200 requests/minute; scenario duration assumption = 1 second (illustrative); scenario concurrency = 20 requests."
+                    .to_owned()
+            )
+        );
+
+        for capacity in [
+            crate::deployment::ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: crate::deployment::CapacityDeclaration::Declared,
+            },
+            crate::deployment::ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: crate::deployment::CapacityDeclaration::Inherited,
+            },
+            crate::deployment::ResolvedCapacity {
+                posture: CapacityPosture::Public,
+                declaration: crate::deployment::CapacityDeclaration::Inherited,
+            },
+        ] {
+            assert_eq!(
+                super::declared_capacity_scenario_line(&config, &capacity),
+                None
+            );
+        }
+
+        config.deployment.profile = DeploymentProfile::PublicInvited.as_str().to_owned();
+        config.deployment.capacity = capacity_inherit_value().to_owned();
+        let inherited_public = config
+            .capacity()
+            .expect("inherited public posture resolves");
+        assert_eq!(
+            super::declared_capacity_scenario_line(&config, &inherited_public),
+            None
+        );
+        assert_eq!(
+            inherited_capacity_notice(&config).as_deref(),
+            Some(
+                "Warning: this operator-public instance inherits its capacity posture; set [deployment].capacity explicitly to declare it."
+            )
+        );
     }
 
     #[test]

@@ -291,6 +291,55 @@ pub const PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL: u32 = 120;
 /// different envelope configures it explicitly.
 pub const PUBLIC_GLOBAL_REQUESTS_PER_MINUTE: u32 = 180_000;
 
+/// A code-owned illustrative scenario input, not a measurement, observed mean,
+/// or benchmark result.
+pub const PUBLIC_CAPACITY_DIAGNOSTIC_SCENARIO_SECONDS: u32 = 1;
+
+/// Declared-public admission-rate scenario facts.
+///
+/// This is a calculation from the effective global rate and a labelled
+/// illustrative duration, not a measurement or statement of available
+/// capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredCapacityScenario {
+    /// Exact configured/effective global admission rate.
+    pub effective_global_requests_per_minute: u32,
+    /// Per-minute rate converted to requests per second, rounded up.
+    pub effective_global_requests_per_second: u32,
+    /// Code-owned one-second illustrative scenario duration.
+    pub scenario_seconds: u32,
+    /// Rate-derived request concurrency for the illustrative scenario only.
+    pub scenario_concurrency: u64,
+}
+
+/// Project a declared-public capacity posture into an illustrative rate scenario.
+///
+/// The effective global rate comes from the admission policy's single
+/// precedence authority. No projection is produced for local or inherited
+/// capacity postures.
+pub fn declared_capacity_scenario(
+    config: &Config,
+    capacity: &ResolvedCapacity,
+) -> Option<DeclaredCapacityScenario> {
+    if !capacity.is_declared_public() {
+        return None;
+    }
+
+    let effective_global_requests_per_minute =
+        crate::request::resolve_effective_policy(&config.admission_fairness, None, true)
+            .global_requests_per_minute?;
+    let effective_global_requests_per_second = effective_global_requests_per_minute.div_ceil(60);
+    let scenario_seconds = PUBLIC_CAPACITY_DIAGNOSTIC_SCENARIO_SECONDS;
+
+    Some(DeclaredCapacityScenario {
+        effective_global_requests_per_minute,
+        effective_global_requests_per_second,
+        scenario_seconds,
+        scenario_concurrency: u64::from(effective_global_requests_per_second)
+            * u64::from(scenario_seconds),
+    })
+}
+
 // `MissingPrerequisite` deliberately retains its existing static diagnostic
 // contract. These schema paths avoid revealing an account or provider secret.
 const CAPACITY_FAN_IN_PREREQUISITE: &str =
@@ -949,30 +998,46 @@ mod tests {
     }
 
     #[test]
-    fn only_a_declared_public_posture_qualifies_for_the_code_owned_defaults() {
-        let declared_public = ResolvedCapacity {
-            posture: CapacityPosture::Public,
-            declaration: CapacityDeclaration::Declared,
-        };
-        assert!(declared_public.is_declared_public());
-
-        for capacity in [
-            ResolvedCapacity {
-                posture: CapacityPosture::Public,
-                declaration: CapacityDeclaration::Inherited,
-            },
-            ResolvedCapacity {
-                posture: CapacityPosture::Local,
-                declaration: CapacityDeclaration::Declared,
-            },
-            ResolvedCapacity {
-                posture: CapacityPosture::Local,
-                declaration: CapacityDeclaration::Inherited,
-            },
-        ] {
-            assert!(
-                !capacity.is_declared_public(),
-                "{capacity:?} does not qualify"
+    fn only_declared_public_posture_qualifies_for_public_admission_defaults() {
+        let cases = [
+            (
+                "declared public",
+                ResolvedCapacity {
+                    posture: CapacityPosture::Public,
+                    declaration: CapacityDeclaration::Declared,
+                },
+                true,
+            ),
+            (
+                "explicit local",
+                ResolvedCapacity {
+                    posture: CapacityPosture::Local,
+                    declaration: CapacityDeclaration::Declared,
+                },
+                false,
+            ),
+            (
+                "inherited local",
+                ResolvedCapacity {
+                    posture: CapacityPosture::Local,
+                    declaration: CapacityDeclaration::Inherited,
+                },
+                false,
+            ),
+            (
+                "inherited public-profile",
+                ResolvedCapacity {
+                    posture: CapacityPosture::Public,
+                    declaration: CapacityDeclaration::Inherited,
+                },
+                false,
+            ),
+        ];
+        for (name, capacity, expected) in cases {
+            assert_eq!(
+                capacity.is_declared_public(),
+                expected,
+                "{name} posture qualification"
             );
         }
     }
@@ -985,5 +1050,48 @@ mod tests {
         let capacity = resolve_capacity(&config).expect("an inherited posture resolves");
         assert_eq!(capacity.posture, CapacityPosture::Public);
         assert!(!capacity.is_declared_public());
+    }
+
+    #[test]
+    fn declared_public_scenario_uses_the_effective_global_rate_and_one_second() {
+        let mut config = Config::default();
+        let capacity = ResolvedCapacity {
+            posture: CapacityPosture::Public,
+            declaration: CapacityDeclaration::Declared,
+        };
+
+        let scenario = declared_capacity_scenario(&config, &capacity)
+            .expect("declared public posture gets the scenario");
+        assert_eq!(scenario.effective_global_requests_per_minute, 180_000);
+        assert_eq!(scenario.effective_global_requests_per_second, 3_000);
+        assert_eq!(scenario.scenario_seconds, 1);
+        assert_eq!(scenario.scenario_concurrency, 3_000);
+
+        config.admission_fairness.global_requests_per_minute = Some(1);
+        let rounded_up = declared_capacity_scenario(&config, &capacity)
+            .expect("an explicit global rate remains available");
+        assert_eq!(rounded_up.effective_global_requests_per_second, 1);
+        assert_eq!(rounded_up.scenario_concurrency, 1);
+    }
+
+    #[test]
+    fn local_and_inherited_postures_do_not_get_a_scenario() {
+        let config = Config::default();
+        for capacity in [
+            ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: CapacityDeclaration::Declared,
+            },
+            ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: CapacityDeclaration::Inherited,
+            },
+            ResolvedCapacity {
+                posture: CapacityPosture::Public,
+                declaration: CapacityDeclaration::Inherited,
+            },
+        ] {
+            assert_eq!(declared_capacity_scenario(&config, &capacity), None);
+        }
     }
 }

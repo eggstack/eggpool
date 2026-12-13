@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A declared public capacity posture states its own admission-rate
+  scenario.** An instance that declared `[deployment].capacity = "public"`
+  now prints one informational line in `eggpool check-config` and in the
+  serving process's startup output: the effective global admission rate, a
+  labelled one-second illustrative scenario duration, and the concurrency
+  that rate implies over that duration. The duration is a code-owned
+  assumption, not an observed mean, so the line is a scenario calculation and
+  not observed concurrency, available capacity, a throughput prediction, a
+  service-level agreement, or a guarantee. `local` and `inherit` print no
+  such line, the line never changes an exit status or a refusal, and the
+  deployment guide now separates the downstream connection and in-flight
+  ceilings, each provider client's pool limit, and the retained
+  ingress-byte reservation instead of publishing a combined open-stream
+  bound. The enabled-account prerequisite is described as the validation
+  arithmetic it is, not as a count of physical connections.
 - **A declared public capacity posture supplies the admission rate the operator
   left unset.** The short-window admission limiter had two operator-facing
   rate leaves and no default, so an instance that declared the public

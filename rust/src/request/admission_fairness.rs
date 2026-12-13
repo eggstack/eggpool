@@ -572,6 +572,18 @@ mod tests {
     }
 
     #[test]
+    fn a_principal_only_configuration_does_not_set_the_global_rate() {
+        let configured = fairness_config(Some(45), None);
+        let resolved = resolve_effective_policy(&configured, None, true);
+
+        assert_eq!(resolved.requests_per_minute_per_principal, Some(45));
+        assert_eq!(
+            resolved.global_requests_per_minute,
+            Some(crate::deployment::PUBLIC_GLOBAL_REQUESTS_PER_MINUTE)
+        );
+    }
+
+    #[test]
     fn the_tracked_principal_bound_is_carried_through() {
         let mut configured = fairness_config(None, None);
         configured.max_tracked_principals = 17;

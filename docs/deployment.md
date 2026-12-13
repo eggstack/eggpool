@@ -162,6 +162,62 @@ in-flight request must not observe two postures.
 is sized for public traffic. It is not a measured capacity claim and it is not
 a service-level agreement; measuring what a posture actually carried is a
 separate milestone that needs representative hardware.
+
+#### The declared-public scenario diagnostic
+
+A declared `public` posture prints one informational line in `eggpool
+check-config` and in the serving process's startup output:
+
+```
+  Declared-public scenario (not a measurement): effective global admission rate = 180000 requests/minute; scenario duration assumption = 1 second (illustrative); scenario concurrency = 3000 requests.
+```
+
+The same text appears at startup, without `check-config`'s two-space indent.
+
+The arithmetic is two steps:
+
+```
+requests per second   = ceil(effective global requests per minute / 60)
+scenario concurrency  = requests per second x scenario duration
+```
+
+The scenario duration is a code-owned illustrative assumption of one second. It
+is not an observed mean request duration and not a benchmark result. The line
+is a scenario calculation: it is not observed concurrency, not available
+capacity, not a throughput prediction, not a service-level agreement, and not a
+guarantee. `local` and `inherit` print no such line, and the line never
+changes an exit status, a validation outcome, or a refusal.
+
+The effective rate is the one the admission limiter actually uses, so a rate
+you configured wins and the code-owned public default fills the rate you left
+unset. A per-principal rate is a separate bucket and never becomes the global
+rate. The per-second conversion rounds up, so the projection never understates
+the admitted rate.
+
+**Three independent limits, and no combined bound.** The scenario is not one
+of them, and they are not the same limit:
+
+1. **The downstream transport ceilings.** EggServe accepts at most 1,024
+   connections and at most 1,024 in-flight requests. These bound the
+   instance's own HTTP front door.
+2. **Each provider client's pool limit.** Every provider has its own
+   `providers.<id>.max_connections`. An account that resolves a proxy gets
+   its own client; an account without one shares the provider's single direct
+   client. The number of accounts is therefore not the number of physical
+   connection pools.
+3. **The retained ingress-byte budget.** The process bounds the raw request
+   bytes it holds at once. It is a
+   byte reservation, not a count of open streams.
+
+The `public` prerequisite - an upstream fan-in of at least 64 on one enabled
+provider, computed as that provider's enabled accounts times its configured
+`max_connections` - is **validation arithmetic**. It is the configuration
+check that a declared public posture passes. It is not a count of reachable
+physical connections, not an available pool, and not a throughput figure.
+
+There is deliberately no combined formula here. An open-stream limit cannot
+be derived from the facts above, so none is published.
+
 #### The code-owned admission defaults
 
 A declared `public` posture supplies the short-window admission rate you left

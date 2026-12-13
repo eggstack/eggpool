@@ -99,6 +99,10 @@ fn an_absent_capacity_leaf_inherits_the_local_posture() {
         output.contains("Capacity posture: local (inherited)"),
         "{output}"
     );
+    assert!(
+        !output.contains("Declared-public scenario"),
+        "inherited capacity gets no scenario line: {output}"
+    );
 }
 
 #[test]
@@ -113,6 +117,10 @@ fn a_declared_local_posture_is_reported_as_declared() {
     assert!(
         output.contains("Capacity posture: local (declared)"),
         "{output}"
+    );
+    assert!(
+        !output.contains("Declared-public scenario"),
+        "local capacity gets no scenario line: {output}"
     );
 }
 
@@ -129,6 +137,10 @@ fn a_declared_public_posture_with_satisfied_prerequisites_is_reported_as_declare
     assert!(success, "check-config failed: {output}");
     assert!(
         output.contains("Capacity posture: public (declared)"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Declared-public scenario (not a measurement): effective global admission rate = 1200 requests/minute; scenario duration assumption = 1 second (illustrative); scenario concurrency = 20 requests."),
         "{output}"
     );
 }
