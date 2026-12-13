@@ -1,0 +1,14 @@
+LABEL=head-c256-r1
+BINARY=/var/tmp/eg-m009/bin/eggpool-head-c5a7b4ed
+WORKERS=256 REQUESTS=256
+LOADAVG_BEFORE=0.42 0.12 0.10 1/169 177723
+VMSTAT_BEFORE= 0  0      0 14907112 142212 1079572    0    0     0     0  199  305  0  0 100  0  0  0
+SERVER_PID=177760
+SERVER_EXE=/var/tmp/eg-m009/bin/eggpool-head-c5a7b4ed
+SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-head-c5a7b4ed --config /var/tmp/eg-m009/db/tmp/eggpool-q008-xlkxzbq6/config.toml serve --verbose 
+FIRST_THREADS=2
+PEAK_THREADS=6
+DB_SNAPSHOT=present total_requests=625 pending_requests=0 active_reservations=0
+LOADAVG_AFTER=0.82 0.23 0.13 1/170 179174
+VMSTAT_AFTER= 0  0      0 14857368 142412 1083828    0    0     0     0  196   60  0  0 100  0  0  0
+CELL_RC=0

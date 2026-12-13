@@ -1,0 +1,5 @@
+Traceback (most recent call last):
+  File "/var/tmp/eg-m009/probe2.py", line 70, in <module>
+    data = s.recv(1)
+           ^^^^^^
+AttributeError: 'int' object has no attribute 'recv'

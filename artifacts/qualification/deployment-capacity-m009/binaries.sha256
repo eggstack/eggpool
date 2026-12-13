@@ -1,0 +1,14 @@
+# M009 public-serving concurrency evidence: binary identities
+#
+# sha256                                                            label
+d089cebf41a5a56ea85dec80d8a3190693df33287ead84f71e9c51450448b3ee  eggpool                baseline build: the M008 change is present and the M009 code path is absent (the binary carries no serving-capacity line)
+bb8b84b249b53133e4297ca074897adbc2b51927a29c1831df7c9c38e1dbceef  eggpool-ctl-rt0-c1024 control: the M009 code path with the shipped constants (current_thread, 1024/1024)
+dbe31dd79c8203a2834e9e441da7bf7970c40cf7ba854d71bea3fbf73088651a  eggpool-cand-rt4-c1024 candidate: worker pool 4 threads, ceilings 1024/1024
+a935f1e18c36aa9f41b53a056fb3bdec05a3cec1b9e73ff8773a32fc1c50db9b  eggpool-cand-rt0-c4096 candidate: single-threaded, ceilings 4096/4096
+e72189fcfbd518da90d4376121c73268dc6d50da3dd563e6f593f1787bc8f6fc  eggpool-cand-rt4-c4096 candidate: worker pool 4 threads, ceilings 4096/4096
+3b2899069ff6d2e81698f15a14b28b856dacf0ef09e19236d02914ad1a5d47ae  eggpool-head-c5a7b4ed  pristine build of repository baseline c5a7b4ed, used only to attribute the convergence failure
+
+# The M009 code path is detectable in a binary by the serving-capacity line it
+# prints ("Serving capacity: runtime = "). The baseline build above does not
+# carry it; the control and the three candidates do; the pristine baseline
+# carries neither the M009 line nor the M008 scenario line.

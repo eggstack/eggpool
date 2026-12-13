@@ -27,6 +27,7 @@ from scripts.qualification_sbc import (
     MEASUREMENT_HTTP_TIMEOUT,
     NATIVE_FINITE_CASE,
     NATIVE_STREAMING_CASE,
+    PUBLIC_BENCHMARK_FIXTURE,
     PUBLICATION_PHASE_SAMPLES,
     PUBLICATION_STORAGE_MAX_SAMPLES,
     PUBLICATION_STORAGE_MIN_SAMPLES,
@@ -44,6 +45,7 @@ from scripts.qualification_sbc import (
     _concurrent_finite_benchmark,
     _concurrent_open_stream_benchmark,
     _correlate_transaction_phases,
+    _declared_capacity_posture,
     _dedicated_checkpointer_close_succeeded,
     _dedicated_checkpointer_deltas,
     _dedicated_checkpointer_server_environment,
@@ -52,6 +54,7 @@ from scripts.qualification_sbc import (
     _direct_provider_control,
     _expected_short_window_throttle_counts,
     _http,
+    _is_benchmark_fixture,
     _m007_candidate_gates_pass,
     _ns_to_ms,
     _percentile,
@@ -431,6 +434,61 @@ def test_q008_benchmark_fixture_is_loopback_safe_and_secret_free() -> None:
     assert 'api_key = "q008-server-key"' in text
     assert 'api_key = "q008-provider-key"' in text
     assert "https://" not in text
+
+
+def test_q008_public_benchmark_fixture_declares_the_public_capacity_posture() -> None:
+    """The public baseline fixture declares its posture rather than implying it."""
+    assert PUBLIC_BENCHMARK_FIXTURE.is_file()
+    text = PUBLIC_BENCHMARK_FIXTURE.read_text(encoding="utf-8")
+    assert "[deployment]" in text
+    assert 'capacity = "public"' in text
+    # The declared-public upstream fan-in prerequisite is 64.
+    assert "max_connections = 32" in text
+    assert text.count("[[providers.fixture.accounts]]") == 2
+    assert "enabled = true" in text
+    # The declared-public provider-wait ceiling is ten seconds.
+    assert "pool_timeout_s = 10.0" in text
+    # A declared rate is a public-capacity prerequisite in its own right.
+    assert "[admission_fairness]" in text
+    assert "requests_per_minute_per_principal = 60000" in text
+    assert "global_requests_per_minute = 600000" in text
+    # The fixture stays loopback-only and secret-free.
+    assert "__SBC_UPSTREAM__" in text
+    assert "https://" not in text
+
+
+def test_q008_declared_capacity_posture_is_read_from_the_rendered_config() -> None:
+    """The posture a report states comes from the fixture that produced it."""
+    public = PUBLIC_BENCHMARK_FIXTURE.read_text(encoding="utf-8")
+    assert _declared_capacity_posture(public) == "public"
+    local = BENCHMARK_FIXTURE.read_text(encoding="utf-8")
+    assert _declared_capacity_posture(local) is None
+    assert _declared_capacity_posture('[deployment]\ncapacity = "local"\n') == "local"
+
+
+def test_q008_benchmark_corpus_accepts_the_public_capacity_fixture() -> None:
+    """Both benchmark fixtures may carry the benchmark corpus."""
+    assert _is_benchmark_fixture(BENCHMARK_FIXTURE)
+    assert _is_benchmark_fixture(PUBLIC_BENCHMARK_FIXTURE)
+    assert not _is_benchmark_fixture(DEFAULT_FIXTURE)
+    accepted = run_qualification(
+        binary=Path("/not/a/candidate"),
+        benchmark_samples=30,
+        config_fixture=PUBLIC_BENCHMARK_FIXTURE,
+    )
+    assert accepted["schema_version"] == SCHEMA_V2
+
+
+def test_q008_benchmark_corpus_still_refuses_a_non_benchmark_fixture() -> None:
+    """A fixture that is not a benchmark fixture cannot carry the corpus."""
+    with pytest.raises(
+        ValueError, match="benchmark corpus requires the benchmark fixture"
+    ):
+        run_qualification(
+            binary=Path("/not/a/candidate"),
+            benchmark_samples=30,
+            config_fixture=DEFAULT_FIXTURE,
+        )
 
 
 def test_q008_translated_case_expects_client_terminal_and_messages_proof() -> None:

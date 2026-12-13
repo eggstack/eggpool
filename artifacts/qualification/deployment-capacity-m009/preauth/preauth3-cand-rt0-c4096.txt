@@ -1,0 +1,5 @@
+LABEL=cand-rt0-c4096
+BINARY=/var/tmp/eg-m009/bin/eggpool-cand-rt0-c4096
+CONNECTIONS=4500
+READY=1
+  Serving capacity: runtime = single-threaded; max connections = 4096; max in-flight requests = 4096.

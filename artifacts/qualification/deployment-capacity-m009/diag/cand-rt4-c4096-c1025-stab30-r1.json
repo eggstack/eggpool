@@ -1,0 +1,1158 @@
+{
+  "backup": {
+    "archive_sha256": "38e40bec6f897a896e0d27a52b53e9e998008ebcc7f028850a39c0470164449e",
+    "archive_size_bytes": 8524230,
+    "elapsed_ms": 992,
+    "member_count": 3
+  },
+  "benchmark": {
+    "budget_mode": "none",
+    "cadence": {
+      "backup_enabled": "false",
+      "backup_interval_s": "86400",
+      "database_busy_timeout_ms": "10000",
+      "database_synchronous": "\"NORMAL\"",
+      "database_wal": "true",
+      "metrics_aggregate_only": "true",
+      "metrics_cleanup_interval_s": "86400",
+      "metrics_event_loop_lag_enabled": "false",
+      "metrics_flush_interval_s": "120",
+      "metrics_max_buffered_events": "250",
+      "metrics_write_mode": "\"low_wear\"",
+      "model_info_enabled": "false",
+      "model_info_startup_refresh": "false",
+      "models_refresh_interval_s": "300",
+      "models_startup_refresh": "true",
+      "routing_trace_mode": "\"off\"",
+      "routing_trace_sample_rate": "0.0",
+      "server_access_log": "false",
+      "server_threads": "1"
+    },
+    "client_concurrency": 1025,
+    "concurrency_batch_size": 1025,
+    "config_fixture": "sbc-benchmark-public.toml",
+    "database_storage": {
+      "device_class": "nvme",
+      "filesystem": "ext4",
+      "storage_medium_class": "non-rotational"
+    },
+    "interpretation": "descriptive loopback characterization; no performance threshold applied",
+    "principal_count": 5,
+    "provider_latency_profile": "paced-stream",
+    "resource_summary": {
+      "baseline_peak_rss_bytes": 27004928,
+      "baseline_rss_bytes": 27004928,
+      "final_active_reservations": 0,
+      "final_finalization_jobs": null,
+      "final_pending_requests": 0,
+      "final_rss_bytes": 178769920,
+      "peak_rss_bytes": 178769920
+    },
+    "runs": {
+      "concurrent_native_responses_finite": {
+        "batch_elapsed_ms": 2158,
+        "client_concurrency": 1025,
+        "competing_io": {
+          "bytes_written": 0,
+          "configured_mib_per_second": 0,
+          "elapsed_ms": 0,
+          "enabled": false,
+          "maximum_mib": 0,
+          "storage": {
+            "device_class": "nvme",
+            "filesystem": "ext4",
+            "storage_medium_class": "non-rotational"
+          }
+        },
+        "completed_count": 1025,
+        "cpu": {
+          "cpu_percent": 53.3,
+          "cpu_ticks": 115,
+          "cpu_time_ms": 1150
+        },
+        "expected_rate_limited_count": null,
+        "expected_throttle_pass": false,
+        "failed_count": 0,
+        "host_io": {
+          "io_pressure_after": {
+            "full": {
+              "avg10": 0.93,
+              "avg300": 0.33,
+              "avg60": 0.57
+            },
+            "some": {
+              "avg10": 0.93,
+              "avg300": 0.36,
+              "avg60": 0.58
+            }
+          },
+          "io_pressure_before": {
+            "full": {
+              "avg10": 0.31,
+              "avg300": 0.31,
+              "avg60": 0.47
+            },
+            "some": {
+              "avg10": 0.31,
+              "avg300": 0.33,
+              "avg60": 0.48
+            }
+          },
+          "root_device_read_delta_bytes": 0,
+          "root_device_write_delta_bytes": 32378880
+        },
+        "http_status_counts": {
+          "200": 1025
+        },
+        "rate_limited_count": 0,
+        "request_count": 1025,
+        "requests_per_second": 475.073,
+        "status": "measured",
+        "timings": {
+          "maximum_elapsed_ms": 1675,
+          "minimum_elapsed_ms": 11,
+          "p50_elapsed_ms": 527,
+          "p50_ttft_ms": 527,
+          "p95_elapsed_ms": 757,
+          "p95_ttft_ms": 757,
+          "p99_elapsed_ms": 1292,
+          "p99_ttft_ms": 1292,
+          "sample_count": 1025
+        }
+      },
+      "concurrent_native_responses_streaming": {
+        "client_concurrency": 1025,
+        "completed_count": 1025,
+        "failed_count": 0,
+        "finished_count": 1025,
+        "fixture_request_counters": {
+          "path_counts": {
+            "/chat/completions": 0,
+            "/messages": 0,
+            "/responses": 1025
+          },
+          "request_count": 1025
+        },
+        "fixture_stream_counters": {
+          "active_count": 0,
+          "completed_count": 1025,
+          "failed_count": 0,
+          "finished_count": 1025,
+          "peak_active_streams": 31,
+          "retained_fact_count": 200,
+          "started_count": 1025
+        },
+        "observed_peak_open_streams": 31,
+        "request_count": 1025,
+        "started_count": 1025,
+        "status": "measured",
+        "timed_out_count": 0,
+        "timings": {
+          "maximum_elapsed_ms": 5719,
+          "minimum_elapsed_ms": 145,
+          "p50_elapsed_ms": 2691,
+          "p50_ttft_ms": 2612,
+          "p95_elapsed_ms": 4524,
+          "p95_ttft_ms": 4446,
+          "sample_count": 1025
+        },
+        "transport_ceiling_status_counts": {
+          "200": 1025
+        }
+      },
+      "native_responses_finite": {
+        "cpu": {
+          "cpu_percent": null,
+          "cpu_ticks": null,
+          "cpu_time_ms": null
+        },
+        "maximum_elapsed_ms": 7,
+        "minimum_elapsed_ms": 1,
+        "model": "q008-responses",
+        "p50_elapsed_ms": 1,
+        "p50_ttft_ms": 1,
+        "p95_elapsed_ms": 6,
+        "p95_ttft_ms": 6,
+        "sample_count": 30,
+        "status": "measured",
+        "streaming": false,
+        "warmup_count": 5
+      },
+      "native_responses_streaming": {
+        "cpu": {
+          "cpu_percent": null,
+          "cpu_ticks": null,
+          "cpu_time_ms": null
+        },
+        "maximum_elapsed_ms": 139,
+        "minimum_elapsed_ms": 112,
+        "model": "q008-responses",
+        "p50_elapsed_ms": 129,
+        "p50_ttft_ms": 32,
+        "p95_elapsed_ms": 135,
+        "p95_ttft_ms": 36,
+        "sample_count": 30,
+        "status": "measured",
+        "streaming": true,
+        "warmup_count": 5
+      },
+      "translated_responses_to_messages_streaming": {
+        "cpu": {
+          "cpu_percent": null,
+          "cpu_ticks": null,
+          "cpu_time_ms": null
+        },
+        "expected_upstream_path": "/messages",
+        "maximum_elapsed_ms": 8,
+        "minimum_elapsed_ms": 1,
+        "model": "q008-messages",
+        "p50_elapsed_ms": 1,
+        "p50_ttft_ms": 1,
+        "p95_elapsed_ms": 5,
+        "p95_ttft_ms": 1,
+        "sample_count": 30,
+        "status": "measured",
+        "streaming": true,
+        "upstream_proof": "fixture Messages path observed",
+        "upstream_request_delta": 35,
+        "warmup_count": 5
+      }
+    },
+    "sample_count": 30
+  },
+  "candidate": {
+    "binary_size_bytes": 33572240,
+    "build_mode": "q005-qualified-aarch64-copy",
+    "build_profile": "release",
+    "repository_commit_sha": "unavailable",
+    "rust_toolchain": "unavailable",
+    "sha256": "e72189fcfbd518da90d4376121c73268dc6d50da3dd563e6f593f1787bc8f6fc"
+  },
+  "commands": [
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "version"
+      ],
+      "duration_ms": 1,
+      "id": "version",
+      "reason": "0.8.3",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "--help"
+      ],
+      "duration_ms": 1,
+      "id": "help",
+      "reason": "EggPool - self-hosted router that combines authorized LLM provider accounts. Usage: eggpool-cand-rt4-c4096 [OPTIONS] [COMMAND] Commands: serve connect logout check-config edit getkey newkey configsetup configremote deploy accounts dashboard db models modelinfo stats users audit Export content-free gateway administration and inference facts settlements Export durable billing settlement facts as bounded JSON Lines tariff Export the current operator tariff listing as bounded JSON Lines onboard croncheck ensure-running migrate stop restart init-config help recover uninstall update set rehash runtime-status status backup version Options: --config <PATH> Path to the TOML configuration file. Falls back to $EGGPOOL_CONFIG, then ~/.config/eggpool/config.toml, then ./",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "check-config"
+      ],
+      "duration_ms": 1,
+      "id": "check-config",
+      "reason": "Configuration loaded successfully from /var/tmp/eg-m009/db/tmp/eggpool-q008-96t2epje/config.toml Deployment profile: local Capacity posture: public (declared) Listener: loopback bind; trusted proxy: not declared Attested accounts: 0 of 2 Public site: disabled Model-info sources: Enabled external model-info source (openrouter) has no fetcher in this build and will publish nothing. Registration: disabled Email: not configured Billing: not configured Accounting: disabled (no balance is read and no 402 is reachable) Payments: not configured Server: 127.0.0.1:60041 Accounts: 2 Database: <DATABASE> Retired keys: none Content digest: 4db939d8e717ae0e1950c85034e45505a0a2a1f7b7089a02f2370a75a018c334 Declared-public scenario (not a measurement): effective global admis",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "migrate"
+      ],
+      "duration_ms": 99,
+      "id": "migrate",
+      "reason": "Migrations completed successfully Applied migrations: 86 Current schema: 86",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "users",
+        "bootstrap"
+      ],
+      "duration_ms": 24,
+      "id": "bootstrap-admin",
+      "reason": "synthetic administrator bootstrap complete",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "accounts",
+        "list"
+      ],
+      "duration_ms": 1,
+      "id": "accounts-list",
+      "reason": "Configured accounts: fixture/q008-account fixture/q008-account-2 Total: 2 accounts",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "modelinfo",
+        "list"
+      ],
+      "duration_ms": 4,
+      "id": "modelinfo-list",
+      "reason": "No model-info rows found.",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "stats",
+        "explain-dashboard",
+        "--json"
+      ],
+      "duration_ms": 4,
+      "id": "operator-stats",
+      "reason": "{ \"period\": \"24h\", \"bucket\": \"hour\", \"group_by\": \"provider_model\", \"queries\": [ { \"name\": \"fetch_timeseries\", \"plan\": [ \"SEARCH r USING COVERING INDEX idx_requests_started (started_at>? AND started_at<?)\", \"USE TEMP B-TREE FOR GROUP BY\" ] }, { \"name\": \"fetch_grouped_timeseries\", \"plan\": [ \"SEARCH r USING INDEX idx_requests_started (started_at>? AND started_at<?)\", \"USE TEMP B-TREE FOR GROUP BY\" ] }, { \"name\": \"fetch_summary\", \"plan\": [ \"SEARCH r USING INDEX idx_requests_started (started_at>? AND started_at<?)\" ] }, { \"name\": \"fetch_account_stats\", \"plan\": [ \"SEARCH r USING INDEX idx_requests_started (started_at>? AND started_at<?)\", \"USE TEMP B-TREE FOR GROUP BY\" ] }, { \"name\": \"fetch_model_stats\", \"plan\": [ \"SEARCH r USING INDEX idx_requests_started (starte",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "stats",
+        "transcoding",
+        "--json"
+      ],
+      "duration_ms": 4,
+      "id": "transcoding-stats",
+      "reason": "{ \"native_count\": 1, \"per_direction\": {}, \"top_loss_warnings\": [], \"total\": 1, \"transcoded_count\": 0, \"period\": \"24h\" }",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "runtime-status",
+        "--json"
+      ],
+      "duration_ms": 2,
+      "id": "runtime-status",
+      "reason": "{ \"status\": \"ok\", \"degraded\": false, \"server\": { \"pid\": 144053, \"ppid\": 144019, \"uptime_seconds\": 2.832551935, \"configured_server_threads\": 1, \"python_version\": null, \"rust_version\": \"0.8.3\" }, \"memory\": { \"rss_bytes\": null, \"vms_bytes\": null, \"open_fd_count\": null, \"thread_count\": 1 }, \"processes\": { \"eggpool_process_count\": 1, \"expected_worker_process_count\": 1, \"process_count_warning\": false }, \"background_tasks\": [ { \"name\": \"catalog_refresh\", \"running\": true, \"enabled\": true, \"tick_count\": 0, \"last_outcome\": null, \"in_tick\": false }, { \"name\": \"checkpoint\", \"running\": true, \"enabled\": true, \"tick_count\": 1, \"last_outcome\": \"success\", \"in_tick\": false }, { \"name\": \"metrics_flush\", \"running\": true, \"enabled\": true, \"tick_count\": 0, \"last_outcome\": null, \"",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "rehash",
+        "--json"
+      ],
+      "duration_ms": 2,
+      "id": "rehash",
+      "reason": "{ \"ok\": true, \"stage\": \"commit\", \"exit_code\": 0, \"generation\": 1, \"changed_sections\": [], \"warnings\": [], \"restart_required\": [], \"retirement_pending\": false, \"message\": \"no changes\" }",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "backup",
+        "--output-dir",
+        "<TEMP_ROOT>/backups"
+      ],
+      "duration_ms": 992,
+      "id": "backup",
+      "reason": "Wrote backup: /var/tmp/eg-m009/db/tmp/eggpool-q008-96t2epje/backups/eggpool-backup-20261213-003857.zip included: config.toml included: usage.sqlite3",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "stop",
+        "--timeout",
+        "30"
+      ],
+      "duration_ms": 63,
+      "id": "stop-before-recovery",
+      "reason": "Stopping server (PID 144053)... Server stopped.",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/recovery/config.toml",
+        "recover",
+        "<TEMP_ROOT>/recovery/recovered.zip"
+      ],
+      "duration_ms": 73,
+      "id": "recover",
+      "reason": "Overwrite current configuration and database? [y/N] Restore complete. Restart the server to load the new config. config: /var/tmp/eg-m009/db/tmp/eggpool-q008-96t2epje/recovery/config.toml db: /var/tmp/eg-m009/db/tmp/eggpool-q008-96t2epje/recovery/usage.sqlite3",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "db",
+        "vacuum"
+      ],
+      "duration_ms": 33,
+      "id": "vacuum",
+      "reason": "Database vacuum completed successfully",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    },
+    {
+      "command": [
+        "<CANDIDATE>",
+        "--config",
+        "<TEMP_ROOT>/config.toml",
+        "stop",
+        "--timeout",
+        "30"
+      ],
+      "duration_ms": 63,
+      "id": "stop",
+      "reason": "Stopping server (PID 148933)... Server stopped.",
+      "returncode": 0,
+      "status": "pass",
+      "timed_out": false
+    }
+  ],
+  "durable": {
+    "active_reservations": 0,
+    "attempts": 2163,
+    "pending_requests": 0,
+    "request_statuses": {
+      "completed": 2163
+    },
+    "requests": 2163,
+    "reservations": 2163
+  },
+  "environment": {
+    "architecture": "aarch64",
+    "attestation": "Linux host metadata from procfs, sysfs, DMI and systemd-detect-virt",
+    "board_name": null,
+    "container_type": "none",
+    "cpu_frequency_policy_end": null,
+    "cpu_governor_end": null,
+    "cpu_model": null,
+    "declared_capacity_posture": "public",
+    "kernel": "6.8.0-147-generic",
+    "logical_cpu_count": 8,
+    "loopback_provider_path_counts": {
+      "/chat/completions": 3,
+      "/messages": 37,
+      "/responses": 2123
+    },
+    "loopback_provider_requests": 2163,
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_version_id": "24.04",
+    "power_thermal_mode_celsius_end": null,
+    "preflight_io": {
+      "io_pressure": {
+        "full": {
+          "avg10": 0.68,
+          "avg300": 0.32,
+          "avg60": 0.56
+        },
+        "some": {
+          "avg10": 0.68,
+          "avg300": 0.34,
+          "avg60": 0.56
+        }
+      },
+      "root_device_read_bytes": 304435712,
+      "root_device_write_bytes": 12601052672
+    },
+    "product_name": null,
+    "qualification_database_storage": {
+      "device_class": "nvme",
+      "filesystem": "ext4",
+      "storage_medium_class": "non-rotational"
+    },
+    "ram_bytes": 16734015488,
+    "root_filesystem": "ext4",
+    "root_mount_options": "rw,relatime,discard,errors=remount-ro,commit=30",
+    "root_storage_device_class": "block-device",
+    "root_storage_device_model": null,
+    "root_storage_medium_class": "non-rotational",
+    "system_vendor": null,
+    "target_class": "ordinary-server",
+    "virtualization_type": "qemu"
+  },
+  "findings": [],
+  "functional": [
+    {
+      "body_bytes": 15,
+      "http_status": 200,
+      "id": "startup-readyz",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 272,
+      "http_status": 200,
+      "id": "model-listing",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 225,
+      "elapsed_ms": 3,
+      "http_status": 200,
+      "id": "chat_completions-finite",
+      "status": "pass",
+      "ttft_ms": 3
+    },
+    {
+      "body_bytes": 309,
+      "elapsed_ms": 1,
+      "http_status": 200,
+      "id": "responses-finite",
+      "status": "pass",
+      "ttft_ms": 1
+    },
+    {
+      "body_bytes": 213,
+      "elapsed_ms": 1,
+      "http_status": 200,
+      "id": "messages-finite",
+      "status": "pass",
+      "ttft_ms": 1
+    },
+    {
+      "body_bytes": 145,
+      "elapsed_ms": 1,
+      "http_status": 200,
+      "id": "chat_completions-stream",
+      "status": "pass",
+      "terminal_evidence": true,
+      "ttft_ms": 1
+    },
+    {
+      "body_bytes": 451,
+      "elapsed_ms": 128,
+      "http_status": 200,
+      "id": "responses-stream",
+      "status": "pass",
+      "terminal_evidence": true,
+      "ttft_ms": 31
+    },
+    {
+      "body_bytes": 420,
+      "elapsed_ms": 2,
+      "http_status": 200,
+      "id": "messages-stream",
+      "status": "pass",
+      "terminal_evidence": true,
+      "ttft_ms": 2
+    },
+    {
+      "id": "accounts-list",
+      "status": "pass"
+    },
+    {
+      "id": "modelinfo-list",
+      "status": "pass"
+    },
+    {
+      "id": "operator-stats",
+      "status": "pass"
+    },
+    {
+      "id": "transcoding-stats",
+      "status": "pass"
+    },
+    {
+      "id": "runtime-status",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 29,
+      "http_status": 401,
+      "id": "dashboard-page",
+      "note": "managed-fencing: dashboard shell requires browser session",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 63296,
+      "http_status": 200,
+      "id": "dashboard-static-dashboard.css",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 47259,
+      "http_status": 200,
+      "id": "dashboard-static-dashboard.js",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 131072,
+      "http_status": 200,
+      "id": "dashboard-static-chart.js",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 1203,
+      "http_status": 200,
+      "id": "dashboard-static-favicon.svg",
+      "status": "pass"
+    },
+    {
+      "body_bytes": 1420,
+      "http_status": 200,
+      "id": "dashboard-static-theme.css?theme=Nord",
+      "status": "pass"
+    },
+    {
+      "id": "rehash-runtime-status",
+      "status": "pass"
+    },
+    {
+      "id": "graceful-stop-before-recovery",
+      "status": "pass"
+    },
+    {
+      "id": "backup-recover-isolated",
+      "recovered_database": true,
+      "status": "pass"
+    },
+    {
+      "id": "bounded-maintenance",
+      "status": "pass"
+    },
+    {
+      "id": "restart-reconcile",
+      "status": "pass"
+    },
+    {
+      "id": "graceful-shutdown",
+      "status": "pass"
+    }
+  ],
+  "isolated_temporary_root": true,
+  "manifest": "runtime-q001.v1",
+  "plan": "ordinary-server qualification",
+  "python_reference": {
+    "reason": "optional same-board comparison was not supplied",
+    "status": "not-run"
+  },
+  "repeated_run_stability": {
+    "fd_counts": [
+      14,
+      14,
+      14,
+      14,
+      14,
+      14,
+      14,
+      14,
+      14,
+      14,
+      14,
+      14
+    ],
+    "interpretation": "bounded samples for release characterization; no fixed performance threshold applied",
+    "logical_leaks": false,
+    "rss_bytes": [
+      23564288,
+      23838720,
+      27004928,
+      27004928,
+      27131904,
+      27672576,
+      27930624,
+      174854144,
+      178704384,
+      178769920,
+      179294208,
+      26734592
+    ],
+    "samples": 12,
+    "status": "pass",
+    "thread_counts": [
+      6,
+      6,
+      7,
+      7,
+      7,
+      7,
+      7,
+      10,
+      10,
+      6,
+      6,
+      7
+    ]
+  },
+  "request_workload_timings": {
+    "elapsed_ms": {
+      "finite_elapsed_ms": [
+        3,
+        1,
+        1
+      ],
+      "finite_ttft_ms": [
+        3,
+        1,
+        1
+      ],
+      "second_workload_elapsed_ms": [
+        2,
+        1
+      ],
+      "second_workload_ttft_ms": [
+        2,
+        1
+      ],
+      "streaming_elapsed_ms": [
+        1,
+        128,
+        2
+      ],
+      "streaming_ttft_ms": [
+        1,
+        31,
+        2
+      ]
+    },
+    "interpretation": "bounded client-observed timings; first-byte values are diagnostic characterization, not an SLA",
+    "sample_count": 16
+  },
+  "resource_samples": [
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 0,
+      "cpu_percent": 0.0,
+      "db_bytes": 1253376,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "before-warmup",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 23564288,
+      "pending_requests": 0,
+      "request_statuses": {},
+      "requests": 0,
+      "reservations": 0,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 23564288,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 6,
+      "virtual_bytes": 384499712,
+      "wal_bytes": 103032,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 0,
+      "cpu_percent": 0.0,
+      "db_bytes": 1253376,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-warmup",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 23838720,
+      "pending_requests": 0,
+      "request_statuses": {},
+      "requests": 0,
+      "reservations": 0,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 23838720,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 6,
+      "virtual_bytes": 384499712,
+      "wal_bytes": 119512,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 6,
+      "cpu_percent": 0.0,
+      "db_bytes": 1253376,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-first-workload",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 27004928,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 6
+      },
+      "requests": 6,
+      "reservations": 6,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 27004928,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 7,
+      "virtual_bytes": 453791744,
+      "wal_bytes": 1697472,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 6,
+      "cpu_percent": 0.0,
+      "db_bytes": 1253376,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "benchmark-baseline",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 27004928,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 6
+      },
+      "requests": 6,
+      "reservations": 6,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 27004928,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 7,
+      "virtual_bytes": 453791744,
+      "wal_bytes": 1697472,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 41,
+      "cpu_percent": 0.0,
+      "db_bytes": 1310720,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-native-responses-finite",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 27131904,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 41
+      },
+      "requests": 41,
+      "reservations": 41,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 27131904,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 7,
+      "virtual_bytes": 453791744,
+      "wal_bytes": 4169472,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 76,
+      "cpu_percent": 0.0,
+      "db_bytes": 1384448,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-native-responses-streaming",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 27672576,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 76
+      },
+      "requests": 76,
+      "reservations": 76,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 27672576,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 7,
+      "virtual_bytes": 453791744,
+      "wal_bytes": 4210672,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 111,
+      "cpu_percent": 0.0,
+      "db_bytes": 1536000,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-translated-streaming",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 27930624,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 111
+      },
+      "requests": 111,
+      "reservations": 111,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 27930624,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 7,
+      "virtual_bytes": 453791744,
+      "wal_bytes": 4288952,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 1136,
+      "cpu_percent": 0.0,
+      "db_bytes": 5087232,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-concurrent-open-streams",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 174854144,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 1136
+      },
+      "requests": 1136,
+      "reservations": 1136,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 174854144,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 10,
+      "virtual_bytes": 661667840,
+      "wal_bytes": 4404312,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 2161,
+      "cpu_percent": 0.0,
+      "db_bytes": 8519680,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-concurrency-4",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 178704384,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 2161
+      },
+      "requests": 2161,
+      "reservations": 2161,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 178704384,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 10,
+      "virtual_bytes": 661667840,
+      "wal_bytes": 4404312,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 2161,
+      "cpu_percent": 0.0,
+      "db_bytes": 8519680,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-benchmark-stabilization",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 178769920,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 2161
+      },
+      "requests": 2161,
+      "reservations": 2161,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 178769920,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 30000,
+      "terminal_references": 0,
+      "thread_count": 6,
+      "virtual_bytes": 661585920,
+      "wal_bytes": 4404312,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 2161,
+      "cpu_percent": 0.0,
+      "db_bytes": 8519680,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-rehash-backup",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 179294208,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 2161
+      },
+      "requests": 2161,
+      "reservations": 2161,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 179294208,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 6,
+      "virtual_bytes": 661585920,
+      "wal_bytes": 4404312,
+      "wire_flights": null
+    },
+    {
+      "active_generation_id": null,
+      "active_leases": null,
+      "active_reservations": 0,
+      "attempts": 2163,
+      "cpu_percent": 0.0,
+      "db_bytes": 7966720,
+      "finalization_capacity": null,
+      "finalization_jobs": null,
+      "generation_count": null,
+      "label": "after-second-workload",
+      "open_fd_count": 14,
+      "peak_rss_bytes": 26734592,
+      "pending_requests": 0,
+      "request_statuses": {
+        "completed": 2163
+      },
+      "requests": 2163,
+      "reservations": 2163,
+      "retiring_generations": null,
+      "retiring_leases": 0,
+      "rss_bytes": 26734592,
+      "running_tasks": 0,
+      "runtime_read_error": false,
+      "runtime_tasks": 0,
+      "sample_window_ms": 200,
+      "terminal_references": 0,
+      "thread_count": 7,
+      "virtual_bytes": 453795840,
+      "wal_bytes": 906432,
+      "wire_flights": null
+    }
+  ],
+  "schema_version": "runtime-q008.v2",
+  "startup_to_ready_ms": 11,
+  "status": "pass"
+}

@@ -1,0 +1,15 @@
+LABEL=cand-rt4-c4096-c1025-stab30-r2
+BINARY=/var/tmp/eg-m009/bin/eggpool-cand-rt4-c4096
+WORKERS=1025 REQUESTS=1025
+LOADAVG_BEFORE=0.02 0.16 0.16 1/172 158951
+VMSTAT_BEFORE= 0  0      0 15040548 131164 956888    0    0     0     0   80   34  0  0 100  0  0  0
+SERVER_PID=158988
+SERVER_EXE=/var/tmp/eg-m009/bin/eggpool-cand-rt4-c4096
+SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-cand-rt4-c4096 --config /var/tmp/eg-m009/db/tmp/eggpool-q008-30dgx0wz/config.toml serve --verbose 
+  Serving capacity: runtime = worker pool (4 threads); max connections = 4096; max in-flight requests = 4096.
+FIRST_THREADS=6
+PEAK_THREADS=10
+DB_SNAPSHOT=present total_requests=375 pending_requests=1 active_reservations=1
+LOADAVG_AFTER=0.35 0.24 0.19 1/173 164006
+VMSTAT_AFTER= 0  0      0 15024156 132624 963828    0    0     0     0  156   64  0  0 100  0  0  0
+CELL_RC=1

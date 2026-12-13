@@ -1,0 +1,15 @@
+LABEL=ctl-rt0-c1024-c256-r3
+BINARY=/var/tmp/eg-m009/bin/eggpool-ctl-rt0-c1024
+WORKERS=256 REQUESTS=1000
+LOADAVG_BEFORE=0.11 0.16 0.08 1/171 51103
+VMSTAT_BEFORE= 0  0      0 15355588  83124 631916    0    0     0     0   99   43  0  0 100  0  0  0
+SERVER_PID=51140
+SERVER_EXE=/var/tmp/eg-m009/bin/eggpool-ctl-rt0-c1024
+SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-ctl-rt0-c1024 --config /var/tmp/eg-m009/db/tmp/eggpool-q008-c411ao2e/config.toml serve --verbose 
+  Serving capacity: runtime = single-threaded; max connections = 1024; max in-flight requests = 1024.
+FIRST_THREADS=2
+PEAK_THREADS=6
+DB_SNAPSHOT=present total_requests=2111 pending_requests=0 active_reservations=0
+LOADAVG_AFTER=0.28 0.20 0.10 1/171 54240
+VMSTAT_AFTER= 0  0      0 15375460  85424 644712    0    0     0     0   69   32  0  0 100  0  0  0
+CELL_RC=0

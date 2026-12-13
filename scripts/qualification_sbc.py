@@ -71,6 +71,18 @@ from typing import Any, ClassVar, cast
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIXTURE = ROOT / "tests/tooling/fixtures/qualification/sbc.toml"
 BENCHMARK_FIXTURE = ROOT / "tests/tooling/fixtures/qualification/sbc-benchmark.toml"
+PUBLIC_BENCHMARK_FIXTURE = (
+    ROOT / "tests/tooling/fixtures/qualification/sbc-benchmark-public.toml"
+)
+BENCHMARK_FIXTURES = (BENCHMARK_FIXTURE, PUBLIC_BENCHMARK_FIXTURE)
+
+
+def _is_benchmark_fixture(path: Path) -> bool:
+    """Report whether a config fixture is one of the benchmark fixtures."""
+    resolved = path.resolve()
+    return any(resolved == fixture.resolve() for fixture in BENCHMARK_FIXTURES)
+
+
 DEFAULT_OUTPUT = ROOT / "artifacts/qualification/008-run.json"
 SCHEMA_V1 = "runtime-q008.v1"
 SCHEMA_V2 = "runtime-q008.v2"
@@ -3359,6 +3371,30 @@ def _benchmark_sample_count(value: str) -> int:
     return count
 
 
+def _declared_capacity_posture(content: str) -> str | None:
+    """Return the capacity posture a rendered config declares, if any.
+
+    The value is read from the rendered fixture itself so a report states
+    which posture produced it rather than leaving a reader to infer one
+    from the deployment profile. Only the posture vocabulary is read; no
+    other configuration value leaves the runner this way.
+    """
+    section = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if section != "deployment":
+            continue
+        key, separator, value = stripped.partition("=")
+        if not separator:
+            continue
+        if key.strip() == "capacity":
+            return value.strip().strip('"').strip("'")
+    return None
+
+
 def _render_fixture(
     fixture: Path,
     destination: Path,
@@ -3635,10 +3671,7 @@ def run_qualification(
         )
     if diagnose_publication_phases and benchmark_samples > 0:
         raise ValueError("Plan 239 phase diagnostics do not run the benchmark corpus")
-    if (
-        diagnose_publication_phases
-        and config_fixture.resolve() != BENCHMARK_FIXTURE.resolve()
-    ):
+    if diagnose_publication_phases and not _is_benchmark_fixture(config_fixture):
         raise ValueError("Plan 239 phase diagnostics require the benchmark fixture")
     if (
         qualification_wal_autocheckpoint_pages is not None
@@ -3712,13 +3745,10 @@ def run_qualification(
         raise ValueError(
             "publication-storage diagnostic mode does not run the benchmark corpus"
         )
-    if (
-        benchmark_samples > 0
-        and config_fixture.resolve() != BENCHMARK_FIXTURE.resolve()
-    ):
+    if benchmark_samples > 0 and not _is_benchmark_fixture(config_fixture):
         raise ValueError("benchmark corpus requires the benchmark fixture")
     if diagnose_publication_storage is not None:
-        if config_fixture.resolve() != BENCHMARK_FIXTURE.resolve():
+        if not _is_benchmark_fixture(config_fixture):
             raise ValueError(
                 "publication-storage diagnostic mode requires the benchmark fixture"
             )
@@ -3893,6 +3923,9 @@ def run_qualification(
                 upstream=provider.base_url,
                 database=database,
                 backup_dir=backup_dir,
+            )
+            report["environment"]["declared_capacity_posture"] = (
+                _declared_capacity_posture(content)
             )
             for command_id, args in (
                 ("version", ("version",)),
