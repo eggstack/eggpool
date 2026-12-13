@@ -696,10 +696,21 @@ pub(super) async fn admit_inference_body(
         .extensions()
         .get::<crate::identity::AuthenticatedPrincipal>()
         .and_then(|principal| principal.user_id.clone());
+    let body_budget_policy = crate::request::resource_budget::RawBodyBudgetPolicy::resolve(
+        lease.generation().capacity().is_declared_public(),
+        limit,
+        active_fairness.max_tracked_principals,
+    );
+    let body_budget_context =
+        crate::request::resource_budget::RawBodyBudgetContext::new(body_budget_policy, None)
+            .for_user_id(principal_id.as_deref());
     // Resolve the member policy and deployment-specific defaults once, before
     // the body is read. The minute bucket and the coordinator reuse the same
     // immutable snapshot for all three rate-limit dimensions.
-    let mut admission = crate::coordinator::AdmissionContext::default();
+    let mut admission = crate::coordinator::AdmissionContext {
+        raw_body_budget: Some(body_budget_context.clone()),
+        ..crate::coordinator::AdmissionContext::default()
+    };
     if let Some(user_id) = principal_id.as_deref() {
         let Some(service) = lease.generation().inference().model_policy_service() else {
             return policy_snapshot_error_response(
@@ -801,7 +812,6 @@ pub(super) async fn admit_inference_body(
             return fairness_limited_response(surface, retry_after_seconds, scope);
         }
     };
-    let ceiling = crate::request::resource_budget::effective_ceiling(limit);
     // Malformed Content-Length is a client error, not an absent value: fail
     // closed with 400 instead of granting the cheap 32 KiB reservation path.
     let declared_length = match request.headers().get(header::CONTENT_LENGTH) {
@@ -831,15 +841,14 @@ pub(super) async fn admit_inference_body(
     let initial_reservation = declared_length
         .map(|length| length.min(INITIAL_RESERVATION_BYTES))
         .unwrap_or(INITIAL_RESERVATION_BYTES);
-    let Some(mut reservation) = crate::request::resource_budget::RawBodyReservation::try_acquire(
-        initial_reservation,
-        ceiling,
-    ) else {
-        return backpressure_response(
-            surface,
-            endpoint_error_body(surface, "Service busy: body budget exhausted"),
-        );
-    };
+    let mut reservation =
+        match crate::request::resource_budget::RawBodyReservation::try_acquire_for_request(
+            initial_reservation,
+            &body_budget_context,
+        ) {
+            Ok(reservation) => reservation,
+            Err(refusal) => return backpressure_response(surface, refusal),
+        };
     let body = std::mem::replace(request.body_mut(), Body::empty());
     // Stream the body in frames, growing the process budget incrementally so
     // a lying Content-Length cannot allocate up to `limit` before the 429.
@@ -864,11 +873,8 @@ pub(super) async fn admit_inference_body(
                 }
                 if total > accounted {
                     let need = total - accounted;
-                    if !reservation.try_grow(need, ceiling) {
-                        return backpressure_response(
-                            surface,
-                            endpoint_error_body(surface, "Service busy: body budget exhausted"),
-                        );
+                    if let Err(refusal) = reservation.try_grow_for_request(need) {
+                        return backpressure_response(surface, refusal);
                     }
                     accounted = total;
                 }
@@ -933,11 +939,28 @@ pub(super) fn is_inference_path(path: &str) -> bool {
 /// Backpressure (body-budget exhaustion) is retryable client backoff, not an
 /// outage: 429 with `Retry-After` so clients back off instead of treating it
 /// as a 503 outage.
-fn backpressure_response(surface: crate::wire::ir::ClientSurface, detail: Vec<u8>) -> Response {
+fn backpressure_response(
+    surface: crate::wire::ir::ClientSurface,
+    refusal: crate::request::resource_budget::RawBodyBudgetRefusal,
+) -> Response {
+    let (scope, message) = match refusal {
+        crate::request::resource_budget::RawBodyBudgetRefusal::Global => {
+            ("body_global", "Service busy: global body budget exhausted")
+        }
+        crate::request::resource_budget::RawBodyBudgetRefusal::Principal => (
+            "body_principal",
+            "Service busy: principal body budget exhausted",
+        ),
+        crate::request::resource_budget::RawBodyBudgetRefusal::PrincipalKeyCapacity => (
+            "body_principal_state_capacity",
+            "Service busy: principal state capacity exhausted",
+        ),
+    };
+    let detail = endpoint_error_body(surface, message);
     let mut response = error_body_response(StatusCode::TOO_MANY_REQUESTS, surface, detail);
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    let headers = response.headers_mut();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    headers.insert("x-eggpool-admission-scope", HeaderValue::from_static(scope));
     response
 }
 

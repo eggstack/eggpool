@@ -421,6 +421,7 @@ pub struct SemanticSelector {
     /// The caller's request snapshot. Present in production so the internal
     /// dispatch honours the operator disable without a second revision read.
     routing_policy: Option<std::sync::Arc<crate::routing_policy::RoutingPolicySnapshot>>,
+    raw_body_budget_context: Option<crate::request::resource_budget::RawBodyBudgetContext>,
 }
 
 impl std::fmt::Debug for SemanticSelector {
@@ -431,6 +432,10 @@ impl std::fmt::Debug for SemanticSelector {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("has_attribution", &self.attribution.is_some())
             .field("has_routing_policy", &self.routing_policy.is_some())
+            .field(
+                "has_raw_body_budget_context",
+                &self.raw_body_budget_context.is_some(),
+            )
             .finish()
     }
 }
@@ -444,6 +449,7 @@ impl SemanticSelector {
             is_virtual: std::sync::Arc::new(|_| false),
             attribution: None,
             routing_policy: None,
+            raw_body_budget_context: None,
         }
     }
 
@@ -463,6 +469,15 @@ impl SemanticSelector {
         attribution: Option<crate::identity::RequestAttribution>,
     ) -> Self {
         self.attribution = attribution;
+        self
+    }
+
+    /// Carry the originating request's captured raw-body policy into selector dispatch.
+    pub(crate) fn with_raw_body_budget_context(
+        mut self,
+        context: Option<crate::request::resource_budget::RawBodyBudgetContext>,
+    ) -> Self {
+        self.raw_body_budget_context = context;
         self
     }
 
@@ -723,14 +738,11 @@ impl SemanticSelector {
         // Selector dispatches allocate an extra retained body outside the
         // ingress admission budget. Reserve backpressure budget first so
         // virtual requests cannot bypass body limits.
-        let _selector_reservation =
-            crate::request::resource_budget::RawBodyReservation::try_acquire(
-                body.len(),
-                crate::request::resource_budget::MAX_RAW_BODY_BUDGET_BYTES,
-            )
-            .ok_or_else(|| {
-                SelectorDispatchError::Admission("selector body budget exhausted".into())
-            })?;
+        let _selector_reservation = reserve_selector_body(
+            body.len(),
+            self.raw_body_budget_context.as_ref(),
+            self.attribution.as_ref(),
+        )?;
         let raw_body = Bytes::from(body);
         let parsed = crate::request::parse_request_body_off_thread(
             raw_body.clone(),
@@ -870,6 +882,26 @@ impl SemanticSelector {
     }
 }
 
+fn reserve_selector_body(
+    amount: usize,
+    body_budget_context: Option<&crate::request::resource_budget::RawBodyBudgetContext>,
+    attribution: Option<&crate::identity::RequestAttribution>,
+) -> Result<crate::request::resource_budget::RawBodyReservation, SelectorDispatchError> {
+    use crate::request::resource_budget::{MAX_RAW_BODY_BUDGET_BYTES, RawBodyReservation};
+
+    let user_id = attribution.and_then(|principal| principal.user_id.as_deref());
+    if let Some(context) = body_budget_context.filter(|context| context.is_declared_public()) {
+        let context = context.for_user_id(user_id);
+        RawBodyReservation::try_acquire_for_request(amount, &context).map_err(|refusal| {
+            SelectorDispatchError::Admission(format!("selector body budget exhausted: {refusal:?}"))
+        })
+    } else {
+        RawBodyReservation::try_acquire(amount, MAX_RAW_BODY_BUDGET_BYTES).ok_or_else(|| {
+            SelectorDispatchError::Admission("selector body budget exhausted".into())
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelectorDispatchError {
     ModelMismatch,
@@ -936,5 +968,153 @@ mod tests {
             parse_route_id(Some(bad), &router, SELECTOR_MAX_RESPONSE_BYTES),
             None
         );
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    fn attribution(user_id: &str) -> crate::identity::RequestAttribution {
+        crate::identity::RequestAttribution {
+            user_id: Some(user_id.to_owned()),
+            credential_id: None,
+            auth_epoch: None,
+            principal_kind: crate::identity::PrincipalKind::AgentToken,
+            request_kind: crate::identity::AttributedRequestKind::Logical,
+            parent_proxy_request_id: None,
+        }
+    }
+
+    #[test]
+    fn selector_body_uses_the_originating_user_budget_with_other_share_available() {
+        use crate::request::resource_budget::{
+            RawBodyBudgetContext, RawBodyBudgetPolicy, RawBodyReservation,
+        };
+
+        let policy = RawBodyBudgetPolicy::resolve(true, 1024, 4);
+        let body_context = RawBodyBudgetContext::new(policy, None);
+        let user_a = body_context.for_user_id(Some("selector-user-a"));
+        let user_b = body_context.for_user_id(Some("selector-user-b"));
+        let ingress = RawBodyReservation::try_acquire_for_request(63 * MIB, &user_a)
+            .expect("ingress body reserves the first 63 MiB for user A");
+        let selector_a = reserve_selector_body(
+            MIB,
+            Some(&body_context),
+            Some(&attribution("selector-user-a")),
+        )
+        .expect("selector copy reaches user A's exact 64 MiB share");
+        let selector_b = reserve_selector_body(
+            MIB,
+            Some(&body_context),
+            Some(&attribution("selector-user-b")),
+        )
+        .expect("user B can reserve bytes while global headroom remains");
+
+        let refusal = match reserve_selector_body(
+            1,
+            Some(&body_context),
+            Some(&attribution("selector-user-a")),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("user A cannot exceed its share"),
+        };
+        assert!(
+            matches!(refusal, SelectorDispatchError::Admission(ref message) if message.contains("Principal")),
+            "selector refusal identifies the per-user scope without identity: {refusal:?}"
+        );
+        let (total, user_a_bytes) = user_a.usage_for_test();
+        assert_eq!(user_a_bytes, 64 * MIB);
+        assert!(total < 512 * MIB, "the process-wide ceiling has headroom");
+        assert_eq!(user_b.usage_for_test(), (total, MIB));
+
+        drop((selector_b, selector_a, ingress));
+        assert_eq!(user_a.usage_for_test(), (0, 0));
+        assert_eq!(user_b.usage_for_test(), (0, 0));
+    }
+
+    #[test]
+    fn selector_global_only_policy_keeps_the_fixed_ceiling_for_local_and_inherit() {
+        use crate::request::resource_budget::{
+            MAX_RAW_BODY_BUDGET_BYTES, RawBodyBudgetContext, RawBodyBudgetPolicy,
+        };
+
+        for posture in [
+            "explicit local",
+            "inherited local",
+            "inherited public-profile",
+        ] {
+            let policy = RawBodyBudgetPolicy::resolve(false, MIB, 1);
+            let body_context = RawBodyBudgetContext::new(policy, None);
+            let user = body_context.for_user_id(Some("selector-local-user"));
+            let amount = 64 * MIB + 1;
+            let reservation = reserve_selector_body(
+                amount,
+                Some(&body_context),
+                Some(&attribution("selector-local-user")),
+            )
+            .unwrap_or_else(|error| {
+                panic!("{posture} keeps the fixed selector ceiling: {error:?}")
+            });
+            assert_eq!(user.usage_for_test(), (amount, 0));
+            drop(reservation);
+            assert_eq!(user.usage_for_test(), (0, 0));
+        }
+
+        let policy = RawBodyBudgetPolicy::resolve(false, MIB, 1);
+        let body_context = RawBodyBudgetContext::new(policy, None);
+        let user = body_context.for_user_id(Some("selector-local-user"));
+        let reservation = reserve_selector_body(
+            MAX_RAW_BODY_BUDGET_BYTES - 1,
+            Some(&body_context),
+            Some(&attribution("selector-local-user")),
+        )
+        .expect("selector-only reservation reaches the fixed ceiling");
+        let refusal = match reserve_selector_body(
+            2,
+            Some(&body_context),
+            Some(&attribution("selector-local-user")),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("selector-only reservation cannot exceed the fixed ceiling"),
+        };
+        assert_eq!(
+            refusal,
+            SelectorDispatchError::Admission("selector body budget exhausted".into())
+        );
+        assert_eq!(user.usage_for_test(), (MAX_RAW_BODY_BUDGET_BYTES - 1, 0));
+        drop(reservation);
+        assert_eq!(user.usage_for_test(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn selector_body_reservation_releases_when_dispatch_is_cancelled() {
+        use crate::request::resource_budget::{RawBodyBudgetContext, RawBodyBudgetPolicy};
+
+        let policy = RawBodyBudgetPolicy::resolve(true, 1024, 4);
+        let body_context = RawBodyBudgetContext::new(policy, None);
+        let user = body_context.for_user_id(Some("cancelled-selector-user"));
+        let task_context = body_context.clone();
+        let task_attribution = attribution("cancelled-selector-user");
+        let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let reservation =
+                reserve_selector_body(4096, Some(&task_context), Some(&task_attribution))
+                    .expect("selector body reserves before awaiting dispatch");
+            reserved_tx
+                .send(())
+                .expect("test observes acquired reservation");
+            std::future::pending::<()>().await;
+            drop(reservation);
+        });
+
+        reserved_rx
+            .await
+            .expect("selector dispatch reached its await");
+        assert_eq!(user.usage_for_test(), (4096, 4096));
+        task.abort();
+        assert!(
+            task.await
+                .expect_err("cancelled selector task joins")
+                .is_cancelled()
+        );
+        assert_eq!(user.usage_for_test(), (0, 0));
     }
 }

@@ -752,6 +752,8 @@ pub(crate) struct AdmissionContext {
     /// The routing policy snapshot, when the fused admission read found
     /// one that carries the revision it probed.
     pub(crate) routing_policy: Option<std::sync::Arc<crate::routing_policy::RoutingPolicySnapshot>>,
+    /// Captured raw-body policy for selector-owned serialized request bodies.
+    pub(crate) raw_body_budget: Option<crate::request::resource_budget::RawBodyBudgetContext>,
 }
 
 /// The admission facts a coordinator forwards into durable publication.
@@ -929,6 +931,7 @@ async fn resolve_concrete(
     proxy_request_id: &str,
     attribution: Option<&crate::identity::RequestAttribution>,
     routing_policy: &Arc<crate::routing_policy::RoutingPolicySnapshot>,
+    raw_body_budget: Option<&crate::request::resource_budget::RawBodyBudgetContext>,
     provided_policy: Option<&Arc<crate::model_policy::ModelPolicySnapshot>>,
 ) -> Result<ResolvedInference, EndpointError> {
     let model_value = model_field(parsed.object()?)?;
@@ -1018,6 +1021,7 @@ async fn resolve_concrete(
         attribution,
         policy.as_deref(),
         routing_policy,
+        raw_body_budget,
     )
     .await?;
     resolved.plan_rate_tier = policy
@@ -1071,6 +1075,7 @@ async fn resolve_virtual(
     attribution: Option<&crate::identity::RequestAttribution>,
     policy: Option<&crate::model_policy::ModelPolicySnapshot>,
     routing_policy: &Arc<crate::routing_policy::RoutingPolicySnapshot>,
+    raw_body_budget: Option<&crate::request::resource_budget::RawBodyBudgetContext>,
 ) -> Result<ResolvedInference, EndpointError> {
     // Build the early canonical view for the semantic prompt and affinity
     // identity. Admission here is bounded by the same body ceiling.
@@ -1087,6 +1092,9 @@ async fn resolve_virtual(
     let selector = SemanticSelector::new(state.finite.clone(), known)
         .with_virtual_check(move |model| registry_virtual.is_virtual(model))
         .with_attribution(attribution.map(|principal| principal.selector_child(proxy_request_id)))
+        .with_raw_body_budget_context(raw_body_budget.map(|context| {
+            context.for_user_id(attribution.and_then(|principal| principal.user_id.as_deref()))
+        }))
         .with_routing_policy(Arc::clone(routing_policy));
     ensure_concrete_model_allowed(policy, &router.selector_model, &state.known_providers)?;
     if router.sticky
@@ -1288,6 +1296,7 @@ pub(crate) async fn execute_embeddings_attributed_with_context(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.raw_body_budget.as_ref(),
         context.policy.as_ref(),
     )
     .await?;
@@ -1424,6 +1433,7 @@ pub(crate) async fn execute_endpoint_attributed_with_context(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.raw_body_budget.as_ref(),
         context.policy.as_ref(),
     )
     .await?;
@@ -1592,6 +1602,7 @@ pub(crate) async fn execute_compact_finite_attributed_with_context(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.raw_body_budget.as_ref(),
         context.policy.as_ref(),
     )
     .await?;

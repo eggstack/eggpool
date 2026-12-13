@@ -15,7 +15,7 @@ use eggpool::{
     runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
     server::{ServerRuntime, ShutdownReason},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -266,6 +266,293 @@ async fn publish_body_limit(
         .expect("body-limit generation pointer commits");
     staged.accept().expect("body-limit generation is accepted");
     config
+}
+
+async fn runtime_fixture_with_public_body_provider(
+    provider_address: std::net::SocketAddr,
+    max_request_body_bytes: u64,
+    max_tracked_principals: usize,
+) -> (
+    tempfile::TempDir,
+    Database,
+    ServerRuntime,
+    ProcessRuntime,
+    Arc<RuntimeManager>,
+    Config,
+    String,
+    String,
+    String,
+) {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let database = Database::open(DatabaseConfig {
+        path: directory
+            .path()
+            .join("eggpool.db")
+            .to_string_lossy()
+            .into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations run");
+    let (admin, admin_credential) =
+        eggpool::identity::bootstrap_admin(&database, "body-admin", "temporary-admin-password")
+            .await
+            .expect("administrator bootstraps");
+    let member_a = eggpool::identity::create_member_without_profile(
+        &database,
+        &admin.id,
+        "body-member-a",
+        "temporary-member-password",
+    )
+    .await
+    .expect("first member is created");
+    let member_a_credential = eggpool::identity::issue_personal_api_token(
+        &database,
+        &admin.id,
+        &member_a.id,
+        "body member a",
+    )
+    .await
+    .expect("first member credential is issued");
+    let member_b = eggpool::identity::create_member_without_profile(
+        &database,
+        &admin.id,
+        "body-member-b",
+        "temporary-member-password",
+    )
+    .await
+    .expect("second member is created");
+    let model_policy = eggpool::model_policy::ModelPolicyService::new(database.clone());
+    model_policy
+        .create_profile(
+            "body-fixture-members",
+            "Body fixture members",
+            "deny",
+            eggpool::model_policy::ProfileRateTier::default(),
+            &admin.id,
+        )
+        .await
+        .expect("restricted member profile is created");
+    model_policy
+        .set_profile_rule("body-fixture-members", "body-fixture", "allow", &admin.id)
+        .await
+        .expect("fixture model is allowed");
+    for member_id in [&member_a.id, &member_b.id] {
+        model_policy
+            .assign_profile(member_id, "body-fixture-members", &admin.id)
+            .await
+            .expect("member profile is assigned");
+    }
+    let member_b_credential = eggpool::identity::issue_personal_api_token(
+        &database,
+        &admin.id,
+        &member_b.id,
+        "body member b",
+    )
+    .await
+    .expect("second member credential is issued");
+
+    let mut config = Config::default();
+    config.server.api_key = Some("test-key-transport".into());
+    config.server.max_request_body_bytes = max_request_body_bytes;
+    config.deployment.capacity = "public".to_owned();
+    config.admission_fairness.requests_per_minute_per_principal = Some(60_000);
+    config.admission_fairness.global_requests_per_minute = Some(180_000);
+    config.admission_fairness.max_tracked_principals = max_tracked_principals;
+    config.models.startup_refresh = false;
+    let provider_id = "body-fixture";
+    let account_names = ["body-fixture-a", "body-fixture-b"];
+    let provider = ProviderConfig {
+        id: provider_id.to_owned(),
+        base_url: format!("http://{provider_address}"),
+        protocols: vec!["openai".to_owned()],
+        max_connections: 64,
+        pool_timeout_s: 1.0,
+        accounts: account_names
+            .iter()
+            .map(|name| AccountConfig {
+                name: (*name).to_owned(),
+                api_key: Some("body-fixture-key".into()),
+                ..AccountConfig::default()
+            })
+            .collect(),
+        static_models: vec![ProviderStaticModelConfig {
+            id: "body-fixture".to_owned(),
+            protocol: Some("openai".to_owned()),
+            ..ProviderStaticModelConfig::default()
+        }],
+        ..ProviderConfig::default()
+    };
+    config.providers.insert(provider_id.to_owned(), provider);
+    AccountRepository::new(&database)
+        .sync_from_config(
+            account_names
+                .iter()
+                .map(|name| DbAccountConfig {
+                    name: (*name).to_owned(),
+                    api_key_env: String::new(),
+                    enabled: true,
+                    weight: 1.0,
+                    provider_id: provider_id.to_owned(),
+                })
+                .collect(),
+        )
+        .await
+        .expect("fixture accounts synchronize");
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, protocol, provider_id, resolution_status) VALUES ('body-fixture', 'openai', 'body-fixture', 'resolved')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("fixture model is catalogued");
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime builds");
+    let candidate = RuntimeGenerationFactory::prepare(
+        &process,
+        config.clone(),
+        "server-transport-body-budget".to_owned(),
+        1,
+    )
+    .await
+    .expect("initial generation prepares");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("generation transfers"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("initial tasks install");
+    let runtime = ServerRuntime::new(process.clone(), Arc::clone(&manager), config.clone());
+    (
+        directory,
+        database,
+        runtime,
+        process,
+        manager,
+        config,
+        admin_credential.token,
+        member_a_credential.token,
+        member_b_credential.token,
+    )
+}
+
+async fn held_finite_fixture_provider(
+    listener: TcpListener,
+    expected_requests: usize,
+    arrived: mpsc::UnboundedSender<()>,
+    release: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let mut workers = Vec::with_capacity(expected_requests);
+    for _ in 0..expected_requests {
+        let (mut stream, _) = listener.accept().await?;
+        let arrived = arrived.clone();
+        let mut release = release.clone();
+        workers.push(tokio::spawn(async move {
+            let mut request = Vec::new();
+            let mut header_end = None;
+            while header_end.is_none() {
+                let mut buffer = [0_u8; 8192];
+                let read = stream.read(&mut buffer).await?;
+                if read == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "provider request ended before headers",
+                    ));
+                }
+                request.extend_from_slice(&buffer[..read]);
+                header_end = request.windows(4).position(|window| window == b"\r\n\r\n");
+            }
+            let header_end = header_end.expect("header terminator was observed") + 4;
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let mut buffer = [0_u8; 8192];
+                let read = stream.read(&mut buffer).await?;
+                if read == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "provider request body ended early",
+                    ));
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            arrived.send(()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "test stopped observing provider")
+            })?;
+            while !*release.borrow() {
+                if release.changed().await.is_err() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "test dropped provider release signal",
+                    ));
+                }
+            }
+            let payload = br#"{"id":"chatcmpl-body-fixture","object":"chat.completion","model":"body-fixture","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(payload).await?;
+            Ok::<(), std::io::Error>(())
+        }));
+    }
+    for worker in workers {
+        worker
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))??;
+    }
+    Ok(())
+}
+
+fn padded_chat_body(target_bytes: usize) -> Vec<u8> {
+    let prefix = b"{\"model\":\"body-fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"";
+    let suffix = b"\"}],\"max_tokens\":1}";
+    let filler_bytes = target_bytes
+        .checked_sub(prefix.len() + suffix.len())
+        .expect("target body fits the fixed chat envelope");
+    let mut body = Vec::with_capacity(target_bytes);
+    body.extend_from_slice(prefix);
+    body.extend(std::iter::repeat_n(b'x', filler_bytes));
+    body.extend_from_slice(suffix);
+    assert_eq!(body.len(), target_bytes);
+    body
+}
+
+async fn request_with_body(address: std::net::SocketAddr, token: &str, body: &[u8]) -> String {
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("connect to listener");
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("write HTTP headers");
+    stream.write_all(body).await.expect("write HTTP body");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut response))
+        .await
+        .expect("response completes within the test deadline")
+        .expect("read response");
+    String::from_utf8_lossy(&response).into_owned()
 }
 
 async fn request(address: std::net::SocketAddr, raw: &[u8]) -> String {
@@ -522,9 +809,250 @@ async fn short_window_fairness_rejects_before_dispatch_and_reports_retry_scope()
         "{limited}"
     );
     assert!(limited.contains("short_window_rate_limited"), "{limited}");
+    assert!(
+        !limited.contains("x-eggpool-admission-scope: body_"),
+        "rate refusal must not use a raw-body scope: {limited}"
+    );
 
     handle.request_shutdown(ShutdownReason::Requested);
     let _ = task.await;
+    database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn public_byte_budget_refuses_one_user_but_admits_another_with_body_scope() {
+    const BODY_LIMIT: usize = 2 * 1024 * 1024;
+    const HELD_REQUESTS: usize = 32;
+    let provider_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind loopback provider");
+    let provider_address = provider_listener.local_addr().expect("provider address");
+    let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel();
+    let (release_tx, release_rx) = watch::channel(false);
+    let provider = tokio::spawn(held_finite_fixture_provider(
+        provider_listener,
+        HELD_REQUESTS + 2,
+        arrived_tx,
+        release_rx,
+    ));
+    let (
+        _directory,
+        database,
+        runtime,
+        _process,
+        _manager,
+        _config,
+        admin_token,
+        member_a_token,
+        _member_b_token,
+    ) = runtime_fixture_with_public_body_provider(provider_address, BODY_LIMIT as u64, 4).await;
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind HTTP listener");
+    let address = listener.local_addr().expect("HTTP listener address");
+    let server = tokio::spawn(async move { runtime.serve_listener(listener).await });
+
+    let large_body = Arc::new(padded_chat_body(BODY_LIMIT));
+    let mut held_requests = Vec::with_capacity(HELD_REQUESTS);
+    for _ in 0..HELD_REQUESTS {
+        let token = admin_token.clone();
+        let body = Arc::clone(&large_body);
+        held_requests.push(tokio::spawn(async move {
+            request_with_body(address, &token, body.as_slice()).await
+        }));
+    }
+    for index in 0..HELD_REQUESTS {
+        tokio::time::timeout(Duration::from_secs(30), arrived_rx.recv())
+            .await
+            .expect("each large request reaches the held upstream")
+            .expect("provider arrival channel remains open");
+        assert!(index < HELD_REQUESTS);
+    }
+
+    // Thirty-two fully retained 2 MiB request bodies fill this authenticated
+    // administrator's 64 MiB share while leaving most of the 512 MiB process
+    // ceiling unused. The tiny next body is refused by the byte ledger before
+    // JSON parsing or provider work.
+    let refused = request_with_body(address, &admin_token, b"x").await;
+    assert!(refused.starts_with("HTTP/1.1 429"), "{refused}");
+    assert!(refused.contains("retry-after: 1"), "{refused}");
+    assert!(
+        refused.contains("x-eggpool-admission-scope: body_principal"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("principal body budget exhausted")
+            && !refused.contains("short_window_rate_limited"),
+        "byte refusal is distinct from rate limiting: {refused}"
+    );
+
+    // A different authenticated user still has a full share and proceeds while
+    // the same user's held upstream requests remain live.
+    let small_body =
+        br#"{"model":"body-fixture","messages":[{"role":"user","content":"ok"}],"max_tokens":1}"#;
+    let other_token = member_a_token.clone();
+    let other_request =
+        tokio::spawn(async move { request_with_body(address, &other_token, small_body).await });
+    tokio::time::timeout(Duration::from_secs(10), arrived_rx.recv())
+        .await
+        .expect("other principal reaches provider with global headroom")
+        .expect("provider arrival channel remains open");
+
+    release_tx
+        .send(true)
+        .expect("release held finite responses");
+    for held in held_requests {
+        let response = tokio::time::timeout(Duration::from_secs(60), held)
+            .await
+            .expect("large request completes after provider release")
+            .expect("large request task joins");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), other_request)
+            .await
+            .expect("other principal request completes")
+            .expect("other principal task joins")
+            .starts_with("HTTP/1.1 200"),
+        "other user's request succeeds after its body reservation"
+    );
+
+    let recovery = request_with_body(address, &admin_token, small_body).await;
+    assert!(recovery.starts_with("HTTP/1.1 200"), "{recovery}");
+    tokio::time::timeout(Duration::from_secs(30), provider)
+        .await
+        .expect("held provider completes after all responses")
+        .expect("provider task joins")
+        .expect("provider requests finish cleanly");
+    assert!(handle.request_shutdown(ShutdownReason::Requested));
+    tokio::time::timeout(Duration::from_secs(11), server)
+        .await
+        .expect("HTTP server shutdown is bounded")
+        .expect("server task joins")
+        .expect("server shuts down cleanly");
+    database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn public_body_key_capacity_refusal_recovers_after_old_reservations_release() {
+    let provider_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind loopback provider");
+    let provider_address = provider_listener.local_addr().expect("provider address");
+    let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel();
+    let (release_tx, release_rx) = watch::channel(false);
+    let provider = tokio::spawn(held_finite_fixture_provider(
+        provider_listener,
+        3,
+        arrived_tx,
+        release_rx,
+    ));
+    let (
+        _directory,
+        database,
+        runtime,
+        process,
+        manager,
+        mut config,
+        admin_token,
+        member_a_token,
+        member_b_token,
+    ) = runtime_fixture_with_public_body_provider(provider_address, 2 * 1024 * 1024, 3).await;
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind HTTP listener");
+    let address = listener.local_addr().expect("HTTP listener address");
+    let server = tokio::spawn(async move { runtime.serve_listener(listener).await });
+
+    // Populate all three rate-limit keys, then let each ingress body guard drop.
+    let missing_model = br#"{"model":"missing-body-fixture","messages":[]}"#;
+    for token in [&admin_token, &member_a_token, &member_b_token] {
+        let response = request_with_body(address, token, missing_model).await;
+        assert!(
+            !response.starts_with("HTTP/1.1 429"),
+            "rate admission passes: {response}"
+        );
+    }
+
+    let small_body =
+        br#"{"model":"body-fixture","messages":[{"role":"user","content":"held"}],"max_tokens":1}"#;
+    let admin_hold_token = admin_token.clone();
+    let held_admin =
+        tokio::spawn(
+            async move { request_with_body(address, &admin_hold_token, small_body).await },
+        );
+    let member_hold_token = member_a_token.clone();
+    let held_member =
+        tokio::spawn(
+            async move { request_with_body(address, &member_hold_token, small_body).await },
+        );
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), arrived_rx.recv())
+            .await
+            .expect("both other principals hold active body reservations")
+            .expect("provider arrival channel remains open");
+    }
+
+    // The rate key for member B already exists, so it passes rate admission.
+    // The body ledger has two active keys and this new generation captures a
+    // cap of two, so only the body-key-capacity guard refuses the request.
+    config.admission_fairness.max_tracked_principals = 2;
+    let expected_generation = manager.active_generation().generation_id();
+    let candidate = RuntimeGenerationFactory::prepare(
+        &process,
+        config.clone(),
+        "body-key-capacity-decrease".to_owned(),
+        2,
+    )
+    .await
+    .expect("lower body key cap generation prepares");
+    let mut staged = manager
+        .stage(expected_generation, &candidate)
+        .expect("lower body key cap generation stages");
+    staged
+        .commit_pointer()
+        .expect("lower body key cap pointer commits");
+    staged
+        .accept()
+        .expect("lower body key cap generation is accepted");
+
+    let refusal = request_with_body(address, &member_b_token, small_body).await;
+    assert!(refusal.starts_with("HTTP/1.1 429"), "{refusal}");
+    assert!(refusal.contains("retry-after: 1"), "{refusal}");
+    assert!(
+        refusal.contains("x-eggpool-admission-scope: body_principal_state_capacity"),
+        "{refusal}"
+    );
+    assert!(
+        !refusal.contains("short_window_rate_limited"),
+        "the pre-existing rate key avoids rate refusal: {refusal}"
+    );
+
+    release_tx
+        .send(true)
+        .expect("release held finite responses");
+    for held in [held_admin, held_member] {
+        let response = tokio::time::timeout(Duration::from_secs(30), held)
+            .await
+            .expect("held request completes after upstream release")
+            .expect("held request task joins");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+    let recovery = request_with_body(address, &member_b_token, small_body).await;
+    assert!(recovery.starts_with("HTTP/1.1 200"), "{recovery}");
+    tokio::time::timeout(Duration::from_secs(30), provider)
+        .await
+        .expect("provider completes all accepted requests")
+        .expect("provider task joins")
+        .expect("provider requests finish cleanly");
+    assert!(handle.request_shutdown(ShutdownReason::Requested));
+    tokio::time::timeout(Duration::from_secs(11), server)
+        .await
+        .expect("HTTP server shutdown is bounded")
+        .expect("server task joins")
+        .expect("server shuts down cleanly");
     database.close().await.expect("database closes");
 }
 
@@ -607,7 +1135,8 @@ async fn concurrent_streaming_fixture_provider(
     stopped: oneshot::Sender<()>,
 ) -> std::io::Result<()> {
     let mut workers = Vec::new();
-    for _ in 0..2 {
+    // One provider stream per response held open by the handoff test.
+    for _ in 0..33 {
         let (mut stream, _) = listener.accept().await?;
         workers.push(tokio::spawn(async move {
             let mut request = Vec::new();
@@ -657,8 +1186,11 @@ async fn concurrent_streaming_fixture_provider(
                 .await?;
             stream.write_all(payload).await?;
             stream.write_all(b"\r\n").await?;
-            stream.write_all(b"0\r\n\r\n").await?;
             stream.flush().await?;
+            // Keep the downstream response open until the client disconnects;
+            // this makes the handoff boundary observable in the caller test.
+            let mut probe = [0_u8; 1];
+            while stream.read(&mut probe).await? != 0 {}
             Ok::<(), std::io::Error>(())
         }));
     }
@@ -671,22 +1203,33 @@ async fn concurrent_streaming_fixture_provider(
     Ok(())
 }
 
-async fn start_unknown_length_stream_request(address: std::net::SocketAddr) -> TcpStream {
+async fn start_unknown_length_stream_request(
+    address: std::net::SocketAddr,
+    token: &str,
+    body_bytes: usize,
+) -> TcpStream {
     let mut client = TcpStream::connect(address)
         .await
         .expect("connect stream client");
-    let body = br#"{"model":"stream-fixture","input":"ping","store":false,"stream":true}"#;
+    let mut body =
+        br#"{"model":"stream-fixture","input":"ping","store":false,"stream":true}"#.to_vec();
+    assert!(
+        body_bytes >= body.len(),
+        "body fixture has the requested capacity"
+    );
+    body.resize(body_bytes, b' ');
+    let headers = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
     client
-        .write_all(
-            b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-key-transport\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
-        )
+        .write_all(headers.as_bytes())
         .await
         .expect("write request headers");
     client
         .write_all(format!("{:X}\r\n", body.len()).as_bytes())
         .await
         .expect("write chunk header");
-    client.write_all(body).await.expect("write request body");
+    client.write_all(&body).await.expect("write request body");
     client
         .write_all(b"\r\n0\r\n\r\n")
         .await
@@ -694,13 +1237,17 @@ async fn start_unknown_length_stream_request(address: std::net::SocketAddr) -> T
     client
 }
 
-async fn read_stream_start(client: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
+async fn read_stream_start(client: &mut TcpStream) -> std::io::Result<String> {
     let mut response_head = Vec::new();
     while !response_head.ends_with(b"\r\n\r\n") {
         let mut byte = [0_u8; 1];
         client.read_exact(&mut byte).await?;
         response_head.push(byte[0]);
     }
+    Ok(String::from_utf8_lossy(&response_head).into_owned())
+}
+
+async fn read_first_stream_event(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut first_event = Vec::new();
     let marker = b"event: response.output_text.delta";
     while !first_event
@@ -711,10 +1258,7 @@ async fn read_stream_start(client: &mut TcpStream) -> std::io::Result<(String, V
         client.read_exact(&mut byte).await?;
         first_event.push(byte[0]);
     }
-    Ok((
-        String::from_utf8_lossy(&response_head).into_owned(),
-        first_event,
-    ))
+    Ok(first_event)
 }
 
 #[tokio::test]
@@ -1134,12 +1678,15 @@ async fn body_admission_uses_each_requests_leased_generation_limit() {
     let response = String::from_utf8_lossy(&response);
     assert!(!response.starts_with("HTTP/1.1 413"), "{response}");
 
+    // The request starts after the 32-byte generation is published, so the
+    // active lease enforces that generation's smaller body limit.
     let response = request(
         address,
         b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-key-transport\r\nContent-Length: 33\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+    assert!(response.contains("Request body too large"), "{response}");
 
     assert!(handle.request_shutdown(ShutdownReason::Requested));
     tokio::time::timeout(Duration::from_secs(6), task)
@@ -1957,14 +2504,26 @@ async fn unknown_body_reservation_releases_at_stream_handoff() {
         .run()
         .await
         .expect("migrations run");
+    let (_admin, admin_credential) = eggpool::identity::bootstrap_admin(
+        &database,
+        "stream-body-admin",
+        "temporary-admin-password",
+    )
+    .await
+    .expect("administrator bootstraps");
+    let admin_token = admin_credential.token;
     let mut config = Config::default();
     config.server.api_key = Some("test-key-transport".into());
     config.server.max_request_body_bytes = BODY_LIMIT;
+    config.deployment.capacity = "public".to_owned();
+    config.admission_fairness.global_requests_per_minute = Some(180_000);
     config.models.startup_refresh = false;
     let mut provider_config = ProviderConfig {
         id: "fixture".to_owned(),
         base_url: format!("http://{provider_address}"),
         protocols: vec!["openai".to_owned()],
+        max_connections: 64,
+        pool_timeout_s: 1.0,
         accounts: ["fixture-account-a", "fixture-account-b"]
             .into_iter()
             .map(|name| AccountConfig {
@@ -2049,24 +2608,47 @@ async fn unknown_body_reservation_releases_at_stream_handoff() {
     let address = listener.local_addr().expect("listener address");
     let task = tokio::spawn(async move { runtime.serve_listener(listener).await });
 
-    let mut first = start_unknown_length_stream_request(address).await;
-    let (first_head, _) =
-        tokio::time::timeout(Duration::from_secs(5), read_stream_start(&mut first))
+    const RETAINED_BODY_BYTES: usize = 2 * 1024 * 1024;
+    const HELD_RESPONSE_STREAMS: usize = 32;
+    let mut open_streams = Vec::with_capacity(HELD_RESPONSE_STREAMS + 1);
+    for stream_index in 0..HELD_RESPONSE_STREAMS {
+        let mut stream =
+            start_unknown_length_stream_request(address, &admin_token, RETAINED_BODY_BYTES).await;
+        let head = tokio::time::timeout(Duration::from_secs(10), read_stream_start(&mut stream))
             .await
-            .expect("first stream starts")
-            .expect("read first stream");
-    assert!(first_head.starts_with("HTTP/1.1 200"), "{first_head}");
+            .expect("held response headers arrive")
+            .expect("read held response headers");
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "stream {stream_index}: {head}"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            read_first_stream_event(&mut stream),
+        )
+        .await
+        .expect("held stream emits an event")
+        .expect("read held stream event");
+        open_streams.push(stream);
+    }
 
-    let mut second = start_unknown_length_stream_request(address).await;
-    let (second_head, _) =
-        tokio::time::timeout(Duration::from_secs(5), read_stream_start(&mut second))
-            .await
-            .expect("second stream starts after first handler handoff")
-            .expect("read second stream");
-    assert!(second_head.starts_with("HTTP/1.1 200"), "{second_head}");
+    // The default Axum Bytes extractor accepts 2 MiB. Thirty-two such body
+    // reservations fill the authenticated admin's 64 MiB share if they were
+    // incorrectly held for the lifetime of their still-open response streams.
+    let mut probe =
+        start_unknown_length_stream_request(address, &admin_token, RETAINED_BODY_BYTES).await;
+    let probe_head = tokio::time::timeout(Duration::from_secs(10), read_stream_start(&mut probe))
+        .await
+        .expect("probe response headers arrive after handler handoff")
+        .expect("read probe response headers");
+    assert!(probe_head.starts_with("HTTP/1.1 200"), "{probe_head}");
+    tokio::time::timeout(Duration::from_secs(10), read_first_stream_event(&mut probe))
+        .await
+        .expect("probe stream emits an event")
+        .expect("read probe stream event");
+    open_streams.push(probe);
 
-    drop(first);
-    drop(second);
+    drop(open_streams);
     tokio::time::timeout(Duration::from_secs(2), provider_stopped_rx)
         .await
         .expect("provider observes downstream cancellation")

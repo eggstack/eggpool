@@ -206,7 +206,7 @@ of them, and they are not the same limit:
    client. The number of accounts is therefore not the number of physical
    connection pools.
 3. **The retained ingress-byte budget.** The process bounds the raw request
-   bytes it holds at once. It is a
+   bytes it holds at once; see "The retained raw-body budget" below. It is a
    byte reservation, not a count of open streams.
 
 The `public` prerequisite - an upstream fan-in of at least 64 on one enabled
@@ -261,6 +261,61 @@ The effective ceiling is never a number only the code knows: the console
 states both effective values and their source on the profiles page
 (`/profiles`), and a declared public posture prints one startup notice
 naming them.
+
+### The retained raw-body budget
+
+Two different limits bound an inference request, and they are independent.
+
+`server.max_request_body_bytes` is the **live per-request maximum**: the
+largest body one caller may send. It is live-reloadable, and a request above
+the limit its generation holds is refused with `413` before the body is
+collected.
+
+The **retained raw-byte budget** is the resource bound on what the process
+holds at once. It is not a configuration leaf, and it is not a promise that a
+request inside the per-request maximum is admitted.
+
+| Posture | Aggregate retained raw bytes | Per-user share |
+|---|---|---|
+| `local` and `inherit` | `min(max(64 MiB, server.max_request_body_bytes), 256 MiB)` | none |
+| `public`, explicitly declared | 512 MiB | 64 MiB |
+
+The `public` row applies only to an instance that explicitly declares
+`[deployment].capacity = "public"`. An inherited public deployment profile
+keeps the `local`/`inherit` row, exactly as it keeps every other local
+default.
+
+Under a declared public posture a user's retained bytes are charged to that
+user, so one user cannot take the whole instance's budget. The aggregate
+ceiling stays authoritative: when it is exhausted, every user is refused until
+reservations are released. The per-user share bounds one user; it never
+reserves capacity for another.
+
+Selector re-serialization is charged to the authenticated user of the original
+request - not to a shared selector identity and not to a separate budget - and
+counts toward both that user's 64 MiB share and the process-wide 512 MiB
+ceiling.
+
+These two values are code-owned design choices for a declared public posture.
+They are not derived from a representative-memory measurement, and they are
+not an exact process-RSS bound.
+
+A byte-budget refusal is the instance's existing backpressure refusal: the
+same `429`, the same `Retry-After`, and a bounded detail that names only the
+scope that was exhausted. The `X-EggPool-Admission-Scope` header tells the
+scopes apart:
+
+| Scope | Meaning |
+|---|---|
+| `body_global` | the process-wide retained-byte ceiling is exhausted |
+| `body_principal` | this user's own share is exhausted |
+| `body_principal_state_capacity` | the tracked-principal limit is reached, so a new user cannot be tracked |
+
+The existing rate scopes are unchanged, so a rate refusal and a byte refusal
+stay distinguishable without publishing any count or identity.
+
+The reservation follows the retained request bytes, not the response. A
+streamed answer may still be open after its request body has been released.
 
 ### Retention pacing
 

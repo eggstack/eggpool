@@ -24,6 +24,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ingress-byte reservation instead of publishing a combined open-stream
   bound. The enabled-account prerequisite is described as the validation
   arithmetic it is, not as a count of physical connections.
+- **A declared public capacity posture bounds retained request bytes per
+  user.** The process-wide raw-body budget was a single counter, so one
+  caller could hold every retained request byte the instance allowed. Under
+  an explicitly declared public posture the budget is now bounded twice: a
+  512 MiB process-wide ceiling and a 64 MiB share per authenticated user,
+  with an internal selector serialization charged to the user whose request
+  caused it. Both values are code-owned; no configuration leaf was added. The
+  aggregate ceiling stays authoritative, so an exhausted instance still
+  refuses every caller until reservations are released, and the per-user
+  share never reserves capacity for another caller. A byte-budget refusal is
+  the instance's existing backpressure refusal - the same `429`, the same
+  `Retry-After` - and the `X-EggPool-Admission-Scope` header now separates
+  the exhausted global byte ceiling, the exhausted per-user share, and the
+  tracked-principal limit from each other and from short-window rate
+  limiting, without publishing a count or an identity. The configured
+  per-request maximum stays a maximum, not an admission promise, and
+  `local` and `inherit` keep the aggregate formula and the no-share
+  behaviour they had.
 - **A declared public capacity posture supplies the admission rate the operator
   left unset.** The short-window admission limiter had two operator-facing
   rate leaves and no default, so an instance that declared the public

@@ -340,6 +340,32 @@ pub fn declared_capacity_scenario(
     })
 }
 
+/// The code-owned process-wide ceiling on retained raw inference request
+/// bytes for a declared public capacity posture.
+///
+/// This is a resource bound, not an authorization or a rate limit. It is
+/// deliberately independent of `server.max_request_body_bytes`: the
+/// configured per-request maximum is an upper bound on one accepted body, and
+/// the aggregate ceiling bounds what the process retains at once. A
+/// configured request limit above this ceiling is therefore refused by the
+/// byte budget rather than admitted.
+///
+/// The value is a code-owned design choice for a declared public posture.
+/// It is not derived from a representative-memory measurement, and it is not
+/// an exact process-RSS bound.
+pub const PUBLIC_RAW_BODY_AGGREGATE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+
+/// The code-owned per-user share of the declared public raw-body ceiling.
+///
+/// One eighth of the aggregate ceiling. A principal may not hold more than
+/// this share of retained raw request bytes, including the bytes an internal
+/// selector serialization retains on its behalf.
+///
+/// The aggregate ceiling stays authoritative: when it is exhausted, every
+/// principal is refused until reservations are released. This constant
+/// bounds one principal; it never reserves capacity for another.
+pub const PUBLIC_RAW_BODY_PER_USER_BUDGET_BYTES: usize = PUBLIC_RAW_BODY_AGGREGATE_BUDGET_BYTES / 8;
+
 // `MissingPrerequisite` deliberately retains its existing static diagnostic
 // contract. These schema paths avoid revealing an account or provider secret.
 const CAPACITY_FAN_IN_PREREQUISITE: &str =
