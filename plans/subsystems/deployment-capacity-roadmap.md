@@ -538,10 +538,57 @@ prototyped implementation was reverted, and the outcome is recorded in
 `plans/adrs/ADR-0040-public-serving-concurrency-supports-no-change.md` and
 `plans/closure/deployment-capacity/009-status.md`. The constraint the
 experiment identified is the provider fan-in, not the transport ceiling: the
-server's observed peak open streams stayed at or below 34 against a
-32-connection fan-in, and the shipped ceilings refused nothing.
+paced-stream fixture's own observed peak stayed at or below 34 active
+streams against a 32-connection fan-in, and the shipped ceilings refused
+nothing. The runner's stabilization window is 3.0 seconds; the `diag` cells
+tested whether a 30-second window changed the outcome, and the runner never
+applied one.
 
 Deferred work: caps and queueing remain `routing-policy-capacity` M003.
+
+### Milestone 10 — M009 evidence claims and record corrections
+
+Class: infrastructure
+
+Objective: the M009 evidence index, its closure record, the M008 closure
+record, and the M008 operator document state exactly what the retained reports
+and the shipped runner contain, and the runner records the stabilization
+window and the declared posture those claims need.
+
+Dependencies: M008 and M009 (hard, closed). `public-deployment` M008 stays
+blocked and is not touched; it is no dependency of this corrective.
+
+Deliverable boundary: eight corrections in the M009 record, the evidence
+index, the M008 record, and `docs/deployment.md`; a
+`--stabilization-seconds` flag with its unchanged default, the window and the
+posture stamped on every report the runner writes, and the counter's source
+documented; the M008 record held to the citation guard with symbol anchors;
+one record-claim guard; the M009 resolution sentence, row 10, and the registry
+rows. No request-path, runtime, transport, storage, or configuration change.
+
+User or operator value: a reviewer or operator reads the evidence the code
+actually supports, and the next run can record the window and the posture the
+current claims assume.
+
+Exit conditions: every corrected sentence is supported by the report or the
+code it cites; the runner records the window and the posture; the guards fail
+on the old sentences and on a stale citation, and pass on the corrected
+records; the full serial matrix passes.
+
+Implementation resolution: every work package is implemented and the change
+set is committed as `8116ab1b`. The runner offers
+`--stabilization-seconds` with its unchanged 3.0-second default, stamps the
+window it used on a completed benchmark report, and records the window and
+the declared posture on a failed cell. The M009 record, its evidence index, the M008
+record, and `docs/deployment.md` carry the eight corrections. The M008 record
+joins the citation guard with two symbol anchors, and a record-claim guard
+holds the corrected sentences. The corrective is recorded through
+`plans/closure/deployment-capacity/010-status.md`. No request-path, runtime,
+transport, storage, or configuration behavior changed.
+
+Deferred work: re-running the `diag` cells and the local paced-stream
+controls, which needs representative hardware; and the convergence-failure
+attribution, which belongs to the request-lifecycle owners.
 
 ## 8. Cross-cutting requirements
 
@@ -627,3 +674,4 @@ ADR or removed from the documentation.
 | 7 | closed | `plans/implementation/deployment-capacity/007-closure-evidence-and-roadmap-reconciliation.md` | `plans/closure/deployment-capacity/007-status.md` | None; M001–M004 are closed. |
 | 8 | closed | `plans/implementation/deployment-capacity/008-declared-envelope-concurrency-diagnostics.md` | `plans/closure/deployment-capacity/008-status.md` | None; M001 is closed. |
 | 9 | closed | `plans/implementation/deployment-capacity/009-evidence-gated-public-serving-concurrency.md` | `plans/closure/deployment-capacity/009-status.md` | None; the comparison ran and closed with a negative outcome: no runtime flavor and no transport ceiling changed (ADR-0040), and the implementation was reverted. The retained evidence is under `artifacts/qualification/deployment-capacity-m009/`. |
+| 10 | closed | `plans/implementation/deployment-capacity/010-m009-evidence-claims-and-record-corrections.md` | `plans/closure/deployment-capacity/010-status.md` | None. Closed through `plans/closure/deployment-capacity/010-status.md`: the record's evidence claims, the runner's window and posture, the M008 citations, and the startup-indent sentence. No production behavior change. |

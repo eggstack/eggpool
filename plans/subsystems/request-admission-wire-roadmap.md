@@ -468,6 +468,29 @@ Deferred work: runtime and downstream transport concurrency belongs to
 `deployment-capacity` M009 and ADR-0039; queueing and overflow belong to
 `routing-policy-capacity` M003.
 
+### Milestone 014 — M013 closure citation correction
+
+Class: infrastructure
+
+Objective: the M013 closure record's three source citations name the code they
+describe, and the record is held to the closure-citation guard.
+
+Dependencies: M013 (hard, closed). No other milestone declares it.
+
+Deliverable boundary: the three citations and the identifiers beside them, the
+record's entry in the closure-citation guard, three append-only symbol anchors,
+row 14, and the registry rows. No budget, refusal, gate, release, or protocol
+behavior changes.
+
+User or operator value: a reviewer who follows a citation reaches the code the
+record describes instead of a neighboring block.
+
+Exit conditions: each cited line contains the symbol the record names; the
+guard fails when a cited line stops containing it and passes on the corrected
+record; the record keeps its `closed` disposition and sections 1 through 12.
+
+Deferred work: none.
+
 ## 11. Completion definition
 
 M001 is closed on its recorded body-admission evidence. M002–M005 are closed on the extraction, fidelity/provenance, and cleanup evidence recorded in their closure files. Explicit user direction reopened the roadmap for M006, the bounded external semantic-producer consumer contract. M006 now preserves EggPool behavior while exposing a source-neutral canonical origin, consumer-oriented encode/options seam, bounded completed-tool-call accumulation, source-isolated consumer evidence, and immutable downstream pin `f05b18b7358d9a4125d1e20c491151eec265e403`; the roadmap is closed again.
@@ -516,6 +539,7 @@ closing.
 | 011 — canonical usage cache accounting | closing | `plans/implementation/request-admission-wire/011-canonical-usage-cache-accounting.md` | `plans/closure/request-admission-wire/011-status.md` | none; ADR-0037 accepted. Implemented at baseline `ef9e8975`; the audit at baseline `b407ea6c` found four boundary cases, so the milestone is not closed and the record reads corrective pass required. |
 | 012 — canonical usage boundary cases | closed | `plans/implementation/request-admission-wire/012-canonical-usage-boundary-cases.md` | `plans/closure/request-admission-wire/012-status.md` | none; ADR-0037 is accepted and decides both boundary cases. Implemented and closed at baseline `2078f679`. |
 | 013 — principal-scoped raw-body admission | closed | `plans/implementation/request-admission-wire/013-principal-scoped-body-admission.md` | `plans/closure/request-admission-wire/013-status.md` | None; resource admission and capacity posture prerequisites are closed. |
+| 014 — M013 closure citation correction | ready | `plans/implementation/request-admission-wire/014-m013-closure-citation-correction.md` | — | None; M013 is closed. Corrective from the 2026-12-13 review: the record's three citations resolve 49 and 14 lines before the code they name. |
 
 
 ## 13. Wire-kernel extraction extension
