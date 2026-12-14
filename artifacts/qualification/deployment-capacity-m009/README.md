@@ -15,9 +15,12 @@ current tree.
 
 ADR-0039 requires a comparable comparison under an explicitly declared
 `[deployment].capacity = "public"` posture before any production change.
-The comparison is a 2x2 factorial over the two candidate dimensions, with
+The comparison ran two arms at client concurrency 64, 256, and 1024, with
 three repetitions per cell, interleaved and order-alternated so that host
-drift affects both arms of every pair:
+drift affects both arms of every pair. It is not a full 2x2 factorial over
+the grid: the two 4,096-ceiling arms ran only at concurrency 1025, the
+four-thread/1,024-ceiling arm has no 1025 cell, and six local cells ran at
+concurrency 16.
 
 | Arm | Runtime flavour | Transport ceilings | Binary |
 |---|---|---|---|
@@ -38,8 +41,9 @@ the decision, because it was measured about an hour before the paired grid.
 
 ## Workload
 
-- Declared posture: `[deployment].capacity = "public"` (recorded in every
-  report's own `environment.declared_capacity_posture`).
+- Declared posture: `[deployment].capacity = "public"` (recorded in 69 of
+  the 108 retained JSON files' own `environment.declared_capacity_posture`;
+  the 39 that carry none are the failed cells and the discarded stubs).
 - Fixture: `tests/tooling/fixtures/qualification/sbc-benchmark-public.toml`,
   two enabled accounts, one provider with `max_connections = 32`.
 - Provider latency profile: `paced-stream`.
@@ -53,9 +57,9 @@ the decision, because it was measured about an hour before the paired grid.
 |---|---|
 | `baseline/` | The shipped baseline binary's matrix: the declared-public paced-stream cells (concurrency 1, 2, 4, 8, 16, 64, 256, 1024) and the local-posture finite control (concurrency 1, 2, 4, 8, 16). |
 | `grid/` | The paired control/candidate grid: 33 cells, each with its runner report and its monitor transcript (`*.monitor.txt`). |
-| `diag/` | The 30-second-stabilization diagnostic: 10 cells, to test whether the convergence failures at concurrency 1024 and 1025 were caused by the runner's 3-second stabilization window. |
+| `diag/` | The stabilization diagnostic: 10 cells named `-stab30-`, to test whether the convergence failures at concurrency 1024 and 1025 were caused by the runner's stabilization window. The runner applied its 3.0-second window throughout; the names state the 30-second window the diagnostic intended to test, and no retained report records a duration. |
 | `preauth/` | The pre-authentication occupancy probes: three runs with their own startup transcript (`*.txt`). |
-| `attribution/` | The failure-attribution cells: a pristine build of repository baseline `c5a7b4ed` measured at concurrency 1024, 1025, and 256. |
+| `attribution/` | The failure-attribution cells: a pristine build of repository baseline `c5a7b4ed` measured at concurrency 1024 (three repetitions, 1,024 workers and 1,024 requests each), 1,025 (one repetition, 1,025 workers and 1,025 requests), and 256 (one repetition, 256 workers and 256 requests). |
 | `discarded/` | Measurements that were **not** used, kept for the trail. See "Discarded measurements" below. |
 | `binaries.sha256` | The SHA-256 identity and role of every measured binary. |
 | `physical-attestation.md` | The measurement host's facts, including why it is not representative hardware. |
@@ -84,9 +88,11 @@ the shipped baseline 812 req/s (median).
 ### The two facts that decide the outcome
 
 1. **The transport ceilings were never the binding constraint.** The client
-   concurrency in these cells is a *request* concurrency. The server's
-   observed peak open streams never exceeded 34 in any cell at any
-   concurrency, because the provider fan-in is 32 upstream connections. At
+   concurrency in these cells is a *request* concurrency. The paced-stream
+   fixture's own observed peak stayed at or below 34 active streams in any
+   cell at any concurrency, because the provider fan-in is 32 upstream
+   connections; that figure is the fixture's counter, not a server-side
+   connection count. At
    client concurrency 1025 the 1024-ceiling control admitted every one of the
    1,025 requests — the cell transcripts show 2,161 request rows with 7 to
    35 left pending — and the one completed 1025 cell under the 4,096
@@ -122,19 +128,28 @@ twice the resident memory) for no measured workload benefit.
 The cells that failed at client concurrency 1024 and 1025 failed with
 `benchmark state did not converge after stabilization`: a small number of
 admitted requests remained `pending` with an active reservation after the
-run. The failure affects every arm equally, survives a 30-second
-stabilization window (`diag/`), and reproduces with a build that carries none
-of the M009 code path.
+run. The failure affects every arm equally, survives the runner's
+3.0-second stabilization window (`diag/`), and reproduces with a build that
+carries none of the M009 code path. The `-stab30-` names state the window
+the diagnostic intended to test; the runner never applied 30 seconds, and the
+retained reports record no duration.
 
 `attribution/` settles where it comes from. A pristine build of repository
 baseline `c5a7b4ed` (`eggpool-head-c5a7b4ed`) was measured on the same host
 with the same procedure:
 
-| Cell | Result | Requests left pending with an active reservation |
-|---|---|---|
-| concurrency 1024, three repetitions | 3 of 3 failed | 104, 1, 78 |
-| concurrency 1025, one repetition | failed | 16 |
-| concurrency 256, one repetition | passed | 0 |
+| Cell | Result | Workers / requests per cell | Requests left pending with an active reservation |
+|---|---|---|---|
+| concurrency 1024, three repetitions | 3 of 3 failed | 1,024 / 1,024 | 104, 1, 78 |
+| concurrency 1025, one repetition | failed | 1,025 / 1,025 | 16 |
+| concurrency 256, one repetition | passed | 256 / 256 | 0 |
+
+The attribution matrix is not a matched pair with the grid: the grid's
+concurrency-256 cells issued 1,000 requests where the attribution cell
+issued 256, and its concurrency-1024 cells issued 1,024. Every cell records
+its own `request_count` and `client_concurrency`, so an attribution row is
+read as its own matrix and is never compared with a grid cell of a different
+count.
 
 So the failure is a property of the shipped baseline at the top of the
 measured concurrency range, not of any candidate and not of the M009 work.

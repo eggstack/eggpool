@@ -52,9 +52,10 @@ Two measured facts decide it.
 
 First, the transport ceilings were never the binding constraint on the
 measured workload. Client concurrency in these cells is a request
-concurrency; the server's observed peak open streams never exceeded 34 at
-any concurrency up to 1025, because the provider fan-in is 32 upstream
-connections. No measurement reached a transport ceiling: the one completed
+concurrency; the paced-stream fixture's own observed peak stayed at or below
+34 active streams at any concurrency up to 1025, because the provider fan-in
+is 32 upstream connections. That figure is the fixture's counter, not a
+server-side connection count. No measurement reached a transport ceiling: the one completed
 cell at client concurrency 1025 served all 1,025 requests with HTTP `200`
 (`transport_ceiling_status_counts` is `{"200": 1025}`), no cell at any
 concurrency records a client-side status other than `200`, and the
@@ -88,14 +89,14 @@ again, and the M009 tests are gone. The decision is recorded in ADR-0040.
 
 | Requirement | Evidence | Result | Notes |
 |---|---|---|---|
-| The baseline explicitly records `[deployment].capacity = "public"` rather than inferring it from the exposure profile | `artifacts/qualification/deployment-capacity-m009/grid/*.json`, field `environment.declared_capacity_posture`; `scripts/qualification_sbc.py` (`_declared_capacity_posture`) | pass | Every retained report records the declared posture as `public`; the fixture declares it and the runner records it. |
+| The baseline explicitly records `[deployment].capacity = "public"` rather than inferring it from the exposure profile | `artifacts/qualification/deployment-capacity-m009/grid/*.json`, field `environment.declared_capacity_posture`; `scripts/qualification_sbc.py` (`_declared_capacity_posture`) | partial | The fixture declares the posture and the runner records it after it renders the fixture, so 69 of the 108 retained JSON reports carry it. The 39 that do not are the 11 failed grid cells, 9 `diag` reports, 4 `attribution` reports, 3 `preauth` probes, 10 `discarded` reports, and 2 failed baseline cells; the runner writes the field on the completed report path only, and no retained report may be rewritten to carry it. |
 | Baseline and candidate share host, declared posture, workload, provider topology, storage, and measurement procedure | `artifacts/qualification/deployment-capacity-m009/README.md`; `physical-attestation.md`; the `*.monitor.txt` transcripts | pass | One guest, one fixture, one paced-stream profile, one 32-connection provider fan-in, one NVMe database, one procedure. The cells of a pair were interleaved with alternating order so host drift hit both arms; guest CPU steal was 0 in every cell. |
 | Finite and open-stream results are reported separately | The reports' `benchmark.runs.concurrent_native_responses_streaming` and `benchmark.runs.concurrent_native_responses_finite` entries | pass | The two run kinds are separate entries in every report, and this record quotes them separately. |
-| Measure 64, 256, and 1,024 simultaneously open streams plus a bounded cell above the current ceiling | `artifacts/qualification/deployment-capacity-m009/grid/` | pass | Concurrency 64, 256, and 1024 with three repetitions each, plus 1025 as the bounded cell above the shipped in-flight ceiling. |
-| Repeat the M008 protocol and keep the local/inherit controls | `grid/local-ctl-rt0-c1024-c16-r*.json`, `grid/local-cand-rt4-c4096-c16-r*.json`, `baseline/control-local-finite-c16-r*.json` | pass | The local-posture finite control is unchanged by the candidates: median 822 req/s (control), 810 req/s (candidate C), 812 req/s (shipped baseline). |
+| Measure 64, 256, and 1,024 simultaneously open streams plus a bounded cell above the current ceiling | `artifacts/qualification/deployment-capacity-m009/grid/` | partial | The grid measures concurrent client requests at 64, 256, and 1024 with three repetitions each, plus 1025 as the bounded cell above the shipped in-flight ceiling, and it records the paced-stream fixture's own observed peak of active streams. No cell measured the server's simultaneously open streams, so the requirement as written is covered only in part. |
+| Repeat the M008 protocol and keep the local/inherit controls | `grid/local-ctl-rt0-c1024-c16-r*.json`, `grid/local-cand-rt4-c4096-c16-r*.json`, `baseline/control-local-finite-c16-r*.json` | partial | The local-posture finite control is unchanged by the candidates: median 822 req/s (control), 810 req/s (candidate C), 812 req/s (shipped baseline). All six local cells report `concurrent_native_responses_streaming` as `not-measured`, because the paced-stream profile is opt-in and the local cells ran without it, so only the finite control ran at concurrency 16. |
 | Record failed or unreachable cells as such; no incomplete cell is called a pass | `grid/ctl-rt0-c1024-c1024-r1.json`, `grid/cand-rt4-c1024-c1024-r1.json`, `grid/*-c1025-*.json`, `diag/` | pass | 11 of the 33 grid cells failed the runner's convergence check; every one is recorded as `fail` with its reason and none is counted as a pass. |
 | Attribute a failure rather than leave it floating between the arms | `artifacts/qualification/deployment-capacity-m009/attribution/` | pass | A pristine build of repository baseline `c5a7b4ed`, measured on the same host with the same procedure, fails 3 of 3 cells at concurrency 1024 and the 1025 cell, and passes the concurrency-256 cell with no pending request. The failure is a property of the shipped baseline at the top of the measured range, not of any candidate and not of this milestone's work. |
-| Inspect the SQLite gate and CPU before attributing a bottleneck | The reports' `resource_samples` and `repeated_run_stability`; the `*.monitor.txt` transcripts | pass | The observed open streams stayed at or below 34 against a 32-connection provider fan-in, and the single SQLite gate, the streaming bridge, and the routing lock were untouched, so the constraint is identified rather than guessed. |
+| Inspect the SQLite gate and CPU before attributing a bottleneck | The reports' `resource_samples` and `repeated_run_stability`; the `*.monitor.txt` transcripts | pass | The fixture's observed stream peak stayed at or below 34 against a 32-connection provider fan-in, and the single SQLite gate, the streaming bridge, and the routing lock were untouched, so the constraint is identified rather than guessed. |
 | Record the actual transport and application outcomes at and beyond the observed ceiling, including the producing layer, and do not assume a status code | `artifacts/qualification/deployment-capacity-m009/preauth/preauth3-*.json` and their `*.txt` startup transcripts | partial | The probe's actual outcome is recorded without assuming a status: 570 of 1,200 unauthenticated connections were closed by the server with EOF and **zero** response bytes, 630 stayed open on the client side, and no connection received a status. The server's held-connection count never reached the 1,024 connection budget, so the at-ceiling outcome was not reached and is not observed here; the ceiling-exhaustion path stays where it is, in the pinned upstream server's accept loop, and is unchanged by this milestone. |
 | A separate accepted implementation decision exists before any production change | `plans/adrs/ADR-0040-public-serving-concurrency-supports-no-change.md` | pass | Accepted. It records the no-go and keeps the shipped runtime and ceilings. |
 | Document the exact candidate limits, worker count, prototype revision, and benchmark protocol — chosen from the experiment, not written into the plan | `artifacts/qualification/deployment-capacity-m009/binaries.sha256`; `README.md` | pass | The candidates were four worker threads and 4,096 ceilings, compiled into each binary and verified per cell from the server's own startup line and thread count. The plan states no candidate number. |
@@ -257,8 +258,10 @@ the attribution cells are retained under
 - **The runner's convergence check.** At client concurrency 1024 and 1025,
   a small number of admitted requests remained `pending` with an active
   reservation after the run, and the runner reported the cell as a failure.
-  The failure is identical across every arm and survives a 30-second
-  stabilization window (`diag/`, ten cells). It reproduces with a pristine
+  The failure is identical across every arm and survives the runner's
+  3.0-second stabilization window (`diag/`, ten cells). The `-stab30-` cell
+  names state the window the diagnostic intended to test; the runner never
+  applied 30 seconds, and the retained `diag` reports record no duration. It reproduces with a pristine
   build of repository baseline `c5a7b4ed` measured on the same host with the
   same procedure: 3 of 3 cells at concurrency 1024 and the concurrency-1025
   cell failed there, while the concurrency-256 cell passed with no pending
@@ -326,14 +329,22 @@ the attribution cells are retained under
   workload, not by the transport ceiling. An operator who needs more
   concurrent streams must change the provider's connection budget or the
   provider topology.
+- ADR-0040's Context paragraph describes a 2x2 factorial with three
+  repetitions per cell and calls the deciding figure the server's observed
+  open streams. That description is superseded as a factual matter by this
+  record's corrected §2 and §10: the grid ran two arms at 64, 256, and 1024,
+  the two 4096 arms only at 1025, and six local cells at concurrency 16; the
+  deciding figure is the paced-stream fixture's counter. Accepted ADRs are
+  immutable, so the erratum is recorded here and in the roadmap, and
+  ADR-0040's Decision is unchanged.
 
 ## 10. Unresolved findings
 
 | Severity | Finding | Impact | Required action |
 |---|---|---|---|
-| High — rejected candidate result, not a current production defect | The four-thread worker pool did not improve the measured envelope: it was within run-to-run spread at concurrency 64, worse on throughput at 256, and worse on the latency percentiles with fewer passing repetitions at 1024. | The candidate cannot be shipped, and no candidate may be presented as an improvement. | None. ADR-0040 rejects the candidate; any future candidate must repeat the paired comparison under the same conditions. |
+| High — rejected candidate result, not a current production defect | The four-thread worker pool did not improve the measured envelope: it was within run-to-run spread at concurrency 64, worse on throughput at 256, and worse on the latency percentiles with fewer passing repetitions at 1024. | The candidate cannot be shipped, and no candidate may be presented as an improvement. | Resolved: ADR-0040 rejects the candidate; any future candidate must repeat the paired comparison under the same conditions, and no candidate may be presented as an improvement. |
 | Medium | The measurement host was a virtualised Linux guest, not the reference bare-metal host recorded in `plans/closure/on-prem-concurrency-performance/002-status.md`. | Every figure in the retained evidence is qualified as a virtualised-host measurement, and no public serving envelope may be published from it. | Re-run the paired comparison on representative hardware before any future runtime or ceiling change is considered, and keep the fan-in recorded. |
-| Medium | At client concurrency 1024 and 1025 the runner's convergence check failed: a bounded number of admitted requests (1 to 104 of 1,025) remained `pending` with an active reservation. The failure affects every arm equally, survives a 30-second stabilization window, and reproduces with a pristine build of repository baseline `c5a7b4ed` (3 of 3 cells at concurrency 1024 and the concurrency-1025 cell failed there; the concurrency-256 cell passed with no pending request). | The two highest-concurrency cells cannot be read as passes, and the cause is unattributed. No shipped capability depends on it, because this milestone changed nothing. | Attribute the failure to a layer and to the request-lifecycle owners, then register a milestone under the owning roadmap. This record registers no corrective plan of its own. |
+| Medium | At client concurrency 1024 and 1025 the runner's convergence check failed: a bounded number of admitted requests (1 to 104 of 1,025) remained `pending` with an active reservation. The failure affects every arm equally, survives the runner's 3.0-second stabilization window (the retained `diag` reports record no duration), and reproduces with a pristine build of repository baseline `c5a7b4ed` (3 of 3 cells at concurrency 1024 and the concurrency-1025 cell failed there; the concurrency-256 cell passed with no pending request). | The two highest-concurrency cells cannot be read as passes, and the cause is unattributed. No shipped capability depends on it, because this milestone changed nothing. | Attribute the failure to a layer and to the request-lifecycle owners, then register a milestone under the owning roadmap. This record registers no corrective plan of its own. |
 | Medium | `public-deployment` M008 remains `blocked` on representative hardware. | The paced-stream public-profile matrix is still not published, so the instance still has no documented public envelope. | Close `plans/closure/public-deployment/008-status.md` on representative hardware. This milestone's evidence does not close it. |
 | Low | The comparison tooling cannot drive a real comparison without a Linux host and a released binary, so it is exercised only by the tooling tests here. | The tooling is prepared but rarely run. | Run it on the hardware M008 package D uses when that milestone runs. |
 
@@ -354,6 +365,14 @@ The milestone's dependency edge on `public-deployment` M008 is recorded as
 partially discharged: M009 collected its own posture-labeled paced-stream
 baseline, as §2 allows, and M008 stays blocked on representative hardware
 for its own package D. Nothing in this closure unblocks M006 or M008.
+
+The evidence claims this record can correct from its own reports are
+corrected in place: the deciding figure is the paced-stream fixture's
+counter, the local paced-stream controls are `not-measured`, the
+stabilization window the runner used is 3.0 seconds, and the posture is
+recorded on the completed report path. The six local paced-stream controls
+stay `not-measured` until they run on representative hardware; that re-run
+is future evidence and is not registered by this record.
 
 ## 12. Registry updates
 

@@ -34,6 +34,7 @@ from scripts.qualification_sbc import (
     SCHEMA_V1,
     SCHEMA_V2,
     SCHEMA_VERSION,
+    STABILIZATION_SECONDS,
     TRANSLATED_STREAMING_CASE,
     CommandResult,
     DiagnosticSample,
@@ -195,6 +196,75 @@ def test_m008_worker_ceiling_is_bounded_and_defaults_stay_unchanged() -> None:
             concurrency_workers=CONCURRENCY_WORKERS_MAX + 1,
             concurrency_requests=CONCURRENCY_WORKERS_MAX + 1,
         )
+
+
+def test_m010_stabilization_window_defaults_and_reaches_the_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from scripts.qualification_sbc import _parser
+
+    parser = _parser()
+    args = parser.parse_args(["--binary", "/not/a/candidate"])
+    assert STABILIZATION_SECONDS == 3.0
+    assert args.stabilization_seconds == STABILIZATION_SECONDS
+    assert "--stabilization-seconds" in parser.format_help()
+
+    recorded: dict[str, object] = {}
+
+    def record(**kwargs: object) -> dict[str, object]:
+        recorded.update(kwargs)
+        return {"status": "pass"}
+
+    monkeypatch.setattr("scripts.qualification_sbc.run_qualification", record)
+    output = tmp_path / "stamped.json"
+    assert (
+        main(
+            [
+                "--binary",
+                "/not/a/candidate",
+                "--stabilization-seconds",
+                "12.5",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert recorded["stabilization_seconds"] == 12.5
+    assert json.loads(output.read_text(encoding="utf-8")) == {"status": "pass"}
+
+    with pytest.raises(ValueError, match="greater than zero"):
+        run_qualification(binary=Path("/not/a/candidate"), stabilization_seconds=0.0)
+
+
+def test_m010_failed_cell_records_the_window_and_the_posture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def refuse(**_kwargs: object) -> dict[str, object]:
+        raise QualificationError("synthetic cell failure")
+
+    monkeypatch.setattr("scripts.qualification_sbc.run_qualification", refuse)
+    output = tmp_path / "failed.json"
+    assert (
+        main(
+            [
+                "--binary",
+                "/not/a/candidate",
+                "--config-fixture",
+                str(PUBLIC_BENCHMARK_FIXTURE),
+                "--stabilization-seconds",
+                "7.5",
+                "--output",
+                str(output),
+            ]
+        )
+        == 1
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["status"] == "fail"
+    assert report["reason"] == "synthetic cell failure"
+    assert report["environment"]["declared_capacity_posture"] == "public"
+    assert report["repeated_run_stability"]["stabilization_seconds"] == 7.5
 
 
 def test_mixed_provider_latency_buckets_remain_unchanged() -> None:

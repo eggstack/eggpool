@@ -35,6 +35,14 @@ counts and sanitized mount classes. p99 is emitted only with at least 1000
 concurrent request observations. Competing writes have explicit rate and total
 volume caps and run only during the concurrent batch.
 
+`observed_peak_open_streams` is the loopback fixture's own paced-stream
+counter, not a server-side connection count: the fixture records how many paced
+streams it is serving at once, so the figure describes the workload the runner
+generated. The stabilization window each wait used is recorded as
+`repeated_run_stability.stabilization_seconds` on a report whose benchmark
+stability summary is written, and on a failure report; it defaults to
+`STABILIZATION_SECONDS` and is supplied by `--stabilization-seconds`.
+
 The command is intentionally refused unless Linux/aarch64 and a device-tree
 board model are visible. This prevents a hosted ARM VM from being reported as
 the mandatory physical SBC evidence.
@@ -3077,6 +3085,9 @@ def _concurrent_open_stream_benchmark(
         "completed_count": completed,
         "timed_out_count": timed_out,
         "failed_count": request_count - completed,
+        # The fixture's own paced counter, not a server-side connection
+        # count: the loopback provider records how many paced streams it is
+        # serving at once, so this figure describes the generated workload.
         "observed_peak_open_streams": fixture_streams["peak_active_streams"],
         "timings": _timing_summary(elapsed_ms, ttft_ms),
         "transport_ceiling_status_counts": status_counts,
@@ -3395,6 +3406,19 @@ def _declared_capacity_posture(content: str) -> str | None:
     return None
 
 
+def _fixture_capacity_posture(fixture: Path) -> str | None:
+    """Return the posture a fixture declares, or `None` when it is unreadable.
+
+    A failed cell keeps the posture it ran under, so the stub is read from the
+    same fixture the run would have rendered. Failure is not an error here: a
+    report that cannot name the posture states `None` rather than guessing one.
+    """
+    try:
+        return _declared_capacity_posture(fixture.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return None
+
+
 def _render_fixture(
     fixture: Path,
     destination: Path,
@@ -3589,12 +3613,15 @@ def run_qualification(
     admission_fairness_rate_per_minute_per_principal: int | None = None,
     target_class: str = "sbc",
     provider_latency_profile: str = "instant",
+    stabilization_seconds: float = STABILIZATION_SECONDS,
 ) -> dict[str, Any]:
     """Run SBC qualification and return a bounded machine-readable report."""
     if benchmark_samples < 0 or benchmark_samples > BENCHMARK_MAX_SAMPLES:
         raise ValueError(
             f"benchmark sample count must be 0 or 1..{BENCHMARK_MAX_SAMPLES}"
         )
+    if not stabilization_seconds > 0:
+        raise ValueError("stabilization seconds must be greater than zero")
     if not 1 <= concurrency_workers <= CONCURRENCY_WORKERS_MAX:
         raise ValueError(
             f"concurrency workers must be between 1 and {CONCURRENCY_WORKERS_MAX}"
@@ -4583,7 +4610,7 @@ def run_qualification(
                                 benchmark_process,
                                 database,
                                 diagnostic_runtime_url,
-                                duration=STABILIZATION_SECONDS,
+                                duration=stabilization_seconds,
                                 include_peak=True,
                             )
                             samples.append(stabilized)
@@ -4696,7 +4723,7 @@ def run_qualification(
                             benchmark_process,
                             database,
                             diagnostic_runtime_url,
-                            duration=STABILIZATION_SECONDS,
+                            duration=stabilization_seconds,
                             include_peak=True,
                         )
                         samples.append(stabilized)
@@ -4813,7 +4840,7 @@ def run_qualification(
                         database,
                         diagnostic_runtime_url,
                         session_cookie=diagnostic_session_cookie,
-                        duration=STABILIZATION_SECONDS,
+                        duration=stabilization_seconds,
                         include_peak=True,
                     )
                     samples.append(stabilized)
@@ -4917,7 +4944,7 @@ def run_qualification(
                         benchmark_process,
                         database,
                         diagnostic_runtime_url,
-                        duration=STABILIZATION_SECONDS,
+                        duration=stabilization_seconds,
                         include_peak=True,
                     )
                     samples.append(stabilized)
@@ -5110,7 +5137,7 @@ def run_qualification(
                         benchmark_sample("after-finite-tail-diagnostic")
                     benchmark_sample("after-concurrency-4")
                     benchmark_sample(
-                        "after-benchmark-stabilization", STABILIZATION_SECONDS
+                        "after-benchmark-stabilization", stabilization_seconds
                     )
                     stabilized = benchmark_snapshots[-1]
                     if stabilized["pending_requests"] not in {0, None} or stabilized[
@@ -5342,6 +5369,7 @@ def run_qualification(
                 report["repeated_run_stability"] = {
                     "status": "pass",
                     "samples": len(samples),
+                    "stabilization_seconds": stabilization_seconds,
                     "logical_leaks": False,
                     "rss_bytes": [sample["rss_bytes"] for sample in samples],
                     "fd_counts": [sample["open_fd_count"] for sample in samples],
@@ -5489,6 +5517,16 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "Loopback upstream service profile; mixed cycles 0/0/0/10/10/50 ms, "
             "paced-stream delays first byte and paces native Responses deltas."
+        ),
+    )
+    parser.add_argument(
+        "--stabilization-seconds",
+        type=float,
+        default=STABILIZATION_SECONDS,
+        metavar="SECONDS",
+        help=(
+            "Stabilization wait before a settling sample, in seconds "
+            f"(default {STABILIZATION_SECONDS:g})."
         ),
     )
     parser.add_argument(
@@ -5700,6 +5738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             target_class=args.target_class,
             provider_latency_profile=args.provider_latency_profile,
+            stabilization_seconds=args.stabilization_seconds,
         )
     except (OSError, QualificationError, ValueError, sqlite3.Error) as error:
         requested_benchmark = (
@@ -5716,6 +5755,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             "manifest": MANIFEST_VERSION,
             "status": "fail",
             "reason": bounded(str(error)),
+            # A failed cell keeps the posture it ran under and the window the
+            # runner used, so a stub is readable without a second run.
+            "environment": {
+                "declared_capacity_posture": _fixture_capacity_posture(
+                    args.config_fixture
+                )
+            },
+            "repeated_run_stability": {
+                "stabilization_seconds": args.stabilization_seconds
+            },
         }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

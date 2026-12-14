@@ -172,7 +172,7 @@ check-config` and in the serving process's startup output:
   Declared-public scenario (not a measurement): effective global admission rate = 180000 requests/minute; scenario duration assumption = 1 second (illustrative); scenario concurrency = 3000 requests.
 ```
 
-The same text appears at startup, without `check-config`'s two-space indent.
+The same text appears at startup, carrying the same two-space indent `check-config` prints.
 
 The arithmetic is two steps:
 

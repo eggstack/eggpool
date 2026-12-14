@@ -13,6 +13,10 @@ operations-cli M004, and planning-governance M003 corrective milestones, so a
 record written by a later corrective milestone is held to the same rules as the
 ones it corrects.
 
+The deployment-capacity M008 record is covered because its two scenario-
+arithmetic citations resolved to lines that name neither test: the guard
+checked that a cited line exists and never what it contains.
+
 Two closure-claim rules apply to every closure record in the tree, not only to
 the ones listed above: a `closed` record may not carry a high or critical
 finding that is still unresolved, and it may not name a corrective plan that is
@@ -38,6 +42,7 @@ CLOSURE_RECORDS = tuple(
     ROOT / "plans/closure/dashboard" / "015-status.md",
     ROOT / "plans/closure/operations-cli" / "004-status.md",
     ROOT / "plans/closure/planning-governance" / "003-status.md",
+    ROOT / "plans/closure/deployment-capacity" / "008-status.md",
 )
 
 RESULT_VALUES = {"pass", "fail", "partial", "not run"}
@@ -264,6 +269,63 @@ def section_ten_severity_problems(text: str) -> list[str]:
     return _vocabulary_problems(text, 10, "Severity", SEVERITY_VALUES)
 
 
+# A citation that resolves can still name the wrong line. Each entry pins,
+# for one cited `path:line`, the symbol the record says the line contains.
+# The table stays explicit rather than generic: a rule that asked every row
+# for a backticked identifier would read a neighbouring symbol and accept a
+# different test that happens to sit near the cited line.
+ANCHORS: tuple[tuple[str, str, int, str], ...] = (
+    (
+        "plans/closure/deployment-capacity/008-status.md",
+        "rust/src/deployment.rs",
+        1082,
+        "fn declared_public_scenario_uses_the_effective_global_rate_and_one_second",
+    ),
+    (
+        "plans/closure/deployment-capacity/008-status.md",
+        "rust/src/deployment.rs",
+        1104,
+        "fn local_and_inherited_postures_do_not_get_a_scenario",
+    ),
+)
+
+
+def citation_anchor_problems(
+    text: str, record: str, path: str, line: int, symbol: str, root: Path = ROOT
+) -> list[str]:
+    """Report a citation that does not name the symbol the record attributes."""
+    problems: list[str] = []
+    cited_lines = {start for cited, start, _end in _citations(text) if cited == path}
+    if line not in cited_lines:
+        problems.append(f"{record}: the record does not cite {path}:{line}")
+    resolved = (root / path).resolve()
+    if not resolved.is_file():
+        problems.append(f"{path}:{line}: cited file does not exist in the repository")
+        return problems
+    lines = resolved.read_text(encoding="utf-8").splitlines()
+    if not 1 <= line <= len(lines):
+        problems.append(
+            f"{path}:{line}: line is outside the file's 1-{len(lines)} lines"
+        )
+        return problems
+    if symbol not in lines[line - 1]:
+        problems.append(f"{path}:{line}: the line does not contain {symbol}")
+    return problems
+
+
+def _anchor_problems() -> list[str]:
+    """Read every anchored record once and check each pinned citation."""
+    problems: list[str] = []
+    texts: dict[str, str] = {}
+    for record, path, line, symbol in ANCHORS:
+        if record not in texts:
+            texts[record] = (ROOT / record).read_text(encoding="utf-8")
+        problems.extend(
+            citation_anchor_problems(texts[record], record, path, line, symbol)
+        )
+    return problems
+
+
 def _closure_record_texts() -> list[tuple[str, str]]:
     """Read the assigned closure records with repository-relative labels."""
     records: list[tuple[str, str]] = []
@@ -320,6 +382,25 @@ def test_closure_records_use_the_template_vocabularies() -> None:
         )
     ]
     assert not problems, "closure-record vocabulary violations:\n" + "\n".join(problems)
+
+
+def test_anchored_citations_name_the_symbol_they_attribute() -> None:
+    """A cited line contains the symbol the record says it names."""
+    problems = _anchor_problems()
+    assert not problems, "unanchored closure-record citations:\n" + "\n".join(problems)
+
+
+def test_a_resolvable_but_wrong_cited_line_is_rejected() -> None:
+    """A citation that exists yet names another line fails the anchor check."""
+    record = "plans/closure/deployment-capacity/008-status.md"
+    problems = citation_anchor_problems(
+        "Evidence: `rust/src/deployment.rs:1066`.\n",
+        record,
+        "rust/src/deployment.rs",
+        1066,
+        "fn declared_public_scenario_uses_the_effective_global_rate_and_one_second",
+    )
+    assert problems, "a resolvable line that names another test was accepted"
 
 
 def test_non_line_references_are_not_citations() -> None:

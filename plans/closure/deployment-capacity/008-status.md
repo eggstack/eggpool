@@ -47,10 +47,10 @@ restart-required.
 | One pure projection for explicitly declared public capacity | `rust/src/deployment.rs:320` | pass | `declared_capacity_scenario` returns `None` unless `ResolvedCapacity::is_declared_public()`. |
 | The effective global rate comes from the single precedence authority | `rust/src/deployment.rs:320`, `rust/src/request/admission_fairness.rs:48` | pass | The projection reads `crate::request::resolve_effective_policy`; precedence is not reimplemented. |
 | A code-owned one-second scenario input, labelled as a scenario | `rust/src/deployment.rs:296` | pass | `PUBLIC_CAPACITY_DIAGNOSTIC_SCENARIO_SECONDS = 1`, documented as an illustrative input, not a measurement. |
-| Scenario arithmetic from the effective global rate | `rust/src/deployment.rs:1066` | pass | 180,000/minute resolves to 3,000/second and a scenario concurrency of 3,000 at the one-second assumption. |
-| No projection outside an explicitly declared public posture | `rust/src/deployment.rs:1088`, `rust/src/runtime.rs:4993` | pass | Declared local, inherited local, and inherited public-profile capacity all produce no projection. |
+| Scenario arithmetic from the effective global rate | `rust/src/deployment.rs:1082` | pass | `declared_public_scenario_uses_the_effective_global_rate_and_one_second`: 180,000/minute resolves to 3,000/second and a scenario concurrency of 3,000 at the one-second assumption. |
+| No projection outside an explicitly declared public posture | `rust/src/deployment.rs:1104`, `rust/src/runtime.rs:4993` | pass | `local_and_inherited_postures_do_not_get_a_scenario`: declared local, inherited local, and inherited public-profile capacity all produce no projection. |
 | A principal-only configured rate is not used as the global rate | `rust/src/request/admission_fairness.rs:575` | pass | The per-principal rate resolves to 45 and the global rate stays the code-owned public default. |
-| `check-config` shows the line for valid declared public and omits it otherwise | `rust/tests/capacity_posture.rs:103`, `rust/tests/capacity_posture.rs:122`, `rust/tests/capacity_posture.rs:143` | pass | The valid declared-public fixture still validates; local and inherited fixtures gain no line. |
+| `check-config` shows the line for valid declared public and omits it otherwise | `rust/tests/capacity_posture.rs:101`, `rust/tests/capacity_posture.rs:117`, `rust/tests/capacity_posture.rs:136` | pass | The valid declared-public fixture still validates; local and inherited fixtures gain no line. |
 | The serving process emits the line from its own config snapshot | `rust/src/runtime.rs:3071`, `rust/src/runtime.rs:3707` | pass | The line is built from the `Config` passed to `server::run_with_digest`. |
 | In detached mode the child emits the line, not the pre-detach parent | `rust/src/runtime.rs:3707`, `rust/src/operations/lifecycle.rs:116` | pass | The parent detaches through `spawn_detached`; the child is launched with `--verbose` and writes the line to its configured log. |
 | `deployment.capacity` remains restart-required | `rust/src/config_reload_policy.rs:1195` | pass | The existing classifier test is unchanged and passes. |
@@ -160,10 +160,10 @@ git diff --check
 - The line is emitted only for `ResolvedCapacity::is_declared_public()`;
   `local` and `inherit` output is unchanged and the inherited-public warning
   is preserved. Evidence: `rust/src/runtime.rs:4993`,
-  `rust/tests/capacity_posture.rs:103`.
+  `rust/tests/capacity_posture.rs:101`.
 - A configuration that passes validation still passes, and the diagnostic never
   becomes a prerequisite or a refusal. Evidence:
-  `rust/tests/capacity_posture.rs:143`.
+  `rust/tests/capacity_posture.rs:136`.
 - The three-valued posture stays single-owned in `rust/src/deployment.rs`; no
   configuration leaf and no durable state were added.
 - The effective global rate is read from the one precedence authority; neither

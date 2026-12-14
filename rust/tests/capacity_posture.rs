@@ -6,7 +6,15 @@
 //! on are missing, that `inherit` and `local` change nothing, and that the
 //! diagnostics name the configuration key that stands in the way.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use eggpool::config::Config;
 use eggpool::deployment::{
@@ -251,5 +259,82 @@ fn an_inherited_posture_never_runs_the_public_prerequisites() {
             posture: CapacityPosture::Public,
             declaration: CapacityDeclaration::Inherited,
         }
+    );
+}
+
+/// The serving process prints the scenario line with the same two-space indent
+/// check-config uses, which is what docs/deployment.md states.
+///
+/// The line is emitted by the foreground serve path under --verbose, so the
+/// test reads the process's own streams instead of asserting the formatter in
+/// isolation. The wait is bounded and the child is killed on every path.
+#[test]
+fn the_serving_process_prints_the_scenario_line_with_the_check_config_indent() {
+    let directory = tempdir().expect("temporary directory");
+    // Binding a free loopback port and releasing it keeps a concurrent test
+    // from taking the same port between the probe and the server's bind.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+    let port = listener.local_addr().expect("bound address").port();
+    drop(listener);
+    let body = config_body("public", 2, 10.0, Admission::Global)
+        .replace("port = 11300", &format!("port = {port}"));
+    let path = write_config(directory.path(), &body);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eggpool"))
+        .arg("--config")
+        .arg(&path)
+        .args(["serve", "--verbose", "--as-root"])
+        .current_dir(directory.path())
+        .env("EGGPOOL_RUNTIME_DIR", directory.path())
+        .env("EGGPOOL_PID_FILE", directory.path().join("eggpool.pid"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve starts");
+    let stdout = child.stdout.take().expect("serve stdout is piped");
+    let stderr = child.stderr.take().expect("serve stderr is piped");
+    let (sender, receiver) = mpsc::channel();
+    let stdout_sender = sender.clone();
+    let stdout_reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if stdout_sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let stderr_reader = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut startup = None;
+    while startup.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(line) if line.contains("Declared-public scenario") => startup = Some(line),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
+
+    let line = startup.expect("the serving process printed the scenario line");
+    assert!(
+        line.starts_with("  Declared-public scenario"),
+        "the startup line carries the check-config indent: {line:?}"
+    );
+    assert!(
+        line.contains("scenario concurrency = 20 requests."),
+        "the startup line carries the same scenario facts: {line:?}"
     );
 }
