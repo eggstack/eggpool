@@ -334,6 +334,18 @@ links in the navigation of `/my-account`, `/my-account/models`, and `/usage`.
 An administrator keeps the operator navigation on those pages. An administrator who signs in lands on
 `/account`, which links back to the dashboard overview.
 
+The administrator's `/account` page renders inside the console shell
+(`dashboard_standalone_page`) with the configured theme, topbar, navigation,
+`dashboard.css`, and `theme.css`; the overview link and the password and logout
+forms remain. Its password form uses the shared `.form-stack` and `.form-field`
+layout with the label above the control and help below it, states `Use at least
+12 characters.` in a `.field-help` line tied to `new_password` by
+`aria-describedby`, and has no confirmation field; field names, action, CSRF,
+autocomplete, `minlength`, `maxlength`, `required`, statuses, redirects, and the
+12-character validation are unchanged. A public-member branch still returns
+`member_surface::member_document`, and the non-admin closed-instance branch
+keeps its current document.
+
 Usage projections stay inside one window kind. The administrator usage page
 shows the current UTC day and the current UTC month as separate tables.
 A member sees their own rows labeled day or month, the remaining allowance

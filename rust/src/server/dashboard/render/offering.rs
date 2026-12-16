@@ -55,7 +55,7 @@ pub(in crate::server::dashboard) fn render_offering_admin(
         rows.push_str("<tr><td colspan=4>No model is declared yet.</td></tr>");
     }
     let declared_table = format!(
-        r#"<table><thead><tr><th>Position</th><th>Model</th><th>Public state</th><th></th></tr></thead><tbody>{rows}</tbody></table>"#,
+        r#"<div class="table-scroll" tabindex="0" role="region" aria-label="Declared public models">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Position</th><th>Model</th><th>Public state</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>"#,
         rows = rows,
     );
 
@@ -93,7 +93,7 @@ pub(in crate::server::dashboard) fn render_offering_admin(
         available.push_str("<tr><td colspan=4>This instance currently serves no model.</td></tr>");
     }
     let available_table = format!(
-        r#"<table><thead><tr><th>Model</th><th>Name</th><th>Offering</th><th></th></tr></thead><tbody>{available}</tbody></table>"#,
+        r#"<div class="table-scroll" tabindex="0" role="region" aria-label="Servable models">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Model</th><th>Name</th><th>Offering</th><th></th></tr></thead><tbody>{available}</tbody></table></div>"#,
         available = available,
     );
 

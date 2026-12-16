@@ -57,7 +57,9 @@ pub struct PublishedOffering {
 
 /// Read the complete ordered declaration, failing if the store is unavailable.
 pub async fn read_declared(database: &Database) -> Result<Vec<String>, PublicOfferingError> {
-    let model_ids = database.call(read_ordered_ids).await?;
+    let model_ids = database
+        .call(|connection| read_declared_on_connection(connection))
+        .await?;
     ensure_within_bound(model_ids.len())?;
     Ok(model_ids)
 }
@@ -72,6 +74,20 @@ pub async fn read_published(
     servable_model_ids: &[String],
 ) -> Result<PublishedOffering, PublicOfferingError> {
     let declared_model_ids = read_declared(database).await?;
+    published_from_declared(declared_model_ids, servable_model_ids)
+}
+
+/// Project one bounded declaration onto the caller's servable set.
+///
+/// The bound is re-checked here, so a declaration read through the
+/// connection-level arm cannot be projected beyond it. The projection is the
+/// one the async entry point above performs, so a composed page read and a
+/// standalone read publish the same set.
+pub(crate) fn published_from_declared(
+    declared_model_ids: Vec<String>,
+    servable_model_ids: &[String],
+) -> Result<PublishedOffering, PublicOfferingError> {
+    ensure_within_bound(declared_model_ids.len())?;
     let servable: BTreeSet<&str> = servable_model_ids.iter().map(String::as_str).collect();
     let mut published_model_ids = Vec::new();
     let mut disagreements = Vec::new();
@@ -101,7 +117,7 @@ pub async fn add_model(
     database
         .with_transaction(
             move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
-                let mut ids = read_ordered_ids(connection)?;
+                let mut ids = read_declared_on_connection(connection)?;
                 if ids.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
                         attempted: ids.len(),
@@ -145,7 +161,7 @@ pub async fn remove_model(
     database
         .with_transaction(
             move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
-                let mut ids = read_ordered_ids(connection)?;
+                let mut ids = read_declared_on_connection(connection)?;
                 if ids.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
                         attempted: ids.len(),
@@ -192,7 +208,7 @@ pub async fn set_order(
     database
         .with_transaction(
             move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
-                let current_ids = read_ordered_ids(connection)?;
+                let current_ids = read_declared_on_connection(connection)?;
                 if current_ids.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
                         attempted: current_ids.len(),
@@ -237,7 +253,7 @@ pub async fn add_all_served(
     database
         .with_transaction(
             move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
-                let mut declared = read_ordered_ids(connection)?;
+                let mut declared = read_declared_on_connection(connection)?;
                 if declared.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
                         attempted: declared.len(),
@@ -279,7 +295,14 @@ pub async fn add_all_served(
         .await?
 }
 
-fn read_ordered_ids(connection: &mut rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+/// Read the ordered declaration on one gate connection.
+///
+/// The rows and their bound are the owner's own. A composed page read gets
+/// the same rows inside the acquisition it already holds, and the async
+/// entry points below are this same read with the acquisition around them.
+pub(crate) fn read_declared_on_connection(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<String>> {
     let read_limit = (PUBLIC_OFFERING_MODEL_LIMIT + 1) as i64;
     let mut statement = connection.prepare(
         "SELECT model_id FROM public_model_offering ORDER BY position, model_id LIMIT ?1",

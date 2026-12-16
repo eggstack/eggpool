@@ -207,3 +207,15 @@ def test_member_model_chooser_urlencodes_its_query_value() -> None:
     assert "?model={model}" not in body, (
         "the member model chooser must not interpolate an unencoded model value"
     )
+
+
+def test_the_client_index_uses_native_disclosures_and_keeps_standalone_links() -> None:
+    """Eleven native disclosures remain reachable from an index without script."""
+    source = MEMBER_SURFACE.read_text(encoding="utf-8")
+    body = _item_body(source, "client_configuration_body")
+    assert '<nav aria-label="Client configurations">' in body
+    assert 'href="#client-config-{slug}"' in body
+    assert '<details class="site-card" id="client-config-{slug}">' in body
+    assert "<summary>{label}</summary>" in body
+    assert "Open this configuration on its own page" in body
+    assert "<script" not in body

@@ -801,46 +801,89 @@ pub fn validate_markdown_page(update: &MarkdownPageUpdate) -> Result<(), PublicS
     Ok(())
 }
 
-/// Read the stored instance state.
-pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSiteContentError> {
-    let state = database
-        .call(|connection| {
-            connection.query_row(
-                "SELECT revision, stats_enabled, currency_label, brand_name, tagline, intro, \
+/// Read the stored instance state on one gate connection.
+///
+/// The owner keeps its own statement. A composed page read needs the row
+/// inside the acquisition it already holds, and the async entry point below
+/// is this same read with the acquisition around it.
+pub(crate) fn read_state_on_connection(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<PublicSiteState> {
+    connection.query_row(
+        "SELECT revision, stats_enabled, currency_label, brand_name, tagline, intro, \
                  pricing_copy, primary_color, accent_color, terms_url, privacy_url, \
                  theme, page_color, surface_color, surface_alt_color, text_color, \
                  muted_color, border_color, support_contact, updated_at, updated_by \
                  FROM public_site_state WHERE singleton = 1",
-                [],
-                |row| {
-                    Ok(PublicSiteState {
-                        revision: row.get(0)?,
-                        stats_enabled: row.get::<_, i64>(1)? != 0,
-                        currency_label: row.get(2)?,
-                        brand_name: row.get(3)?,
-                        tagline: row.get(4)?,
-                        intro: row.get(5)?,
-                        pricing_copy: row.get(6)?,
-                        primary_color: row.get(7)?,
-                        accent_color: row.get(8)?,
-                        terms_url: row.get(9)?,
-                        privacy_url: row.get(10)?,
-                        theme: row.get(11)?,
-                        page_color: row.get(12)?,
-                        surface_color: row.get(13)?,
-                        surface_alt_color: row.get(14)?,
-                        text_color: row.get(15)?,
-                        muted_color: row.get(16)?,
-                        border_color: row.get(17)?,
-                        support_contact: row.get(18)?,
-                        updated_at: row.get(19)?,
-                        updated_by: row.get(20)?,
-                    })
-                },
-            )
-        })
+        [],
+        |row| {
+            Ok(PublicSiteState {
+                revision: row.get(0)?,
+                stats_enabled: row.get::<_, i64>(1)? != 0,
+                currency_label: row.get(2)?,
+                brand_name: row.get(3)?,
+                tagline: row.get(4)?,
+                intro: row.get(5)?,
+                pricing_copy: row.get(6)?,
+                primary_color: row.get(7)?,
+                accent_color: row.get(8)?,
+                terms_url: row.get(9)?,
+                privacy_url: row.get(10)?,
+                theme: row.get(11)?,
+                page_color: row.get(12)?,
+                surface_color: row.get(13)?,
+                surface_alt_color: row.get(14)?,
+                text_color: row.get(15)?,
+                muted_color: row.get(16)?,
+                border_color: row.get(17)?,
+                support_contact: row.get(18)?,
+                updated_at: row.get(19)?,
+                updated_by: row.get(20)?,
+            })
+        },
+    )
+}
+
+/// Read the stored instance state.
+pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSiteContentError> {
+    let state = database
+        .call(|connection| read_state_on_connection(connection))
         .await?;
     Ok(state)
+}
+
+/// Read every stored page on one gate connection, in vocabulary order.
+///
+/// The owner keeps its own statement, so a composed read gets the same rows
+/// inside the acquisition it already holds.
+pub(crate) fn read_pages_on_connection(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<PublicSitePage>> {
+    let mut statement = connection.prepare(
+        "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
+                 FROM public_site_pages",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(PublicSitePage {
+                slug: row.get(0)?,
+                title: row.get(1)?,
+                subtitle: row.get(2)?,
+                body: row.get(3)?,
+                enabled: row.get::<_, i64>(4)? != 0,
+                updated_at: row.get(5)?,
+                updated_by: row.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut pages = rows;
+    pages.sort_by_key(|page| {
+        PAGE_SLUGS
+            .iter()
+            .position(|slug| *slug == page.slug)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(pages)
 }
 
 /// Read every stored page, in vocabulary order.
@@ -848,34 +891,8 @@ pub async fn read_pages(
     database: &Database,
 ) -> Result<Vec<PublicSitePage>, PublicSiteContentError> {
     let pages = database
-        .call(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
-                 FROM public_site_pages",
-            )?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok(PublicSitePage {
-                        slug: row.get(0)?,
-                        title: row.get(1)?,
-                        subtitle: row.get(2)?,
-                        body: row.get(3)?,
-                        enabled: row.get::<_, i64>(4)? != 0,
-                        updated_at: row.get(5)?,
-                        updated_by: row.get(6)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
+        .call(|connection| read_pages_on_connection(connection))
         .await?;
-    let mut pages = pages;
-    pages.sort_by_key(|page| {
-        PAGE_SLUGS
-            .iter()
-            .position(|slug| *slug == page.slug)
-            .unwrap_or(usize::MAX)
-    });
     Ok(pages)
 }
 
@@ -954,30 +971,36 @@ pub async fn read_markdown_page(
 /// an unbounded list of links, and it omits the body so the navigation, the
 /// footer, and the sitemap never carry a page's whole prose. The rows come
 /// back in navigation order, which is the order the three of them render in.
+/// The owner keeps its own statement, so a composed read gets the same rows
+/// inside the acquisition it already holds.
+pub(crate) fn read_markdown_page_summaries_on_connection(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<MarkdownPageSummary>> {
+    let limit = MARKDOWN_PAGE_LIMIT as i64;
+    let mut statement = connection.prepare(
+        "SELECT slug, title, summary, enabled, in_nav, nav_position \
+                 FROM public_site_markdown_pages ORDER BY nav_position, slug LIMIT ?1",
+    )?;
+    statement
+        .query_map([limit], |row| {
+            Ok(MarkdownPageSummary {
+                slug: row.get(0)?,
+                title: row.get(1)?,
+                summary: row.get(2)?,
+                enabled: row.get::<_, i64>(3)? != 0,
+                in_nav: row.get::<_, i64>(4)? != 0,
+                nav_position: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// Read every operator Markdown page's row, without its body.
 pub async fn read_markdown_page_summaries(
     database: &Database,
 ) -> Result<Vec<MarkdownPageSummary>, PublicSiteContentError> {
-    let limit = MARKDOWN_PAGE_LIMIT as i64;
     let pages = database
-        .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT slug, title, summary, enabled, in_nav, nav_position \
-                 FROM public_site_markdown_pages ORDER BY nav_position, slug LIMIT ?1",
-            )?;
-            let rows = statement
-                .query_map([limit], |row| {
-                    Ok(MarkdownPageSummary {
-                        slug: row.get(0)?,
-                        title: row.get(1)?,
-                        summary: row.get(2)?,
-                        enabled: row.get::<_, i64>(3)? != 0,
-                        in_nav: row.get::<_, i64>(4)? != 0,
-                        nav_position: row.get(5)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
+        .call(|connection| read_markdown_page_summaries_on_connection(connection))
         .await?;
     Ok(pages)
 }
@@ -1276,38 +1299,37 @@ struct PublicRateRow {
 /// served by several providers at different component rates, each component is
 /// the highest of them and the row is marked an upper bound. A model is free
 /// only when every provider path for it is free.
-pub async fn public_rates(database: &Database) -> Result<Vec<PublicRate>, PublicSiteContentError> {
-    let rows = database
-        .call(|connection| {
-            let revision: Option<i64> = connection.query_row(
-                "SELECT MAX(revision) FROM billing_tariff_revisions",
-                [],
-                |row| row.get(0),
-            )?;
-            let Some(revision) = revision else {
-                return Ok(Vec::new());
-            };
-            let mut statement = connection.prepare(
-                "SELECT model_id, input_price, output_price, cache_read_price, \
+/// The owner keeps its own statement, so a composed read gets the same rows
+/// inside the acquisition it already holds.
+pub(crate) fn read_public_rates_on_connection(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<PublicRate>> {
+    let revision: Option<i64> = connection.query_row(
+        "SELECT MAX(revision) FROM billing_tariff_revisions",
+        [],
+        |row| row.get(0),
+    )?;
+    let Some(revision) = revision else {
+        return Ok(Vec::new());
+    };
+    let mut statement = connection.prepare(
+        "SELECT model_id, input_price, output_price, cache_read_price, \
                         cache_write_price, free \
                  FROM billing_tariff_revisions WHERE revision = ?1 \
                  ORDER BY model_id LIMIT 5000",
-            )?;
-            let rows = statement
-                .query_map([revision], |row| {
-                    Ok(PublicRateRow {
-                        model_id: row.get(0)?,
-                        input_price: row.get(1)?,
-                        output_price: row.get(2)?,
-                        cache_read_price: row.get(3)?,
-                        cache_write_price: row.get(4)?,
-                        free: row.get::<_, i64>(5)? != 0,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .await?;
+    )?;
+    let rows = statement
+        .query_map([revision], |row| {
+            Ok(PublicRateRow {
+                model_id: row.get(0)?,
+                input_price: row.get(1)?,
+                output_price: row.get(2)?,
+                cache_read_price: row.get(3)?,
+                cache_write_price: row.get(4)?,
+                free: row.get::<_, i64>(5)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut rates: Vec<PublicRate> = Vec::new();
     for row in rows {
@@ -1335,6 +1357,14 @@ pub async fn public_rates(database: &Database) -> Result<Vec<PublicRate>, Public
             }),
         }
     }
+    Ok(rates)
+}
+
+/// The metered rates of the active tariff revision, one row per model.
+pub async fn public_rates(database: &Database) -> Result<Vec<PublicRate>, PublicSiteContentError> {
+    let rates = database
+        .call(|connection| read_public_rates_on_connection(connection))
+        .await?;
     Ok(rates)
 }
 

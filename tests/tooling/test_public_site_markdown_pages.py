@@ -347,12 +347,18 @@ def test_the_navigation_is_capped_and_the_read_is_bounded() -> None:
         f"{SURFACE.relative_to(ROOT)} the navigation must show published pages only"
     )
 
-    read = _function_body(content, "read_markdown_page_summaries", CONTENT)
+    read = _function_body(
+        content, "read_markdown_page_summaries_on_connection", CONTENT
+    )
     assert "LIMIT" in read.upper(), (
         f"{CONTENT.relative_to(ROOT)} the summary read must be bounded in SQL"
     )
     assert "body" not in read, (
         f"{CONTENT.relative_to(ROOT)} the summary read must not read the body"
+    )
+    wrapper = _function_body(content, "read_markdown_page_summaries", CONTENT)
+    assert "read_markdown_page_summaries_on_connection(" in wrapper, (
+        f"{CONTENT.relative_to(ROOT)} the composed read must take the owner's statement"
     )
 
 

@@ -102,8 +102,9 @@ def test_the_directory_line_carries_no_benchmark_read() -> None:
     )
     benchmarks = _region(
         site,
-        "async fn model_benchmarks(",
+        "fn read_published_benchmarks(",
         "/// Read the published model set",
     )
-    assert "crate::public_stats::public_benchmarks(" in benchmarks
+    assert "read_public_benchmarks_on_connection(" in benchmarks
+    assert "PublicBenchmarkInputs::new(" in benchmarks
     assert "model_ids" in benchmarks

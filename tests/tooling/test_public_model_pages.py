@@ -65,7 +65,12 @@ def test_the_public_surface_resolves_models_from_the_offering() -> None:
     assert "catalog_model_ids" not in site, (
         "the public surface must not derive eligibility from the catalog"
     )
-    assert "crate::public_offering::read_published(" in site
+    assert "crate::public_offering::read_declared_on_connection(" in site, (
+        "the public surface must read the operator's declaration"
+    )
+    assert "crate::public_offering::published_from_declared(" in site, (
+        "publication must be declared intersected with the servable set"
+    )
 
     handler = _region(
         site,
@@ -127,7 +132,16 @@ def test_the_comparison_pair_is_bounded_and_never_reflected() -> None:
         "/// The public pricing page.",
     )
     assert "requested_comparison_pair(&uri)" in handler
-    assert "resolve_comparison_pair(&published.published_model_ids" in handler
+    assert "PublishedRead::Comparison(requested)" in handler
+    assert "resolve_comparison_pair(" not in handler, (
+        "the pair resolves inside the published-set acquisition"
+    )
+    resolution_read = _region(
+        site,
+        "fn read_published_benchmarks(",
+        "/// Read the published model set",
+    )
+    assert "resolve_comparison_pair(published_model_ids" in resolution_read
     assert "Path<" not in handler, "the comparison pair is not a path segment"
 
     response = _region(

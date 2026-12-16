@@ -26,6 +26,7 @@ use super::{
         site_content,
     },
 };
+use crate::server::public_site::group_digits;
 use crate::{
     identity::CredentialSummary,
     instance_budget::InstanceBudgetRule,
@@ -344,7 +345,11 @@ fn table_or_empty_with_class(
 
 /// A count, or the dash that means the member has no such bound.
 fn optional_count(value: Option<i64>) -> String {
-    value.map_or_else(|| "\u{2014}".to_owned(), |value| value.to_string())
+    value.map_or_else(|| "\u{2014}".to_owned(), group_digits)
+}
+
+fn grouped_count(value: usize) -> String {
+    group_digits(i64::try_from(value).expect("bounded member count fits in i64"))
 }
 
 /// A money bound, or the dash that means the member has no such bound.
@@ -417,10 +422,12 @@ pub(in crate::server) fn password_body(csrf: &str, forced: bool) -> String {
             "Changing your password signs you out. Sign in again with the new one.",
             &format!(
                 r#"<form class="site-form" method="post" action="/account/password">
-<label>Current password <input type="password" name="current_password" autocomplete="current-password" required></label>
-<label>New password <input type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+<div class="form-stack">
+<div class="form-field"><label for="current-password">Current password</label><input id="current-password" type="password" name="current_password" autocomplete="current-password" required></div>
+<div class="form-field"><label for="new-password">New password</label><input id="new-password" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required aria-describedby="new-password-help"><p class="field-help" id="new-password-help">Use at least 12 characters.</p></div>
 <input type="hidden" name="csrf" value="{csrf}">
 <button type="submit">Change password</button>
+</div>
 </form>"#,
                 csrf = html_escape(csrf)
             ),
@@ -468,10 +475,10 @@ pub(in crate::server) fn overview_body(
 <div class="site-metric"><dt>Requests (last day)</dt><dd>{requests}</dd></div>
 <div class="site-metric"><dt>Tokens (last day)</dt><dd>{tokens}</dd></div>
 </dl>"#,
-        models = models.map_or_else(|| "\u{2014}".to_owned(), |value| value.to_string()),
-        credentials = credentials,
-        requests = requests.map_or_else(|| "\u{2014}".to_owned(), |value| value.to_string()),
-        tokens = tokens.map_or_else(|| "\u{2014}".to_owned(), |value| value.to_string()),
+        models = models.map_or_else(|| "\u{2014}".to_owned(), grouped_count),
+        credentials = grouped_count(credentials),
+        requests = requests.map_or_else(|| "\u{2014}".to_owned(), group_digits),
+        tokens = tokens.map_or_else(|| "\u{2014}".to_owned(), group_digits),
     );
     let rows = allowance
         .iter()
@@ -507,7 +514,7 @@ pub(in crate::server) fn overview_body(
                     "Window",
                     "Requests left",
                     "Tokens left",
-                    "Microdollars left",
+                    "USD remaining",
                     "Concurrent left",
                 ],
                 &rows,
@@ -705,8 +712,8 @@ pub(in crate::server) fn usage_body(
                 html_escape(&row.model_id),
                 html_escape(row.window.as_str()),
                 html_escape(&row.window_start),
-                row.request_count,
-                row.token_count,
+                group_digits(row.request_count),
+                group_digits(row.token_count),
                 format_microdollar_usd(row.cost_microdollars),
             )
         })
@@ -756,7 +763,7 @@ pub(in crate::server) fn usage_body(
         r#"{head}{truncation}{limits}{usage}{remaining}{instance}"#,
         head = page_head(
             "My usage",
-            "Your own requests, tokens, and remaining allowance. Token and microdollar figures are usage estimates; estimated USD is not an invoice.",
+            "Your own requests, tokens, and remaining allowance. Token and cost figures are usage estimates; estimated USD is not an invoice.",
         ),
         truncation = truncation,
         limits = section(
@@ -770,7 +777,7 @@ pub(in crate::server) fn usage_body(
                     "Mode",
                     "Max requests",
                     "Max tokens",
-                    "Max microdollars",
+                    "Maximum (USD)",
                     "Max concurrent",
                 ],
                 &limit_rows,
@@ -788,7 +795,7 @@ pub(in crate::server) fn usage_body(
                     "Window start (UTC)",
                     "Requests",
                     "Tokens",
-                    "Estimated microdollars",
+                    "Estimated cost (USD)",
                 ],
                 &usage_rows,
                 "No usage has been settled on your account yet.",
@@ -807,8 +814,8 @@ pub(in crate::server) fn usage_body(
                     "Requests remaining",
                     "Token ceiling",
                     "Tokens remaining",
-                    "Microdollar ceiling",
-                    "Microdollars remaining",
+                    "Cost ceiling (USD)",
+                    "Cost remaining (USD)",
                     "Concurrent ceiling",
                     "Concurrent remaining",
                 ],
@@ -827,7 +834,7 @@ pub(in crate::server) fn usage_body(
                     "Mode",
                     "Max requests",
                     "Max tokens",
-                    "Max microdollars",
+                    "Maximum (USD)",
                     "Max concurrent",
                 ],
                 &instance_rows,
@@ -1025,30 +1032,48 @@ pub(in crate::server) fn client_configuration_body(
             .join(", ");
         format!("The configurations name the models your account may call: {list}.")
     };
+    let index_items = configurations
+        .iter()
+        .map(|configuration| {
+            let slug = html_escape(configuration.target.name());
+            format!(
+                r##"<li><a href="#client-config-{slug}">{label}</a></li>"##,
+                label = html_escape(configuration.label),
+            )
+        })
+        .collect::<String>();
     let sections = configurations
         .iter()
         .map(|configuration| {
+            let slug = html_escape(configuration.target.name());
             let body = match configuration.snippet.as_deref() {
                 Some(snippet) => format!(
                     r#"<pre class="site-code"><code>{snippet}</code></pre><p><a href="/my-account/clients/{slug}">Open this configuration on its own page</a></p>"#,
                     snippet = html_escape(snippet),
-                    slug = html_escape(configuration.target.name()),
+                    slug = slug,
                 ),
                 None => format!(
                     r#"<p role="status">This configuration names a model, and no model is available to your account yet.</p><p><a href="/my-account/clients/{slug}">Open this configuration on its own page</a></p>"#,
-                    slug = html_escape(configuration.target.name()),
+                    slug = slug,
                 ),
             };
-            section(configuration.label, &key_note(configuration.client), &body)
+            format!(
+                r#"<details class="site-card" id="client-config-{slug}"><summary>{label}</summary><p class="site-note">{note}</p>{body}</details>"#,
+                slug = slug,
+                label = html_escape(configuration.label),
+                note = html_escape(key_note(configuration.client)),
+                body = body,
+            )
         })
         .collect::<String>();
     format!(
-        r#"{head}<p class="site-note">{models}</p>{sections}"#,
+        r#"{head}<p class="site-note">{models}</p><nav aria-label="Client configurations"><ul class="site-list">{index}</ul></nav>{sections}"#,
         head = page_head(
             "Client setup",
             "A configuration you can copy for each supported coding client.",
         ),
         models = models_note,
+        index = index_items,
         sections = sections,
     )
 }
@@ -1708,7 +1733,7 @@ fn console_support_body(
 // ---------------------------------------------------------------------------
 
 /// How many rows one page of the request log carries.
-pub(in crate::server) const REQUEST_LOG_PAGE_SIZE: usize = 50;
+pub(in crate::server) const REQUEST_LOG_PAGE_SIZE: usize = 25;
 
 /// The request log's only caller-controlled input: the page cursor.
 ///
@@ -1739,13 +1764,13 @@ pub(in crate::server) fn request_log_body(
                 status = html_escape(&row.status),
                 code = optional_count(row.status_code),
                 error = optional_text(row.error_class.as_deref()),
-                input = row.input_tokens,
-                output = row.output_tokens,
+                input = group_digits(row.input_tokens),
+                output = group_digits(row.output_tokens),
                 cost = format_microdollar_usd(row.cost_microdollars),
                 latency = optional_decimal(row.upstream_latency_ms),
                 first_byte = optional_count(row.first_byte_ms),
                 streamed = if row.streamed { "yes" } else { "no" },
-                retries = row.retry_count,
+                retries = group_digits(row.retry_count),
                 request_id = optional_text(row.proxy_request_id.as_deref()),
             )
         })
@@ -1785,7 +1810,7 @@ pub(in crate::server) fn request_log_body(
         "site-request-log",
     );
     format!(
-        r#"{head}{note}{table}{next}"#,
+        r#"{head}{note}{next}{table}{next}"#,
         head = head,
         note = note,
         table = table,
@@ -1937,8 +1962,14 @@ fn console_request_log_body(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientConfiguration, ClientTargetQuery, client_target_body, urlencode};
-    use crate::operations::integrations::Target;
+    use super::{
+        ClientConfiguration, ClientTargetQuery, client_target_body, group_digits, optional_count,
+        optional_money, overview_body, password_body, urlencode, usage_body,
+    };
+    use crate::{
+        operations::integrations::Target,
+        user_budget::{BudgetWindow, UserBudgetUsage},
+    };
     use axum::{extract::Query, http::Uri};
 
     /// One target's configuration, for the chooser to hang its links on.
@@ -1995,5 +2026,49 @@ mod tests {
                 "the value the server decodes is the model the member chose"
             );
         }
+    }
+
+    #[test]
+    fn member_counts_money_and_password_fields_keep_their_display_contract() {
+        let overview = overview_body("maya", Some(1_234_567), 1_600_000, &[], &[]);
+        assert!(overview.contains("<dd>1,234,567</dd>"), "{overview}");
+        assert!(overview.contains("<dd>1,600,000</dd>"), "{overview}");
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(optional_count(Some(1_234_567)), "1,234,567");
+        assert_eq!(optional_count(None), "—");
+        let money = optional_money(Some(1_234_567));
+        assert_eq!(money, "1.234567 USD");
+        assert!(!money.to_lowercase().contains("microdollar"), "{money}");
+
+        let usage = usage_body(
+            &[],
+            &[UserBudgetUsage {
+                model_id: "model-a".to_owned(),
+                window: BudgetWindow::Day,
+                window_start: "2026-11-14".to_owned(),
+                request_count: 1,
+                token_count: 1_234_567,
+                cost_microdollars: 1_234_567,
+                provider_reported_microdollars: 0,
+                local_estimated_microdollars: 1_234_567,
+                reservation_fallback_microdollars: 0,
+                unknown_token_requests: 0,
+                unknown_cost_requests: 0,
+            }],
+            &[],
+            &[],
+        );
+        assert!(usage.contains("Estimated cost (USD)"), "{usage}");
+        assert!(usage.contains("1.234567 USD"), "{usage}");
+        assert!(!usage.to_lowercase().contains("microdollar"), "{usage}");
+
+        let password = password_body("csrf-token", false);
+        assert!(
+            password.contains("Use at least 12 characters."),
+            "{password}"
+        );
+        assert!(password.contains("aria-describedby=\"new-password-help\""));
+        assert!(password.contains("class=\"form-field\""));
+        assert!(!password.contains("confirm_password"));
     }
 }

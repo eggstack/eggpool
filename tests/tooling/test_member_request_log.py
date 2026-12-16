@@ -129,6 +129,20 @@ def test_the_member_request_query_keeps_the_logical_predicate() -> None:
     )
 
 
+def test_the_member_request_page_has_a_bounded_two_ended_cursor() -> None:
+    """The existing cursor appears at both ends of each 25-row page."""
+    source = MEMBER_SURFACE.read_text(encoding="utf-8")
+    assert re.search(r"REQUEST_LOG_PAGE_SIZE: usize = 25;", source), (
+        "the request log page is bounded to twenty-five rows"
+    )
+    body = _item_body(source, "request_log_body")
+    assert 'r#"{head}{note}{next}{table}{next}"#' in body, (
+        "the same cursor renders above and below the table"
+    )
+    assert "input = group_digits(row.input_tokens)" in body
+    assert "output = group_digits(row.output_tokens)" in body
+
+
 def test_the_member_request_table_keeps_its_values_whole() -> None:
     """A value reads as one word; the table scrolls instead of splitting it."""
     body = _item_body(MEMBER_SURFACE.read_text(encoding="utf-8"), "request_log_body")

@@ -99,6 +99,37 @@ def test_a_member_page_carries_the_brand_and_both_navigations() -> None:
     )
 
 
+def test_member_numbers_use_shared_grouping_usd_labels_and_shared_password_fields() -> (
+    None
+):
+    """Member figures and password markup consume the shared presentation."""
+    source = MEMBER_SURFACE.read_text(encoding="utf-8")
+    assert "use crate::server::public_site::group_digits;" in source
+    assert "fn grouped_count(value: usize)" in source
+    for marker in (
+        "group_digits(row.request_count)",
+        "group_digits(row.token_count)",
+        "input = group_digits(row.input_tokens)",
+        "output = group_digits(row.output_tokens)",
+        "format_microdollar_usd",
+        "USD remaining",
+        "Estimated cost (USD)",
+    ):
+        assert marker in source, f"member presentation keeps {marker}"
+    labels = re.findall(r'(?m)^\s+"([^"]+)",?\s*$', source)
+    assert not any("microdollar" in label.lower() for label in labels), (
+        "member-visible table labels use USD, not the storage unit"
+    )
+
+    password = source.split("pub(in crate::server) fn password_body(", 1)[1].split(
+        "/// The member's models page.", 1
+    )[0]
+    assert 'class="form-field"' in password
+    assert 'aria-describedby="new-password-help"' in password
+    assert "Use at least 12 characters." in password
+    assert 'name="confirm_password"' not in password
+
+
 def test_the_member_gate_has_one_owner() -> None:
     """The profile and the role decide once, and every page reads that one gate."""
     surface = MEMBER_SURFACE.read_text(encoding="utf-8")
@@ -187,4 +218,38 @@ def test_the_console_member_pages_reach_their_navigation() -> None:
     )
     assert ".topnav-burger" in DASHBOARD_CSS.read_text(encoding="utf-8"), (
         "the console stylesheet must carry the burger"
+    )
+
+
+def test_the_admin_account_page_renders_inside_the_console_shell() -> None:
+    """The operator account page keeps the console chrome, not a bare fragment."""
+    auth = AUTH.read_text(encoding="utf-8")
+    page = auth.split("fn account_document(", 1)[-1].split("\n}\n", 1)[0]
+    assert "super::dashboard::dashboard_standalone_page(" in page, (
+        "the admin account page must render inside the console shell"
+    )
+    assert "&server.dashboard_theme" in page, (
+        "the admin account page must use the configured console theme"
+    )
+    assert 'session_document("Account", &body)' in page, (
+        "the non-admin account branch must keep the bare session document"
+    )
+    assert "member_surface::password_body(" in auth, (
+        "the public-member branch must keep its own password body"
+    )
+    form = auth.split("fn account_html(", 1)[-1].split("\n}\n", 1)[0]
+    for marker in (
+        'class="form-stack"',
+        'class="form-field"',
+        'class="field-help"',
+        "Use at least 12 characters.",
+        'id="new_password_help"',
+        'aria-describedby="new_password_help"',
+    ):
+        assert marker in form, f"the account form must state {marker}"
+    assert 'minlength="12" maxlength="1024"' in form, (
+        "the password bound must stay on the new-password field"
+    )
+    assert "confirm_password" not in form, (
+        "the account form must not add a confirmation field"
     )

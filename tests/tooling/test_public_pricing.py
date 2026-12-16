@@ -51,12 +51,18 @@ def _struct_body(source: str, name: str) -> str:
 
 
 def test_the_public_rate_projection_is_provider_free():
-    body = _function_body(_source(CONTENT), "public_rates")
+    source = _source(CONTENT)
+    body = _function_body(source, "read_public_rates_on_connection")
     assert "MAX(revision)" in body, "the active revision is the highest one"
     assert "ORDER BY model_id" in body, "one row per model, never per provider"
     for forbidden in FORBIDDEN_IN_RATES:
         assert forbidden not in body, f"the public rate projection reads {forbidden}"
     assert "upper_bound" in body, "a model with several rates is marked an upper bound"
+    wrapper = _function_body(source, "public_rates")
+    assert "read_public_rates_on_connection(" in wrapper, (
+        "the composed read must take the owner's statement"
+    )
+    assert "SELECT" not in wrapper, "the composed read must not carry its own SQL"
 
 
 def test_the_public_offer_projection_carries_no_policy_fact():
@@ -97,7 +103,11 @@ def test_plan_authoring_stays_on_the_audited_service():
 def test_the_pricing_page_publishes_cards_and_rates():
     surface = _source(SURFACE)
     pricing = _function_body(surface, "site_pricing")
-    assert "listed_plans" in pricing and "public_rates" in pricing
+    assert "listed_plans(" in pricing and "PublishedRead::Directory" in pricing
+    assert "published_models(" in pricing
+    published = _function_body(surface, "published_models")
+    assert "read_public_rates_on_connection(connection)" in published
+    assert published.count(".call(") == 1
     assert "render_plan_cards" in pricing and "render_rate_table" in pricing
     cards = _function_body(surface, "render_plan_cards")
     assert "site-plan" in cards

@@ -223,7 +223,7 @@ pub(in crate::server) async fn site_register_page(
     };
     let body = format!(
         "<h1>Create an account</h1>\
-         <p><a href=\"/login\">Already have an account? Sign in.</a></p>{note}\
+         <p><a class=\"site-block-link\" href=\"/login\">Already have an account? Sign in.</a></p>{note}\
          <form method=\"post\" action=\"/site/register\">\
          <p><label>Username<br><input name=\"username\" autocomplete=\"username\" required maxlength=\"64\"></label></p>\
          <p><label>Email<br><input name=\"email\" type=\"email\" autocomplete=\"email\" required maxlength=\"{MAX_FIELD_BYTES}\"></label></p>\

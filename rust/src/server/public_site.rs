@@ -19,7 +19,7 @@ use std::{
 use axum::{
     Extension,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 
@@ -27,14 +27,17 @@ use serde::Deserialize;
 
 use super::{
     AppState,
-    dashboard::{PeriodQuery, html_escape, public_html_response},
+    dashboard::{
+        PeriodQuery, apply_public_html_security_headers, html_escape, public_html_response,
+    },
 };
 use crate::{
     public_site::{PublicSiteBranding, SITE_CSS},
     public_site_content::{
         EffectiveBranding, EffectivePage, PublicSitePage, PublicSiteState, appearance_overrides,
         body_paragraphs, default_page, effective_branding, effective_page, listed_plans,
-        read_markdown_page, read_markdown_page_summaries, read_page, read_pages, read_state,
+        read_markdown_page, read_markdown_page_summaries_on_connection, read_pages_on_connection,
+        read_state_on_connection,
     },
     public_site_docs::{
         DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic, with_origin,
@@ -80,6 +83,7 @@ pub(in crate::server) async fn site_front_door(
     State(state): State<AppState>,
     Query(query): Query<PeriodQuery>,
     session: Option<Extension<crate::web_session::Principal>>,
+    headers: HeaderMap,
 ) -> Response {
     let operator = session
         .as_ref()
@@ -87,33 +91,46 @@ pub(in crate::server) async fn site_front_door(
     if operator && state.server.dashboard_enabled {
         return super::dashboard::overview_page(state, query).await;
     }
-    site_landing(State(state)).await
+    site_landing(State(state), headers).await
 }
 
 /// The landing page.
-pub(in crate::server) async fn site_landing(State(state): State<AppState>) -> Response {
+pub(in crate::server) async fn site_landing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let Some(site) = site_content(&state).await else {
         return public_site_unavailable();
     };
-    let Some(page) = page_copy(&state.database, "home").await else {
+    let Some(page) = site.page("home") else {
         return not_found();
     };
-    let navigation = navigation_markup(&site, "/site");
-    let content = render_home(
-        &page,
-        &site.branding,
-        site.pages.as_deref(),
-        state.server.registration().is_some(),
-        site.origin.as_deref(),
-    );
-    public_html_response(render_shell(
-        &PageIdentity::stored(&page, &site.branding),
-        &content,
-        &site,
-        &navigation,
-        state.server.registration().is_some(),
-        false,
-    ))
+    let registration_available = state.server.registration().is_some();
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    stamp_page(&page, &mut validator);
+    conditional_public_html_response(
+        || {
+            let navigation = navigation_markup(&site, "/site");
+            let content = render_home(
+                &page,
+                &site.branding,
+                site.pages.as_deref(),
+                registration_available,
+                site.origin.as_deref(),
+            );
+            render_shell(
+                &PageIdentity::stored(&page, &site.branding),
+                &content,
+                &site,
+                &navigation,
+                registration_available,
+                false,
+            )
+        },
+        &validator.tag(),
+        &headers,
+    )
 }
 
 /// The query parameter parsed by the public statistics page.
@@ -155,7 +172,7 @@ pub(in crate::server) async fn site_stats(
     let Some(site) = site_content(&state).await else {
         return public_site_unavailable();
     };
-    let Some(page) = page_copy(&state.database, "stats").await else {
+    let Some(page) = site.page("stats") else {
         return not_found();
     };
     let navigation = navigation_markup(&site, "/site/stats");
@@ -283,10 +300,16 @@ pub(in crate::server) async fn site_stats(
     let benchmarks =
         crate::public_stats::public_benchmarks(&state.database, &model_ids, &hidden_sources).await;
 
+    let published = published_models(&state, site.currency_label(), PublishedRead::Directory)
+        .await
+        .map(|page| page.models);
+    if published.is_none() {
+        tracing::warn!("public statistics model labels unavailable; identifiers are shown");
+    }
     let body = render_stats_page(
         &page,
         &format!(r#"{page_copy}{}"#, render_stats_lead(&stats)),
-        &render_stats_sections(&stats, &benchmarks),
+        &render_stats_sections(&stats, &benchmarks, published.as_ref()),
     );
     public_html_response(render_shell(
         &PageIdentity::stored(&page, &site.branding),
@@ -322,17 +345,30 @@ pub(in crate::server) async fn site_models(
             state.server.registration().is_some(),
         );
     }
-    let Some(published) = published_models(&state, site.currency_label()).await else {
+    let Some(page) =
+        published_models(&state, site.currency_label(), PublishedRead::Directory).await
+    else {
         return public_site_unavailable();
     };
-    let body = render_model_directory(&published);
-    model_page_response(
-        &site,
-        "Models",
-        "The models this instance publishes.",
-        MODEL_DIRECTORY_PATH,
-        &body,
-        state.server.registration().is_some(),
+    let published = page.models;
+    let registration_available = state.server.registration().is_some();
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    published.stamp_directory(&mut validator);
+    conditional_public_html_response(
+        || {
+            let body = render_model_directory(&published);
+            model_page_response(
+                &site,
+                "Models",
+                "The models this instance publishes.",
+                MODEL_DIRECTORY_PATH,
+                &body,
+                registration_available,
+            )
+        },
+        &validator.tag(),
+        &headers,
     )
 }
 
@@ -381,25 +417,45 @@ pub(in crate::server) async fn site_model(
     } else {
         None
     };
-    let Some(published) = published_models(&state, site.currency_label()).await else {
+    let Some(page) = published_models(
+        &state,
+        site.currency_label(),
+        PublishedRead::Model(model_id.clone()),
+    )
+    .await
+    else {
         return public_site_unavailable();
     };
+    let published = page.models;
     // The identifier is checked against the published set and is never
     // reflected: an unpublished model answers with the uniform unknown-model
     // response.
     if !published.is_published(&model_id) {
         return not_found();
     }
-    let benchmarks = published
-        .model_benchmarks(&state, std::slice::from_ref(&model_id))
-        .await;
-    render_model_page(
-        &site,
-        stats.as_deref(),
-        &published,
+    let benchmarks = page.benchmarks;
+    let registration_available = state.server.registration().is_some();
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    stamp_published_figures(stats.as_deref(), &mut validator);
+    published.stamp_model(
         &model_id,
-        &benchmarks,
-        state.server.registration().is_some(),
+        benchmark_rows(benchmark_group(&benchmarks, &model_id)),
+        &mut validator,
+    );
+    conditional_public_html_response(
+        || {
+            render_model_page(
+                &site,
+                stats.as_deref(),
+                &published,
+                &model_id,
+                &benchmarks,
+                registration_available,
+            )
+        },
+        &validator.tag(),
+        &headers,
     )
 }
 
@@ -428,16 +484,24 @@ pub(in crate::server) async fn site_model_compare(
             state.server.registration().is_some(),
         );
     }
-    let Some(published) = published_models(&state, site.currency_label()).await else {
+    let requested = requested_comparison_pair(&uri);
+    let Some(page) = published_models(
+        &state,
+        site.currency_label(),
+        PublishedRead::Comparison(requested),
+    )
+    .await
+    else {
         return public_site_unavailable();
     };
-    let requested = requested_comparison_pair(&uri);
-    // Both sides resolve against the published vocabulary; an absent,
-    // unknown, or repeated identifier falls back to the server's default.
-    let Some((first, second)) = resolve_comparison_pair(&published.published_model_ids, requested)
-    else {
+    let published = page.models;
+    // Both sides resolve against the published vocabulary inside the
+    // published-set acquisition; an absent, unknown, or repeated identifier
+    // falls back to the server's default.
+    let Some((first, second)) = page.comparison_pair else {
         return not_found();
     };
+    let benchmarks = page.benchmarks;
     let stats = if figures_published {
         match crate::public_stats::cached(&state.database).await {
             Ok(stats) => Some(stats),
@@ -454,17 +518,25 @@ pub(in crate::server) async fn site_model_compare(
     } else {
         None
     };
-    let benchmarks = published
-        .model_benchmarks(&state, &[first.clone(), second.clone()])
-        .await;
-    render_model_comparison(
-        &site,
-        stats.as_deref(),
-        &published,
-        &first,
-        &second,
-        &benchmarks,
-        state.server.registration().is_some(),
+    let registration_available = state.server.registration().is_some();
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    stamp_published_figures(stats.as_deref(), &mut validator);
+    published.stamp_comparison(&first, &second, &benchmarks, &mut validator);
+    conditional_public_html_response(
+        || {
+            render_model_comparison(
+                &site,
+                stats.as_deref(),
+                &published,
+                &first,
+                &second,
+                &benchmarks,
+                registration_available,
+            )
+        },
+        &validator.tag(),
+        &headers,
     )
 }
 
@@ -478,10 +550,16 @@ pub(in crate::server) async fn site_pricing(State(state): State<AppState>) -> Re
     let Some(site) = site_content(&state).await else {
         return public_site_unavailable();
     };
-    let Some((page, copy)) = pricing_page(&state.database, &site.branding).await else {
+    let Some((page, copy)) = pricing_page(&site) else {
         return not_found();
     };
     let navigation = navigation_markup(&site, "/site/pricing");
+    let published = published_models(&state, site.currency_label(), PublishedRead::Directory)
+        .await
+        .map(|page| page.models);
+    if published.is_none() {
+        tracing::warn!("public pricing model read unavailable; the rate table is omitted");
+    }
     let registration_available = state.server.registration().is_some();
     let mut content = render_paragraphs(&copy);
     let plan_copy = match listed_plans(&state.database).await {
@@ -495,10 +573,10 @@ pub(in crate::server) async fn site_pricing(State(state): State<AppState>) -> Re
         }
     };
     content.push_str(&plan_copy);
-    match crate::public_site_content::public_rates(&state.database).await {
-        Ok(rates) if rates.is_empty() => {}
-        Ok(rates) => content.push_str(&render_rate_table(&rates, site.currency_label())),
-        Err(_) => tracing::warn!("public rate read failed; the rate table is omitted"),
+    if let Some(published) = published.as_ref()
+        && !published.rates.is_empty()
+    {
+        content.push_str(&render_rate_table(published, site.currency_label()));
     }
     content.push_str(
         "<p class=\"site-note\">A listed price is published pricing and not an invoice, and a rate is a list price per million tokens rather than a charge to any visitor.</p>",
@@ -515,76 +593,119 @@ pub(in crate::server) async fn site_pricing(State(state): State<AppState>) -> Re
 }
 
 /// The public about page.
-pub(in crate::server) async fn site_about(State(state): State<AppState>) -> Response {
-    informational_page(&state, "about").await
+pub(in crate::server) async fn site_about(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    informational_page(&state, "about", &headers).await
 }
 
 /// The public FAQ page.
-pub(in crate::server) async fn site_faq(State(state): State<AppState>) -> Response {
-    informational_page(&state, "faq").await
+pub(in crate::server) async fn site_faq(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    informational_page(&state, "faq", &headers).await
 }
 
 /// The public terms page.
-pub(in crate::server) async fn site_terms(State(state): State<AppState>) -> Response {
-    informational_page(&state, "terms").await
+pub(in crate::server) async fn site_terms(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    informational_page(&state, "terms", &headers).await
 }
 
 /// The public privacy page.
-pub(in crate::server) async fn site_privacy(State(state): State<AppState>) -> Response {
-    informational_page(&state, "privacy").await
+pub(in crate::server) async fn site_privacy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    informational_page(&state, "privacy", &headers).await
 }
 
 /// The public quickstart page.
-pub(in crate::server) async fn site_quickstart(State(state): State<AppState>) -> Response {
-    informational_page(&state, "quickstart").await
+pub(in crate::server) async fn site_quickstart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    informational_page(&state, "quickstart", &headers).await
 }
 
 /// The public documentation index.
-pub(in crate::server) async fn site_docs_index(State(state): State<AppState>) -> Response {
+pub(in crate::server) async fn site_docs_index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let Some(site) = site_content(&state).await else {
         return public_site_unavailable();
     };
-    let navigation = navigation_markup(&site, "/site/docs");
-    public_html_response(render_shell(
-        &PageIdentity::page(DOC_INDEX_TITLE, DOC_INDEX_SUMMARY, "/site/docs"),
-        &render_docs_index(site.origin.as_deref()),
-        &site,
-        &navigation,
-        state.server.registration().is_some(),
-        false,
-    ))
+    let registration_available = state.server.registration().is_some();
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    conditional_public_html_response(
+        || {
+            let navigation = navigation_markup(&site, "/site/docs");
+            render_shell(
+                &PageIdentity::page(DOC_INDEX_TITLE, DOC_INDEX_SUMMARY, "/site/docs"),
+                &render_docs_index(site.origin.as_deref()),
+                &site,
+                &navigation,
+                registration_available,
+                false,
+            )
+        },
+        &validator.tag(),
+        &headers,
+    )
 }
 
 /// The public quickstart documentation topic.
-pub(in crate::server) async fn site_docs_quickstart(State(state): State<AppState>) -> Response {
-    documentation_page(&state, "quickstart").await
+pub(in crate::server) async fn site_docs_quickstart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    documentation_page(&state, "quickstart", &headers).await
 }
 
 /// The public API reference documentation topic.
-pub(in crate::server) async fn site_docs_api(State(state): State<AppState>) -> Response {
-    documentation_page(&state, "api").await
+pub(in crate::server) async fn site_docs_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    documentation_page(&state, "api", &headers).await
 }
 
 /// The public client setup documentation topic.
-pub(in crate::server) async fn site_docs_clients(State(state): State<AppState>) -> Response {
-    documentation_page(&state, "clients").await
+pub(in crate::server) async fn site_docs_clients(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    documentation_page(&state, "clients", &headers).await
 }
 
 /// The public models and routing documentation topic.
-pub(in crate::server) async fn site_docs_models(State(state): State<AppState>) -> Response {
-    documentation_page(&state, "models").await
+pub(in crate::server) async fn site_docs_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    documentation_page(&state, "models", &headers).await
 }
 
 /// The public plans and limits documentation topic.
-pub(in crate::server) async fn site_docs_limits(State(state): State<AppState>) -> Response {
-    documentation_page(&state, "limits").await
+pub(in crate::server) async fn site_docs_limits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    documentation_page(&state, "limits", &headers).await
 }
 
 /// The public troubleshooting documentation topic.
 pub(in crate::server) async fn site_docs_troubleshooting(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Response {
-    documentation_page(&state, "troubleshooting").await
+    documentation_page(&state, "troubleshooting", &headers).await
 }
 
 /// Render one documentation topic.
@@ -592,29 +713,37 @@ pub(in crate::server) async fn site_docs_troubleshooting(
 /// The topic vocabulary is compiled into the binary, so an unknown slug is
 /// never a public page: it answers the same not-found page as any other
 /// unknown path.
-async fn documentation_page(state: &AppState, slug: &str) -> Response {
+async fn documentation_page(state: &AppState, slug: &str, headers: &HeaderMap) -> Response {
     let Some(site) = site_content(state).await else {
         return public_site_unavailable();
     };
     let Some(topic) = crate::public_site_docs::topic(slug) else {
         return not_found();
     };
-    let navigation = navigation_markup(
-        &site,
-        crate::public_site_docs::topic_path(topic.slug).unwrap_or("/site/docs"),
-    );
-    public_html_response(render_shell(
-        &PageIdentity::page(
-            topic.title,
-            topic.summary,
-            crate::public_site_docs::topic_path(topic.slug).unwrap_or("/site/docs"),
-        ),
-        &render_docs_topic(topic, site.origin.as_deref()),
-        &site,
-        &navigation,
-        state.server.registration().is_some(),
-        false,
-    ))
+    let registration_available = state.server.registration().is_some();
+    let path = crate::public_site_docs::topic_path(topic.slug).unwrap_or("/site/docs");
+    // The topic vocabulary is code-owned, so folding the topic's own fields
+    // keeps a topic page's validator tied to the document it renders.
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    validator.value("docs.slug", topic.slug);
+    validator.value("docs.title", topic.title);
+    validator.value("docs.summary", topic.summary);
+    conditional_public_html_response(
+        || {
+            let navigation = navigation_markup(&site, path);
+            render_shell(
+                &PageIdentity::page(topic.title, topic.summary, path),
+                &render_docs_topic(topic, site.origin.as_deref()),
+                &site,
+                &navigation,
+                registration_available,
+                false,
+            )
+        },
+        &validator.tag(),
+        headers,
+    )
 }
 
 /// `/site/robots.txt`, the crawler policy for this instance.
@@ -662,8 +791,9 @@ pub(in crate::server) async fn site_sitemap(
             *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
             return response;
         }
-        match published_models(&state, site.currency_label()).await {
-            Some(published) => {
+        match published_models(&state, site.currency_label(), PublishedRead::Sitemap).await {
+            Some(page) => {
+                let published = page.models;
                 include_comparison = published.published_model_ids.len() >= 2;
                 model_ids = published.published_model_ids;
             }
@@ -712,8 +842,6 @@ struct PublishedModels {
     rates: BTreeMap<String, crate::public_site_content::PublicRate>,
     /// The operator's author map.
     authors: BTreeMap<String, String>,
-    /// The models whose benchmark sources the operator hid.
-    hidden_benchmark_sources: BTreeSet<String>,
     /// The currency label, when the operator set one.
     currency_label: Option<String>,
     /// The operator's metadata overlay, keyed by model id.
@@ -777,22 +905,71 @@ impl PublishedModels {
         crate::public_model_facts::model_fact_line(&self.fact_input(model_id, &[]))
     }
 
-    /// The third-party benchmark rows for the requested models.
+    /// The public label of a model in the current offering, or its identifier.
+    fn display_name(&self, model_id: &str) -> String {
+        if !self.is_published(model_id) {
+            return model_id.to_owned();
+        }
+        let name = self.fact_line(model_id).display_name;
+        if name == crate::public_model_facts::UNKNOWN || name.trim().is_empty() {
+            model_id.to_owned()
+        } else {
+            name
+        }
+    }
+
+    /// Fold the offering, the catalog facts, and the rates one page renders.
     ///
-    /// The read is bounded by the identifiers of the page or the pair, so the
-    /// directory never exceeds the identifier limit. The grouping by model is
-    /// kept: a page needs to know which rows belong to which model.
-    async fn model_benchmarks(
+    /// The directory renders one bounded fact line per published model, so the
+    /// lines it renders are the rows this validator folds. Any change to a
+    /// rendered figure changes the validator on the next request.
+    fn stamp_directory(&self, validator: &mut PageValidator) {
+        for model_id in &self.published_model_ids {
+            let line = self.fact_line(model_id);
+            validator.value("directory.model_id", &line.model_id);
+            validator.value("directory.context", &line.context);
+            validator.value("directory.price", &line.price);
+        }
+    }
+
+    /// Fold one model page's facts and its benchmark rows.
+    fn stamp_model(
         &self,
-        state: &AppState,
-        model_ids: &[String],
-    ) -> Vec<crate::public_stats::PublicModelBenchmarks> {
-        crate::public_stats::public_benchmarks(
-            &state.database,
-            model_ids,
-            &self.hidden_benchmark_sources,
-        )
-        .await
+        model_id: &str,
+        benchmarks: &[crate::public_stats::PublicBenchmark],
+        validator: &mut PageValidator,
+    ) {
+        validator.value("model.model_id", model_id);
+        for fact in &self.model_facts(model_id, benchmarks) {
+            validator.value("fact.key", fact.key);
+            validator.value("fact.label", fact.label);
+            validator.value("fact.value", &fact.value);
+            validator.flag("fact.known", fact.known);
+        }
+        stamp_benchmarks(benchmarks, validator);
+    }
+
+    /// Fold the pair a comparison renders, with each side's own rows.
+    fn stamp_comparison(
+        &self,
+        first: &str,
+        second: &str,
+        benchmarks: &[crate::public_stats::PublicModelBenchmarks],
+        validator: &mut PageValidator,
+    ) {
+        for model_id in [first, second] {
+            validator.value("comparison.model_id", model_id);
+            let group = benchmark_group(benchmarks, model_id);
+            for fact in &self.model_facts(model_id, benchmark_rows(group)) {
+                validator.value("fact.key", fact.key);
+                validator.value("fact.value", &fact.value);
+                validator.flag("fact.known", fact.known);
+            }
+        }
+        for group in benchmarks {
+            validator.value("comparison.group", &group.model_id);
+            stamp_benchmarks(&group.benchmarks, validator);
+        }
     }
 }
 
@@ -800,11 +977,58 @@ impl PublishedModels {
 ///
 /// The group is the model's own entry, so a page reads one model's rows and
 /// never another model's.
+fn published_model_label(published: Option<&PublishedModels>, model_id: &str) -> String {
+    published.map_or_else(
+        || model_id.to_owned(),
+        |models| models.display_name(model_id),
+    )
+}
+
+fn benchmark_scalar(score: f64) -> String {
+    if score.is_finite() {
+        score.to_string()
+    } else {
+        "—".to_owned()
+    }
+}
+
 fn benchmark_group<'a>(
     groups: &'a [crate::public_stats::PublicModelBenchmarks],
     model_id: &str,
 ) -> Option<&'a crate::public_stats::PublicModelBenchmarks> {
     groups.iter().find(|group| group.model_id == model_id)
+}
+
+/// Fold one model's third-party benchmark rows into a validator.
+/// Fold the cached figures a model page or a comparison renders.
+///
+/// The figures come from the statistics cache's own single-flight snapshot,
+/// whose timestamp says when it was generated. Folding that identity means a
+/// refreshed snapshot changes the validator, and a page whose figures are
+/// withheld states so instead. The statistics cache itself is untouched.
+fn stamp_published_figures(
+    stats: Option<&crate::public_stats::PublicStats>,
+    validator: &mut PageValidator,
+) {
+    match stats {
+        Some(stats) => {
+            validator.flag("stats.published", true);
+            validator.value("stats.generated_at", &stats.generated_at);
+            validator.value("stats.window_seconds", &stats.window_seconds.to_string());
+            validator.value("stats.totals.requests", &stats.totals.requests.to_string());
+        }
+        None => validator.flag("stats.published", false),
+    }
+}
+
+/// Fold one model's third-party benchmark rows into a validator.
+fn stamp_benchmarks(rows: &[crate::public_stats::PublicBenchmark], validator: &mut PageValidator) {
+    for row in rows {
+        validator.value("benchmark.name", &row.name);
+        validator.value("benchmark.score", &row.score.to_bits().to_string());
+        validator.value("benchmark.source", &row.source);
+        validator.value("benchmark.observed_age", &row.observed_age);
+    }
 }
 
 /// The publishable benchmark rows of one group.
@@ -817,22 +1041,133 @@ fn benchmark_rows(
     group.map_or(&[], |group| group.benchmarks.as_slice())
 }
 
+/// What a page asks the published-set read to include in its one acquisition.
+#[derive(Clone)]
+enum PublishedRead {
+    /// The directory: the published set and every published fact line.
+    Directory,
+    /// The sitemap: the published ids alone, with no catalog fact parsed.
+    Sitemap,
+    /// One model page: the set plus that model's own facts and benchmark rows.
+    Model(String),
+    /// The comparison page: the set, the resolved pair, and the pair's facts
+    /// and benchmark rows.
+    Comparison([Option<String>; 2]),
+}
+
+/// The benchmark rows a published-set acquisition read for the page.
+struct PublishedBenchmarkRead {
+    /// The raw benchmark inputs, parsed into the published projection after
+    /// the gate is released.
+    inputs: crate::public_stats::PublicBenchmarkInputs,
+    /// The comparison pair resolved against the published set.
+    pair: Option<(String, String)>,
+}
+
+/// One page's published-set inputs: the model facts and the benchmark rows
+/// the page renders, both from the same gate acquisition.
+struct PublishedPage {
+    /// The published set and the facts this instance holds for it.
+    models: PublishedModels,
+    /// The page's benchmark groups, in the requested order.
+    benchmarks: Vec<crate::public_stats::PublicModelBenchmarks>,
+    /// The resolved comparison pair, when the page asked for one.
+    comparison_pair: Option<(String, String)>,
+}
+
+/// Read one page's benchmark rows on the published-set connection.
+///
+/// The rows are read inside the same gate acquisition as the published set,
+/// so a model or comparison page takes no extra acquisition for its
+/// benchmarks. The reader keeps the owner's bounded statement, fails closed
+/// into empty rows on a query error, and never queries for a model the
+/// operator does not publish. The list is the page's own bounded identifiers:
+/// one model or the comparison pair.
+fn read_published_benchmarks(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+    read: &PublishedRead,
+    published_model_ids: &[String],
+    hidden_sources: &BTreeSet<String>,
+) -> Option<PublishedBenchmarkRead> {
+    match read {
+        PublishedRead::Directory | PublishedRead::Sitemap => None,
+        PublishedRead::Model(model_id) => {
+            if !published_model_ids
+                .iter()
+                .any(|published| published == model_id)
+            {
+                return None;
+            }
+            let model_ids = std::slice::from_ref(model_id);
+            let inputs = crate::public_stats::PublicBenchmarkInputs::new(model_ids, hidden_sources);
+            Some(PublishedBenchmarkRead {
+                inputs: crate::public_stats::read_public_benchmarks_on_connection(
+                    connection, inputs,
+                ),
+                pair: None,
+            })
+        }
+        PublishedRead::Comparison(requested) => {
+            let (first, second) = resolve_comparison_pair(published_model_ids, requested.clone())?;
+            let model_ids = vec![first.clone(), second.clone()];
+            let inputs =
+                crate::public_stats::PublicBenchmarkInputs::new(&model_ids, hidden_sources);
+            Some(PublishedBenchmarkRead {
+                inputs: crate::public_stats::read_public_benchmarks_on_connection(
+                    connection, inputs,
+                ),
+                pair: Some((first, second)),
+            })
+        }
+    }
+}
+
+/// The catalog rows a page parses for its rendered facts.
+///
+/// The directory renders one fact line per published model, so it parses the
+/// published rows. A model page parses only that model's row and a comparison
+/// parses only the resolved pair; the sitemap reads no catalog fact at all.
+/// Because the identifier list is page-bounded, a large catalog never causes
+/// a whole-catalog parse and a single-model page never parses another row.
+fn catalog_rows_to_parse(
+    read: &PublishedRead,
+    published_model_ids: &[String],
+    comparison_pair: Option<&(String, String)>,
+) -> Vec<String> {
+    match read {
+        PublishedRead::Directory => published_model_ids.to_vec(),
+        PublishedRead::Sitemap => Vec::new(),
+        PublishedRead::Model(model_id) => {
+            if published_model_ids
+                .iter()
+                .any(|published| published == model_id)
+            {
+                vec![model_id.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        PublishedRead::Comparison(_) => comparison_pair
+            .map(|(first, second)| vec![first.clone(), second.clone()])
+            .unwrap_or_default(),
+    }
+}
+
 /// Read the published model set and the facts this instance holds for it.
 ///
 /// The reads are fixed in number: one offering read, one durable catalog read,
-/// one rate projection, and the in-memory catalog and policy snapshots. They
-/// do not grow with the size of the published set.
+/// one rate projection, the page's bounded benchmark read when it asked for
+/// one, and the in-memory catalog and policy snapshots. They do not grow with
+/// the size of the published set, and they share one gate acquisition.
 async fn published_models(
     state: &AppState,
     currency_label: Option<&str>,
-) -> Option<PublishedModels> {
+    read: PublishedRead,
+) -> Option<PublishedPage> {
     let lease = state.runtime.acquire().await.ok()?;
     let inference = lease.generation().inference();
     let policy = inference.routing_policy_snapshot().await.ok()?;
     let servable = inference.servable_model_ids(&policy, None);
-    let offering = crate::public_offering::read_published(&state.database, &servable)
-        .await
-        .ok()?;
     let config = lease.generation().config();
     let authors = config.public_stats.model_authors.clone();
     let hidden_benchmark_sources = config
@@ -842,6 +1177,55 @@ async fn published_models(
         .filter(|(_, override_config)| override_config.hide_benchmark_sources)
         .map(|(model_id, _)| model_id.clone())
         .collect::<BTreeSet<String>>();
+    let servable_for_read = servable.clone();
+    let read_for_parse = read.clone();
+    // The stored inputs a page renders — the operator's declaration, the
+    // durable catalog rows, the active tariff's rates, and the page's own
+    // benchmark rows — are read inside one gate acquisition, and each owner
+    // keeps its own statement. The rates are never cached or precomputed:
+    // every request reads them again, so a tariff edit is live on the next
+    // request. The benchmark rows are only queried when every published-set
+    // input succeeded and the page names a published model or a resolvable
+    // pair, so a failed or unsupported page read keeps its existing fallback.
+    let (declared, rows, rates, benchmark_read) = state
+        .database
+        .call(move |connection| {
+            let declared = crate::public_offering::read_declared_on_connection(connection);
+            let rows = crate::catalog::read_catalog_models(connection);
+            let rates = crate::public_site_content::read_public_rates_on_connection(connection);
+            let benchmark_read = match (&declared, &rows, &rates) {
+                (Ok(declared_ids), Ok(_), Ok(_)) => {
+                    crate::public_offering::published_from_declared(
+                        declared_ids.clone(),
+                        &servable_for_read,
+                    )
+                    .ok()
+                    .and_then(|offering| {
+                        read_published_benchmarks(
+                            &*connection,
+                            &read,
+                            &offering.published_model_ids,
+                            &hidden_benchmark_sources,
+                        )
+                    })
+                }
+                _ => None,
+            };
+            Ok((declared, rows, rates, benchmark_read))
+        })
+        .await
+        .ok()?;
+    let offering =
+        crate::public_offering::published_from_declared(declared.ok()?, &servable).ok()?;
+    let (benchmarks, comparison_pair) = match benchmark_read {
+        Some(read) => (read.inputs.into_groups(), read.pair),
+        None => (Vec::new(), None),
+    };
+    let parse_ids = catalog_rows_to_parse(
+        &read_for_parse,
+        &offering.published_model_ids,
+        comparison_pair.as_ref(),
+    );
     let mut overlays = BTreeMap::new();
     let mut limits = BTreeMap::new();
     for model_id in &offering.published_model_ids {
@@ -855,22 +1239,54 @@ async fn published_models(
             limits.insert(model_id.clone(), effective);
         }
     }
-    let rows = crate::db::repositories::CatalogRepository::new(&state.database)
-        .list_models()
-        .await
+    let rows = rows
         .ok()?
         .into_iter()
         .map(|row| (row.model_id.clone(), row))
         .collect::<BTreeMap<String, crate::db::repositories::CatalogModel>>();
-    let rates = crate::public_site_content::public_rates(&state.database)
-        .await
+    let rates = rates
         .ok()?
         .into_iter()
         .map(|rate| (rate.model_id.clone(), rate))
         .collect::<BTreeMap<String, crate::public_site_content::PublicRate>>();
+    let (capabilities, source_metadata) = parse_published_facts(&rows, &parse_ids);
+    Some(PublishedPage {
+        models: PublishedModels {
+            published_model_ids: offering.published_model_ids,
+            rows,
+            rates,
+            authors,
+            currency_label: currency_label.map(str::to_owned),
+            overlays,
+            limits,
+            capabilities,
+            source_metadata,
+        },
+        benchmarks,
+        comparison_pair,
+    })
+}
+
+/// Parse the catalog's JSON only for the rows a rendered page reads.
+///
+/// A large catalog never causes a whole-catalog parse, and a page that reads
+/// one row or a pair never parses the whole published set: the caller passes
+/// the page-bounded row identifiers its rendered facts use. A malformed value
+/// stays absent, exactly as it does when the whole catalog were parsed, and a
+/// row with no durable row stays absent.
+fn parse_published_facts(
+    rows: &BTreeMap<String, crate::db::repositories::CatalogModel>,
+    model_ids: &[String],
+) -> (
+    BTreeMap<String, crate::catalog::ModelCapabilities>,
+    BTreeMap<String, serde_json::Value>,
+) {
     let mut capabilities = BTreeMap::new();
     let mut source_metadata = BTreeMap::new();
-    for row in rows.values() {
+    for model_id in model_ids {
+        let Some(row) = rows.get(model_id) else {
+            continue;
+        };
         if let Ok(parsed) =
             serde_json::from_str::<crate::catalog::ModelCapabilities>(&row.capabilities)
         {
@@ -880,18 +1296,7 @@ async fn published_models(
             source_metadata.insert(row.model_id.clone(), parsed);
         }
     }
-    Some(PublishedModels {
-        published_model_ids: offering.published_model_ids,
-        rows,
-        rates,
-        authors,
-        hidden_benchmark_sources,
-        currency_label: currency_label.map(str::to_owned),
-        overlays,
-        limits,
-        capabilities,
-        source_metadata,
-    })
+    (capabilities, source_metadata)
 }
 
 /// The two identifiers a comparison request asks for.
@@ -1213,6 +1618,81 @@ fn public_site_unavailable() -> Response {
     )
 }
 
+/// A fresh validator for one visitor-independent public page.
+///
+/// The validator is a digest of the exact inputs the document renders, folded
+/// here in one deterministic order. There is no TTL and no stale window, so a
+/// changed input changes the validator on the next request; nothing is stored
+/// across requests.
+#[derive(Clone, Copy)]
+pub(super) struct PageValidator {
+    low: u64,
+    high: u64,
+}
+
+/// The first folding prime, and the second's.
+const VALIDATOR_PRIME: u64 = 0x0000_0100_0000_01b3;
+const VALIDATOR_MIX_PRIME: u64 = 0xc2b2_ae3d_27d4_eb4f;
+
+impl PageValidator {
+    pub(super) fn new() -> Self {
+        Self::with_presentation_revision(crate::public_site::PUBLIC_PRESENTATION_REVISION)
+    }
+
+    fn with_presentation_revision(revision: &str) -> Self {
+        let mut validator = Self {
+            low: 0xcbf2_9ce4_8422_2325,
+            high: 0x9e37_79b9_7f4a_7c15,
+        };
+        validator.value("presentation_revision", revision);
+        validator
+    }
+
+    /// The validator as the opaque tag a response carries.
+    pub(super) fn tag(&self) -> String {
+        format!("{:016x}{:016x}", self.low, self.high)
+    }
+
+    /// Fold one labelled value, length-prefixed so two fields cannot collide.
+    fn value(&mut self, label: &str, value: &str) {
+        self.bytes(label.as_bytes());
+        self.bytes(&(value.len() as u64).to_le_bytes());
+        self.bytes(value.as_bytes());
+    }
+
+    fn optional(&mut self, label: &str, value: Option<&str>) {
+        self.value(
+            &format!("{label}.declared"),
+            if value.is_some() { "1" } else { "0" },
+        );
+        if let Some(value) = value {
+            self.bytes(value.as_bytes());
+        }
+    }
+
+    fn flag(&mut self, label: &str, value: bool) {
+        self.value(label, if value { "1" } else { "0" });
+    }
+
+    fn number(&mut self, label: &str, value: i64) {
+        self.value(label, &value.to_string());
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.low = fold(self.low, VALIDATOR_PRIME, bytes);
+        self.high = fold(self.high, VALIDATOR_MIX_PRIME, bytes);
+    }
+}
+
+fn fold(seed: u64, prime: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(prime);
+    }
+    hash
+}
+
 pub(super) struct SiteContent {
     pub(super) snapshot: Arc<PublicSiteBranding>,
     pub(super) branding: EffectiveBranding,
@@ -1242,14 +1722,166 @@ impl SiteContent {
             .and_then(|state| state.currency_label.as_deref())
             .filter(|label| !label.trim().is_empty())
     }
+
+    /// The copy one fixed page renders, resolved from the rows already read.
+    ///
+    /// The shell read every stored page, so a fixed page needs no second
+    /// acquisition: its row is already here. A page the operator withdrew is
+    /// not served, and a slug with no row takes the embedded copy, exactly as
+    /// a standalone read of that row does.
+    fn page(&self, slug: &str) -> Option<EffectivePage> {
+        match self.pages.as_deref() {
+            Some(pages) => match pages.iter().find(|page| page.slug == slug) {
+                Some(page) if !page.enabled => None,
+                Some(page) => Some(effective_page(page)),
+                None => default_page(slug),
+            },
+            // The list read failed, and its fallback is the embedded copy.
+            None => default_page(slug),
+        }
+    }
+
+    /// Fold every stored input this shell renders.
+    ///
+    /// The shell renders the branding, the appearance, the navigation, the
+    /// footer, and the origin, so all of them are folded. Nothing that a
+    /// request itself carries is folded, because the validator must not
+    /// depend on a visitor.
+    fn stamp_shell(&self, registration_available: bool, validator: &mut PageValidator) {
+        validator.optional("origin", self.origin.as_deref());
+        validator.flag("registration", registration_available);
+        let branding = &self.branding;
+        for (label, value) in [
+            ("brand_name", branding.brand_name.as_str()),
+            ("tagline", branding.tagline.as_str()),
+            ("intro", branding.intro.as_str()),
+            ("pricing_copy", branding.pricing_copy.as_str()),
+            ("primary_color", branding.primary_color.as_str()),
+            ("accent_color", branding.accent_color.as_str()),
+            ("terms_url", branding.terms_url.as_str()),
+            ("privacy_url", branding.privacy_url.as_str()),
+        ] {
+            validator.value(label, value);
+        }
+        validator.flag("state.stored", self.state.is_some());
+        if let Some(state) = self.state.as_ref() {
+            validator.number("state.revision", state.revision);
+            validator.flag("state.stats_enabled", state.stats_enabled);
+            validator.optional("state.currency_label", state.currency_label.as_deref());
+            validator.optional("state.brand_name", state.brand_name.as_deref());
+            validator.optional("state.tagline", state.tagline.as_deref());
+            validator.optional("state.intro", state.intro.as_deref());
+            validator.optional("state.pricing_copy", state.pricing_copy.as_deref());
+            validator.optional("state.primary_color", state.primary_color.as_deref());
+            validator.optional("state.accent_color", state.accent_color.as_deref());
+            validator.optional("state.terms_url", state.terms_url.as_deref());
+            validator.optional("state.privacy_url", state.privacy_url.as_deref());
+            validator.optional("state.support_contact", state.support_contact.as_deref());
+            validator.optional("state.theme", state.theme.as_deref());
+            validator.optional("state.page_color", state.page_color.as_deref());
+            validator.optional("state.surface_color", state.surface_color.as_deref());
+            validator.optional(
+                "state.surface_alt_color",
+                state.surface_alt_color.as_deref(),
+            );
+            validator.optional("state.text_color", state.text_color.as_deref());
+            validator.optional("state.muted_color", state.muted_color.as_deref());
+            validator.optional("state.border_color", state.border_color.as_deref());
+            validator.value("state.updated_at", &state.updated_at);
+            validator.optional("state.updated_by", state.updated_by.as_deref());
+        }
+        validator.flag("pages.stored", self.pages.is_some());
+        for page in self.pages.as_deref().unwrap_or_default() {
+            validator.value("page.slug", &page.slug);
+            validator.value("page.title", &page.title);
+            validator.value("page.subtitle", &page.subtitle);
+            validator.value("page.body", &page.body);
+            validator.flag("page.enabled", page.enabled);
+            validator.value("page.updated_at", &page.updated_at);
+            validator.optional("page.updated_by", page.updated_by.as_deref());
+        }
+        validator.flag("markdown.stored", self.operator_pages.is_some());
+        for page in self.operator_pages.as_deref().unwrap_or_default() {
+            validator.value("markdown.slug", &page.slug);
+            validator.value("markdown.title", &page.title);
+            validator.value("markdown.summary", &page.summary);
+            validator.flag("markdown.enabled", page.enabled);
+            validator.flag("markdown.in_nav", page.in_nav);
+            validator.number("markdown.nav_position", page.nav_position);
+        }
+        let palette = &self.palette;
+        for (label, value) in [
+            ("palette.page", palette.page.as_str()),
+            ("palette.surface", palette.surface.as_str()),
+            ("palette.surface_alt", palette.surface_alt.as_str()),
+            ("palette.text", palette.text.as_str()),
+            ("palette.muted", palette.muted.as_str()),
+            ("palette.border", palette.border.as_str()),
+            ("palette.control_border", palette.control_border.as_str()),
+            ("palette.primary", palette.primary.as_str()),
+            ("palette.primary_text", palette.primary_text.as_str()),
+            ("palette.accent", palette.accent.as_str()),
+            ("palette.accent_text", palette.accent_text.as_str()),
+        ] {
+            validator.value(label, value);
+        }
+    }
+}
+
+/// Fold one stored page's copy into a validator.
+fn stamp_page(page: &EffectivePage, validator: &mut PageValidator) {
+    validator.value("page.slug", &page.slug);
+    validator.value("page.title", &page.title);
+    validator.value("page.subtitle", &page.subtitle);
+    validator.value("page.body", &page.body);
+}
+
+/// Fold one operator page's own copy into a validator.
+fn stamp_markdown_page(
+    page: &crate::public_site_content::MarkdownPage,
+    validator: &mut PageValidator,
+) {
+    validator.value("markdown.slug", &page.slug);
+    validator.value("markdown.title", &page.title);
+    validator.value("markdown.summary", &page.summary);
+    validator.value("markdown.body", &page.body);
+    validator.flag("markdown.enabled", page.enabled);
+    validator.flag("markdown.in_nav", page.in_nav);
+    validator.number("markdown.nav_position", page.nav_position);
+    validator.value("markdown.updated_at", &page.updated_at);
+    validator.optional("markdown.updated_by", page.updated_by.as_deref());
 }
 
 /// Resolve the generation snapshot plus one complete stored override, if available.
 pub(super) async fn site_content(state: &AppState) -> Option<SiteContent> {
     let snapshot = branding(state).await?;
-    let stored = match read_state(&state.database).await {
+    // The three stored pieces the shell reads — the instance state, the fixed
+    // page set, and the operator's page rows — are read inside one gate
+    // acquisition. Each owner keeps its own statement, so no SQL moves here,
+    // and each piece keeps its own fallback and its own warning.
+    let (stored, pages, operator_pages) = match state
+        .database
+        .call(|connection| {
+            Ok((
+                read_state_on_connection(connection),
+                read_pages_on_connection(connection),
+                read_markdown_page_summaries_on_connection(connection),
+            ))
+        })
+        .await
+    {
+        Ok((stored, pages, operator_pages)) => (
+            stored.map_err(|_| ()),
+            pages.map_err(|_| ()),
+            operator_pages.map_err(|_| ()),
+        ),
+        // A gate that could not be acquired refused all three reads, so each
+        // piece reports its own failure and takes its own fallback.
+        Err(_) => (Err(()), Err(()), Err(())),
+    };
+    let stored = match stored {
         Ok(stored) => Some(stored),
-        Err(_) => {
+        Err(()) => {
             tracing::warn!("public site state read failed; using generation branding snapshot");
             None
         }
@@ -1258,9 +1890,9 @@ pub(super) async fn site_content(state: &AppState) -> Option<SiteContent> {
         .as_ref()
         .map(|stored| effective_branding(&snapshot, stored))
         .unwrap_or_else(|| snapshot_branding(&snapshot));
-    let pages = match read_pages(&state.database).await {
+    let pages = match pages {
         Ok(pages) => Some(pages),
-        Err(_) => {
+        Err(()) => {
             tracing::warn!("public site page list read failed; using the embedded page defaults");
             None
         }
@@ -1277,9 +1909,9 @@ pub(super) async fn site_content(state: &AppState) -> Option<SiteContent> {
         &state.server.dashboard_theme,
     );
     let palette = public_palette(theme, &appearance_overrides(stored.as_ref(), &effective));
-    let operator_pages = match read_markdown_page_summaries(&state.database).await {
+    let operator_pages = match operator_pages {
         Ok(pages) => Some(pages),
-        Err(_) => {
+        Err(()) => {
             tracing::warn!(
                 "public site markdown page list read failed; the site serves no operator pages"
             );
@@ -1310,41 +1942,26 @@ fn snapshot_branding(snapshot: &PublicSiteBranding) -> EffectiveBranding {
     }
 }
 
-async fn page_copy(database: &crate::db::Database, slug: &str) -> Option<EffectivePage> {
-    match read_page(database, slug).await {
-        Ok(Some(page)) if !page.enabled => None,
-        Ok(Some(page)) => Some(effective_page(&page)),
-        Ok(None) => default_page(slug),
-        Err(_) => {
-            tracing::warn!("public site page read failed; using embedded page defaults");
-            default_page(slug)
-        }
-    }
-}
-
 /// Pricing body rule: use its stored page body, then effective branding copy,
 /// then the embedded pricing-page default when the stored body is blank.
-async fn pricing_page(
-    database: &crate::db::Database,
-    branding: &EffectiveBranding,
-) -> Option<(EffectivePage, String)> {
-    let stored = match read_page(database, "pricing").await {
-        Ok(Some(page)) if !page.enabled => return None,
-        Ok(page) => page,
-        Err(_) => {
-            tracing::warn!("public pricing page read failed; using embedded page defaults");
-            None
-        }
-    };
+///
+/// The page's row is the one the shell already read, so the pricing page
+/// takes no second acquisition for it.
+fn pricing_page(site: &SiteContent) -> Option<(EffectivePage, String)> {
+    let stored = site
+        .pages
+        .as_deref()
+        .and_then(|pages| pages.iter().find(|page| page.slug == "pricing"));
+    if stored.is_some_and(|page| !page.enabled) {
+        return None;
+    }
     let page = stored
-        .as_ref()
         .map(effective_page)
         .or_else(|| default_page("pricing"))?;
     let body = stored
-        .as_ref()
         .filter(|page| !page.body.trim().is_empty())
         .map(|page| page.body.clone())
-        .unwrap_or_else(|| pricing_fallback(branding));
+        .unwrap_or_else(|| pricing_fallback(&site.branding));
     Some((page, body))
 }
 
@@ -1525,34 +2142,44 @@ fn page_route<'a>(slug: &'a str, branding: &'a EffectiveBranding) -> &'a str {
     }
 }
 
-async fn informational_page(state: &AppState, slug: &str) -> Response {
+async fn informational_page(state: &AppState, slug: &str, headers: &HeaderMap) -> Response {
     let Some(site) = site_content(state).await else {
         return public_site_unavailable();
     };
-    let Some(page) = page_copy(&state.database, slug).await else {
+    let Some(page) = site.page(slug) else {
         return not_found();
     };
-    let navigation = navigation_markup(&site, local_page_path(slug));
-    let content = match slug {
-        "terms" if !site.branding.terms_url.is_empty() => format!(
-            r#"<p><a class="site-legal-link" href="{}">Read the canonical terms document</a></p>"#,
-            html_escape(&site.branding.terms_url)
-        ),
-        "privacy" if !site.branding.privacy_url.is_empty() => format!(
-            r#"<p><a class="site-legal-link" href="{}">Read the canonical privacy document</a></p>"#,
-            html_escape(&site.branding.privacy_url)
-        ),
-        _ => render_paragraphs(&page.body),
-    };
-    let body = render_page_content(&page, &content);
-    public_html_response(render_shell(
-        &PageIdentity::stored(&page, &site.branding),
-        &body,
-        &site,
-        &navigation,
-        state.server.registration().is_some(),
-        false,
-    ))
+    let registration_available = state.server.registration().is_some();
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    stamp_page(&page, &mut validator);
+    conditional_public_html_response(
+        || {
+            let navigation = navigation_markup(&site, local_page_path(slug));
+            let content = match slug {
+                "terms" if !site.branding.terms_url.is_empty() => format!(
+                    r#"<p><a class="site-legal-link" href="{}">Read the canonical terms document</a></p>"#,
+                    html_escape(&site.branding.terms_url)
+                ),
+                "privacy" if !site.branding.privacy_url.is_empty() => format!(
+                    r#"<p><a class="site-legal-link" href="{}">Read the canonical privacy document</a></p>"#,
+                    html_escape(&site.branding.privacy_url)
+                ),
+                _ => render_paragraphs(&page.body),
+            };
+            let body = render_page_content(&page, &content);
+            render_shell(
+                &PageIdentity::stored(&page, &site.branding),
+                &body,
+                &site,
+                &navigation,
+                registration_available,
+                false,
+            )
+        },
+        &validator.tag(),
+        headers,
+    )
 }
 
 /// One operator-authored Markdown page.
@@ -1565,6 +2192,7 @@ async fn informational_page(state: &AppState, slug: &str) -> Response {
 pub(in crate::server) async fn site_markdown_page(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     if !crate::public_site_content::is_valid_markdown_slug(&slug)
         || crate::public_site_content::is_reserved_markdown_slug(&slug)
@@ -1583,16 +2211,26 @@ pub(in crate::server) async fn site_markdown_page(
         }
     };
     let path = operator_page_path(&page.slug);
-    let navigation = navigation_markup(&site, &path);
-    let body = render_markdown_page(&page);
-    public_html_response(render_shell(
-        &PageIdentity::page(&page.title, &page.summary, &path),
-        &body,
-        &site,
-        &navigation,
-        state.server.registration().is_some(),
-        false,
-    ))
+    let registration_available = state.server.registration().is_some();
+    let mut validator = PageValidator::new();
+    site.stamp_shell(registration_available, &mut validator);
+    stamp_markdown_page(&page, &mut validator);
+    conditional_public_html_response(
+        || {
+            let navigation = navigation_markup(&site, &path);
+            let body = render_markdown_page(&page);
+            render_shell(
+                &PageIdentity::page(&page.title, &page.summary, &path),
+                &body,
+                &site,
+                &navigation,
+                registration_available,
+                false,
+            )
+        },
+        &validator.tag(),
+        &headers,
+    )
 }
 
 /// One operator page, rendered.
@@ -2161,9 +2799,7 @@ fn plan_limit_phrase(limit: &crate::public_site_content::PublicPlanLimit) -> Str
     if caps.is_empty() {
         return String::new();
     }
-    let mut phrase = caps.join(" · ");
-    phrase.push(' ');
-    phrase.push_str(window_phrase(&limit.window));
+    let mut phrase = format!("{}: {}", window_phrase(&limit.window), caps.join(" · "));
     if let Some(model) = limit.model_id.as_deref() {
         phrase.push_str(" for ");
         phrase.push_str(model);
@@ -2183,7 +2819,7 @@ fn window_phrase(window: &str) -> &'static str {
 }
 
 /// An integer with thousands separators, so a token cap is readable.
-fn group_digits(value: i64) -> String {
+pub(in crate::server) fn group_digits(value: i64) -> String {
     let negative = value.is_negative();
     let digits = value.unsigned_abs().to_string();
     let mut grouped = String::new();
@@ -2205,10 +2841,7 @@ fn group_digits(value: i64) -> String {
 /// The caption states the unit and the upper-bound rule, so a row that is the
 /// highest of several provider rates is not read as a quote for a provider a
 /// visitor could choose.
-fn render_rate_table(
-    rates: &[crate::public_site_content::PublicRate],
-    currency_label: Option<&str>,
-) -> String {
+fn render_rate_table(published: &PublishedModels, currency_label: Option<&str>) -> String {
     let currency = currency_label.map(html_escape).unwrap_or_default();
     let unit = if currency.is_empty() {
         "quoted per million tokens".to_owned()
@@ -2216,14 +2849,14 @@ fn render_rate_table(
         format!("quoted in {currency} per million tokens")
     };
     let mut rows = String::new();
-    for rate in rates {
+    for rate in published.rates.values() {
         let model = if rate.upper_bound {
             format!(
                 r#"{} <span class="site-rate-bound">upper bound</span>"#,
-                html_escape(&rate.model_id)
+                html_escape(published.display_name(&rate.model_id))
             )
         } else {
-            html_escape(&rate.model_id)
+            html_escape(published.display_name(&rate.model_id))
         };
         if rate.free {
             rows.push_str(&format!(
@@ -2390,7 +3023,7 @@ fn render_model_page(
     model_id: &str,
     benchmarks: &[crate::public_stats::PublicModelBenchmarks],
     registration_available: bool,
-) -> Response {
+) -> String {
     let group = benchmark_group(benchmarks, model_id);
     let facts = published.model_facts(model_id, benchmark_rows(group));
     let path = model_page_path(model_id);
@@ -2412,8 +3045,8 @@ fn render_model_page(
     let body = format!(
         r#"{}<div class="site-sections">{}{}{}{}{}</div>"#,
         render_model_page_head(model_id, &facts),
-        render_model_daily_traffic(stats, model_id),
         render_model_facts(&facts),
+        render_model_daily_traffic(stats, model_id),
         render_model_benchmarks(group),
         windows,
         render_model_methodology(),
@@ -2527,7 +3160,7 @@ fn render_model_benchmarks(group: Option<&crate::public_stats::PublicModelBenchm
         rows.push_str(&format!(
             r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td>{}</td></tr>"#,
             html_escape(&benchmark.name),
-            html_escape(benchmark.score.to_string()),
+            html_escape(benchmark_scalar(benchmark.score)),
             html_escape(&benchmark.source),
             html_escape(&benchmark.observed_age),
         ));
@@ -2555,7 +3188,7 @@ fn render_comparison_benchmarks(groups: &[crate::public_stats::PublicModelBenchm
                 r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
                 html_escape(&benchmark.name),
                 html_escape(&group.model_id),
-                html_escape(benchmark.score.to_string()),
+                html_escape(benchmark_scalar(benchmark.score)),
                 html_escape(&benchmark.source),
                 html_escape(&benchmark.observed_age),
             ));
@@ -2934,7 +3567,7 @@ fn render_model_directory(published: &PublishedModels) -> String {
         rows.push_str(&format!(
             r#"<tr><th scope="row"><a href="{}">{}</a></th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
             html_escape(model_page_path(model_id)),
-            html_escape(&line.display_name),
+            html_escape(published.display_name(model_id)),
             html_escape(&line.author),
             html_escape(&line.context),
             html_escape(&line.output),
@@ -3178,7 +3811,7 @@ fn render_model_methodology() -> String {
         ),
     ];
     let mut html = String::from(
-        r#"<section class="site-card site-methodology">{}<div class="site-table-wrap site-facts"><table><thead><tr><th scope="col">Figure</th><th scope="col">Definition</th></tr></thead><tbody>"#,
+        r#"<section class="site-card site-methodology"><div class="site-table-wrap site-facts"><table><thead><tr><th scope="col">Figure</th><th scope="col">Definition</th></tr></thead><tbody>"#,
     );
     html.push_str(&section_head(
         "Methodology",
@@ -3203,7 +3836,7 @@ fn render_model_comparison(
     second: &str,
     benchmarks: &[crate::public_stats::PublicModelBenchmarks],
     registration_available: bool,
-) -> Response {
+) -> String {
     let first_group = benchmark_group(benchmarks, first);
     let second_group = benchmark_group(benchmarks, second);
     let first_facts = published.model_facts(first, benchmark_rows(first_group));
@@ -3250,15 +3883,15 @@ fn render_model_comparison(
 /// still runs no program.
 fn render_comparison_control(published: &PublishedModels, first: &str, second: &str) -> String {
     let mut html = format!(
-        r#"<form class="site-period-control" method="get" action="{MODEL_COMPARISON_PATH}"><label for="site-compare-model-a">First model</label><select id="site-compare-model-a" name="model_a">"#,
+        r#"<form class="site-period-control" method="get" action="{MODEL_COMPARISON_PATH}"><div class="form-field site-period-field"><label for="site-compare-model-a">First model</label><select id="site-compare-model-a" name="model_a">"#,
     );
     html.push_str(&comparison_options(published, first));
     html.push_str(
-        r#"</select><label for="site-compare-model-b">Second model</label><select id="site-compare-model-b" name="model_b">"#,
+        r#"</select></div><div class="form-field site-period-field"><label for="site-compare-model-b">Second model</label><select id="site-compare-model-b" name="model_b">"#,
     );
     html.push_str(&comparison_options(published, second));
     html.push_str(
-        r#"</select><button class="site-period-submit" type="submit">Compare models</button></form>"#,
+        r#"</select></div><button class="site-period-submit" type="submit">Compare models</button></form>"#,
     );
     html
 }
@@ -3438,17 +4071,17 @@ fn model_page_response(
     path: &str,
     body: &str,
     registration_available: bool,
-) -> Response {
+) -> String {
     let identity = PageIdentity::page(title, description, path);
     let navigation = navigation_markup(site, path);
-    public_html_response(render_shell(
+    render_shell(
         &identity,
         body,
         site,
         &navigation,
         registration_available,
         false,
-    ))
+    )
 }
 
 fn published_percent(value: f64) -> String {
@@ -3476,6 +4109,7 @@ fn render_stats_lead(stats: &crate::public_stats::PublicPeriodStats) -> String {
 fn render_stats_sections(
     stats: &crate::public_stats::PublicPeriodStats,
     benchmarks: &[crate::public_stats::PublicModelBenchmarks],
+    published: Option<&PublishedModels>,
 ) -> String {
     let mut html = String::new();
     html.push_str(&render_period_totals(stats));
@@ -3488,9 +4122,9 @@ fn render_stats_sections(
     if stats.source == crate::public_stats::PublicPeriodSource::Requests {
         html.push_str(&render_period_geography(stats));
     }
-    html.push_str(&render_period_leaderboard(stats));
+    html.push_str(&render_period_leaderboard(stats, published));
     html.push_str(&render_period_traffic(stats));
-    html.push_str(&render_period_models(stats));
+    html.push_str(&render_period_models(stats, published));
     html.push_str(&render_period_benchmarks(stats, benchmarks));
     html.push_str(&render_stats_methodology());
     flat_sections(&html)
@@ -3498,7 +4132,7 @@ fn render_stats_sections(
 
 fn render_period_control(period: crate::public_stats::PublicPeriod) -> String {
     let mut html = String::from(
-        r#"<form class="site-period-control" method="get" action="/site/stats"><label for="site-stats-period">Period</label><select id="site-stats-period" name="period">"#,
+        r#"<form class="site-period-control site-period-control-single" method="get" action="/site/stats"><div class="form-field site-period-field"><label for="site-stats-period">Period</label><select id="site-stats-period" name="period">"#,
     );
     for token in crate::public_stats::PUBLIC_PERIODS {
         let selected = if token == period.token() {
@@ -3522,7 +4156,7 @@ fn render_period_control(period: crate::public_stats::PublicPeriod) -> String {
         ));
     }
     html.push_str(
-        r#"</select><button class="site-period-submit" type="submit">Show period</button></form>"#,
+        r#"</select></div><button class="site-period-submit" type="submit">Show period</button></form>"#,
     );
     html
 }
@@ -3875,7 +4509,10 @@ fn render_period_traffic(stats: &crate::public_stats::PublicPeriodStats) -> Stri
 /// shape of the traffic before the complete rows. Every figure on a card is
 /// text, and the card is decoration over the same numbers, never a second
 /// source of them.
-fn render_period_leaderboard(stats: &crate::public_stats::PublicPeriodStats) -> String {
+fn render_period_leaderboard(
+    stats: &crate::public_stats::PublicPeriodStats,
+    published: Option<&PublishedModels>,
+) -> String {
     if stats.models.is_empty() {
         return String::new();
     }
@@ -3892,7 +4529,7 @@ fn render_period_leaderboard(stats: &crate::public_stats::PublicPeriodStats) -> 
         html.push_str(&format!(
             r#"<li class="site-leaderboard-item"><span class="site-leaderboard-rank">{:02}</span><span class="site-leaderboard-model">{}</span><span class="site-leaderboard-tokens">{}</span><span class="site-leaderboard-change">{}</span><span class="site-leaderboard-share">{}</span><span class="site-leaderboard-facts">{} requests &middot; {} errors &middot; cache read share {:.1}% &middot; mean latency {} ms</span></li>"#,
             index + 1,
-            html_escape(&model.model_id),
+            html_escape(published_model_label(published, &model.model_id)),
             group_digits(tokens),
             html_escape(render_change(model.token_change_pct)),
             render_share_bar(model.token_share_pct),
@@ -3912,7 +4549,10 @@ fn render_period_leaderboard(stats: &crate::public_stats::PublicPeriodStats) -> 
 /// tokens and their share, its change against the preceding window, its
 /// errors, the two token counts, its cache counters and their share, and its
 /// mean latency. No provider, no account, and no member appears.
-fn render_period_models(stats: &crate::public_stats::PublicPeriodStats) -> String {
+fn render_period_models(
+    stats: &crate::public_stats::PublicPeriodStats,
+    published: Option<&PublishedModels>,
+) -> String {
     let mut html = format!(
         r#"<section class="site-card">{}"#,
         section_head(
@@ -3935,7 +4575,7 @@ fn render_period_models(stats: &crate::public_stats::PublicPeriodStats) -> Strin
             html.push_str(&format!(
                 r#"<tr><td>{:02}</td><th scope="row">{}</th><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td class="site-share-cell">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td>"#,
                 index + 1,
-                html_escape(&model.model_id),
+                html_escape(published_model_label(published, &model.model_id)),
                 group_digits(model.requests),
                 render_share_bar(model.request_share_pct),
                 group_digits(tokens),
@@ -3996,11 +4636,7 @@ fn render_period_benchmarks(
                 Some(entry) => {
                     html.push_str(r#"<div class="site-table-wrap"><table><thead><tr><th scope="col">Benchmark</th><th scope="col">Score</th><th scope="col">Source</th><th scope="col">Observed</th></tr></thead><tbody>"#);
                     for benchmark in &entry.benchmarks {
-                        let score = if benchmark.score.is_finite() {
-                            format!("{:.3}", benchmark.score)
-                        } else {
-                            "—".to_owned()
-                        };
+                        let score = benchmark_scalar(benchmark.score);
                         html.push_str(&format!(
                             r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td><time datetime="{}">{}</time></td></tr>"#,
                             html_escape(&benchmark.name),
@@ -4091,7 +4727,7 @@ fn render_stats_methodology() -> String {
         ),
     ];
     let mut html = String::from(
-        r#"<section class="site-card site-methodology">{}<div class="site-table-wrap site-facts"><table><thead><tr><th scope="col">Figure</th><th scope="col">Definition</th></tr></thead><tbody>"#,
+        r#"<section class="site-card site-methodology"><div class="site-table-wrap site-facts"><table><thead><tr><th scope="col">Figure</th><th scope="col">Definition</th></tr></thead><tbody>"#,
     );
     html.push_str(&section_head(
         "Methodology",
@@ -4650,6 +5286,79 @@ fn html_status_response(status: StatusCode, html: String) -> Response {
     response
 }
 
+/// The revalidation policy for visitor-independent public HTML.
+///
+/// `no-cache` lets a client keep a copy but requires it to revalidate before
+/// reusing one, so an operator edit is never hidden behind a stored copy and
+/// there is no TTL or stale window in which a changed input goes unseen.
+const PUBLIC_REVALIDATION_CACHE_CONTROL: &str = "no-cache";
+
+/// A public page response with a fresh validator and conditional handling.
+///
+/// The validator is a digest of the exact inputs the document renders, so it
+/// is computed fresh on every request. A request whose `If-None-Match` already
+/// holds that validator answers `304` with no body before the body is
+/// rendered, and the security headers and the public content security policy
+/// are the same on both answers.
+fn conditional_public_html_response(
+    render_body: impl FnOnce() -> String,
+    validator: &str,
+    request: &HeaderMap,
+) -> Response {
+    let Ok(etag) = HeaderValue::from_str(&format!("\"{validator}\"")) else {
+        // A validator is lower-case hex between two quotes, so this is
+        // unreachable. A page without one is still correct, just not
+        // conditional, so the response is served whole rather than failing.
+        return public_html_response(render_body());
+    };
+    if if_none_match_matches(request, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        apply_public_html_security_headers(&mut response);
+        insert_validator(response.headers_mut(), etag);
+        return response;
+    }
+    let mut response = public_html_response(render_body());
+    insert_validator(response.headers_mut(), etag);
+    response
+}
+
+fn insert_validator(headers: &mut HeaderMap, etag: HeaderValue) {
+    headers.insert(header::ETAG, etag);
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(PUBLIC_REVALIDATION_CACHE_CONTROL),
+    );
+}
+
+/// Whether a conditional request already holds the current validator.
+///
+/// `If-None-Match` compares weakly, so a client's weak tag matches this
+/// strong one, and `*` matches whichever representation is current. Anything
+/// that is not one quoted tag is ignored rather than accepted, so a malformed
+/// header cannot force a stale `304`.
+fn if_none_match_matches(request: &HeaderMap, etag: &HeaderValue) -> bool {
+    request
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .any(|value| match value.to_str() {
+            Ok(list) => list
+                .split(',')
+                .any(|candidate| entity_tag_matches(candidate.trim(), etag)),
+            Err(_) => false,
+        })
+}
+
+fn entity_tag_matches(candidate: &str, etag: &HeaderValue) -> bool {
+    if candidate == "*" {
+        return true;
+    }
+    let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+    candidate.len() >= 2
+        && candidate.starts_with('"')
+        && candidate.ends_with('"')
+        && candidate.as_bytes() == etag.as_bytes()
+}
+
 fn not_found() -> Response {
     html_status_response(
         StatusCode::NOT_FOUND,
@@ -4924,7 +5633,7 @@ pub(super) fn render_footer(
     }
     let pages = site.pages.as_deref();
     let mut product = String::new();
-    product.push_str(r#"<a href="/site/docs">Documentation</a>"#);
+    product.push_str(r#"<a href="/site/docs">Documentation</a><a href="/site/docs/troubleshooting">Troubleshooting</a>"#);
     if page_enabled(pages, "quickstart") {
         product.push_str(&format!(
             r#"<a href="{}">Quickstart</a>"#,
@@ -4966,6 +5675,160 @@ pub(super) fn render_footer(
         html_escape(page_route("privacy", &site.branding))
     );
     format!(
-        r#"<footer class="site-footer"><div><span class="site-footer-brand">{brand}</span>{tagline}</div><div class="site-footer-col"><span class="site-footer-heading">Product</span><div class="site-footer-links">{product}</div></div><div class="site-footer-col"><span class="site-footer-heading">Service</span><div class="site-footer-links">{service}</div></div><div class="site-footer-col"><span class="site-footer-heading">Legal</span><div class="site-footer-links">{legal}<a href="/site/docs/troubleshooting">Troubleshooting</a></div></div></footer>"#
+        r#"<footer class="site-footer"><div><span class="site-footer-brand">{brand}</span>{tagline}</div><div class="site-footer-col"><span class="site-footer-heading">Product</span><div class="site-footer-links">{product}</div></div><div class="site-footer-col"><span class="site-footer-heading">Service</span><div class="site-footer-links">{service}</div></div><div class="site-footer-col"><span class="site-footer-heading">Legal</span><div class="site-footer-links">{legal}</div></div></footer>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{
+        PageValidator, PublishedRead, benchmark_scalar, catalog_rows_to_parse, group_digits,
+        parse_published_facts, plan_limit_phrase, render_model_methodology,
+        render_stats_methodology,
+    };
+
+    fn catalog_row(
+        model_id: &str,
+        capabilities: &str,
+        source_metadata: &str,
+    ) -> crate::db::repositories::CatalogModel {
+        crate::db::repositories::CatalogModel {
+            model_id: model_id.to_owned(),
+            display_name: None,
+            protocol: "openai".to_owned(),
+            capabilities: capabilities.to_owned(),
+            source_metadata: source_metadata.to_owned(),
+            protocol_source: None,
+            first_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+            last_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+            resolution_status: "resolved".to_owned(),
+            provider_id: "provider".to_owned(),
+        }
+    }
+
+    #[test]
+    fn catalog_parsing_is_bounded_to_the_rows_the_page_reads() {
+        let published = (0..100)
+            .map(|index| format!("model-{index}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            catalog_rows_to_parse(&PublishedRead::Directory, &published, None).len(),
+            100,
+            "the directory renders every published fact line"
+        );
+        assert!(
+            catalog_rows_to_parse(&PublishedRead::Sitemap, &published, None).is_empty(),
+            "the sitemap reads published identifiers, not catalog facts"
+        );
+        assert_eq!(
+            catalog_rows_to_parse(
+                &PublishedRead::Model("model-42".to_owned()),
+                &published,
+                None
+            ),
+            vec!["model-42".to_owned()],
+            "a model page parses only its own row out of a large catalog"
+        );
+        assert!(
+            catalog_rows_to_parse(
+                &PublishedRead::Model("not-published".to_owned()),
+                &published,
+                None
+            )
+            .is_empty(),
+            "an unpublished model page parses no row"
+        );
+        let pair = ("model-7".to_owned(), "model-9".to_owned());
+        assert_eq!(
+            catalog_rows_to_parse(
+                &PublishedRead::Comparison([None, None]),
+                &published,
+                Some(&pair)
+            ),
+            vec!["model-7".to_owned(), "model-9".to_owned()],
+            "a comparison page parses only the resolved pair"
+        );
+        assert!(
+            catalog_rows_to_parse(&PublishedRead::Comparison([None, None]), &published, None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn published_facts_parse_only_the_rows_passed() {
+        let capabilities = serde_json::to_string(&crate::catalog::ModelCapabilities::default())
+            .expect("default capabilities serialize");
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            "read".to_owned(),
+            catalog_row("read", &capabilities, "{\"source\":\"one\"}"),
+        );
+        rows.insert(
+            "unread".to_owned(),
+            catalog_row("unread", &capabilities, "{\"source\":\"two\"}"),
+        );
+        rows.insert("malformed".to_owned(), catalog_row("malformed", "{", "{"));
+
+        let (parsed_capabilities, parsed_metadata) =
+            parse_published_facts(&rows, &["read".to_owned(), "malformed".to_owned()]);
+        assert!(parsed_capabilities.contains_key("read"));
+        assert!(parsed_metadata.contains_key("read"));
+        assert!(
+            !parsed_capabilities.contains_key("unread"),
+            "a row the page does not read is never parsed"
+        );
+        assert!(!parsed_metadata.contains_key("unread"));
+        assert!(
+            !parsed_capabilities.contains_key("malformed"),
+            "a malformed requested row stays absent"
+        );
+        assert!(!parsed_metadata.contains_key("malformed"));
+    }
+
+    #[test]
+    fn public_presentation_scalars_keep_their_readable_format() {
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(group_digits(-1_234_567), "-1,234,567");
+        assert_eq!(benchmark_scalar(79.2), "79.2");
+    }
+
+    #[test]
+    fn a_plan_window_scopes_every_published_cap() {
+        let phrase = plan_limit_phrase(&crate::public_site_content::PublicPlanLimit {
+            model_id: None,
+            window: "day".to_owned(),
+            max_requests: Some(500),
+            max_tokens: Some(2_000_000),
+            max_microdollars: None,
+            max_concurrent: Some(4),
+        });
+        assert_eq!(
+            phrase,
+            "per day: 500 requests · 2,000,000 tokens · 4 concurrent requests"
+        );
+    }
+
+    #[test]
+    fn methodology_markup_contains_no_literal_format_placeholder() {
+        let model = render_model_methodology();
+        let statistics = render_stats_methodology();
+        assert!(model.contains("Windows"));
+        assert!(statistics.contains("Selected traffic"));
+        assert!(!model.contains("{}"), "{model}");
+        assert!(!statistics.contains("{}"), "{statistics}");
+    }
+
+    #[test]
+    fn changing_the_public_presentation_revision_changes_the_validator() {
+        let current = PageValidator::new().tag();
+        let pinned = PageValidator::with_presentation_revision(
+            crate::public_site::PUBLIC_PRESENTATION_REVISION,
+        )
+        .tag();
+        let changed = PageValidator::with_presentation_revision("changed-revision").tag();
+        assert_eq!(current, pinned);
+        assert_ne!(current, changed);
+    }
 }

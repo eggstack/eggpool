@@ -82,6 +82,53 @@ def test_the_metric_tiles_read_as_one_connected_strip() -> None:
     )
 
 
+def test_shared_member_and_public_layout_keeps_fields_metrics_links_and_tables() -> (
+    None
+):
+    """M061's shared rules support both surfaces without a second stylesheet."""
+    css = BRANDING.read_text(encoding="utf-8")
+    metric = _rule_body(css, ".site-metric dd")
+    assert "margin:auto 0 0" in metric, "metric values share a bottom baseline"
+    mobile = css.split("@media(max-width:40rem){", 1)[1].split(
+        "@media(max-width:26rem){", 1
+    )[0]
+    assert (
+        ".site-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}"
+        in mobile
+    )
+    assert (
+        ".site-metrics:has(>.site-metric:nth-child(11):last-child){display:grid;"
+        "grid-template-columns:repeat(4,minmax(0,1fr))}" in css
+    ), "an eleven-metric strip wraps without a single-metric row on a desktop width"
+    assert ".site-metric:last-child:nth-child(odd){grid-column:1/-1}" in mobile
+    for selector in (
+        ".site-table-wrap thead tr>:first-child",
+        ".site-table-wrap tbody tr>:first-child",
+    ):
+        sticky = _rule_body(css, selector)
+        assert "position:sticky" in sticky and "left:0" in sticky
+    assert ".form-field{display:grid" in css
+    assert ".form-field input,.form-field select,.form-field textarea{width:100%" in css
+    assert ".site-period-field label{white-space:nowrap}" in css
+    assert ".site-period-control{grid-template-columns:minmax(0,1fr)}" in mobile
+    assert ".site-block-link" in css and "min-height:44px" in _rule_body(
+        css, ".site-block-link"
+    )
+    renderer = SURFACE.read_text(encoding="utf-8")
+    comparison = renderer.split("fn render_comparison_control(", 1)[1].split(
+        "\n}\n", 1
+    )[0]
+    assert comparison.count('class="form-field site-period-field"') == 2
+    assert (
+        "Troubleshooting"
+        in renderer.split("let mut product", 1)[1].split("let mut service", 1)[0]
+    )
+    assert (
+        "Troubleshooting"
+        not in renderer.split("let legal", 1)[1].split("format!(", 1)[0]
+    )
+
+
 def test_the_pages_lead_with_a_display_title_and_a_way_back() -> None:
     """The reference leads with the title; the model pages also say where
     the reader came from."""

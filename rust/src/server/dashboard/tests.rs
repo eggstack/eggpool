@@ -1004,7 +1004,7 @@ const DASHBOARD_JS: &str = include_str!("../../../assets/dashboard/static/dashbo
 /// The sources that emit dashboard markup. `admin.rs` is here but not in
 /// `RENDER_MODULE_SOURCES`: it is the page module, so it legitimately holds
 /// the database handles the render modules must not touch.
-const DASHBOARD_MARKUP_SOURCES: [&str; 11] = [
+const DASHBOARD_MARKUP_SOURCES: [&str; 16] = [
     include_str!("admin.rs"),
     include_str!("render/mod.rs"),
     include_str!("render/layout.rs"),
@@ -1016,6 +1016,11 @@ const DASHBOARD_MARKUP_SOURCES: [&str; 11] = [
     include_str!("render/runtime.rs"),
     include_str!("render/cache.rs"),
     include_str!("render/admin.rs"),
+    include_str!("render/site.rs"),
+    include_str!("render/billing.rs"),
+    include_str!("render/invitations.rs"),
+    include_str!("render/offering.rs"),
+    include_str!("render/routing_policy.rs"),
 ];
 
 /// The sign-in page is rendered by the server's auth module, outside the
@@ -1025,7 +1030,7 @@ const SIGNIN_MARKUP_SOURCE: &str = include_str!("../auth.rs");
 /// Selectors that were retired because nothing in the renderers or the script
 /// produces them any more. Reintroducing one is a regression: it is a rule the
 /// browser applies to markup that never arrives.
-const RETIRED_CSS_SELECTORS: [&str; 9] = [
+const RETIRED_CSS_SELECTORS: [&str; 11] = [
     "footer .footer-update-indicator",
     "footer .update-indicator",
     ".update-versions",
@@ -1035,6 +1040,8 @@ const RETIRED_CSS_SELECTORS: [&str; 9] = [
     "td.yes",
     "td.no",
     ".chart-container-compact",
+    "body::before",
+    ".egg-background",
 ];
 
 /// Script exports that were retired because no caller used them.
@@ -1767,4 +1774,400 @@ fn the_stylesheet_declares_no_custom_property_of_its_own() {
         }
         rest = after;
     }
+}
+
+/// Every table is wrapped in the shared scroll region: the renderers either
+/// open the wrapper around the table in the same string, or hand the table to
+/// `scroll_table`, which supplies the wrapper itself.
+#[test]
+fn every_emitted_table_sits_in_a_scroll_region() {
+    let admin = include_str!("render/admin.rs");
+    assert!(
+        admin.contains("class=\\\"table-scroll\\\" tabindex=\\\"0\\\" role=\\\"region\\\" aria-label=\\\"{}\\\">{table}</div>"),
+        "the scroll_table helper does not wrap the table it is given"
+    );
+    for source in DASHBOARD_MARKUP_SOURCES {
+        for marker in ["{DASHBOARD_TABLE_OPEN}", "{DASHBOARD_TABLE_OPEN_COMPACT}"] {
+            let mut offset = 0;
+            while let Some(index) = source[offset..].find(marker) {
+                let absolute = offset + index;
+                let start = absolute.saturating_sub(200);
+                let window = &source[start..absolute];
+                let inline = window.contains("table-scroll");
+                let helper = window.contains("scroll_table(");
+                assert!(
+                    inline || helper,
+                    "a table is opened outside a .table-scroll wrapper: {}",
+                    &source[absolute..(absolute + 120).min(source.len())]
+                );
+                if inline {
+                    let tail = &source[absolute..];
+                    let close = tail.find("</table>").expect("a table opening has no close");
+                    assert!(
+                        tail[close..].starts_with("</table></div>"),
+                        "a table opened in its own scroll region is not closed inside it: {}",
+                        &tail[..close.min(120)]
+                    );
+                }
+                offset = absolute + marker.len();
+            }
+        }
+    }
+}
+
+#[test]
+fn every_console_button_is_themed_and_fingertip_sized() {
+    let rules = dashboard_css_rules();
+    let generic = rules
+        .find(":where(button) {")
+        .expect("the stylesheet has no generic button rule");
+    let block = &rules[generic..(generic + 420).min(rules.len())];
+    assert!(block.contains("background: var(--button-bg)"), "{block}");
+    assert!(
+        block.contains("border: 1px solid var(--button-border)"),
+        "{block}"
+    );
+    assert!(block.contains("color: var(--page-text)"), "{block}");
+    assert!(block.contains("cursor: pointer"), "{block}");
+    assert!(block.contains("min-height: 44px"), "{block}");
+    assert!(rules.contains(":where(button):hover"));
+    assert!(rules.contains(":where(button):focus-visible"));
+    // Component rules keep their own treatment.
+    assert!(rules.contains(".filter-form button"));
+    assert!(rules.contains(".topnav-refresh"));
+}
+
+#[test]
+fn console_form_fields_stack_labels_above_controls() {
+    let rules = dashboard_css_rules();
+    assert!(rules.contains(".form-stack {\n  display: flex;\n  flex-direction: column;"));
+    assert!(rules.contains(".form-field {\n  display: flex;\n  flex-direction: column;"));
+    assert!(rules.contains(".form-field > label {\n  display: block;"));
+    assert!(rules.contains(".field-help {\n  margin: 0;\n  color: var(--text-muted);"));
+    assert!(rules.contains(".form-field > input,"));
+    assert!(rules.contains(".form-field > label > textarea {"));
+}
+
+#[test]
+fn the_console_shell_omits_the_scanline_and_watermark() {
+    let rules = dashboard_css_rules();
+    assert!(!rules.contains("body::before"));
+    assert!(!rules.contains(".egg-background"));
+    let html = super::render::render_dashboard_layout(
+        "Page",
+        "overview",
+        "24h",
+        "Nord",
+        15,
+        "<p>body</p>".to_owned(),
+        false,
+        "",
+    );
+    assert!(!html.contains("egg-background"));
+    let standalone = super::dashboard_standalone_page("Usage", "usage", "Nord", "<p>b</p>");
+    assert!(!standalone.contains("egg-background"));
+}
+
+#[test]
+fn the_phone_card_grid_is_two_columns_with_an_odd_last_span() {
+    let rules = dashboard_css_rules();
+    assert!(rules.contains(
+        "  .cards,\n  .cards.system-health {\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n  }"
+    ));
+    assert!(
+        rules.contains(
+            "  .cards > .card:last-child:nth-child(odd) {\n    grid-column: 1 / -1;\n  }"
+        )
+    );
+}
+
+#[test]
+fn the_console_navigation_is_one_scrollable_row() {
+    let rules = dashboard_css_rules();
+    let row = rules
+        .find(
+            ".topnav-links {\n    display: flex;\n    flex-direction: row;\n    flex-wrap: nowrap;",
+        )
+        .expect("the desktop link row is not a non-wrapping flex row");
+    let block = &rules[row..(row + 420).min(rules.len())];
+    assert!(block.contains("overflow-x: auto"), "{block}");
+    assert!(block.contains("overflow-y: hidden"), "{block}");
+    assert!(
+        block.contains("overscroll-behavior-inline: contain"),
+        "{block}"
+    );
+    let cue = rules
+        .find(".topnav-links::after {")
+        .expect("the link row has no continuation cue");
+    let cue_block = &rules[cue..(cue + 260).min(rules.len())];
+    assert!(cue_block.contains("position: sticky"), "{cue_block}");
+    assert!(cue_block.contains("var(--topbar-bg)"), "{cue_block}");
+    let link = rules
+        .find("nav.topnav a {")
+        .expect("the navigation has no destination rule");
+    let link_block = &rules[link..(link + 260).min(rules.len())];
+    assert!(
+        link_block.contains("min-height: 44px"),
+        "a navigation destination is not a 44px target: {link_block}"
+    );
+    let html = super::render::render_dashboard_layout(
+        "Page",
+        "overview",
+        "24h",
+        "Nord",
+        15,
+        "<p>body</p>".to_owned(),
+        false,
+        "",
+    );
+    let start = html
+        .find("<div class=\"topnav-links\">")
+        .expect("the shell has no scrollable link group");
+    let end = html
+        .find("</div><form method=\"get\" class=\"theme-selector\"")
+        .expect("the theme picker is inside the link row");
+    let links = &html[start..end];
+    assert_eq!(links.matches("<a class=").count(), 24);
+    assert!(!links.contains("theme-selector"));
+}
+
+#[test]
+fn wide_tables_keep_their_first_column_visible() {
+    let rules = dashboard_css_rules();
+    assert!(rules.contains(".table-scroll > table.data th:first-child,"));
+    assert!(
+        rules.contains(
+            ".table-scroll > table.data td:first-child {\n  position: sticky;\n  left: 0;"
+        )
+    );
+    assert!(rules.contains("background: var(--card-bg);\n  z-index: 1;"));
+    assert!(rules.contains(".table-scroll > table.data th:first-child {\n  background: var(--table-header-bg);\n  z-index: 2;"));
+}
+
+#[test]
+fn the_site_page_editors_are_disclosed_and_settings_stay_visible() {
+    let state = crate::public_site_content::PublicSiteState {
+        revision: 0,
+        stats_enabled: false,
+        currency_label: None,
+        brand_name: None,
+        tagline: None,
+        intro: None,
+        pricing_copy: None,
+        primary_color: None,
+        accent_color: None,
+        terms_url: None,
+        privacy_url: None,
+        support_contact: None,
+        theme: None,
+        page_color: None,
+        surface_color: None,
+        surface_alt_color: None,
+        text_color: None,
+        muted_color: None,
+        border_color: None,
+        updated_at: String::new(),
+        updated_by: None,
+    };
+    let branding = crate::public_site::PublicSiteBranding {
+        brand_name: "EggPool".to_owned(),
+        tagline: String::new(),
+        intro: String::new(),
+        pricing_copy: String::new(),
+        primary_color: "#112233".to_owned(),
+        accent_color: "#445566".to_owned(),
+        terms_url: String::new(),
+        privacy_url: String::new(),
+        logo: None,
+        favicon: None,
+        digest: String::new(),
+        diagnostics: Vec::new(),
+    };
+    let palette = super::public_palette("Cyber Red", &super::PublicPaletteOverrides::default());
+    let html = super::render_site_admin(&state, &[], &branding, &palette, "Cyber Red", "csrf");
+    assert_eq!(crate::public_site_content::PAGE_SLUGS.len(), 8);
+    assert_eq!(
+        html.matches("<details class=\"advanced-details\">").count(),
+        8
+    );
+    assert_eq!(html.matches("action=\"/admin/site/page\"").count(), 8);
+    assert_eq!(html.matches("name=\"slug\"").count(), 8);
+    assert_eq!(html.matches("Save page").count(), 8);
+    assert!(html.contains("(unpublished)"));
+    assert!(html.contains("action=\"/admin/site/state\""));
+    assert!(html.contains("Save site settings"));
+    // The settings fields are visible before the first disclosed editor.
+    let settings = html
+        .find("Save site settings")
+        .expect("the settings form is missing");
+    let first_editor = html
+        .find("<details class=\"advanced-details\">")
+        .expect("no editor is disclosed");
+    assert!(settings < first_editor);
+    // The settings fields are wrapped in the shared form stack.
+    assert!(html.contains("<div class=\"form-stack\">"));
+    assert!(html.contains("<div class=\"form-field\"><label>Currency label"));
+}
+
+#[test]
+fn the_timeseries_grouped_detail_is_disclosed() {
+    let html = super::render_timeseries_page(
+        &crate::db::DashboardData::default(),
+        "24h",
+        "Nord",
+        &serde_json::json!({
+            "bucket": "hour",
+            "group_by": "provider_model",
+            "metric": "requests",
+            "limit": 12,
+            "source": "empty",
+            "degraded_reason": "rollup_empty",
+            "buckets": [],
+            "series": [],
+            "points": [],
+            "bucket_totals": [],
+        }),
+    );
+    assert!(html.contains("<details class=\"advanced-details\"><summary>Grouped detail: hour buckets grouped by provider_model</summary>"));
+    assert!(html.contains("</details>"));
+    let disclosed = html.find("</details>").expect("the grouped detail closes");
+    let aggregate = html
+        .find("<h3>Aggregate per bucket</h3>")
+        .expect("the aggregate table is missing");
+    assert!(
+        disclosed < aggregate,
+        "the aggregate table is inside the disclosure"
+    );
+    assert!(html.contains("<h3>Usage breakdown</h3>"));
+}
+
+#[test]
+fn the_billing_tables_state_an_empty_body_and_render_populated_rows() {
+    let payments = super::render::PaymentsAdminFacts::default();
+    let empty = super::render::render_billing_admin(super::render::BillingAdminInputs {
+        revision: 0,
+        tariffs: &[],
+        settlements: &[],
+        counts: (0, 0, 0),
+        unbillable: 0,
+        balances: &[],
+        reconciliation: &[],
+        topups: &[],
+        accounting_enabled: false,
+        payments: &payments,
+        csrf: "csrf",
+    });
+    for message in [
+        "No member balance is recorded yet.",
+        "No top-up request is recorded yet.",
+        "No tariff revision is recorded yet.",
+        "No settlement is recorded yet.",
+    ] {
+        assert!(empty.contains(message), "missing empty state: {message}");
+    }
+    assert_eq!(empty.matches("class=\"empty-row\"").count(), 4);
+    assert!(!empty.contains("<tbody></tbody>"));
+    assert!(!empty.contains("<tbody></tbody></table>"));
+
+    let balances = [crate::billing::ledger::AccountBalanceRow {
+        account_id: "acct-1".to_owned(),
+        username: "ada".to_owned(),
+        plan_microdollars: 2_500_000,
+        prepaid_microdollars: 0,
+        period_end: None,
+        overflow_enabled: true,
+        cache_matches_postings: true,
+    }];
+    let topups = [crate::billing::payments::TopupAdminRow {
+        topup_request_id: "topup-1".to_owned(),
+        account_id: "acct-1".to_owned(),
+        amount_microdollars: 5_000_000,
+        state: "pending".to_owned(),
+        attempts: 1,
+        last_outcome: None,
+    }];
+    let tariffs = [crate::billing::tariff::TariffListingEntry {
+        provider_id: "openai".to_owned(),
+        model_id: "gpt-test".to_owned(),
+        input_price: Some(1),
+        output_price: Some(2),
+        cache_read_price: None,
+        cache_write_price: None,
+        status: crate::billing::tariff::TariffPriceStatus::Priced,
+    }];
+    let settlements = [crate::billing::delivery::SettlementAdminRow {
+        settlement_id: "settlement-1".to_owned(),
+        request_id: "request-1".to_owned(),
+        user_id: "acct-1".to_owned(),
+        amount_microdollars: 1_000,
+        free: false,
+        created_at: "2026-01-01 00:00:00".to_owned(),
+        state: "delivered".to_owned(),
+        attempts: 1,
+        last_outcome: None,
+        reference: None,
+        delivered_at: None,
+    }];
+    let populated = super::render::render_billing_admin(super::render::BillingAdminInputs {
+        revision: 1,
+        tariffs: &tariffs,
+        settlements: &settlements,
+        counts: (0, 0, 1),
+        unbillable: 0,
+        balances: &balances,
+        reconciliation: &[],
+        topups: &topups,
+        accounting_enabled: false,
+        payments: &payments,
+        csrf: "csrf",
+    });
+    assert_eq!(populated.matches("class=\"empty-row\"").count(), 0);
+    assert!(populated.contains("gpt-test"));
+    assert!(populated.contains("topup-1"));
+    assert!(populated.contains("settlement-1"));
+    assert!(populated.contains(">ada<"));
+}
+
+#[test]
+fn the_console_theme_endpoint_serves_the_text_projection() {
+    let assets = include_str!("assets.rs");
+    assert!(assets.contains("console_theme_variables(selected_theme(requested))"));
+    assert!(assets.contains("let css = console_theme_variables(selected_theme(requested));"));
+    assert!(!assets.contains("let css = theme_variables("));
+    for theme in super::THEME_NAMES {
+        let raw = super::theme_variables(theme);
+        let projected = super::console_theme_variables(theme);
+        assert_eq!(raw.matches("--").count(), 52);
+        assert_eq!(
+            projected.matches("--").count(),
+            raw.matches("--").count(),
+            "theme {theme:?} changed the variable set"
+        );
+        if *theme == super::DEFAULT_THEME {
+            assert_ne!(
+                projected, raw,
+                "the default theme's failing text roles are not projected"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_console_standalone_page_is_exposed_only_to_the_server() {
+    let layout = include_str!("render/layout.rs");
+    assert!(layout.contains("pub(in crate::server) fn dashboard_standalone_page("));
+    assert!(!layout.contains("pub fn dashboard_standalone_page("));
+    assert!(layout.contains("pub(in crate::server::dashboard) fn member_standalone_page("));
+    assert!(
+        include_str!("render/mod.rs")
+            .contains("pub(in crate::server) use layout::dashboard_standalone_page;")
+    );
+    assert!(
+        include_str!("mod.rs")
+            .contains("pub(in crate::server) use render::dashboard_standalone_page;")
+    );
+    // The narrow exposure reaches crate::server, which M025 consumes.
+    let page =
+        crate::server::dashboard::dashboard_standalone_page("Audit", "usage", "Nord", "<p>b</p>");
+    assert!(page.contains("class=\"topnav-menu\""));
 }

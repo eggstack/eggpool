@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio_rusqlite::rusqlite::params_from_iter;
+use tokio_rusqlite::rusqlite::{self, Connection, params_from_iter};
 
 use crate::db::Database;
 use crate::public_latency::{
@@ -1252,6 +1252,112 @@ fn parse_public_benchmarks(detail_json: &str, now_nanos: Option<i128>) -> Vec<Pu
         .collect()
 }
 
+/// The raw benchmark inputs a bounded list of model ids reads.
+///
+/// The connection-level reader fills this inside an existing gate
+/// acquisition; parsing the stored metadata JSON happens afterwards, outside
+/// the gate, so a composed page read never holds the gate across parsing.
+pub(crate) struct PublicBenchmarkInputs {
+    model_ids: Vec<String>,
+    configured_hidden: BTreeSet<String>,
+    stored_hidden: BTreeSet<String>,
+    metadata_rows: Vec<(String, String)>,
+}
+
+impl PublicBenchmarkInputs {
+    /// Prepare the inputs for one bounded model list.
+    pub(crate) fn new(model_ids: &[String], hidden_sources: &BTreeSet<String>) -> Self {
+        let configured_hidden = model_ids
+            .iter()
+            .filter(|model_id| hidden_sources.contains(*model_id))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        Self {
+            model_ids: model_ids.to_vec(),
+            configured_hidden,
+            stored_hidden: BTreeSet::new(),
+            metadata_rows: Vec::new(),
+        }
+    }
+
+    /// Build the published projection for the prepared model list.
+    pub(crate) fn into_groups(self) -> Vec<PublicModelBenchmarks> {
+        let metadata_by_model = self.metadata_rows.into_iter().collect::<BTreeMap<_, _>>();
+        let now_nanos = current_epoch_nanos();
+        self.model_ids
+            .iter()
+            .map(|model_id| {
+                let sources_hidden = self.configured_hidden.contains(model_id)
+                    || self.stored_hidden.contains(model_id);
+                let benchmarks = if sources_hidden {
+                    Vec::new()
+                } else {
+                    metadata_by_model
+                        .get(model_id)
+                        .map(|detail| parse_public_benchmarks(detail, now_nanos))
+                        .unwrap_or_default()
+                };
+                PublicModelBenchmarks {
+                    model_id: model_id.clone(),
+                    benchmarks,
+                    sources_hidden,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Read the benchmark tables for a prepared, bounded model list on a
+/// connection an existing acquisition already holds.
+///
+/// A list above the leaderboard bound, or an empty one, queries neither
+/// metadata table. A query failure leaves the stored inputs empty, exactly as
+/// the standalone reader's fail-closed fallback does, so a page composing this
+/// read keeps its published set when the benchmark projection is unavailable.
+pub(crate) fn read_public_benchmarks_on_connection(
+    connection: &Connection,
+    mut inputs: PublicBenchmarkInputs,
+) -> PublicBenchmarkInputs {
+    if inputs.model_ids.is_empty() || inputs.model_ids.len() > PUBLIC_BENCHMARK_MODEL_LIMIT {
+        return inputs;
+    }
+    let override_sql = model_id_query(PUBLIC_BENCHMARK_OVERRIDE_SQL, inputs.model_ids.len());
+    let stored_hidden = (|| -> rusqlite::Result<BTreeSet<String>> {
+        let mut statement = connection.prepare(&override_sql)?;
+        let rows = statement.query_map(params_from_iter(inputs.model_ids.iter()), |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect::<Result<BTreeSet<_>, _>>()
+    })();
+    let Ok(stored_hidden) = stored_hidden else {
+        return inputs;
+    };
+    inputs.stored_hidden = stored_hidden;
+    let readable_ids = inputs
+        .model_ids
+        .iter()
+        .filter(|model_id| {
+            !inputs.configured_hidden.contains(*model_id)
+                && !inputs.stored_hidden.contains(*model_id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if readable_ids.is_empty() {
+        return inputs;
+    }
+    let metadata_sql = model_id_query(PUBLIC_BENCHMARK_METADATA_SQL, readable_ids.len());
+    let Ok(mut statement) = connection.prepare(&metadata_sql) else {
+        return inputs;
+    };
+    let Ok(rows) = statement.query_map(params_from_iter(readable_ids.iter()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return inputs;
+    };
+    inputs.metadata_rows = rows.collect::<Result<Vec<_>, _>>().unwrap_or_default();
+    inputs
+}
+
 /// Read the published benchmark projection for the given model ids.
 ///
 /// The result contains one entry per requested model id, in the order given.
@@ -1265,87 +1371,22 @@ pub async fn public_benchmarks(
     if model_ids.is_empty() {
         return Vec::new();
     }
-    let configured_hidden = model_ids
-        .iter()
-        .filter(|model_id| hidden_sources.contains(*model_id))
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    let prepared = PublicBenchmarkInputs::new(model_ids, hidden_sources);
     if model_ids.len() > PUBLIC_BENCHMARK_MODEL_LIMIT {
-        return model_ids
-            .iter()
-            .map(|model_id| PublicModelBenchmarks {
-                model_id: model_id.clone(),
-                benchmarks: Vec::new(),
-                sources_hidden: configured_hidden.contains(model_id),
-            })
-            .collect();
+        return prepared.into_groups();
     }
-
     let requested_ids = model_ids.to_vec();
-    let configured_hidden_for_query = configured_hidden.clone();
+    let hidden_sources = hidden_sources.clone();
     let query_result = database
         .call(move |connection| {
-            let override_sql = model_id_query(PUBLIC_BENCHMARK_OVERRIDE_SQL, requested_ids.len());
-            let stored_hidden = {
-                let mut statement = connection.prepare(&override_sql)?;
-                let rows = statement.query_map(params_from_iter(requested_ids.iter()), |row| {
-                    row.get::<_, String>(0)
-                })?;
-                rows.collect::<Result<BTreeSet<_>, _>>()?
-            };
-            let readable_ids = requested_ids
-                .iter()
-                .filter(|model_id| {
-                    !configured_hidden_for_query.contains(*model_id)
-                        && !stored_hidden.contains(*model_id)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let metadata = if readable_ids.is_empty() {
-                Vec::new()
-            } else {
-                let metadata_sql =
-                    model_id_query(PUBLIC_BENCHMARK_METADATA_SQL, readable_ids.len());
-                match connection.prepare(&metadata_sql) {
-                    Ok(mut statement) => {
-                        match statement.query_map(params_from_iter(readable_ids.iter()), |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        }) {
-                            Ok(rows) => rows.collect::<Result<Vec<_>, _>>().unwrap_or_default(),
-                            Err(_) => Vec::new(),
-                        }
-                    }
-                    Err(_) => Vec::new(),
-                }
-            };
-            Ok((stored_hidden, metadata))
+            let inputs = PublicBenchmarkInputs::new(&requested_ids, &hidden_sources);
+            Ok(read_public_benchmarks_on_connection(connection, inputs))
         })
         .await;
-    let (stored_hidden, metadata_rows): (BTreeSet<String>, Vec<(String, String)>) =
-        query_result.unwrap_or_default();
-    let metadata_by_model = metadata_rows.into_iter().collect::<BTreeMap<_, _>>();
-    let now_nanos = current_epoch_nanos();
-
-    model_ids
-        .iter()
-        .map(|model_id| {
-            let sources_hidden =
-                configured_hidden.contains(model_id) || stored_hidden.contains(model_id);
-            let benchmarks = if sources_hidden {
-                Vec::new()
-            } else {
-                metadata_by_model
-                    .get(model_id)
-                    .map(|detail| parse_public_benchmarks(detail, now_nanos))
-                    .unwrap_or_default()
-            };
-            PublicModelBenchmarks {
-                model_id: model_id.clone(),
-                benchmarks,
-                sources_hidden,
-            }
-        })
-        .collect()
+    match query_result {
+        Ok(inputs) => inputs.into_groups(),
+        Err(_) => prepared.into_groups(),
+    }
 }
 
 /// Read one selected public period through its process-local 60-second single-flight cache.

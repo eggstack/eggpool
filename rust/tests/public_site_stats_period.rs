@@ -937,7 +937,7 @@ async fn page_uses_native_period_and_metric_controls_with_csp_and_benchmark_stat
     assert!(
         default
             .body
-            .contains(r#"<form class="site-period-control" method="get" action="/site/stats">"#)
+            .contains(r#"<form class="site-period-control site-period-control-single" method="get" action="/site/stats">"#)
     );
     assert!(
         default

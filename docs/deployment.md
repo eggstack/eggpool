@@ -607,6 +607,21 @@ security policy so a hostile SVG cannot act as a document.
 is an edge concern: terminate TLS and route the apex to `/site` in the proxy you already own.
 EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
 the edge.
+Visitor-independent public HTML carries a fresh `ETag` and `Cache-Control: no-cache`: the
+landing page, documentation, model directory, model pages, comparison page, fixed
+informational pages, and operator pages. The validator is computed from the same fresh
+reads that render the page, so a matching `If-None-Match` returns `304` with the same
+security headers, and a site, appearance, offering, catalog, tariff, or generation change
+alters it on the next request. The validator also folds a code-owned presentation
+revision over the public stylesheet and the public and member renderers, so a code-only
+presentation change invalidates a visitor's old validator and answers a whole `200` on
+the next request. A proxy in front of the instance should pass these
+responses through or revalidate them with the origin's `ETag`; it must not serve a stale
+public page past an operator or tariff edit. The pricing page, statistics page,
+registration and sign-in surfaces, member and console pages, assets, robots, and sitemap
+carry no shared validator or shared cache header, and the public pricing projections are
+still read fresh on every request.
+
 
 ### The declared public model offering
 

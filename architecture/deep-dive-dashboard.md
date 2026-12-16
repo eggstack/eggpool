@@ -204,6 +204,66 @@ listed plans with one `LEFT JOIN commercial_plan_limits` and groups in Rust; it 
 and a visitor cannot pick a cheaper provider. Both reads run per request; neither is cached,
 and neither has a configuration leaf or a second store.
 
+### Public page reads, revalidation, and cache exclusion
+
+Visitor-independent public pages compose their stored reads into bounded gate
+acquisitions instead of one acquisition per stored piece. `site_content` reads the stored
+site state, the fixed page set, and the operator's markdown page summaries inside one
+`Database` acquisition, and each owner keeps its own statement and its own fallback.
+`published_models` reads the operator's declaration, the durable catalog rows, the active
+tariff's rates, and, for a page that renders them, its bounded benchmark rows inside one
+acquisition; catalog `capabilities` and `source_metadata` JSON is parsed only for the
+catalog rows the rendered page reads — every published row for the directory, one row for
+a model page, the resolved pair for a comparison, and none for the sitemap — never for the
+whole catalog or the whole published set. A page combining the
+shell and the published set — the directory, a model page, and the comparison page — takes
+at most two acquisitions: one for `site_content` and one for `published_models`, with the
+model or comparison page's benchmark rows read inside the published-set acquisition. The
+pricing page takes its shell plus its two fresh projections on every request; neither
+`listed_plans` nor `public_rates` is cached, precomputed, or reused across requests.
+
+Eligible public HTML carries a fresh strong `ETag` and `Cache-Control: no-cache`: the
+landing page, documentation index and topics, model directory, model pages, comparison
+page, fixed informational pages, and operator markdown pages. The validator is derived
+from the exact fresh inputs that determine the document (stored site content, appearance,
+generation configuration, published offering, catalog facts, rates, benchmark rows, and
+the page's own query input such as the comparison pair). A matching `If-None-Match`
+answers `304` before rendering and keeps the public security headers; any input change
+changes the validator on the next request, with no TTL hiding an edit. Responses carrying
+per-request or session state keep no validator and no shared cache header: the pricing
+page, statistics page, registration and sign-in surfaces, member and console pages,
+assets, robots, and sitemap remain unconditional (assets keep their digest-qualified
+immutable rule).
+
+The validator also folds a code-owned presentation revision,
+`rust/src/public_site.rs::PUBLIC_PRESENTATION_REVISION`, over the public
+stylesheet and the public and member renderers. A stored-input or query change
+already alters the tag on the next request; a code-only presentation change
+now invalidates a visitor's old validator too, so a matching `If-None-Match`
+turns into a whole `200`. The revision is folded into `PageValidator::new`
+before the conditional check, so a matching request still answers `304` before
+rendering. The revision never reaches the palette: `theme_variables` keeps its
+52 variables, `public_palette` keeps reading the raw table, and every bundled
+theme's public palette digest stays pinned.
+
+Public presentation rules:
+
+- **Metric strip.** `.site-metrics` is one strip divided by hairlines, not
+  isolated cards. A phone renders two columns and an odd last metric spans
+  both columns; at desktop widths an eleven-metric strip becomes a four-column
+  grid so it never leaves a single-metric row. Label and value bottom-align,
+  and a wrapped unit label stays with its own value.
+- **Sticky first column.** `.site-table-wrap` keeps its width floor and
+  horizontal scroll, and its first column sticks at the inline start with the
+  existing surface and table-header tokens and hover treatment.
+- **Block links.** The model breadcrumb links, the directory row model links,
+  and the registration sign-in prompt reach 44px; prose links stay inline,
+  and only the standalone prompt carries `.site-block-link`.
+- **Display names.** `published_model_label` returns a display name only for
+  an identifier in the current published offering and otherwise returns the
+  identifier. The directory, model page, comparison page, statistics
+  leaderboard, and pricing rates read it, and the published set never changes.
+
 Legacy auth posture: `[dashboard].public` defaults to `true`, so ordinary
 pages and non-sensitive stats data in `legacy_unmigrated` deployments render
 without an API key. After identity initialization, dashboard pages and every
@@ -224,8 +284,46 @@ page, not a fragment.
   `DEFAULT_THEME`, so the page always resolves a complete variable set and
   never renders an invalid `var()`. The on-prem shells (`/usage`,
   `/admin/audit`, `/my-account`, `/my-account/models`, and the one-shot
-  personal-token page) use `dashboard_standalone_page()`; the one-shot token
-  page keeps its bare shell but still resolves the theme.
+  personal-token page) use `dashboard_standalone_page()`, which is exposed as
+  `pub(in crate::server)` only; the one-shot token page keeps its bare shell
+  but still resolves the theme.
+- **Console text projection.** The console theme stylesheet is built from
+  `theme.rs::console_theme_variables`. Every non-text declaration stays as the
+  theme wrote it, except a nav-hover surface moved away from the bar when no
+  single text colour clears both; each of the 19 text roles in
+  `CONSOLE_TEXT_ROLE_BACKGROUNDS` is moved to the nearest colour that clears
+  4.5:1 against every surface the role sits on. `theme_variables` stays the
+  raw seed/pill table and the public palette's only input, so the 52-variable
+  set and every public palette digest are unchanged.
+- **Buttons and forms.** A zero-specificity `:where(button)` rule gives every
+  ordinary console button the theme's button background, border, and text, a
+  pointer cursor, a 44px minimum height, and a focus ring; component rules
+  (`.filter-form button`, `.topnav-refresh`, `.topnav-burger`,
+  `.number-stepper-btn`, `.show-disabled-toggle`) keep their own treatment,
+  and the topbar refresh keeps its dense 32px box. `.form-stack`,
+  `.form-field`, and `.field-help` place a label above its control with help
+  below; `/admin/site` and the `/routing/policy` exposure control use them.
+- **Cards.** `.cards` is a two-column phone grid whose odd last card spans
+  both columns; the desktop grid stays auto-fit.
+- **Disclosures and empty states.** `/admin/site` keeps its settings form
+  visible and wraps each of the eight page editors in a closed native
+  `<details>` whose summary names the page; `/admin/timeseries` wraps its
+  grouped detail table in one `<details>` while the controls, chart, and
+  aggregate table stay visible. `.empty-row` gives `/admin/billing`'s four
+  tables a textual empty state when the store holds no row, never a
+  header-only body.
+- **Navigation row.** From 761px up `.topnav-menu` is one horizontally
+  scrollable row with a sticky `.topnav-links::after` edge cue in the
+  `--topbar-bg` surface; the theme selector is a sibling after the link
+  scroller so it never scrolls out of reach. Every destination is a 44px
+  target at every width; the burger is hidden above 761px and reveals all 24
+  destinations below it.
+- **Sticky table column.** The first column of `.table-scroll` sticks at the
+  inline start using the existing surface and table-header tokens and hover
+  treatment.
+- **Quiet surface.** The `body::before` scanline overlay and the
+  `.egg-background` watermark and its shapes are removed from the stylesheet
+  and the layout; no decorative pseudo-element or watermark SVG remains.
 - **Navigation chrome.** Operator pages render `DASHBOARD_NAVIGATION`, so
   an administrator always has a route back to the overview. Member pages for
   `/my-account`, `/my-account/models`, and `/usage` render the member set:
@@ -261,6 +359,24 @@ page, not a fragment.
 - **Usage cap.** The usage queries apply `USAGE_ROW_CAP` rows, and the page
   derives its truncation disclosure from that same cap, so a truncated table
   says so.
+
+### Public member surface
+
+The signed-in member's pages (`server/member_surface.rs`) render in the public
+design language with the public stylesheet and no console stylesheet, and carry
+no validator. Every member-visible count and token figure is grouped through
+`public_site::group_digits`, every USD amount goes through
+`dashboard::format_microdollar_usd`, and no member-visible label says
+"microdollar"; an absent value reads a dash. The request log renders
+`REQUEST_LOG_PAGE_SIZE` (25) rows per page with the same `Older requests`
+cursor link above and below the table, keeping the member scope, the
+logical-request predicate, and the fixed columns. The password form places its
+label above the control, states `Use at least 12 characters.` in a
+`.field-help` line tied to `new_password` by `aria-describedby`, and has no
+confirmation field. The client-configuration page carries an index of eleven
+links above eleven native `<details>` blocks; all eleven targets, snippets,
+the `EGGPOOL_API_KEY` name, the declared origin, and the standalone links
+remain, and toggling needs no script.
 
 The retired surface is guarded: the stylesheet selectors and the script
 exports that no renderer produces are listed in `rust/src/server/dashboard/tests.rs`

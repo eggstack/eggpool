@@ -1,6 +1,6 @@
 [
   {"path":"static/chart.umd.min.js","sha256":"206b6e8bb00fc7bba2c7ee80ca41db3e9e05ba7be0aa35abeba9cfd5357f5d0e"},
-  {"path":"static/dashboard.css","sha256":"ed01c0e5e4cfc0725994f2b8c2ef9618d8d3da62d11fd3a035aeba4f36cac7ba"},
+  {"path":"static/dashboard.css","sha256":"b78bb5a23988513d52a0dcc5a74a0524ab28fd221abf9c8db74dc27a622c61f5"},
   {"path":"static/dashboard.js","sha256":"e78f7ef6330d7fda99dedcbdd719ecf9fe656e86f4a63b43a6642f8ca4505164"},
   {"path":"static/favicon.svg","sha256":"593a7d0f464160e832f62399cf224a04dda68a55f3a6ce847dffb62016d37653"},
   {"path":"themes/Booberry.toml","sha256":"ca0588275bd2c59de561633c2dc7e2b7f95d183a7fd918a10d00dfff5ca96871"},

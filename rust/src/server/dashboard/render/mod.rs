@@ -21,7 +21,12 @@ pub(super) use billing::*;
 pub(super) use cache::*;
 pub(super) use diagnostics::*;
 pub(super) use invitations::*;
-pub(super) use layout::*;
+pub(in crate::server) use layout::dashboard_standalone_page;
+pub(super) use layout::{
+    DASHBOARD_TABLE_OPEN, DASHBOARD_TABLE_OPEN_COMPACT, body_requires_chart_runtime,
+    dashboard_empty, dashboard_header, dashboard_page_with_body, dashboard_period_selector,
+    dashboard_query_inputs, member_standalone_page, render_dashboard_layout,
+};
 pub(super) use models::*;
 pub(super) use offering::*;
 pub(super) use overview::*;

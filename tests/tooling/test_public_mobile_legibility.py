@@ -132,3 +132,33 @@ def test_deployment_docs_distinguish_content_and_registration_cookies() -> None:
     assert "The public pages are unauthenticated and set no cookie." not in docs
     assert "The public pages are unauthenticated. Content pages set no cookie;" in docs
     assert "registration pages set the sessionless double-submit CSRF cookie." in docs
+
+
+def test_the_admin_account_page_adopts_the_console_controls() -> None:
+    """The operator account page uses the console shell and shared form rules."""
+    auth = CONSOLE_SIGN_IN.read_text(encoding="utf-8")
+    assert "dashboard_standalone_page(" in auth, (
+        "the admin account page must render inside the console shell"
+    )
+    assert "Use at least 12 characters." in auth, (
+        "the account form must state the 12-character minimum visibly"
+    )
+    assert 'class="form-field"' in auth, (
+        "the password fields must use the console's shared form-field layout"
+    )
+    assert 'class="form-stack"' in auth, (
+        "the password and logout forms must stack in the shared form layout"
+    )
+    assert 'minlength="12" maxlength="1024"' in auth, (
+        "the existing 12-character bound must stay on the new-password field"
+    )
+    form = auth.split("fn account_html(", 1)[-1].split("\n}\n", 1)[0]
+    assert 'name="confirm_password"' not in form, (
+        "the account form must not add a confirmation field"
+    )
+    assert 'name="confirm"' not in form, (
+        "the account form must not add a confirmation field"
+    )
+    assert "member_surface::password_body(" in auth, (
+        "the public-member branch must keep its own password form"
+    )

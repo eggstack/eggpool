@@ -1000,6 +1000,23 @@ async fn the_client_configuration_names_the_public_origin_and_never_a_secret() {
     for name in CLIENT_NAMES {
         assert!(body.contains(name), "the page names {name}: {body}");
     }
+    assert_eq!(
+        body.matches("<details class=\"site-card\"").count(),
+        CLIENT_NAMES.len(),
+        "the index exposes all eleven configurations as native disclosures"
+    );
+    assert_eq!(body.matches("<summary>").count(), CLIENT_NAMES.len());
+    assert_eq!(
+        body.matches("href=\"#client-config-").count(),
+        CLIENT_NAMES.len(),
+        "the index links to every disclosure"
+    );
+    assert_eq!(
+        body.matches("Open this configuration on its own page")
+            .count(),
+        CLIENT_NAMES.len(),
+        "each disclosure keeps its standalone target link"
+    );
 
     stop_server(handle, task).await;
 }
@@ -1285,6 +1302,64 @@ async fn the_request_log_shows_the_members_own_rows_and_no_other_members() {
     assert!(
         !body.contains("admin-request"),
         "the log carries no other principal's row: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_request_log_pages_twenty_five_rows_with_the_same_cursor_at_both_ends() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_catalog_model(&database).await;
+    for index in 0..26 {
+        seed_request_row(&database, &member.id, &format!("member-request-{index}")).await;
+    }
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let first_page = http_request(
+        address,
+        "GET",
+        "/my-account/requests",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&first_page), 200, "{first_page}");
+    let first_body = response_body(&first_page);
+    assert_eq!(
+        first_body.matches("<tr>").count(),
+        26,
+        "the first page carries one header and twenty-five request rows"
+    );
+    assert_eq!(first_body.matches("Older requests").count(), 2);
+    let older = first_body
+        .find("Older requests")
+        .expect("cursor link renders");
+    let href_start = first_body[..older].rfind("href=\"").expect("cursor href") + 6;
+    let href_end = first_body[href_start..]
+        .find('\"')
+        .expect("cursor href closes")
+        + href_start;
+    let next_path = first_body[href_start..href_end].replace("&amp;", "&");
+    let next_page = http_request(address, "GET", &next_path, "", Some(&cookies), None, None).await;
+    assert_eq!(response_status(&next_page), 200, "{next_page}");
+    let next_body = response_body(&next_page);
+    assert_eq!(
+        next_body.matches("<tr>").count(),
+        2,
+        "the existing cursor carries the twenty-sixth row on the next page"
+    );
+    assert!(
+        !next_body.contains("Older requests"),
+        "the final page has no cursor"
     );
 
     stop_server(handle, task).await;

@@ -127,6 +127,8 @@ gate, streaming bridge, or `current_thread` runtime (§5).
   envelope.
 - Operator documentation for enabling, configuring, and reverting a public
   profile.
+- M060: public page read consolidation and fresh conditional responses for
+  visitor-independent public HTML.
 
 ## 3. Non-goals
 
@@ -2869,6 +2871,161 @@ needs an accepted decision record of its own, and the outbound
 `x-request-id` hop, which the coordinator already rewrites with the
 instance's own identifier.
 
+### Milestone 60 — Public page read consolidation and conditional responses
+
+Class: polish
+
+Objective: every public page render takes bounded SQLite gate acquisitions
+instead of six or more, stops parsing the whole catalog's JSON on every
+request when the page does not use it, and lets a revalidating client receive
+304 Not Modified for visitor-independent public HTML whose bytes are
+unchanged — while every published byte, figure, disclosure boundary, and
+security header stays the same and neither the `listed_plans` projection nor
+the `public_rates` projection is cached.
+
+Dependencies: none hard. The public-site content store, public offering
+projection, model directory, comparison page, and statistics page are closed
+(M047–M059); ADR-0017, ADR-0019, ADR-0024, ADR-0028, and ADR-0032 are accepted
+and unchanged. The repository rule in `AGENTS.md` that the public pricing
+page publishes an offer and rates, never a cached projection, is binding.
+
+Deliverable boundary: one-acquisition composition of the site-content read
+(three reads to one) and the published-models read (three reads to one);
+on-demand parsing of catalog JSON only where a page uses it; fresh ETag,
+`If-None-Match`, 304, and Cache-Control handling for visitor-independent
+public HTML computed from the current bytes per request, with session-bearing
+or member-specific responses excluded; guards and tests. No script, client
+program, new route, query parameter, palette role, stored value, migration,
+configuration leaf, or cache of `listed_plans`/`public_rates`.
+
+Identifier: `plans/implementation/public-deployment/060-public-page-read-consolidation-and-validators.md`.
+
+User or operator value: visitors and browsers revalidating an unchanged page
+download no body, operator edits remain visible on the next request, and a
+public instance serves the same pages with fewer serialized storage reads.
+
+Exit conditions: focused counters show the consolidated acquisitions; a
+revalidating client receives 304 only when the bytes are unchanged and a full
+identical response otherwise; session-bearing responses never receive a
+visitor-independent validator; pricing edits are visible on the next request;
+the CSP, script-free surface, and disclosure guards pass; full matrix passes.
+
+Deferred work: caching any stored site-content, offering, or pricing
+projection (the pricing rule forbids caching the two pricing projections),
+server-side response caching, shared cross-process cache, client-side
+scripting (ADR-0028 keeps the surface script-free), and compression changes.
+
+### Milestone 61 — Public surface presentation corrective
+
+Class: polish
+
+Objective: correct the presentation defects the browser audit found on the
+public surface — a literal `{}` above the methodology, a misclassified
+footer link, a wrapping comparison form, inconsistent benchmark scalars, an
+ambiguous plan-limit phrase, the model page's section order, metric-strip
+wrapping and orphans, inconsistent model names, undersized block links, a
+tall mobile shell, and wide tables that lose row context — without changing
+any published figure, window, disclosure boundary, route, query parameter,
+palette derivation, script-free policy, or read bound. The milestone also
+folds a code-owned presentation revision into the public `PageValidator`,
+exposes `group_digits` narrowly to `crate::server`, and adds the shared
+`.form-field`, `.form-stack`, and `.field-help` rules the member
+surface uses.
+
+Dependencies: none hard. Public deployment M042, M044, M049, M050, M052,
+M053, M054, M058, M059, and M060 are closed; ADR-0017, ADR-0019,
+ADR-0022, ADR-0023, ADR-0026, ADR-0028, ADR-0031, ADR-0033, and ADR-0036
+are accepted and unchanged. Public deployment M062 is blocked on this
+milestone's closure.
+
+Deliverable boundary: correct the two methodology strings, the footer
+column, the comparison form, the benchmark scalar formatter, the plan-limit
+window phrase, the model section order, the metric strip, display-name
+resolution, the block-link targets, the mobile shell, and wide-table row
+context; add a presentation revision to `PageValidator` and a tooling guard
+that derives it from the public presentation sources; add a per-theme public
+palette digest test; expose `group_digits` to `crate::server`; add the
+shared form-field layout rules. No script, client program, route, query
+parameter, palette colour, stored value, migration, configuration leaf, or
+cache of `listed_plans`/`public_rates`.
+
+Identifier: `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md`.
+
+User or operator value: a visitor reads every public page without a stray
+placeholder, a mislabeled footer link, an ambiguous cap window, or a table
+that loses row context; a revalidating browser still downloads no body for
+unchanged HTML, while a code-only presentation change changes the ETag on
+the next request.
+
+Exit conditions: every named defect is corrected and asserted from rendered
+geometry, computed styles, and text rather than source presence; no `{}`
+remains; benchmark scalars match across the three pages; display names
+resolve only for published models with identifier fallback; block links
+measure at least 44px; the metric strip and tables hold at 390/1280/1600/1920;
+a code-only presentation change changes the validator while M060's stored-input
+freshness, `304` path, and security headers hold; every bundled theme's
+public palette digest and the 52-variable count are unchanged; the public
+surface stays script-free; full matrix passes.
+
+Deferred work: operator console presentation (Dashboard M016), member surface
+renderers (Public deployment M062), public palette derivation or output,
+caching the pricing projections, server-side response caching, and
+client-side scripting.
+
+### Milestone 62 — Member surface presentation corrective
+
+Class: polish
+
+Objective: correct the member surface presentation defects the browser audit
+found — raw ungrouped counts, microdollar labels on USD figures, a 50-row
+request log whose only pager is after the table, inline password labels with
+no visible length rule, and eleven always-open client configurations — by
+consuming Public deployment M061's shared `group_digits` helper, metric strip,
+sticky first column, form-field layout, block-link targets, and compact
+shell; without changing a route, query parameter, stored value, unit, schema,
+configuration leaf, member feature, or the single member/public gate.
+
+Dependencies: hard — Public deployment M061 must close first, because it owns
+the public/member stylesheet, the metric strip and odd-last rule, the sticky
+column, the form-field layout, the block-link targets, the compact header/nav
+spacing, and the `group_digits` exposure; M062 edits no stylesheet and
+duplicates no helper. Public deployment M054, M055, M057, and M058 are
+closed; ADR-0002, ADR-0004, ADR-0019, ADR-0022, ADR-0026, ADR-0028, and
+ADR-0032 are accepted and unchanged.
+
+Deliverable boundary: member renderers for grouped counts, USD labels, a
+25-row request-log page with the existing cursor link above and below the
+table, aligned password fields with a visible 12-character rule and
+accessible help text, and an index with native `<details>` disclosures for
+the eleven client configurations; focused rendered, tooling, and browser
+tests; member documentation. No stylesheet edit, script, copy control, new
+asset, font, palette colour, route, query, field, action, validation,
+status, redirect, stored value, migration, configuration leaf, or new client
+target.
+
+Identifier: `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md`.
+
+User or operator value: a member reads every displayed count and USD figure
+without guessing its magnitude, reaches the request log's next page from
+either end of the table, sees the password rule before submitting, and
+reaches any client configuration without scrolling past eleven open snippets.
+
+Exit conditions: counts and tokens on all member pages are grouped with the
+shared helper; no microdollar label remains while `format_microdollar_usd`
+and the stored unit stay; request-log pages hold 25 rows with the cursor link
+above and below and every M057 invariant intact; the password form shows the
+visible rule with aligned fields, no clipped label at 390, no confirmation
+field, and every M024 field/CSRF/minlength behavior unchanged; all eleven
+client targets render with an index and working native disclosures and the
+same snippets; zero page-level overflow at 390 on all eight member routes; no
+member response carries a public validator or console stylesheet; full matrix
+passes.
+
+Deferred work: public stylesheet and public renderer changes (Public
+deployment M061), operator console presentation (Dashboard M016), upstream
+request-log filtering or sorting, scripted controls or copy buttons, and new
+client targets.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -3071,3 +3228,6 @@ invariant in §2 regressed.
 | 57 | closed | `plans/implementation/public-deployment/057-the-members-own-request-log.md` | `plans/closure/public-deployment/057-status.md` | None. No hard dependency; ADR-0019, ADR-0026, and ADR-0032 are accepted and M005, M015, M017, and M054 are closed. A capability milestone: a request identifier on the response the endpoint produces, a bounded read of the member's own logical requests over the index that already exists, one member route, and no migration, stored value, public route, or published figure. Implemented and closed at baseline `2e9a1a6f`: the request identifier on every post-admission inference response, the extended member-scoped read of the member's own logical requests, the member route with the credential label joined, and the guard that keeps the forbidden columns out, landed. |
 | 58 | closed | `plans/implementation/public-deployment/058-the-member-client-configuration-corrective.md` | `plans/closure/public-deployment/058-status.md` | None. Corrective over M055, which is closed; ADR-0019 and ADR-0028 are accepted and no hard dependency is open. A polish milestone: one shared derivation of the base-URL root, a member context that derives its root from its own normalised base URL, and a percent-encoded model chooser query value. No route, published figure, stored value, migration, or configuration leaf, and the operator's command-line output is unchanged apart from the `opencode` renderer's own wall-clock warning timestamp. Implemented and closed at baseline `6a4c49e1`: the shared derivation, the five production sites that route through it, the encoded chooser, the escaped-once model note, and the guard that keeps the member path from growing a second derivation landed. |
 | 59 | closed | `plans/implementation/public-deployment/059-the-response-request-identifier-corrective.md` | `plans/closure/public-deployment/059-status.md` | None. Corrective over M057, which is closed; ADR-0019 and ADR-0032 are accepted and no hard dependency is open. An invariant milestone: one owner writes the member-facing `x-eggpool-request-id` and the pre-existing `x-proxy-request-id` from one bounded value on every post-admission response, the published documentation states the relationship, and the M057 plan's false sentences are corrected. No header is withdrawn, and the request path's writes are unchanged. Implemented and closed at baseline `6a4c49e1`: the one owner that writes both names, the ingress block for the alias, the published documentation's statement of the relationship, and the three corrected sentences of the M057 plan landed. |
+| 60 | closed | `plans/implementation/public-deployment/060-public-page-read-consolidation-and-validators.md` | `plans/closure/public-deployment/060-status.md` | None. No hard dependency; ADR-0017, ADR-0019, ADR-0024, ADR-0028, and ADR-0032 are accepted and the pricing projections are not cached. A polish milestone: consolidated site-content and published-model reads, on-demand catalog parsing, and fresh ETag/304 support for visitor-independent public HTML; no script, route, stored value, migration, or configuration leaf changes. Implemented and closed at baseline `71fff4a3`: `site_content` and `published_models` take one acquisition each, directory/model/comparison pages two, catalog JSON is parsed only for page-bounded rows, eligible public HTML carries fresh ETag/304 and `Cache-Control: no-cache` with session-bearing responses excluded, and both pricing projections are read fresh on every request. |
+| 61 | implemented | `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `71fff4a3`; not closed (closure needs a commit and a closure record). None. No hard dependency; Public deployment M060 and the earlier public-surface presentation milestones are closed and ADR-0017 to ADR-0036 stay accepted. A polish milestone: presentation fixes across the public site, a code-owned presentation revision for public validators, narrow `group_digits` exposure, shared `.form-field`/`.form-stack`/`.field-help` rules, a public palette digest pin, and new rendered and tooling guards. |
+| 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `71fff4a3`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |

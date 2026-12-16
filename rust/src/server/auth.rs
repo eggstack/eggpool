@@ -402,7 +402,8 @@ pub(super) async fn account_page(
     if !member_surface::public_member_page(&state, &principal.role) {
         return session_html_response(
             StatusCode::OK,
-            account_html(
+            account_document(
+                &state.server,
                 &principal.username,
                 principal.must_change_password,
                 &csrf,
@@ -425,11 +426,34 @@ pub(super) async fn account_page(
     )
 }
 
-/// The account page.
+/// The account document for the signed-in principal.
+///
+/// An administrator gets the console shell with the configured dashboard
+/// theme, so the account page carries the same topbar and navigation as the
+/// rest of the console. A non-administrator keeps the bare session document;
+/// the public member surface is a separate branch and never reaches here.
+fn account_document(
+    server: &ServerState,
+    username: &str,
+    forced: bool,
+    csrf: &str,
+    admin: bool,
+) -> String {
+    let body = account_html(username, forced, csrf, admin);
+    if admin {
+        super::dashboard::dashboard_standalone_page("Account", "", &server.dashboard_theme, &body)
+    } else {
+        session_document("Account", &body)
+    }
+}
+
+/// The account page body.
 ///
 /// An administrator is pointed back at the dashboard overview; a member is
 /// pointed at the member surface, so a signed-in member always has a way
-/// onward that does not require knowing a URL.
+/// onward that does not require knowing a URL. The password form states the
+/// existing 12-character minimum beside the new-password field, and the two
+/// forms share the console's form-field and form-stack layout.
 fn account_html(username: &str, forced: bool, csrf: &str, admin: bool) -> String {
     let username = html_escape(username);
     let notice = if forced {
@@ -442,19 +466,8 @@ fn account_html(username: &str, forced: bool, csrf: &str, admin: bool) -> String
     } else {
         "<p><a href=\"/my-account\">My account</a> &middot; <a href=\"/my-account/models\">My models</a> &middot; <a href=\"/usage\">Usage</a></p>"
     };
-    session_document(
-        "Account",
-        &format!(
-            "<p>Signed in as {username}.</p>{notice}{navigation}\
-             <form method=\"post\" action=\"/account/password\">\
-             <label>Current password <input type=\"password\" name=\"current_password\" autocomplete=\"current-password\" required></label>\
-             <label>New password <input type=\"password\" name=\"new_password\" autocomplete=\"new-password\" minlength=\"12\" maxlength=\"1024\" required></label>\
-             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <button type=\"submit\">Change password</button></form>\
-             <form method=\"post\" action=\"/logout\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <button type=\"submit\">Log out</button></form>"
-        ),
+    format!(
+        r#"<p>Signed in as {username}.</p>{notice}{navigation}<div class="form-stack"><form method="post" action="/account/password"><div class="form-field"><label for="current_password">Current password</label><input type="password" id="current_password" name="current_password" autocomplete="current-password" required></div><div class="form-field"><label for="new_password">New password</label><input type="password" id="new_password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required aria-describedby="new_password_help"><p class="field-help" id="new_password_help">Use at least 12 characters.</p></div><input type="hidden" name="csrf" value="{csrf}"><button type="submit">Change password</button></form><form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf}"><button type="submit">Log out</button></form></div>"#
     )
 }
 
@@ -1049,6 +1062,68 @@ mod tests {
 
         let admin = account_html("admin", false, "", true);
         assert!(admin.contains("href=\"/\""), "{admin}");
+    }
+
+    #[test]
+    fn the_admin_account_page_adopts_the_console_shell() {
+        let server = test_server();
+        let admin = account_document(&server, "admin", false, "csrf", true);
+        assert!(admin.contains("<header class=\"topbar\">"), "{admin}");
+        assert!(admin.contains("<nav class=\"topnav\">"), "{admin}");
+        assert!(
+            admin.contains("<link rel=\"stylesheet\" href=\"/static/dashboard.css\">"),
+            "{admin}"
+        );
+        assert!(admin.contains("/static/theme.css?theme="), "{admin}");
+        assert!(admin.contains("<div class=\"form-field\">"), "{admin}");
+        assert!(admin.contains("<div class=\"form-stack\">"), "{admin}");
+        assert!(
+            admin.contains(
+                "<p class=\"field-help\" id=\"new_password_help\">Use at least 12 characters.</p>"
+            ),
+            "{admin}"
+        );
+        assert!(
+            admin.contains("aria-describedby=\"new_password_help\""),
+            "{admin}"
+        );
+        assert!(admin.contains("action=\"/account/password\""), "{admin}");
+        assert!(admin.contains("action=\"/logout\""), "{admin}");
+        assert!(
+            admin.contains("href=\"/\">Dashboard overview</a>"),
+            "{admin}"
+        );
+        assert!(!admin.contains("confirm_password"), "{admin}");
+        assert!(
+            !admin.contains("type=\"password\" name=\"confirm"),
+            "{admin}"
+        );
+        // The account body adds no script of its own; the one script is the
+        // console shell's deferred dashboard script, as on every console page.
+        let body = account_html("admin", false, "csrf", true);
+        assert!(!body.contains("<script"), "{body}");
+        assert_eq!(admin.matches("<script").count(), 1, "{admin}");
+        assert!(
+            admin.contains("<script defer src=\"/static/dashboard.js\"></script>"),
+            "{admin}"
+        );
+        // The configured theme travels into the theme stylesheet link.
+        let mut nord = test_server();
+        nord.dashboard_theme = "Nord".to_owned();
+        let themed = account_document(&nord, "admin", false, "csrf", true);
+        assert!(themed.contains("/static/theme.css?theme=Nord"), "{themed}");
+    }
+
+    #[test]
+    fn the_non_admin_account_page_keeps_its_document() {
+        let server = test_server();
+        let member = account_document(&server, "member", false, "csrf", false);
+        assert!(member.starts_with("<!doctype html>"), "{member}");
+        assert!(member.contains("<main class=\"panel\">"), "{member}");
+        assert!(!member.contains("class=\"topbar\""), "{member}");
+        assert!(!member.contains("class=\"topnav-menu\""), "{member}");
+        assert!(member.contains("href=\"/my-account\""), "{member}");
+        assert!(!member.contains("href=\"/\""), "{member}");
     }
 
     #[test]

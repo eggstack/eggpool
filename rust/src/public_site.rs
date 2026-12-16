@@ -60,6 +60,8 @@ const DEFAULT_PRICING_COPY: &str = "This deployment does not publish plan prices
 ///
 /// It is a Rust constant rather than a file under the runtime asset tree so
 /// the public surface introduces no second asset-manifest scheme.
+pub(crate) const PUBLIC_PRESENTATION_REVISION: &str = "cbc0cd4dc84e8c5b";
+
 pub const SITE_CSS: &str = r#":root{
 --site-page:#101213;
 --site-surface:#212427;
@@ -166,7 +168,7 @@ font-weight:700;text-wrap:balance}
 .site-page-lead>p{max-width:var(--site-measure)}
 .site-crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;margin:0 0 .9rem;color:var(--site-muted);
 font-family:var(--site-mono);font-size:.68rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
-.site-crumbs a{color:var(--site-muted);text-decoration:none}
+.site-crumbs a{display:inline-flex;align-items:center;min-height:44px;color:var(--site-muted);text-decoration:none}
 .site-crumbs a:hover{color:var(--site-accent)}
 .site-crumb-current{color:var(--site-text)}
 .site-hero-subtitle{margin:0 0 .9rem;font-size:clamp(1.05rem,2vw,1.2rem);font-weight:600;letter-spacing:-.012em}
@@ -247,11 +249,12 @@ text-align:center;overflow-wrap:anywhere}
 .site-button.alt{background:var(--site-primary);color:var(--site-primary-text);border-color:var(--site-primary);
 box-shadow:var(--site-raise)}
 .site-button.alt:hover{background:var(--site-accent);color:var(--site-accent-text);border-color:var(--site-accent)}
-.site-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,11.5rem),1fr));gap:1px;margin:0 0 1.4rem;
-padding:1px;background:var(--site-border);border-radius:var(--site-radius);overflow:hidden}
-.site-metric{min-width:0;padding:.95rem 1rem;background:var(--site-surface-2);border:0;border-radius:0}
+.site-metrics{display:flex;flex-wrap:wrap;gap:1px;margin:0 0 1.4rem;padding:1px;background:var(--site-border);
+border-radius:var(--site-radius);overflow:hidden}
+.site-metric{display:flex;flex:1 1 11.5rem;flex-direction:column;min-width:0;min-height:6rem;padding:.95rem 1rem;
+background:var(--site-surface-2);border:0;border-radius:0}
 .site-metric dt{color:var(--site-muted);font-size:.72rem;font-family:var(--site-mono);letter-spacing:.1em;text-transform:uppercase}
-.site-metric dd{margin:.4rem 0 0;font-size:1.45rem;font-weight:700;font-variant-numeric:tabular-nums;
+.site-metric dd{margin:auto 0 0;font-size:1.45rem;font-weight:700;font-variant-numeric:tabular-nums;
 font-family:var(--site-mono);letter-spacing:-.02em}
 .site-table-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;
 -webkit-overflow-scrolling:touch;margin:.85rem 0 1.15rem;border:1px solid var(--site-border);
@@ -263,6 +266,8 @@ border-radius:var(--site-radius);background:var(--site-surface)}
 .site-directory-table table{min-width:38rem}
 .site-directory-table th[scope=row]{font-family:var(--site-font);font-size:.95rem;font-weight:600;
 letter-spacing:0;text-transform:none;color:var(--site-text)}
+.site-directory-table th[scope=row] a{display:flex;align-items:center;min-height:44px;color:inherit;text-decoration:none}
+.site-block-link{display:flex;align-items:center;width:max-content;max-width:100%;min-height:44px}
 .site-compare-facts table{min-width:36rem}
 .site-benchmark-table table{min-width:30rem}
 .site-compare-benchmarks table{min-width:34rem}
@@ -281,6 +286,9 @@ vertical-align:top;overflow-wrap:anywhere}
 font-size:.7rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
 .site-table-wrap th[scope="row"]{overflow-wrap:break-word}
 .site-table-wrap thead th{white-space:nowrap}
+.site-table-wrap thead tr>:first-child{position:sticky;left:0;z-index:3;background:var(--site-surface-2);box-shadow:1px 0 0 var(--site-border)}
+.site-table-wrap tbody tr>:first-child{position:sticky;left:0;z-index:1;background:var(--site-surface);box-shadow:1px 0 0 var(--site-border)}
+.site-table-wrap tbody tr:hover>:first-child{background:var(--site-surface-2)}
 /* A table with many named columns keeps each value whole: the shared
    break-anywhere rule would break every value inside a word once the
    columns are narrow, and this table already scrolls. */
@@ -315,6 +323,11 @@ color:var(--site-text);font:inherit}
 .site-main textarea{resize:vertical}
 /* The member surface's own forms: the label sits above its control, and a
    checkbox stays a checkbox rather than becoming a full-width field. */
+.form-stack{display:grid;gap:1rem;min-width:0}
+.form-field{display:grid;gap:.4rem;min-width:0}
+.form-field>label{display:block;margin:0;color:var(--site-text);font-weight:600}
+.form-field input,.form-field select,.form-field textarea{width:100%;max-width:none;min-width:0}
+.field-help{margin:0;color:var(--site-muted);font-size:.86rem}
 .site-main form.site-form label{display:block;margin:0 0 .4rem}
 .site-main form.site-form input[type=checkbox]{width:auto;min-height:0;margin-right:.45rem;vertical-align:middle}
 .site-main .status{padding:.75rem .9rem;border-left:var(--site-step) solid var(--site-accent);background:var(--site-surface-2);
@@ -400,7 +413,10 @@ color:var(--site-accent-text)}
 .site-metric-choice:focus-visible+.site-metric-label{outline:2px solid var(--site-accent);outline-offset:3px}
 .site-window{min-width:0}
 .site-window-control{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:0 0 1.25rem;min-width:0}
-.site-period-control{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin:0 0 1.25rem;min-width:0}
+.site-period-control{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) auto;align-items:end;gap:.6rem;margin:0 0 1.25rem;min-width:0}
+.site-period-control-single{grid-template-columns:minmax(0,1fr) auto}
+.site-period-field{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:.5rem;min-width:0}
+.site-period-field label{white-space:nowrap}
 .site-period-control label{color:var(--site-muted);font-family:var(--site-mono);font-size:.72rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
 .site-period-control select,.site-period-submit{min-height:44px;padding:.5rem .8rem;border:1px solid var(--site-border-strong);border-radius:var(--site-radius);background:var(--site-surface-2);color:var(--site-text);font:inherit}
 .site-period-submit{font-weight:600;cursor:pointer}
@@ -558,6 +574,9 @@ letter-spacing:.02em}
 @media(min-width:52.0625rem){
  .site-docs-nav{position:sticky;top:1.25rem;box-shadow:var(--site-shadow)}
 }
+@media(min-width:40.0625rem){
+ .site-metrics:has(>.site-metric:nth-child(11):last-child){display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+}
 @media(max-width:62rem){
  .site-hero-grid{grid-template-columns:1fr}
  .site-pipeline{grid-template-columns:1fr}
@@ -574,6 +593,18 @@ letter-spacing:.02em}
 }
 @media(max-width:40rem){
  .site-cards{grid-template-columns:1fr}
+ .site-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+ .site-metric:last-child:nth-child(odd){grid-column:1/-1}
+ .site-period-control{grid-template-columns:minmax(0,1fr)}
+ .site-period-field{grid-template-columns:minmax(0,1fr)}
+ .site-period-control .site-period-submit{width:100%}
+ .site-header{flex-wrap:nowrap;gap:.5rem;padding-block:.65rem}
+ .site-brand-text{flex:1 1 auto}
+ .site-tagline{display:none}
+ .site-header .site-actions{flex:0 0 auto;flex-direction:row;align-items:center;gap:.35rem}
+ .site-header .site-button{padding:.5rem .55rem;font-size:.84rem}
+ .site-nav{gap:0;margin-bottom:1rem;padding-bottom:.15rem}
+ .site-nav a{padding-inline:.55rem}
  .site-footer{grid-template-columns:1fr}
  .site-footer-links a,.site-docs-nav a{display:flex;align-items:center;min-height:44px}
  .site-skip{display:flex;align-items:center;min-height:44px}
@@ -599,7 +630,7 @@ letter-spacing:.02em}
  .site-actions{flex-direction:column;align-items:stretch}
 }
 @media(max-width:26rem){
- .site-metrics{grid-template-columns:1fr}
+ .site-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
  .site-actions{gap:.5rem}
  .site-card{padding:1rem}
 }

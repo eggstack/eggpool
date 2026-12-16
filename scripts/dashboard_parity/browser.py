@@ -28,6 +28,22 @@ ORACLE_CANDIDATE_CORRECTIONS = {
         "input, textarea, or select is no longer a native white box, and carry "
         "the rule with no specificity so the component-scoped treatments keep "
         "their own look",
+        "theme every ordinary console button at a 44px fingertip target with "
+        "the theme's own surface, border, and focus ring, at zero specificity "
+        "so component rules keep their own treatment",
+        "stack each console form field's label above its control with the help "
+        "line below, and add the shared form-field, form-stack, and "
+        "field-help layout rules",
+        "retire the scanline pseudo-element and the watermark SVG so the "
+        "console surface carries no decoration behind the panels",
+        "lay the phone card grid out in two columns and let an odd last card "
+        "span both columns instead of collapsing every tile to one column",
+        "keep a wide table's first cell sticky with the existing panel and "
+        "header surfaces so a scrolling row keeps its identifier on screen",
+        "scroll the top navigation destinations in one row with a sticky edge "
+        "fade cue while the theme picker stays outside the scroller",
+        "give an empty table body one textual row so a header-only body never "
+        "reads as a rendering fault",
     ),
     "static/dashboard.js": (
         "submit the timeseries filter form natively so the server renders the "

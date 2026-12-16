@@ -300,7 +300,7 @@ async fn the_metric_control_is_a_native_radio_group_over_the_published_metrics()
         );
     }
     assert_eq!(
-        body.matches(r#"<form class="site-period-control" method="get" action="/site/stats">"#)
+        body.matches(r#"<form class="site-period-control site-period-control-single" method="get" action="/site/stats">"#)
             .count(),
         1,
         "the period control is one plain GET form: {body}"
@@ -482,7 +482,7 @@ async fn the_day_window_keeps_its_own_chart_and_gains_no_control() {
         "the period control keeps the 24-hour selection: {body}"
     );
     assert_eq!(
-        body.matches(r#"<form class="site-period-control" method="get" action="/site/stats">"#)
+        body.matches(r#"<form class="site-period-control site-period-control-single" method="get" action="/site/stats">"#)
             .count(),
         1,
         "the page carries one period control: {body}"

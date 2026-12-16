@@ -17,7 +17,7 @@ fn text_input(
     baseline: &str,
 ) -> String {
     format!(
-        r#"<label>{} (max {} characters) <input type="{}" name="{}" value="{}" maxlength="{}" placeholder="{}"></label><small>Inherited baseline: {}</small>"#,
+        r#"<div class="form-field"><label>{} (max {} characters) <input type="{}" name="{}" value="{}" maxlength="{}" placeholder="{}"></label><p class="field-help">Inherited baseline: {}</p></div>"#,
         html_escape(label),
         max,
         html_escape(input_type),
@@ -31,7 +31,7 @@ fn text_input(
 
 fn text_area(label: &str, name: &str, value: &str, max: usize, baseline: &str) -> String {
     format!(
-        r#"<label>{} (max {} characters) <textarea name="{}" maxlength="{}" rows="5">{}</textarea></label><small>Inherited baseline: {}</small>"#,
+        r#"<div class="form-field"><label>{} (max {} characters) <textarea name="{}" maxlength="{}" rows="5">{}</textarea></label><p class="field-help">Inherited baseline: {}</p></div>"#,
         html_escape(label),
         max,
         html_escape(name),
@@ -94,7 +94,7 @@ fn theme_select(stored: &str, effective_theme: &str) -> String {
         effective_theme
     };
     format!(
-        r#"<label>Public site theme <select name="theme">{}</select></label><small>Rendered palette: {}.</small>"#,
+        r#"<div class="form-field"><label>Public site theme <select name="theme">{}</select></label><p class="field-help">Rendered palette: {}.</p></div>"#,
         options,
         html_escape(rendered)
     )
@@ -127,7 +127,7 @@ fn markdown_page_fields(
     nav_position: i64,
 ) -> String {
     format!(
-        r#"<label>Title <input name="title" maxlength="120" value="{title}"></label><label>Summary <input name="summary" maxlength="300" value="{summary}"></label><label>Body (Markdown, at most 20000 characters) <textarea name="body" maxlength="20000" rows="14">{body}</textarea></label><label>Navigation position <input type="number" name="nav_position" min="0" max="1000" value="{nav_position}"></label><p>{enabled}{in_nav}</p>"#,
+        r#"<div class="form-stack"><div class="form-field"><label>Title <input name="title" maxlength="120" value="{title}"></label></div><div class="form-field"><label>Summary <input name="summary" maxlength="300" value="{summary}"></label></div><div class="form-field"><label>Body (Markdown, at most 20000 characters) <textarea name="body" maxlength="20000" rows="14">{body}</textarea></label></div><div class="form-field"><label>Navigation position <input type="number" name="nav_position" min="0" max="1000" value="{nav_position}"></label></div><div class="form-field">{enabled}</div><div class="form-field">{in_nav}</div></div>"#,
         title = html_escape(title),
         summary = html_escape(summary),
         body = html_escape(body),
@@ -166,7 +166,7 @@ pub(in crate::server::dashboard) fn render_site_pages_admin(
         "<p>No pages yet.</p>".to_owned()
     } else {
         format!(
-            r#"<div class="table-scroll" tabindex="0" role="region" aria-label="Public pages"><table class="data"><thead><tr><th>Slug</th><th>Title</th><th>State</th><th>Navigation</th><th>Position</th><th>Public path</th><th>Actions</th></tr></thead><tbody>{rows}</tbody></table></div>"#
+            r#"<div class="table-scroll" tabindex="0" role="region" aria-label="Public pages">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Slug</th><th>Title</th><th>State</th><th>Navigation</th><th>Position</th><th>Public path</th><th>Actions</th></tr></thead><tbody>{rows}</tbody></table></div>"#
         )
     };
     let create = format!(
@@ -340,9 +340,9 @@ pub(in crate::server::dashboard) fn render_site_admin(
             &baseline.privacy_url,
         ),
     ]
-    .join("<p>");
+    .join("");
     let instance = format!(
-        r#"<section class="panel"><h1>Public site content</h1><p>Overrides are pre-filled from stored values. Empty an override to return to its inherited configured baseline. Content is plain text; the public site escapes it when rendered.</p><form method="post" action="/admin/site/state"><input type="hidden" name="csrf" value="{}"><p>{}</p><p>{}</p><p>{fields}</p><button type="submit">Save site settings</button></form></section>"#,
+        r#"<section class="panel"><h1>Public site content</h1><p>Overrides are pre-filled from stored values. Empty an override to return to its inherited configured baseline. Content is plain text; the public site escapes it when rendered.</p><form method="post" action="/admin/site/state"><input type="hidden" name="csrf" value="{}"><div class="form-stack"><div class="form-field">{}</div>{}{fields}</div><button type="submit">Save site settings</button></form></section>"#,
         html_escape(csrf),
         switch_select(
             "Publish public statistics",
@@ -384,9 +384,14 @@ pub(in crate::server::dashboard) fn render_site_admin(
             text_area("Body", "body", body, 4_000, body_baseline),
         ]
         .join("<p>");
+        let label = if title.is_empty() {
+            html_escape(slug)
+        } else {
+            format!("{} — {}", html_escape(slug), html_escape(title))
+        };
+        let state = if enabled { "published" } else { "unpublished" };
         page_editors.push_str(&format!(
-            r#"<section class="panel"><h3>{}</h3><form method="post" action="/admin/site/page"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="slug" value="{}"><p>{fields}</p><p>{}</p><button type="submit">Save page</button></form></section>"#,
-            html_escape(slug),
+            r#"<details class="advanced-details"><summary>{label} ({state})</summary><div class="advanced-body"><form method="post" action="/admin/site/page"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="slug" value="{}">{fields}<div class="form-field">{}</div><p><button type="submit">Save page</button></p></form></div></details>"#,
             html_escape(csrf),
             html_escape(slug),
             switch_select("Enabled", "enabled", enabled),

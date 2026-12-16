@@ -320,7 +320,7 @@ async fn the_control_offers_the_three_windows_and_checks_the_week() {
     let body = stats_page("/site/stats").await;
 
     let start = body
-        .find(r#"<form class="site-period-control""#)
+        .find(r#"<form class="site-period-control"#)
         .expect("the native period form is present");
     let (form, _) = body[start..]
         .split_once("</form>")
@@ -328,8 +328,8 @@ async fn the_control_offers_the_three_windows_and_checks_the_week() {
     let control = format!("{form}</form>");
     assert_eq!(
         control,
-        r#"<form class="site-period-control" method="get" action="/site/stats"><label for="site-stats-period">Period</label><select id="site-stats-period" name="period"><option value="1h">Last 1 hour</option><option value="6h">Last 6 hours</option><option value="12h">Last 12 hours</option><option value="24h">Last 24 hours</option><option value="2d">Last 2 days</option><option value="7d" selected>Last 7 days</option><option value="14d">Last 14 days</option><option value="30d">Last 30 days</option></select><button class="site-period-submit" type="submit">Show period</button></form>"#,
-        "the GET control offers only the eight period tokens and selects the default week"
+        r#"<form class="site-period-control site-period-control-single" method="get" action="/site/stats"><div class="form-field site-period-field"><label for="site-stats-period">Period</label><select id="site-stats-period" name="period"><option value="1h">Last 1 hour</option><option value="6h">Last 6 hours</option><option value="12h">Last 12 hours</option><option value="24h">Last 24 hours</option><option value="2d">Last 2 days</option><option value="7d" selected>Last 7 days</option><option value="14d">Last 14 days</option><option value="30d">Last 30 days</option></select></div><button class="site-period-submit" type="submit">Show period</button></form>"#,
+        "the GET control offers only the eight period tokens, selects the default week, and keeps its label paired with its select in a field wrapper"
     );
 }
 

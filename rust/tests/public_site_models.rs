@@ -725,6 +725,347 @@ async fn the_model_pages_carry_flat_sections_and_a_head_row() {
     assert!(body.contains(r#"<div class="site-sections">"#), "{body}");
 }
 
+// ---------------------------------------------------------------------------
+// Read consolidation and validators. The shell's stored content, the published
+// set, the catalog rows, the tariff rates, and the benchmark rows are each
+// read inside one gate acquisition, and a page's validator is derived from
+// exactly the rows it renders.
+// ---------------------------------------------------------------------------
+
+/// One request, with a validator the client already holds.
+async fn send(
+    app: &axum::Router,
+    path: &str,
+    validator: Option<&str>,
+) -> (u16, Vec<(String, String)>, String) {
+    let mut builder = axum::http::Request::builder().uri(path);
+    if let Some(validator) = validator {
+        builder = builder.header("if-none-match", validator);
+    }
+    let request = builder.body(Body::empty()).expect("request builds");
+    let response = app.clone().oneshot(request).await.expect("router responds");
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body reads");
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn response_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn validator_of(headers: &[(String, String)]) -> String {
+    response_header(headers, "etag")
+        .unwrap_or_else(|| panic!("the page carries a validator"))
+        .to_owned()
+}
+
+/// Store one tariff revision, so the pricing page has rates to publish.
+async fn insert_tariff(database: &Database, revision: i64, input_price: i64) {
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO billing_tariff_revisions(
+                    revision, provider_id, model_id, input_price, output_price,
+                    cache_read_price, cache_write_price, free, created_at)
+                 VALUES (?1, 'vendor', ?2, ?3, 8000000, 300000, 3750000, 0,
+                    CURRENT_TIMESTAMP)",
+                params![revision, MODEL_A, input_price],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the tariff revision inserts");
+}
+
+/// One listed plan and one tariff revision, so the pricing page has an
+/// offer and a rate to publish.
+async fn insert_probe_plan_rows(database: &Database) {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(
+                    id, name, description, price_microdollars, interval, version)
+                 VALUES ('m060-plan', 'M060 Listed Plan', 'A plan the operator published',
+                    1500000, 'month', 1)",
+                [],
+            )?;
+            connection.execute(
+                "UPDATE commercial_plans SET listed_publicly = 1 WHERE id = 'm060-plan'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the plan fixture inserts");
+    insert_tariff(database, 1, 3000000).await;
+}
+
+#[tokio::test]
+async fn a_public_page_read_takes_one_acquisition_for_the_stored_shell() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    // The first request warms the generation's own in-memory snapshots, so
+    // the counts below are what a warm render takes.
+    let (status, body) = get(&app, "/site/docs").await;
+    assert_eq!(status, 200, "{body}");
+
+    let before = database.stats().calls;
+    let (status, body) = get(&app, "/site/docs").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        database.stats().calls - before,
+        1,
+        "the documentation index reads the stored site content once"
+    );
+
+    let before = database.stats().calls;
+    let (status, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        database.stats().calls - before,
+        1,
+        "the landing page reads the stored site content once"
+    );
+}
+
+#[tokio::test]
+async fn the_directory_reads_the_shell_and_the_published_set_once_each() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, body) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{body}");
+
+    let before = database.stats().calls;
+    let (status, body) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        database.stats().calls - before,
+        2,
+        "the directory reads the shell once and the published set once"
+    );
+}
+
+#[tokio::test]
+async fn the_model_page_reads_each_input_once() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    // The statistics switch stays off, so the page reads no figures and the
+    // counts below cover the page itself rather than the shared cache.
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+
+    let before = database.stats().calls;
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        database.stats().calls - before,
+        2,
+        "the model page reads the shell and the published set with its benchmark rows once each"
+    );
+}
+
+#[tokio::test]
+async fn the_comparison_page_takes_at_most_two_acquisitions() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+    // The statistics switch stays off, so the count covers the page's own
+    // reads and not the statistics cache.
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, body) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{body}");
+
+    let before = database.stats().calls;
+    let (status, body) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        database.stats().calls - before,
+        2,
+        "the comparison page reads the shell and the published set with its benchmark rows once each"
+    );
+}
+
+#[tokio::test]
+async fn the_pricing_page_reads_both_projections_on_every_request() {
+    let (_directory, database) = database().await;
+    insert_probe_plan_rows(&database).await;
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, body) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(">3<"), "the first revision is priced: {body}");
+
+    let before = database.stats().calls;
+    let (status, body) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        database.stats().calls - before,
+        3,
+        "the pricing page reads the shell, the offer, and the rates once each"
+    );
+
+    // A tariff edit is live on the next request: neither projection is
+    // cached, precomputed, or reused across requests.
+    insert_tariff(&database, 2, 5000000).await;
+    let (status, body) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(">5<"), "the new revision is priced: {body}");
+}
+
+#[tokio::test]
+async fn an_offering_change_changes_the_directory_validator() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, headers, body) = send(&app, "/site/models", None).await;
+    assert_eq!(status, 200, "{body}");
+    let before = validator_of(&headers);
+    assert!(!body.contains(MODEL_B), "{body}");
+
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+
+    let (status, headers, body) = send(&app, "/site/models", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "an offering edit changes the directory's validator"
+    );
+    assert!(body.contains(MODEL_B), "{body}");
+    let (status, _headers, _body) = send(&app, "/site/models", Some(&before)).await;
+    assert_eq!(status, 200, "the old validator is not reused");
+}
+
+#[tokio::test]
+async fn a_catalog_change_changes_the_model_page_validator() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, headers, body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{body}");
+    let before = validator_of(&headers);
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE models SET display_name = 'Renamed model' WHERE model_id = ?1",
+                [MODEL_A],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the catalog row updates");
+
+    let (status, headers, body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "a catalog edit changes the model page's validator"
+    );
+    assert!(body.contains("Renamed model"), "{body}");
+}
+
+#[tokio::test]
+async fn a_tariff_change_changes_the_model_page_validator() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    insert_tariff(&database, 1, 3000000).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, headers, body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{body}");
+    let before = validator_of(&headers);
+
+    insert_tariff(&database, 2, 5000000).await;
+
+    let (status, headers, body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "a tariff edit changes the model page's validator"
+    );
+    assert!(
+        !body.is_empty(),
+        "the page still renders its facts after the edit"
+    );
+}
+
+#[tokio::test]
+async fn the_comparison_pair_is_part_of_the_validator_and_answers_304() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    for model_id in [MODEL_A, MODEL_B] {
+        public_offering::add_model(&database, "operator", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, headers, body) = send(&app, "/site/models/compare", None).await;
+    assert_eq!(status, 200, "{body}");
+    let default_pair = validator_of(&headers);
+    let (status, conditional, not_modified) =
+        send(&app, "/site/models/compare", Some(&default_pair)).await;
+    assert_eq!(status, 304, "{not_modified}");
+    assert_eq!(not_modified, "", "a 304 carries no body");
+    assert_eq!(
+        response_header(&conditional, "etag"),
+        Some(default_pair.as_str())
+    );
+
+    let (status, headers, body) = send(
+        &app,
+        "/site/models/compare?model_a=model-b&model_b=model-a",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(
+        default_pair,
+        validator_of(&headers),
+        "the canonical pair is part of the validator"
+    );
+}
+
 #[tokio::test]
 async fn the_directory_and_the_comparison_lead_with_a_display_title() {
     let (_directory, database) = database().await;

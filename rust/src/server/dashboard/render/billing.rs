@@ -14,6 +14,18 @@ fn money(microdollars: i64) -> String {
     format!("{unit}{dollars}.{cents:02}")
 }
 
+/// A body row that says the table has no row to show.
+///
+/// An empty `<tbody>` beneath a header reads as a rendering fault rather
+/// than an answer, so every table that can be empty states its emptiness in
+/// one cell that spans the table's columns.
+fn empty_row(colspan: usize, message: &str) -> String {
+    format!(
+        r#"<tr><td class="empty-row" colspan="{colspan}">{message}</td></tr>"#,
+        message = html_escape(message)
+    )
+}
+
 /// The payment boundary as the operator sees it.
 ///
 /// Presence, hosts, and bounds only. No credential is representable here, and
@@ -84,6 +96,11 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
         csrf,
     } = inputs;
     let tariff_rows = render_tariff_rows(tariffs);
+    let tariff_rows = if tariff_rows.is_empty() {
+        empty_row(7, "No tariff revision is recorded yet.")
+    } else {
+        tariff_rows
+    };
     let settlement_rows = settlements
         .iter()
         .map(|row| {
@@ -104,6 +121,11 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
             )
         })
         .collect::<String>();
+    let settlement_rows = if settlement_rows.is_empty() {
+        empty_row(9, "No settlement is recorded yet.")
+    } else {
+        settlement_rows
+    };
     let balance_rows = balances
         .iter()
         .map(|row| {
@@ -117,6 +139,11 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
             )
         })
         .collect::<String>();
+    let balance_rows = if balance_rows.is_empty() {
+        empty_row(7, "No member balance is recorded yet.")
+    } else {
+        balance_rows
+    };
     let drifted = reconciliation
         .iter()
         .filter(|row| row.delta_microdollars != 0)
@@ -138,7 +165,7 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
             })
             .collect::<String>();
         format!(
-            "<p role=\"alert\">{} bucket(s) diverged. This view reports the difference and repairs nothing; the cache is derived, so investigate the posting path rather than editing a balance.</p><div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Account</th><th>Bucket</th><th>Cached</th><th>Posted</th><th>Delta</th></tr></thead><tbody>{rows}</tbody></table></div>",
+            "<p role=\"alert\">{} bucket(s) diverged. This view reports the difference and repairs nothing; the cache is derived, so investigate the posting path rather than editing a balance.</p><div class=\"table-scroll\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Account</th><th>Bucket</th><th>Cached</th><th>Posted</th><th>Delta</th></tr></thead><tbody>{rows}</tbody></table></div>",
             drifted.len(),
         )
     };
@@ -157,6 +184,11 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
             )
         })
         .collect::<String>();
+    let topup_rows = if topup_rows.is_empty() {
+        empty_row(7, "No top-up request is recorded yet.")
+    } else {
+        topup_rows
+    };
     let payments_summary = if payments.configured {
         format!(
             "<ul><li>Checkout: {} (host {})</li><li>Credit confirmations: {}</li><li>Automatic top-up delivery: {} (host {})</li><li>Default amount: {}</li><li>Ceiling: {}</li></ul>",
@@ -192,17 +224,17 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
         r#"<section class="panel"><h1>Billing</h1><p>Active tariff revision: <strong>{revision}</strong></p>
         <ul><li>Pending deliveries: {}</li><li>Delivered: {}</li><li>Failed: {}</li><li>Unbillable completed logical requests in the last seven days: {unbillable}</li></ul>
         <h2>Prepaid accounting</h2>{accounting_note}
-        <h2>Balances</h2><div class="table-scroll"><table class="data"><thead><tr><th>Member</th><th>Account</th><th>Plan allowance</th><th>Prepaid</th><th>Period ends</th><th>Overflow</th><th>Cache</th></tr></thead><tbody>{balance_rows}</tbody></table></div>
+        <h2>Balances</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Member</th><th>Account</th><th>Plan allowance</th><th>Prepaid</th><th>Period ends</th><th>Overflow</th><th>Cache</th></tr></thead><tbody>{balance_rows}</tbody></table></div>
         <h2>Reconciliation</h2>{reconciliation_note}
         <h2>Grant a plan allowance</h2><form method="post" action="/admin/billing/grant"><input type="hidden" name="csrf" value="{}"><p><label>Account ID <input name="account_id" required maxlength="128"></label> <label>Plan ID <input name="plan_id" required maxlength="128"></label></p><p><label>Period start (UTC) <input name="period_start" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label> <label>Period end (UTC) <input name="period_end" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label></p><button type="submit">Open the period and post the grant</button></form>
         <h2>Adjust a bucket</h2><form method="post" action="/admin/billing/adjustment"><input type="hidden" name="csrf" value="{}"><p><label>Account ID <input name="account_id" required maxlength="128"></label> <label>Bucket <select name="bucket"><option value="prepaid">Prepaid</option><option value="plan_allowance">Plan allowance</option></select></label> <label>Amount (dollars, negative to debit) <input name="amount_dollars" type="number" step="1" required></label> <label>Reason <input name="reason" maxlength="128"></label></p><button type="submit">Post adjustment</button></form>
         <h2>Payment boundary</h2>{payments_summary}
-        <h2>Pending and failed top-ups</h2><div class="table-scroll"><table class="data"><thead><tr><th>Request</th><th>Account</th><th>Amount</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{topup_rows}</tbody></table></div>
-        <h2>Current tariff</h2><div class="table-scroll"><table class="data"><thead><tr><th>Provider</th><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Status</th></tr></thead><tbody>{tariff_rows}</tbody></table></div>
+        <h2>Pending and failed top-ups</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Request</th><th>Account</th><th>Amount</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{topup_rows}</tbody></table></div>
+        <h2>Current tariff</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Provider</th><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Status</th></tr></thead><tbody>{tariff_rows}</tbody></table></div>
         <h2>Set tariff path</h2><p>A catalogued path without a complete tariff is unpriced, not free. Mark a path free only with a complete zero-price row.</p><form method="post" action="/admin/billing/tariff"><input type="hidden" name="csrf" value="{}">
         <p><label>Provider <input name="provider_id" required maxlength="2048"></label> <label>Model <input name="model_id" required maxlength="2048"></label></p>
         <p><label>Input price <input type="number" min="0" name="input_price" required></label> <label>Output price <input type="number" min="0" name="output_price" required></label> <label>Cache-read price <input type="number" min="0" name="cache_read_price" required></label> <label>Cache-write price <input type="number" min="0" name="cache_write_price" required></label> <label><input type="checkbox" name="free"> Free</label></p><button type="submit">Create tariff revision</button></form>
-        <h2>Recent settlements</h2><div class="table-scroll"><table class="data"><thead><tr><th>Settlement</th><th>Request</th><th>User</th><th>Microdollars</th><th>Free</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{settlement_rows}</tbody></table></div></section>"#,
+        <h2>Recent settlements</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Settlement</th><th>Request</th><th>User</th><th>Microdollars</th><th>Free</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{settlement_rows}</tbody></table></div></section>"#,
         counts.0,
         counts.1,
         counts.2,
@@ -287,10 +319,9 @@ pub(in crate::server::dashboard) fn render_member_billing(
     } else {
         match vocabulary {
             MemberVocabulary::Console => {
-                "<div class=\"table-scroll\"><table class=\"data\"><thead><tr><th>Bucket</th><th>Kind</th><th>Amount</th><th>UTC time</th></tr></thead><tbody>"
-                    .to_owned()
-                    + &history_rows
-                    + "</tbody></table></div>"
+                format!(
+                    "<div class=\"table-scroll\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Bucket</th><th>Kind</th><th>Amount</th><th>UTC time</th></tr></thead><tbody>{history_rows}</tbody></table></div>"
+                )
             }
             MemberVocabulary::Public => crate::server::member_surface::table(
                 "Posting history",

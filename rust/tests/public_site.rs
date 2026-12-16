@@ -2432,3 +2432,350 @@ async fn the_fallback_icon_is_same_origin_and_carries_no_execution_context() {
     let (status, _headers, _body) = get(&app, "/site/static/favicon/00000000").await;
     assert_eq!(status, 404);
 }
+
+// ---------------------------------------------------------------------------
+// Conditional responses. An eligible public page carries a validator derived
+// fresh from the inputs it renders, so an edit is live on the next request;
+// a matching \`If-None-Match\` answers \`304\` with no body. Every excluded
+// surface carries none, because it carries session or CSRF material, or
+// because its own cache rule owns its freshness.
+// ---------------------------------------------------------------------------
+
+/// One request that already holds a validator.
+async fn send_with_validator(
+    app: &axum::Router,
+    path: &str,
+    validator: &str,
+) -> (u16, Vec<(String, String)>, String) {
+    let request = axum::http::Request::builder()
+        .uri(path)
+        .header("if-none-match", validator)
+        .body(Body::empty())
+        .expect("request builds");
+    let response = app.clone().oneshot(request).await.expect("router responds");
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body reads");
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The value a rendered page declares for one palette variable.
+fn palette_value(body: &str, name: &str) -> Option<String> {
+    // The stylesheet declares the embedded defaults first, and the page's
+    // palette is declared after it, so the last declaration is the one the
+    // page serves.
+    let start = body.rfind(name)? + name.len();
+    let rest = &body[start..];
+    let end = rest.find(';')?;
+    Some(rest[..end].trim().to_owned())
+}
+
+/// The validator one page carries.
+fn validator_of(headers: &[(String, String)]) -> String {
+    header(headers, "etag")
+        .unwrap_or_else(|| panic!("the page carries a validator"))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn the_landing_page_carries_a_fresh_validator_and_answers_304() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, headers, body) = get(&app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let validator = validator_of(&headers);
+    assert!(
+        validator.len() > 2 && validator.starts_with('"') && validator.ends_with('"'),
+        "the validator is one quoted tag"
+    );
+    // The stored copy is reusable only after a successful revalidation.
+    assert_eq!(header(&headers, "cache-control"), Some("no-cache"));
+
+    let (status, conditional, not_modified) = send_with_validator(&app, "/site", &validator).await;
+    assert_eq!(status, 304, "{not_modified}");
+    assert_eq!(not_modified, "", "a 304 carries no body");
+    assert_eq!(header(&conditional, "etag"), Some(validator.as_str()));
+    assert_eq!(header(&conditional, "cache-control"), Some("no-cache"));
+    for name in [
+        "content-security-policy",
+        "x-content-type-options",
+        "referrer-policy",
+        "x-frame-options",
+    ] {
+        assert_eq!(
+            header(&conditional, name),
+            header(&headers, name),
+            "the {name} header is the same on both answers"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_weak_listed_or_wildcard_validator_matches_and_a_malformed_one_does_not() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    let (_, headers, _) = get(&app, "/site").await;
+    let validator = validator_of(&headers);
+
+    for candidate in [
+        format!("W/{validator}"),
+        format!("\"other\", {validator}"),
+        "*".to_owned(),
+    ] {
+        let (status, _headers, _body) = send_with_validator(&app, "/site", &candidate).await;
+        assert_eq!(status, 304, "{candidate} is a matching validator");
+    }
+    for candidate in [
+        validator.trim_matches('"').to_owned(),
+        "\"other\"".to_owned(),
+        "not a tag".to_owned(),
+    ] {
+        let (status, _headers, body) = send_with_validator(&app, "/site", &candidate).await;
+        assert_eq!(status, 200, "{candidate} is not a matching validator");
+        assert!(body.contains("site-shell"), "{candidate}");
+    }
+}
+
+#[tokio::test]
+async fn a_site_state_edit_changes_the_validator_on_the_next_request() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (_, headers, _) = get(&app, "/site").await;
+    let before = validator_of(&headers);
+
+    let mut update = empty_state();
+    update.brand_name = Some("Edited Gateway".to_owned());
+    write_state(&database, "m060-admin", &update)
+        .await
+        .expect("the state writes");
+
+    let (_, headers, body) = get(&app, "/site").await;
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "an operator edit changes it"
+    );
+    assert!(body.contains("Edited Gateway"), "{body}");
+    let (status, _headers, _body) = send_with_validator(&app, "/site", &before).await;
+    assert_eq!(
+        status, 200,
+        "a stored copy that holds the old validator is not reused"
+    );
+}
+
+#[tokio::test]
+async fn a_fixed_page_edit_changes_the_page_validator() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (_, headers, _) = get(&app, "/site/about").await;
+    let before = validator_of(&headers);
+
+    write_page(
+        &database,
+        "m060-admin",
+        &PageUpdate {
+            slug: "about".to_owned(),
+            title: "About this gateway".to_owned(),
+            subtitle: "A stored subtitle".to_owned(),
+            body: "A stored body the operator wrote.".to_owned(),
+            enabled: true,
+        },
+    )
+    .await
+    .expect("the page writes");
+
+    let (status, headers, body) = get(&app, "/site/about").await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "a page edit changes the validator"
+    );
+    assert!(body.contains("A stored body the operator wrote."), "{body}");
+    let (status, _headers, _body) = send_with_validator(&app, "/site/about", &before).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn an_appearance_edit_changes_the_validator() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (_, headers, body) = get(&app, "/site").await;
+    let before = validator_of(&headers);
+    let served_before = palette_value(&body, "--site-primary:")
+        .expect("the page declares the filled action's role");
+
+    let mut update = empty_state();
+    update.primary_color = Some("#123456".to_owned());
+    write_state(&database, "m060-admin", &update)
+        .await
+        .expect("the appearance writes");
+
+    let (_, headers, body) = get(&app, "/site").await;
+    let after = validator_of(&headers);
+    assert_ne!(
+        before, after,
+        "an appearance edit changes the validator: {before} then {after}"
+    );
+    // A stored colour is a seed for the same readability derivation the
+    // theme's own colours use, so the served value is the derived one and
+    // never the stored hex. The seed reaching the palette is what changes
+    // the served value.
+    let served_after = palette_value(&body, "--site-primary:")
+        .expect("the page declares the filled action's role");
+    assert_ne!(
+        served_before, served_after,
+        "the stored colour is the served palette's seed"
+    );
+}
+
+#[tokio::test]
+async fn the_generation_configuration_changes_the_validator() {
+    let (_directory, database) = database().await;
+    let first = build_router(app_state(public_config(), database.clone()).await);
+    let (_, headers, _) = get(&first, "/site").await;
+    let before = validator_of(&headers);
+
+    let mut config = public_config();
+    config.public_site.tagline = "A configuration edit.".to_owned();
+    let second = build_router(app_state(config, database).await);
+    let (_, headers, body) = get(&second, "/site").await;
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "a generation configuration edit changes the validator"
+    );
+    assert!(body.contains("A configuration edit."), "{body}");
+}
+
+#[tokio::test]
+async fn the_documentation_index_and_every_topic_answer_304() {
+    let (_directory, database) = database().await;
+    let app = build_router(app_state(public_config(), database).await);
+    for path in DOC_PATHS {
+        let (status, headers, body) = get(&app, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let validator = validator_of(&headers);
+        let (status, conditional, not_modified) = send_with_validator(&app, path, &validator).await;
+        assert_eq!(status, 304, "{path}: {not_modified}");
+        assert_eq!(not_modified, "", "{path} carries no body on a 304");
+        assert_eq!(header(&conditional, "etag"), Some(validator.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn the_operator_page_answers_304_and_an_edit_invalidates_it() {
+    let (_directory, database) = database().await;
+    write_markdown_page(&database, "m028-admin", &markdown_page("migration-guide"))
+        .await
+        .expect("the page writes");
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, headers, body) = get(&app, "/site/pages/migration-guide").await;
+    assert_eq!(status, 200, "{body}");
+    let before = validator_of(&headers);
+    let (status, _headers, not_modified) =
+        send_with_validator(&app, "/site/pages/migration-guide", &before).await;
+    assert_eq!(status, 304, "{not_modified}");
+
+    let mut edited = markdown_page("migration-guide");
+    edited.title = "Migration guide, revised".to_owned();
+    write_markdown_page(&database, "m028-admin", &edited)
+        .await
+        .expect("the page writes");
+    let (_, headers, body) = get(&app, "/site/pages/migration-guide").await;
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "an operator edit changes the validator"
+    );
+    assert!(body.contains("Migration guide, revised"), "{body}");
+}
+
+#[tokio::test]
+async fn the_statistics_pricing_discovery_and_registration_pages_carry_no_validator() {
+    let (_directory, database) = database().await;
+    insert_probe_request(&database).await;
+    insert_probe_plan(&database, "m060-listed", "M060 Listed Plan").await;
+    set_plan_listed(&database, "m060-admin", "m060-listed", true)
+        .await
+        .expect("the plan is listed");
+    let mut config = public_config();
+    config.registration.enabled = true;
+    config.registration.base_url = "https://acme.test".to_owned();
+    let app = build_router(app_state(config, database).await);
+
+    for path in [
+        "/site/stats",
+        "/site/pricing",
+        "/site/robots.txt",
+        "/site/sitemap.xml",
+        "/site/register",
+    ] {
+        let (status, headers, body) = get(&app, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            header(&headers, "etag"),
+            None,
+            "{path} carries no shared validator"
+        );
+        let (status, _headers, _body) = send_with_validator(&app, path, "*").await;
+        assert_eq!(status, 200, "{path} is not a conditional page");
+    }
+}
+
+#[tokio::test]
+async fn the_console_and_sign_in_surfaces_carry_no_validator() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M016 strong admin password")
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    let app = build_router(app_state(public_config(), database.clone()).await);
+
+    let session = eggpool::web_session::issue(&database, &admin.id)
+        .await
+        .unwrap();
+    let cookie = format!("eggpool_session={}", session.session_token);
+    // The front door serves the console to an operator, and neither the
+    // console nor the sign-in page is a visitor-independent document.
+    for path in ["/", "/login"] {
+        let (status, headers, body) = get_as_session(&app, path, &cookie).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            header(&headers, "etag"),
+            None,
+            "{path} carries no validator"
+        );
+    }
+    // A visitor who is not signed in reaches the sign-in page itself. The peer
+    // is loopback for the same reason the session requests use one: a browser
+    // session over a plaintext transport from anywhere else is refused.
+    let (status, headers, body) = send(
+        &app,
+        "/login",
+        None,
+        Some("127.0.0.1:40000".parse().expect("loopback peer")),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        header(&headers, "etag"),
+        None,
+        "the sign-in page carries none"
+    );
+}

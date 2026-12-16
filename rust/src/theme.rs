@@ -605,6 +605,156 @@ pub(crate) fn theme_variables(name: &str) -> String {
     format!(":root {{\n{declarations}\n}}")
 }
 
+/// The text roles the console reads, and the surfaces each one sits on.
+///
+/// The public surface derives its own palette from `theme_variables`; the
+/// console reads text on more surfaces — the table header, the navigation
+/// bar, a filled button, a status tag — so this table names every text role
+/// and the surfaces it can land on. Background, border, fill, and pill roles
+/// stay as the theme wrote them.
+const CONSOLE_TEXT_ROLE_BACKGROUNDS: [(&str, &[&str]); 19] = [
+    (
+        "--page-text",
+        &[
+            "--page-bg",
+            "--card-bg",
+            "--chip-bg",
+            "--button-bg",
+            "--button-bg-hover",
+            "--button-bg-active",
+        ],
+    ),
+    ("--topbar-text", &["--topbar-bg", "--nav-hover-bg"]),
+    ("--nav-text", &["--topbar-bg", "--nav-hover-bg"]),
+    ("--nav-active-text", &["--nav-active-bg"]),
+    ("--table-header-text", &["--table-header-bg"]),
+    ("--text-muted", &["--page-bg", "--card-bg", "--chip-bg"]),
+    ("--text-secondary", &["--page-bg", "--card-bg", "--chip-bg"]),
+    ("--color-success", &["--page-bg", "--card-bg", "--chip-bg"]),
+    ("--color-error", &["--page-bg", "--card-bg", "--chip-bg"]),
+    ("--color-warning", &["--page-bg", "--card-bg", "--chip-bg"]),
+    ("--color-info", &["--page-bg", "--card-bg", "--chip-bg"]),
+    (
+        "--link-color",
+        &[
+            "--page-bg",
+            "--card-bg",
+            "--chip-bg",
+            "--button-bg",
+            "--button-bg-hover",
+        ],
+    ),
+    (
+        "--link-color-hover",
+        &["--page-bg", "--card-bg", "--chip-bg", "--button-bg-hover"],
+    ),
+    ("--button-primary-text", &["--button-primary-bg"]),
+    ("--tag-default-text", &["--tag-default-bg"]),
+    ("--tag-success-text", &["--tag-success-bg"]),
+    ("--tag-warning-text", &["--tag-warning-bg"]),
+    ("--tag-error-text", &["--tag-error-bg"]),
+    ("--heatmap-label-text", &["--page-bg", "--card-bg"]),
+];
+
+/// The console's text projection of one bundled theme.
+///
+/// `theme_variables` stays the raw seed/pill table and the public palette's
+/// only input. This projection keeps every non-text declaration as written,
+/// except a nav hover surface the theme saturates so far from its bar that no
+/// one text colour can clear both, and moves only a text role that misses the
+/// text floor against one of the surfaces it actually sits on. The moved value
+/// is the nearest one that clears the floor, using the same readability
+/// derivation the theme system already owns.
+pub(crate) fn console_theme_variables(name: &str) -> String {
+    let mut projected = theme_variables(name);
+    if projected.is_empty() {
+        return projected;
+    }
+    project_console_nav_hover_surface(&mut projected);
+    for (role, backgrounds) in CONSOLE_TEXT_ROLE_BACKGROUNDS {
+        let Some(seed) = theme_css_variable(&projected, role) else {
+            continue;
+        };
+        let surfaces = backgrounds
+            .iter()
+            .filter_map(|background| theme_css_variable(&projected, background))
+            .collect::<Vec<_>>();
+        if surfaces.is_empty() {
+            continue;
+        }
+        let references = surfaces.iter().map(String::as_str).collect::<Vec<_>>();
+        let Some(colour) =
+            readable_theme_color_against_all(&seed, &references, PUBLIC_TEXT_MINIMUM_CONTRAST)
+        else {
+            continue;
+        };
+        if colour != seed {
+            projected =
+                projected.replace(&format!("{role}: {seed};"), &format!("{role}: {colour};"));
+        }
+    }
+    projected
+}
+
+/// The hover surface under the console's top bar and the roles read on it.
+///
+/// `--nav-hover-bg` is the theme's buffer highlight: a selection colour that
+/// a few bundled themes saturate well away from the bar it is drawn on (Tokyo
+/// Night Storm's amber). That pair leaves no luminance clearing both, so this
+/// one surface is drawn from the bar and the bar's text instead. Every other
+/// background, border, fill, and pill role stays as the theme wrote it, and
+/// `theme_variables` remains the public palette's input.
+const CONSOLE_NAV_HOVER_SURFACE: &str = "--nav-hover-bg";
+const CONSOLE_NAV_BAR_SURFACE: &str = "--topbar-bg";
+const CONSOLE_NAV_HOVER_ROLES: [&str; 2] = ["--topbar-text", "--nav-text"];
+/// The share of the bar's text mixed into the bar for a re-derived hover
+/// surface — the same step the console's button hover already takes.
+const CONSOLE_NAV_HOVER_TINT: f64 = 0.08;
+
+/// Whether some text colour clears `floor` against the bar and its hover.
+fn console_nav_hover_carries_text(bar: &str, hover: &str, role: &str, css: &str) -> bool {
+    let Some(seed) = theme_css_variable(css, role) else {
+        return true;
+    };
+    let surfaces = [bar, hover];
+    let Some(colour) =
+        readable_theme_color_against_all(&seed, &surfaces, PUBLIC_TEXT_MINIMUM_CONTRAST)
+    else {
+        return true;
+    };
+    surfaces.iter().all(|surface| {
+        theme_contrast_ratio(&colour, surface)
+            .is_some_and(|ratio| ratio >= PUBLIC_TEXT_MINIMUM_CONTRAST)
+    })
+}
+
+/// Draws the nav hover surface from the bar and its text when the theme's own
+/// hover surface cannot carry the bar's text alongside the bar itself.
+fn project_console_nav_hover_surface(css: &mut String) {
+    let Some(bar) = theme_css_variable(css.as_str(), CONSOLE_NAV_BAR_SURFACE) else {
+        return;
+    };
+    let Some(hover) = theme_css_variable(css.as_str(), CONSOLE_NAV_HOVER_SURFACE) else {
+        return;
+    };
+    if CONSOLE_NAV_HOVER_ROLES
+        .iter()
+        .all(|role| console_nav_hover_carries_text(&bar, &hover, role, css.as_str()))
+    {
+        return;
+    }
+    let Some(text) = theme_css_variable(css.as_str(), "--topbar-text") else {
+        return;
+    };
+    let Some(derived) = mix_theme_colors(&bar, &text, CONSOLE_NAV_HOVER_TINT) else {
+        return;
+    };
+    *css = css.replace(
+        &format!("{CONSOLE_NAV_HOVER_SURFACE}: {hover};"),
+        &format!("{CONSOLE_NAV_HOVER_SURFACE}: {derived};"),
+    );
+}
+
 pub(crate) fn theme_bytes(name: &str) -> Option<&'static [u8]> {
     Some(match name {
         // `default` is the first entry in `THEME_NAMES` and the value the theme
@@ -1810,6 +1960,200 @@ mod tests {
             resolve_public_theme("not-a-theme", "Nord"),
             PUBLIC_DEFAULT_PALETTE,
             "an unknown stored theme normalises to the public default"
+        );
+    }
+
+    /// The stylesheet's declarations, in order, without `:root` or braces.
+    fn theme_declarations(css: &str) -> Vec<(String, String)> {
+        css.lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line.strip_prefix("--")?.strip_suffix(';')?;
+                let (name, value) = rest.split_once(": ")?;
+                Some((format!("--{name}"), value.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Every console text role that misses the floor against one of its surfaces.
+    fn console_text_contrast_violations(css: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        for (role, backgrounds) in CONSOLE_TEXT_ROLE_BACKGROUNDS {
+            let Some(foreground) = theme_css_variable(css, role) else {
+                violations.push(format!("{role} is missing"));
+                continue;
+            };
+            for background in backgrounds {
+                let Some(surface) = theme_css_variable(css, background) else {
+                    continue;
+                };
+                let Some(ratio) = theme_contrast_ratio(&foreground, &surface) else {
+                    violations.push(format!("{role} or {background} is not a colour"));
+                    continue;
+                };
+                if ratio < PUBLIC_TEXT_MINIMUM_CONTRAST {
+                    violations.push(format!(
+                        "{role} {foreground} on {background} {surface} is {ratio:.2}:1"
+                    ));
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn every_bundled_theme_serves_a_readable_console_projection() {
+        for name in THEME_NAMES {
+            let css = console_theme_variables(name);
+            assert_eq!(
+                console_text_contrast_violations(&css),
+                Vec::<String>::new(),
+                "theme {name:?} serves console text that misses the floor"
+            );
+        }
+    }
+
+    #[test]
+    fn the_console_projection_moves_only_text_roles_and_one_unsafe_hover_surface() {
+        let text_roles = CONSOLE_TEXT_ROLE_BACKGROUNDS
+            .iter()
+            .map(|(role, _)| *role)
+            .collect::<Vec<_>>();
+        for name in THEME_NAMES {
+            let raw_css = theme_variables(name);
+            let raw = theme_declarations(&raw_css);
+            let projected = theme_declarations(&console_theme_variables(name));
+            assert_eq!(raw.len(), 52, "the raw theme variable count must not move");
+            assert_eq!(
+                projected.len(),
+                52,
+                "the console projection must not add or drop a variable"
+            );
+            let bar = theme_css_variable(&raw_css, CONSOLE_NAV_BAR_SURFACE).unwrap_or_default();
+            let hover = theme_css_variable(&raw_css, CONSOLE_NAV_HOVER_SURFACE).unwrap_or_default();
+            let hover_is_unsafe = !CONSOLE_NAV_HOVER_ROLES
+                .iter()
+                .all(|role| console_nav_hover_carries_text(&bar, &hover, role, &raw_css));
+            for ((raw_name, raw_value), (projected_name, projected_value)) in
+                raw.into_iter().zip(projected)
+            {
+                assert_eq!(raw_name, projected_name);
+                if text_roles.contains(&raw_name.as_str()) {
+                    continue;
+                }
+                if raw_name == CONSOLE_NAV_HOVER_SURFACE && hover_is_unsafe {
+                    assert_ne!(
+                        raw_value, projected_value,
+                        "{name:?} kept a nav hover surface that no text colour clears"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    raw_value, projected_value,
+                    "{name:?} moved {raw_name}, which is neither a text role nor an unsafe hover surface"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_saturated_nav_hover_surface_is_drawn_from_the_bar() {
+        let name = "Tokyo Night Storm";
+        let raw = theme_variables(name);
+        let projected = console_theme_variables(name);
+        let bar = theme_css_variable(&raw, CONSOLE_NAV_BAR_SURFACE).expect("top bar surface");
+        let text = theme_css_variable(&raw, "--topbar-text").expect("top bar text");
+        assert_eq!(
+            theme_css_variable(&projected, CONSOLE_NAV_HOVER_SURFACE).as_deref(),
+            mix_theme_colors(&bar, &text, CONSOLE_NAV_HOVER_TINT).as_deref(),
+            "a saturated hover surface is drawn from the bar and the bar's text"
+        );
+        assert_eq!(
+            theme_css_variable(&projected, "--nav-text"),
+            theme_css_variable(&raw, "--nav-text"),
+            "the theme's own nav text already clears the re-derived hover surface"
+        );
+        assert_eq!(
+            theme_css_variable(&projected, "--topbar-text"),
+            theme_css_variable(&raw, "--topbar-text"),
+            "the theme's own bar text already clears the re-derived hover surface"
+        );
+    }
+
+    #[test]
+    fn the_console_projection_guard_rejects_a_regression() {
+        let css = console_theme_variables(DEFAULT_THEME);
+        assert_eq!(console_text_contrast_violations(&css), Vec::<String>::new());
+        let page_text = theme_css_variable(&css, "--page-text").expect("page text");
+        let card_background = theme_css_variable(&css, "--card-bg").expect("card background");
+        let regressed = css.replace(
+            &format!("--page-text: {page_text};"),
+            &format!("--page-text: {card_background};"),
+        );
+        assert!(
+            !console_text_contrast_violations(&regressed).is_empty(),
+            "the console guard accepted text that matches its own surface"
+        );
+        let storm = console_theme_variables("Tokyo Night Storm");
+        let hover = theme_css_variable(&storm, CONSOLE_NAV_HOVER_SURFACE).expect("hover surface");
+        let raw_hover = theme_css_variable(
+            &theme_variables("Tokyo Night Storm"),
+            CONSOLE_NAV_HOVER_SURFACE,
+        )
+        .expect("raw hover surface");
+        let restored = storm.replace(
+            &format!("{CONSOLE_NAV_HOVER_SURFACE}: {hover};"),
+            &format!("{CONSOLE_NAV_HOVER_SURFACE}: {raw_hover};"),
+        );
+        assert!(
+            !console_text_contrast_violations(&restored).is_empty(),
+            "the console guard accepted a saturated hover surface no text colour clears"
+        );
+    }
+
+    /// A stable FNV-1a digest over every bundled theme's public palette CSS.
+    fn public_palette_digest() -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for name in THEME_NAMES {
+            let palette = public_palette(name, &PublicPaletteOverrides::default());
+            for byte in public_palette_css(&palette).bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        format!("{hash:016x}")
+    }
+
+    #[test]
+    fn every_bundled_theme_public_palette_digest_is_pinned() {
+        assert_eq!(
+            public_palette_digest(),
+            "07d652d0ecdb1956",
+            "the public palette output moved; the public palette is pinned unchanged"
+        );
+    }
+
+    #[test]
+    fn the_public_palette_digest_guard_rejects_a_moved_palette() {
+        let baseline = public_palette_digest();
+        let mut moved = public_palette(DEFAULT_THEME, &PublicPaletteOverrides::default());
+        moved.page = "#000000".to_owned();
+        let mut altered = 0xcbf2_9ce4_8422_2325_u64;
+        for name in THEME_NAMES {
+            let palette = if *name == DEFAULT_THEME {
+                moved.clone()
+            } else {
+                public_palette(name, &PublicPaletteOverrides::default())
+            };
+            for byte in public_palette_css(&palette).bytes() {
+                altered ^= u64::from(byte);
+                altered = altered.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        assert_ne!(
+            format!("{altered:016x}"),
+            baseline,
+            "the palette digest accepted a moved public colour"
         );
     }
 }
