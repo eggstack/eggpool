@@ -17,7 +17,7 @@ profile = "local"
 # instance fronts a local or on-prem model and keeps the generous local
 # defaults. `public` states that this instance fronts datacenter providers
 # and is sized for sustained volume; it is checked at load time against the
-# fan-in, admission wait, and fairness facts a public envelope needs, and a
+# physical fan-in, admission wait, and fairness facts a public envelope needs, and a
 # missing one is refused naming the configuration key instead of starting a
 # half-configured instance. Only an explicitly declared `public` posture is
 # checked. Changing this value requires a restart.
@@ -445,6 +445,8 @@ monthly_microdollars = 60000000
 [admission_fairness]
 # requests_per_minute_per_principal = 120
 # global_requests_per_minute = 1200
+# max_tracked_principals bounds the fairness table, raw-body active keys,
+# policy snapshot cache, and requested-token buckets (1-65536).
 # max_tracked_principals = 4096
 
 # --- Pricing resolution ----------------------------------------------
@@ -479,7 +481,7 @@ ttl_seconds = 86400
 # enabled = true                   # metadata sidecar (default: true)
 # startup_refresh = true           # retained compatibility setting; no external fetcher exists
 # include_in_models_endpoint = true  # compact fields in /v1/models (default: true)
-# known_ttl_s = 86400               # refresh TTL for known/fresh rows
+# known_ttl_s = 86400               # refresh TTL and observation retention window (seconds) for known/fresh rows
 # partial_ttl_s = 259200           # TTL for partially-known models (3 days)
 # sparse_new_initial_ttl_s = 3600   # first sparse-row retry (1 hour)
 # sparse_new_later_ttl_s = 21600    # later sparse-row retry (6 hours)

@@ -1960,8 +1960,9 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         config.server.max_request_body_bytes as usize,
         router,
         Some(catalog_service),
-        Some(crate::model_policy::ModelPolicyService::new(
+        Some(crate::model_policy::ModelPolicyService::for_generation(
             database.clone(),
+            config,
         )),
     )
     .with_routing_policy(crate::routing_policy::RoutingPolicyService::new(

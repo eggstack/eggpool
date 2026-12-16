@@ -1506,30 +1506,42 @@ pub async fn access_state(database: &Database) -> Result<String, IdentityError> 
 /// The credential keeps its own throttle and failure bookkeeping: a token
 /// that does not resolve is remembered in the failure cache here, in the
 /// same place the standalone verification remembers it.
+/// Read access state and an optional personal credential using a connection
+/// owned by the request-path composer. The caller keeps the acquisition; this
+/// owner keeps the access and credential statements and failure bookkeeping.
+pub(crate) fn access_state_and_principal_with(
+    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    token: Option<&str>,
+    may_verify_credential: impl Fn(&str) -> bool,
+) -> Result<(String, Option<AuthenticatedPrincipal>), tokio_rusqlite::rusqlite::Error> {
+    let candidate = token.and_then(personal_token_candidate);
+    let access_state: String = connection.query_row(
+        "SELECT state FROM user_access_state WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let principal = match candidate {
+        Some((selector, expected)) if may_verify_credential(&access_state) => {
+            if failed_token_recently_seen(&expected) {
+                None
+            } else {
+                verify_api_token_principal_with(connection, &selector, &expected)?
+            }
+        }
+        _ => None,
+    };
+    Ok((access_state, principal))
+}
+
 pub async fn access_state_and_principal(
     database: &Database,
     token: Option<&str>,
     may_verify_credential: impl Fn(&str) -> bool + Send + 'static,
 ) -> Result<(String, Option<AuthenticatedPrincipal>), IdentityError> {
-    let candidate = token.and_then(personal_token_candidate);
+    let token = token.map(str::to_owned);
     database
         .call_with_read_kind(crate::db::ReadKind::Credential, move |connection| {
-            let access_state: String = connection.query_row(
-                "SELECT state FROM user_access_state WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )?;
-            let principal = match candidate {
-                Some((selector, expected)) if may_verify_credential(&access_state) => {
-                    if failed_token_recently_seen(&expected) {
-                        None
-                    } else {
-                        verify_api_token_principal_with(connection, &selector, &expected)?
-                    }
-                }
-                _ => None,
-            };
-            Ok((access_state, principal))
+            access_state_and_principal_with(connection, token.as_deref(), may_verify_credential)
         })
         .await
         .map_err(IdentityError::Database)

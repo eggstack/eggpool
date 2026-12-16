@@ -80,7 +80,7 @@ the threshold or set `mode = "off"` and accept the gap.
 Reservations are released at finalization. If the count grows, the
 finalizer is not running for some requests. Walk through:
 
-1. Confirm the finalization supervisor is running and not at capacity.
+1. Confirm the finalization supervisor is running; a completion that reaches job capacity waits for a slot instead of being refused, so the request should converge on the live instance unless the process is shutting down.
 2. Confirm `_crash_recovery` ran at startup (look for the
    "Recovered N pending requests" log line in supervisor output).
 3. Run `eggpool stats repair-costs` to reconcile any stale cost data.
@@ -156,7 +156,7 @@ A clean run should produce:
 - `leaked_pending_rows == 0`
 - `leaked_active_reservations == 0`
 - `router_active_requests_after == 0`
-- finalization supervisor `active_count` returns to zero
+- finalization supervisor `active_jobs` and `waiting_registrations` return to zero
 - `quota_reserved_cost_delta == 0`
 - DB lock p95/max present when contention was observed (concurrency > 1)
 - Stream diagnostics `stream_completed` delta matches the number of non-cancelled streams

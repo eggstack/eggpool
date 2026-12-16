@@ -1516,7 +1516,8 @@ impl StreamingCoordinator {
                 identity: published.identity.clone(),
                 data,
                 claim: Some(published.claim.clone()),
-            })?;
+            })
+            .await?;
         Ok(handle.wait().await?)
     }
 

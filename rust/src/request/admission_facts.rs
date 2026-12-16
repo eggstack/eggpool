@@ -17,6 +17,7 @@ use crate::model_policy::{ModelPolicyService, ModelPolicySnapshot, RateFundingSo
 use crate::routing_policy::{RoutingPolicyService, RoutingPolicySnapshot};
 
 /// The admission facts one request reads before it is admitted.
+#[derive(Clone)]
 pub(crate) struct AdmissionFacts {
     /// The member policy snapshot, when the cached one carries the revision
     /// this read probed.
@@ -53,33 +54,49 @@ pub(crate) async fn read(
     accounting: bool,
 ) -> Result<AdmissionFacts, AdmissionFactsError> {
     let database = model_policy_service.database().clone();
+    let model_policy_service = model_policy_service.clone();
+    let routing_policy_service = routing_policy_service.cloned();
     let user_id = user_id.to_owned();
-    let cache_key = user_id.clone();
-    let probes_routing_policy = routing_policy_service.is_some();
-    let (model_revision, routing_revision, predicted_source) = database
+    database
         .call_with_read_kind(ReadKind::Admission, move |connection| {
-            let model_revision = crate::model_policy::read_revision(connection)?;
-            let routing_revision = if probes_routing_policy {
-                Some(crate::db::routing_policy::read_revision(connection)?)
-            } else {
-                None
-            };
-            let predicted_source = if accounting {
-                // A funding read that fails degrades to no prediction, the
-                // same way the standalone read does.
-                crate::billing::funding_source::read_funding_facts(connection, &user_id)
-                    .ok()
-                    .map(|facts| crate::billing::funding_source::decide_funding_source(&facts))
-            } else {
-                None
-            };
-            Ok((model_revision, routing_revision, predicted_source))
+            read_with_connection(
+                connection,
+                &model_policy_service,
+                routing_policy_service.as_ref(),
+                &user_id,
+                accounting,
+            )
         })
         .await
-        .map_err(|_| AdmissionFactsError::Database)?;
+        .map_err(|_| AdmissionFactsError::Database)
+}
 
+/// Read the owner-held admission statements on a connection acquired by a
+/// wider request-path composer. This method opens no gate of its own.
+pub(crate) fn read_with_connection(
+    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    model_policy_service: &ModelPolicyService,
+    routing_policy_service: Option<&RoutingPolicyService>,
+    user_id: &str,
+    accounting: bool,
+) -> Result<AdmissionFacts, tokio_rusqlite::rusqlite::Error> {
+    let model_revision = crate::model_policy::read_revision(connection)?;
+    let routing_revision = if routing_policy_service.is_some() {
+        Some(crate::db::routing_policy::read_revision(connection)?)
+    } else {
+        None
+    };
+    let predicted_source = if accounting {
+        // A funding read that fails degrades to no prediction, the same way
+        // the standalone read does.
+        crate::billing::funding_source::read_funding_facts(connection, user_id)
+            .ok()
+            .map(|facts| crate::billing::funding_source::decide_funding_source(&facts))
+    } else {
+        None
+    };
     Ok(AdmissionFacts {
-        model_policy: model_policy_service.cached_snapshot(&cache_key, model_revision),
+        model_policy: model_policy_service.cached_snapshot(user_id, model_revision),
         routing_policy: match (routing_policy_service, routing_revision) {
             (Some(service), Some(revision)) => service.cached_snapshot(revision),
             _ => None,

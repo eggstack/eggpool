@@ -124,6 +124,13 @@ It must not own, and must not create a second authority for:
 - M007: the M001–M004 closure evidence is corrected to what was verified, the
   retention index guard reads the shipped statement, and the roadmap records
   the implementation resolutions the four closed milestones carry.
+- M011: retention completeness for model-info observations and unusable
+  browser sessions.
+- M012: pre-publication read consolidation and session-auth read separation.
+- M013: process-local per-principal bounds for policy snapshots and token
+  buckets.
+- M014: physical upstream fan-in accounting in the declared-public
+  prerequisite.
 
 ### Polish
 
@@ -590,6 +597,155 @@ Deferred work: re-running the `diag` cells and the local paced-stream
 controls, which needs representative hardware; and the convergence-failure
 attribution, which belongs to the request-lifecycle owners.
 
+### Milestone 11 — Retention completeness for model-info observations and browser sessions
+
+Class: infrastructure
+
+Objective: the retention tick retires model-info observation rows after the
+configured observation TTL and retires browser-session rows that can no
+longer authenticate, under the existing bounded row-target, batch, and
+time-budget contract.
+
+Dependencies: none hard. M003 is closed and established the target-driven
+tick, bounded deletion loop, and report.
+
+Deliverable boundary: a unit-explicit observation window wired from the
+existing `[model_info].known_ttl_s` seconds value (default 86,400) rather
+than formatted as days; bounded `web_sessions` deletion limited to revoked,
+expired, or idle-past-the-validity-window rows; one shared session idle
+constant used by authentication and retention; an optional append-only
+index-only migration if query-plan evidence shows a scan; tests and operator
+documentation. No new configuration leaf, session-policy change, storage
+topology change, or change to the existing never-delete guarantees.
+
+User or operator value: a long-running public instance keeps observation
+history and unusable browser sessions bounded instead of accumulating them
+for the life of the database, and the retention report counts them truthfully.
+
+Exit conditions: a two-day-old observation at default configuration retires
+while a fresh one survives; a valid session survives and revoked, expired,
+and 12-hour-idle sessions retire; pending requests, active reservations, and
+consumed pending registrations are still never deleted; query plans are
+recorded; full matrix passes.
+
+Deferred work: archival or export paths, per-table retention knobs, session
+audit history, and any table or column schema change.
+
+### Milestone 12 — Pre-publication read consolidation and session-auth read separation
+
+Class: infrastructure
+
+Objective: a managed inference request reaches admission with one
+pre-publication SQLite gate acquisition instead of two; browser-session
+authentication performs a read-only acquisition unless its 15-minute
+`last_used_at` refresh is due; and a provable global rate refusal executes no
+admission-fact statement. Every authentication outcome, refusal status,
+scope header, retry value, policy decision, and budget outcome stays the
+same.
+
+Dependencies: none hard. M002 is closed and reduced the admission facts to
+one acquisition while keeping each owner's statement.
+
+Deliverable boundary: one acquisition resolving access state, optional
+personal-credential verification, and — for a verified principal on an
+inference path with a generation lease — the admission facts, carried as a
+request-local extension and reused only for a matching generation with
+fallback re-read; a session authentication split into a read call plus a
+separate conditional update when the 15-minute threshold is due; a
+non-consuming global-refusal certification beside `admit_at` that shares its
+bucket arithmetic and header emission and never bypasses credential
+verification; truthful one-per-acquisition read counting; equivalence tests
+and request-path architecture documentation. No caching of any security
+decision, no new refusal vocabulary, no schema, leaf, or session-policy
+change.
+
+User or operator value: fewer serialized gate acquisitions on the hot managed
+request path and no write transaction on every browser-session request, at
+unchanged authorization, fairness, and budget behavior.
+
+Exit conditions: the managed inference fixture shows one pre-publication read
+acquisition instead of two; browser sessions with fresh timestamps perform no
+write transaction and the 15-minute refresh still works; every matrix case
+produces the same status, body, scope header, retry value, policy result, and
+budget result; a certified refusal matches `admit_at` and consumes no token;
+full matrix passes.
+
+Deferred work: caching credential verification or access state, a durable
+revocation revision, storage read isolation or extra connections, and any
+fairness window or refusal redesign.
+
+### Milestone 13 — Process-local per-principal bounds
+
+Class: infrastructure
+
+Objective: process-local per-principal state honours one configured bound:
+the model-policy snapshot cache evicts by deterministic recency and is sized
+from the live-reloadable `[admission_fairness].max_tracked_principals`, and
+the requested-tokens-per-second limiter caps its tracked principals at that
+same configured value instead of a hard-coded 4,096.
+
+Dependencies: none hard; the existing validated live-reloadable leaf is the
+single bound.
+
+Deliverable boundary: deterministic LRU policy snapshot cache with capacity
+injected from the serving generation's configuration; token-rate limiter
+bound plumbed from the active fairness configuration through the admission
+and publication context so a live reload applies to subsequent requests;
+promotion on valid hits, revision matching, and poisoned-cache fallback
+preserved; tests and operator documentation of the shared bound. No new
+configuration leaf, no persistence or cross-process sharing, and no change to
+fairness windows, retry arithmetic, or refusal scopes.
+
+User or operator value: public instances with more than 256 active members
+stop evicting hot policy snapshots by arbitrary hash order, and raising or
+lowering the documented tracked-principal ceiling bounds token buckets too
+rather than silently resetting them at a stale fixed cap.
+
+Exit conditions: LRU capacity/eviction/promotion tests are deterministic;
+the policy cache capacity follows the configured bound including live reload;
+the token-rate limiter's bound equals the configured value at every request
+including after reload; no arbitrary map-order or fixed 4,096 decision cap
+remains; decisions are unchanged; full matrix passes.
+
+Deferred work: cross-process or persisted limiter state, adaptive cache sizing,
+and new rate-limit windows or refusal vocabulary.
+
+### Milestone 14 — Upstream physical fan-in accounting
+
+Class: infrastructure
+
+Objective: the declared-`public` capacity prerequisite counts the physical
+upstream pools the provider transport actually builds: a provider's direct
+enabled accounts share one `max_connections` pool, and only an enabled
+account whose proxy resolves gets its own `max_connections` pool.
+
+Dependencies: none hard. M001 is closed; the transport and pool shape are
+unchanged and need no new decision record.
+
+Deliverable boundary: one pure counting rule in the capacity check that uses
+`Config::resolve_account_proxy_url` for each enabled account, counts the
+shared direct pool once plus one pool per resolved proxied account, excludes
+disabled accounts, and counts unresolved proxies as no proven pool
+(fail-closed); parity with `ProviderClientPool::from_config`; updated
+prerequisite wording, deployment tests, `capacity_posture` expectations, and
+operator documentation. The 64-connection threshold, error variant, transport,
+protocol, and `local`/`inherit` behavior are unchanged.
+
+User or operator value: an explicit public declaration can no longer pass on
+account-count arithmetic while running on one shared direct connection pool;
+the operator receives a truthful refusal naming the key to raise or the
+per-account proxy option.
+
+Exit conditions: two direct accounts at 32 are refused and one direct pool at
+64 or two proxied pools at 32 are accepted; the prerequisite matches the
+client pool topology in tests; diagnostics remain secret-free; `check-config`
+and startup agree; the compatibility consequence for previously passing
+arithmetic declarations is documented and pinned by a regression test.
+
+Deferred work: changing the threshold, transport or pool sharing design,
+adding a grandfather switch, or claiming a measured serving envelope (which
+remains under `public-deployment` M008).
+
 ## 8. Cross-cutting requirements
 
 **Configuration and reload.** `[deployment].capacity` is restart-required,
@@ -675,3 +831,7 @@ ADR or removed from the documentation.
 | 8 | closed | `plans/implementation/deployment-capacity/008-declared-envelope-concurrency-diagnostics.md` | `plans/closure/deployment-capacity/008-status.md` | None; M001 is closed. |
 | 9 | closed | `plans/implementation/deployment-capacity/009-evidence-gated-public-serving-concurrency.md` | `plans/closure/deployment-capacity/009-status.md` | None; the comparison ran and closed with a negative outcome: no runtime flavor and no transport ceiling changed (ADR-0040), and the implementation was reverted. The retained evidence is under `artifacts/qualification/deployment-capacity-m009/`. |
 | 10 | closed | `plans/implementation/deployment-capacity/010-m009-evidence-claims-and-record-corrections.md` | `plans/closure/deployment-capacity/010-status.md` | None. Closed through `plans/closure/deployment-capacity/010-status.md`: the record's evidence claims, the runner's window and posture, the M008 citations, and the startup-indent sentence. No production behavior change. |
+| 11 | closed | `plans/implementation/deployment-capacity/011-retention-completeness.md` | `plans/closure/deployment-capacity/011-status.md` | None. |
+| 12 | closed | `plans/implementation/deployment-capacity/012-pre-publication-gate-acquisitions.md` | `plans/closure/deployment-capacity/012-status.md` | None. |
+| 13 | closed | `plans/implementation/deployment-capacity/013-process-local-limiter-and-policy-cache-bounds.md` | `plans/closure/deployment-capacity/013-status.md` | None. |
+| 14 | closed | `plans/implementation/deployment-capacity/014-upstream-fan-in-accounting.md` | `plans/closure/deployment-capacity/014-status.md` | None. |

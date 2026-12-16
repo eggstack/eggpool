@@ -88,6 +88,8 @@ entry for this surface.
 
 - Decomposing the largest dispatch functions in `rust/src/runtime.rs` when a
   correctness correction already touches them.
+- M005: moving backup archive assembly and prune off the runtime thread while
+  preserving archive, permission, and restore contracts.
 
 ## 3. Non-goals
 
@@ -348,6 +350,64 @@ Deferred work:
 - No backfill, no stored marker, and no migration; ADR-0037 decision 5
   forbids them here.
 
+### Milestone 005 — Backup archive assembly off the reactor
+
+Class: polish
+
+Objective:
+
+Asynchronous backup creation performs its synchronous filesystem and ZIP
+archive work on a blocking task instead of the Tokio `current_thread`
+reactor, so a large backup does not stall request handling or scheduled
+tasks, and the automatic backup path's synchronous retention prune is moved
+off the reactor as well. Archive format, members, permissions, collision
+suffixes, atomic publication, timeout/cleanup behavior, and restore semantics
+stay the same.
+
+Dependencies:
+
+- No hard dependency. The backup module already separates the awaited SQLite
+  online-backup step from its synchronous file and archive helpers; existing
+  backup and restore tests pin the format.
+
+Deliverable boundary:
+
+- `BackupService::create` moves preflight, staging, stable reads, archive
+  copy/fsync/publish, and cleanup into `spawn_blocking`, with a bounded
+  chunked copy, a cancellation guard that removes temp and staging artifacts,
+  and explicit join-error mapping;
+- an async prune wrapper used by the automatic backup task and async CLI
+  callers, leaving the synchronous `prune` API for sync callers;
+- deterministic reactor-progress and cancellation cleanup tests using a
+  test-only handshake seam rather than fixed sleeps;
+- no change to `database.backup_to` or its SQLite gate tenure, no schema,
+  migration, configuration leaf, archive format, or restore behavior change.
+
+Identifier: `plans/implementation/operations-cli/005-backup-archive-off-the-reactor.md`.
+
+User or operator value:
+
+Periodic automatic backups no longer freeze request handling on a
+single-threaded runtime while the snapshot is packed and synced, and a
+failed or cancelled backup leaves no partial archive.
+
+Exit conditions:
+
+- while the archive work is parked at a test boundary, an async task on the
+  same `current_thread` runtime completes within a bounded timeout;
+- a timeout or dropped create future removes temp and staging artifacts and
+  never publishes a partial archive;
+- archive members, bytes, permissions, collision suffixes, and restore results
+  are unchanged, and `operations_o006` passes;
+- full matrix passes; closure states what was not verified.
+
+Deferred work:
+
+- changing the SQLite online-backup duration or gate tenure, which is a
+  persistence decision;
+- archive compression, encryption, remote destinations, or restore-path
+  async conversion.
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: none. Neither milestone introduces or alters a migration.
@@ -427,3 +487,4 @@ boundary.
 | 002 — local process lifecycle safety | closed | plans/implementation/operations-cli/002-local-process-lifecycle-safety.md | plans/closure/operations-cli/002-status.md | none; closed through M003 |
 | 003 — watchdog start-guard ownership correction | closed | plans/implementation/operations-cli/003-watchdog-start-guard-ownership-correction.md | plans/closure/operations-cli/003-status.md | none |
 | 004 — operator cost re-pricing convention boundary | closed | plans/implementation/operations-cli/004-operator-cost-repricing-convention-boundary.md | plans/closure/operations-cli/004-status.md | none; ADR-0037 is accepted and decides the convention and the boundary rule. The audit at baseline `b407ea6c` is the evidence the milestone is written against. Implemented and closed at baseline `4e080fda`. |
+| 005 — backup archive assembly off the reactor | closed | plans/implementation/operations-cli/005-backup-archive-off-the-reactor.md | plans/closure/operations-cli/005-status.md | none |

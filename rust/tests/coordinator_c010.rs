@@ -627,6 +627,7 @@ async fn stale_duplicate_terminal_evidence_needs_no_durable_write() {
             data: data.clone(),
             claim: Some(published.claim),
         })
+        .await
         .expect("first registration");
     // A stale duplicate (retry, redelivery, or post-restart replay of the
     // same terminal command) shares the job instead of writing new rows.
@@ -636,6 +637,7 @@ async fn stale_duplicate_terminal_evidence_needs_no_durable_write() {
             data,
             claim: None,
         })
+        .await
         .expect("duplicate shares the terminal job");
     let (first, second) = tokio::join!(first.wait(), second.wait());
     assert!(first.is_ok());
@@ -1165,15 +1167,17 @@ async fn supervisor_registration_and_completion_faults_stay_bounded() {
             8,
         )
         .with_fault_injector(injector);
-        let registration = supervisor.register(FinalizationCommand::Request {
-            identity: published.identity.clone(),
-            data: FinalizationData {
-                outcome: FinalizationOutcome::Completed,
-                release_reason: Some("completed".into()),
-                ..FinalizationData::default()
-            },
-            claim: Some(published.claim),
-        });
+        let registration = supervisor
+            .register(FinalizationCommand::Request {
+                identity: published.identity.clone(),
+                data: FinalizationData {
+                    outcome: FinalizationOutcome::Completed,
+                    release_reason: Some("completed".into()),
+                    ..FinalizationData::default()
+                },
+                claim: Some(published.claim),
+            })
+            .await;
         match registration {
             Ok(handle) => {
                 // Registration survived; completion carries the injected

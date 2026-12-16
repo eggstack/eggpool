@@ -15,7 +15,7 @@
 
 use thiserror::Error;
 
-use crate::config::Config;
+use crate::config::{Config, ProviderConfig};
 
 /// Resolved upstream capacity posture. This is independent of the deployment
 /// profile: the profile describes exposure, while this value describes intent.
@@ -368,8 +368,10 @@ pub const PUBLIC_RAW_BODY_PER_USER_BUDGET_BYTES: usize = PUBLIC_RAW_BODY_AGGREGA
 
 // `MissingPrerequisite` deliberately retains its existing static diagnostic
 // contract. These schema paths avoid revealing an account or provider secret.
-const CAPACITY_FAN_IN_PREREQUISITE: &str =
-    "providers.<id>.max_connections (at least 64 enabled-account connections required)";
+const CAPACITY_FAN_IN_PREREQUISITE: &str = "providers.<id>.max_connections (at least 64 \
+physical upstream connections from one provider's own pools: enabled accounts on the direct route \
+share one pool, so raise `max_connections` within its 1-1024 range or give accounts their own \
+proxied pools)";
 const CAPACITY_POOL_TIMEOUT_PREREQUISITE: &str =
     "providers.<id>.pool_timeout_s (maximum 10.0 seconds)";
 const CAPACITY_ADMISSION_RATE_PREREQUISITE: &str = "either
@@ -481,23 +483,58 @@ pub fn resolve_capacity(config: &Config) -> Result<ResolvedCapacity, DeploymentP
     })
 }
 
-fn check_capacity_prerequisites(config: &Config) -> Result<(), DeploymentProfileError> {
-    let largest_provider_fan_in = config
+/// Count the physical upstream pools one provider builds for its enabled
+/// accounts.
+///
+/// The count mirrors [`crate::providers::ProviderClientPool`]:
+/// the transport builds one shared direct client per provider, and one
+/// additional client per account whose proxy resolves. Accounts that share
+/// the direct route therefore also share its connections, while a proxied
+/// account never shares another account's pool. A disabled account has no
+/// pool.
+///
+/// An account whose proxy reference cannot be resolved contributes no
+/// *proven* pool: the reference is reported by its existing owner (pool
+/// construction), and counting it as a direct account here would let a
+/// broken proxy reference satisfy the public prerequisite by arithmetic.
+///
+/// [`Config::resolve_account_proxy_url`] is called exactly once per
+/// enabled account and stays the single owner of the proxy precedence
+/// rule.
+fn physical_pool_count(config: &Config, provider: &ProviderConfig) -> usize {
+    let mut proxied_pools = 0;
+    let mut direct_pool_needed = false;
+    for account in provider.accounts.iter().filter(|account| account.enabled) {
+        match config.resolve_account_proxy_url(account) {
+            Ok(Some(_)) => proxied_pools += 1,
+            Ok(None) => direct_pool_needed = true,
+            Err(_) => {}
+        }
+    }
+    proxied_pools + usize::from(direct_pool_needed)
+}
+
+/// The largest physical upstream fan-in any one provider can reach.
+///
+/// This is the physical count the declared-public prerequisite compares
+/// against [`PUBLIC_MIN_UPSTREAM_FAN_IN`]: pool count times the provider's
+/// configured `max_connections`, taken as the maximum over providers and
+/// never summed across them. It opens no connection and contacts no
+/// provider.
+fn largest_physical_upstream_fan_in(config: &Config) -> usize {
+    config
         .providers
         .values()
-        .filter_map(|provider| {
-            let enabled_accounts = provider
-                .accounts
-                .iter()
-                .filter(|account| account.enabled)
-                .count();
-            (enabled_accounts > 0).then(|| {
-                enabled_accounts
-                    .saturating_mul(usize::try_from(provider.max_connections).unwrap_or(usize::MAX))
-            })
+        .map(|provider| {
+            physical_pool_count(config, provider)
+                .saturating_mul(usize::try_from(provider.max_connections).unwrap_or(usize::MAX))
         })
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn check_capacity_prerequisites(config: &Config) -> Result<(), DeploymentProfileError> {
+    let largest_provider_fan_in = largest_physical_upstream_fan_in(config);
     if largest_provider_fan_in < PUBLIC_MIN_UPSTREAM_FAN_IN {
         return Err(DeploymentProfileError::MissingCapacityPrerequisite {
             posture: CapacityPosture::Public.as_str(),
@@ -571,7 +608,9 @@ mod tests {
         config
     }
 
-    fn capacity_ready_config(enabled_accounts: usize) -> Config {
+    /// One provider whose enabled accounts all share its single direct pool
+    /// of `max_connections`.
+    fn direct_pool_config(enabled_accounts: usize, max_connections: u32) -> Config {
         let mut config = Config::default();
         let accounts = (0..enabled_accounts)
             .map(|index| AccountConfig {
@@ -583,7 +622,8 @@ mod tests {
             "provider".to_owned(),
             ProviderConfig {
                 id: "provider".to_owned(),
-                max_connections: 32,
+                base_url: "http://provider.example".to_owned(),
+                max_connections,
                 pool_timeout_s: PUBLIC_MAX_POOL_TIMEOUT_S,
                 accounts,
                 ..ProviderConfig::default()
@@ -591,6 +631,29 @@ mod tests {
         );
         config.admission_fairness.global_requests_per_minute = Some(1);
         config
+    }
+
+    /// The same provider, with every enabled account resolving its own
+    /// proxied pool.
+    fn proxied_pool_config(enabled_accounts: usize, max_connections: u32) -> Config {
+        let mut config = direct_pool_config(enabled_accounts, max_connections);
+        let provider = config
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        for account in &mut provider.accounts {
+            account.proxy_url = Some("direct://".to_owned());
+        }
+        config
+    }
+
+    /// A configuration a declared public posture starts under: one physical
+    /// direct pool reaches the threshold however many accounts share it.
+    fn capacity_ready_config(enabled_accounts: usize) -> Config {
+        direct_pool_config(
+            enabled_accounts,
+            u32::try_from(PUBLIC_MIN_UPSTREAM_FAN_IN).expect("threshold fits in u32"),
+        )
     }
 
     #[test]
@@ -913,10 +976,19 @@ mod tests {
     }
 
     #[test]
-    fn public_capacity_requires_one_provider_with_sufficient_enabled_fan_in() {
-        let mut config = capacity_ready_config(1);
+    fn two_direct_accounts_at_thirty_two_connections_share_one_pool_and_are_refused() {
+        // The regression this milestone pins: two enabled accounts share one
+        // 32-connection pool, so the previous account-multiplied arithmetic
+        // overstated the fan-in the transport can actually reach.
+        let mut config = direct_pool_config(2, 32);
+        assert_eq!(
+            largest_physical_upstream_fan_in(&config),
+            32,
+            "two direct accounts share one 32-connection pool"
+        );
         config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
-        let error = resolve_capacity(&config).expect_err("one default pool is too small");
+        let error =
+            resolve_capacity(&config).expect_err("a shared 32-connection pool is too small");
         assert_eq!(
             error,
             DeploymentProfileError::MissingCapacityPrerequisite {
@@ -925,13 +997,285 @@ mod tests {
             }
         );
         let diagnostic = error.to_string();
-        for forbidden in ["capacity-account-0", "api_key", "https://", "secret"] {
+        for forbidden in [
+            "capacity-account-0",
+            "direct://",
+            "api_key",
+            "https://",
+            "secret",
+        ] {
             assert!(!diagnostic.contains(forbidden), "{diagnostic}");
         }
+        assert!(diagnostic.contains("max_connections"), "{diagnostic}");
+        assert!(diagnostic.contains("physical"), "{diagnostic}");
+        assert!(diagnostic.contains("64"), "{diagnostic}");
+    }
 
-        let mut satisfied = capacity_ready_config(2);
-        satisfied.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
-        assert!(resolve_capacity(&satisfied).is_ok());
+    #[test]
+    fn one_direct_pool_of_sixty_four_connections_is_accepted() {
+        let mut config = capacity_ready_config(1);
+        assert_eq!(largest_physical_upstream_fan_in(&config), 64);
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(resolve_capacity(&config).is_ok());
+    }
+
+    #[test]
+    fn two_proxied_accounts_at_thirty_two_connections_reach_the_threshold() {
+        let mut config = proxied_pool_config(2, 32);
+        assert_eq!(
+            largest_physical_upstream_fan_in(&config),
+            64,
+            "each proxied account gets a pool of its own"
+        );
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(resolve_capacity(&config).is_ok());
+    }
+
+    #[test]
+    fn one_direct_and_one_proxied_account_at_thirty_two_connections_reach_the_threshold() {
+        let mut config = direct_pool_config(2, 32);
+        let provider = config
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        provider.accounts[1].proxy_url = Some("direct://".to_owned());
+        assert_eq!(largest_physical_upstream_fan_in(&config), 64);
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(resolve_capacity(&config).is_ok());
+    }
+
+    #[test]
+    fn disabled_accounts_do_not_contribute_a_pool() {
+        let mut config = proxied_pool_config(3, 32);
+        assert_eq!(largest_physical_upstream_fan_in(&config), 96);
+        let provider = config
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        provider.accounts[2].enabled = false;
+        assert_eq!(
+            largest_physical_upstream_fan_in(&config),
+            64,
+            "a disabled account loses only its own pool"
+        );
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(resolve_capacity(&config).is_ok());
+
+        // A disabled account never needs the shared direct pool either.
+        let mut disabled_direct = direct_pool_config(2, 1_024);
+        let provider = disabled_direct
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        for account in &mut provider.accounts {
+            account.enabled = false;
+        }
+        assert_eq!(largest_physical_upstream_fan_in(&disabled_direct), 0);
+        disabled_direct.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(matches!(
+            resolve_capacity(&disabled_direct),
+            Err(DeploymentProfileError::MissingCapacityPrerequisite { .. })
+        ));
+    }
+
+    #[test]
+    fn the_check_takes_one_provider_and_never_sums_across_providers() {
+        // Two providers, each with one direct pool of 32: the physical
+        // fan-in is 32, not the 64 their sum would suggest.
+        let mut config = direct_pool_config(1, 32);
+        config.providers.insert(
+            "second".to_owned(),
+            ProviderConfig {
+                id: "second".to_owned(),
+                max_connections: 32,
+                pool_timeout_s: PUBLIC_MAX_POOL_TIMEOUT_S,
+                accounts: vec![AccountConfig {
+                    name: "second-account".to_owned(),
+                    ..AccountConfig::default()
+                }],
+                ..ProviderConfig::default()
+            },
+        );
+        assert_eq!(largest_physical_upstream_fan_in(&config), 32);
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(matches!(
+            resolve_capacity(&config),
+            Err(DeploymentProfileError::MissingCapacityPrerequisite { .. })
+        ));
+
+        // One provider reaching 64 is enough, however small the other is.
+        let provider = config
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        provider.max_connections = 64;
+        assert_eq!(largest_physical_upstream_fan_in(&config), 64);
+        assert!(resolve_capacity(&config).is_ok());
+    }
+
+    #[test]
+    fn a_provider_without_an_enabled_account_has_no_pool() {
+        let mut config = Config::default();
+        assert_eq!(largest_physical_upstream_fan_in(&config), 0);
+        config.providers.insert(
+            "idle".to_owned(),
+            ProviderConfig {
+                id: "idle".to_owned(),
+                max_connections: 1_024,
+                ..ProviderConfig::default()
+            },
+        );
+        assert_eq!(
+            largest_physical_upstream_fan_in(&config),
+            0,
+            "a provider without an account has no physical pool"
+        );
+        config.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert_eq!(
+            resolve_capacity(&config).expect_err("no proven pool is refused"),
+            DeploymentProfileError::MissingCapacityPrerequisite {
+                posture: CapacityPosture::Public.as_str(),
+                prerequisite: CAPACITY_FAN_IN_PREREQUISITE,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unresolved_proxy_reference_contributes_no_pool() {
+        // The variable is deliberately unset: a proxy reference that cannot
+        // be resolved proves no pool of its own and never becomes a direct
+        // account, so it cannot satisfy the threshold by arithmetic.
+        const UNSET_PROXY_URL_ENV: &str = "EGGPOOL_TEST_CAPACITY_UNSET_PROXY_URL";
+        let mut unresolved = direct_pool_config(0, 32);
+        let provider = unresolved
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        provider.accounts.push(AccountConfig {
+            name: "unresolved".to_owned(),
+            proxy_url_env: Some(UNSET_PROXY_URL_ENV.to_owned()),
+            ..AccountConfig::default()
+        });
+        assert_eq!(largest_physical_upstream_fan_in(&unresolved), 0);
+        unresolved.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert_eq!(
+            resolve_capacity(&unresolved).expect_err("no proven pool is refused"),
+            DeploymentProfileError::MissingCapacityPrerequisite {
+                posture: CapacityPosture::Public.as_str(),
+                prerequisite: CAPACITY_FAN_IN_PREREQUISITE,
+            }
+        );
+
+        // An unresolved reference adds no pool, and it does not remove the
+        // direct pool another enabled account proves.
+        let mut shared = direct_pool_config(0, 64);
+        let provider = shared
+            .providers
+            .get_mut("provider")
+            .expect("provider exists");
+        provider.accounts.push(AccountConfig {
+            name: "direct".to_owned(),
+            ..AccountConfig::default()
+        });
+        provider.accounts.push(AccountConfig {
+            name: "unresolved".to_owned(),
+            proxy_url_env: Some(UNSET_PROXY_URL_ENV.to_owned()),
+            ..AccountConfig::default()
+        });
+        assert_eq!(largest_physical_upstream_fan_in(&shared), 64);
+        shared.deployment.capacity = CapacityPosture::Public.as_str().to_owned();
+        assert!(resolve_capacity(&shared).is_ok());
+        // The capacity check does not consume the unresolved reference: pool
+        // construction still reports it through its existing owner.
+        assert!(matches!(
+            crate::providers::ProviderClientPool::from_config(&shared),
+            Err(crate::providers::ProviderClientPoolError::ProxyResolution { .. })
+        ));
+    }
+
+    /// Count the physical pools that can serve one provider's enabled
+    /// accounts, read from the topology the client pool actually built.
+    ///
+    /// The pool returns an account's dedicated client when it built one and
+    /// the provider's shared direct client otherwise, so the slot an enabled
+    /// account is served from is either its own pool or the direct pool.
+    fn pool_pools_serving_enabled_accounts(
+        config: &Config,
+        pool: &crate::providers::ProviderClientPool,
+        provider_id: &str,
+    ) -> usize {
+        let snapshot = pool.snapshot();
+        let provider = config.providers.get(provider_id).expect("provider exists");
+        let mut slots = std::collections::BTreeSet::new();
+        for account in provider.accounts.iter().filter(|account| account.enabled) {
+            let dedicated = snapshot.account_clients.iter().any(|identity| {
+                identity.provider_id == provider_id && identity.account_name == account.name
+            });
+            slots.insert(if dedicated {
+                format!("account:{}", account.name)
+            } else {
+                "direct".to_owned()
+            });
+        }
+        slots.len()
+    }
+
+    #[test]
+    fn the_physical_pool_count_matches_the_client_pool_topology() {
+        // The pool always builds a direct client per provider, so parity is
+        // counted over the clients that can serve an enabled account rather
+        // than over every client the pool retains.
+        let mut mixed = direct_pool_config(2, 32);
+        {
+            let provider = mixed
+                .providers
+                .get_mut("provider")
+                .expect("provider exists");
+            provider.accounts[1].proxy_url = Some("direct://".to_owned());
+            provider.accounts.push(AccountConfig {
+                name: "disabled-proxied".to_owned(),
+                enabled: false,
+                proxy_url: Some("direct://".to_owned()),
+                ..AccountConfig::default()
+            });
+        }
+        let mut disabled_only = direct_pool_config(2, 32);
+        for account in &mut disabled_only
+            .providers
+            .get_mut("provider")
+            .expect("provider exists")
+            .accounts
+        {
+            account.enabled = false;
+        }
+
+        for (name, config, pools) in [
+            ("direct-only", direct_pool_config(2, 32), 1),
+            ("proxied-only", proxied_pool_config(2, 32), 2),
+            ("mixed", mixed, 2),
+            ("disabled-only", disabled_only, 0),
+        ] {
+            let pool = crate::providers::ProviderClientPool::from_config(&config)
+                .expect("client pool builds");
+            let provider = config.providers.get("provider").expect("provider exists");
+            assert_eq!(
+                physical_pool_count(&config, provider),
+                pools,
+                "{name} physical pool count"
+            );
+            assert_eq!(
+                physical_pool_count(&config, provider),
+                pool_pools_serving_enabled_accounts(&config, &pool, "provider"),
+                "{name} pool count matches the built topology"
+            );
+            for account in provider.accounts.iter().filter(|account| account.enabled) {
+                assert!(
+                    pool.get_client("provider", Some(account.name.as_str()))
+                        .is_ok(),
+                    "{name} serves every enabled account"
+                );
+            }
+        }
     }
 
     #[test]

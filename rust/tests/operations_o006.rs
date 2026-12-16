@@ -1,7 +1,11 @@
 //! O006 data-safety contracts: migrations, VACUUM, archive validation, and
 //! the process-owned automatic-backup callback registration.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 
 use eggpool::{
     Config,
@@ -41,8 +45,11 @@ async fn backup_uses_sqlite_snapshot_and_collision_safe_stored_archive() {
     let directory = tempfile::tempdir().expect("temp root");
     let (config, config_path) = project(&directory);
     let database = migrated_database(&directory.path().join("usage.sqlite3")).await;
-    let service = BackupService::from_config(&config_path, &config)
+    let mut service = BackupService::from_config(&config_path, &config)
         .with_output_dir(directory.path().join("backups"));
+    let env_path = service.paths.env.clone().expect("env path");
+    fs::write(&env_path, b"fixture=backup\n").expect("env fixture");
+    service.include_env = true;
     assert_eq!(
         service.paths.database,
         directory.path().join("usage.sqlite3")
@@ -60,7 +67,7 @@ async fn backup_uses_sqlite_snapshot_and_collision_safe_stored_archive() {
             .to_string_lossy()
             .contains(".zip")
     );
-    assert_eq!(first.members, vec!["config.toml", "usage.sqlite3"]);
+    assert_eq!(first.members, vec!["config.toml", "usage.sqlite3", ".env"]);
 
     let archive = fs::File::open(&first.archive).expect("archive");
     let mut zip = zip::ZipArchive::new(archive).expect("valid zip");
@@ -68,12 +75,54 @@ async fn backup_uses_sqlite_snapshot_and_collision_safe_stored_archive() {
         zip.by_name("META").expect("META").compression(),
         zip::CompressionMethod::Stored
     );
+    let member_names = (0..zip.len())
+        .map(|index| {
+            zip.by_index(index)
+                .expect("archive member")
+                .name()
+                .expect("valid archive name")
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        member_names,
+        vec!["META", "config.toml", ".env", "usage.sqlite3"]
+    );
+    for index in 0..zip.len() {
+        assert_eq!(
+            zip.by_index(index)
+                .expect("archive member")
+                .unix_mode()
+                .map(|mode| mode & 0o777),
+            Some(0o600)
+        );
+    }
+    {
+        let mut env_member = zip.by_name(".env").expect("env member");
+        let mut env_contents = Vec::new();
+        env_member
+            .read_to_end(&mut env_contents)
+            .expect("read env member");
+        assert_eq!(env_contents, b"fixture=backup\n");
+    }
     assert!(
         zip.by_name("usage.sqlite3")
             .expect("database member")
             .size()
             > 0
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&first.archive)
+                .expect("archive metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
     database.close().await.expect("database close");
 }
 
@@ -96,6 +145,29 @@ async fn recover_validates_and_atomically_restores_config_and_database() {
         fs::read(&config_path).expect("restored config"),
         expected_config
     );
+}
+
+#[tokio::test]
+async fn asynchronous_prune_retains_the_requested_number_of_archives() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let (config, config_path) = project(&directory);
+    let output_dir = directory.path().join("backups");
+    fs::create_dir(&output_dir).expect("backup directory");
+    for name in [
+        "eggpool-backup-20260101-000000.zip",
+        "eggpool-backup-20260102-000000.zip",
+    ] {
+        fs::write(output_dir.join(name), b"archive").expect("archive fixture");
+    }
+    let service =
+        BackupService::from_config(&config_path, &config).with_output_dir(output_dir.clone());
+
+    let removed = service.prune_async(1).await.expect("async prune");
+    let remaining = fs::read_dir(&output_dir)
+        .expect("remaining backups")
+        .count();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(remaining, 1);
 }
 
 #[test]

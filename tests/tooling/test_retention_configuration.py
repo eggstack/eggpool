@@ -48,3 +48,38 @@ def test_the_retention_row_target_is_documented_in_the_template() -> None:
     assert RETENTION_LEAF in template, (
         "the retention row target must stay documented in the template"
     )
+
+
+CONNECTION = RUST_SRC / "db" / "connection.rs"
+WEB_SESSION = RUST_SRC / "web_session.rs"
+TASK_SUPERVISOR = RUST_SRC / "task_supervisor.rs"
+
+
+def test_the_observation_window_is_wired_from_the_seconds_ttl() -> None:
+    """The observation retention window comes from the seconds TTL leaf."""
+    supervisor = TASK_SUPERVISOR.read_text(encoding="utf-8")
+    assert (
+        "model_info_observation_seconds: config.model_info.known_ttl_s" in supervisor
+    ), "the observation retention window must be the configured seconds TTL"
+
+
+def test_the_retention_tick_retires_unusable_browser_sessions() -> None:
+    """Browser-session retirement is part of the retention tick."""
+    connection = CONNECTION.read_text(encoding="utf-8")
+    tick = connection.split("pub async fn cleanup_retention", 1)[1]
+    tick = tick.split("pub async fn oldest_retained_request_at", 1)[0]
+    assert "delete_unusable_web_sessions(" in tick, (
+        "the retention tick must retire browser sessions that cannot authenticate"
+    )
+
+
+def test_the_session_idle_window_has_one_owner() -> None:
+    """Authentication and retention compare last use against one constant."""
+    web_session = WEB_SESSION.read_text(encoding="utf-8")
+    connection = CONNECTION.read_text(encoding="utf-8")
+    assert web_session.count("-12 hours") == 1, (
+        "the session idle window must be declared once in web_session.rs"
+    )
+    assert "-12 hours" not in connection, (
+        "retention must use the shared idle constant, not a second literal"
+    )

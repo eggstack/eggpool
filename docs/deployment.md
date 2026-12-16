@@ -133,9 +133,10 @@ instance fronts datacenter providers and is sized for sustained volume.
 A declared `public` posture is checked at load and refused unless the facts it
 depends on are declared:
 
-- an upstream fan-in of at least 64 live connections reachable through one
-  enabled provider, summed over that provider's enabled accounts
-  (`providers.<id>.max_connections`);
+- a physical upstream fan-in of at least 64 live connections reachable
+  through one enabled provider: its enabled accounts that resolve no proxy
+  share one `providers.<id>.max_connections` pool, and each enabled account
+  whose proxy resolves gets a separate pool of that size;
 - an admission wait of at most 10 seconds on every enabled provider
   (`providers.<id>.pool_timeout_s`);
 - at least one declared admission rate
@@ -209,11 +210,21 @@ of them, and they are not the same limit:
    bytes it holds at once; see "The retained raw-body budget" below. It is a
    byte reservation, not a count of open streams.
 
-The `public` prerequisite - an upstream fan-in of at least 64 on one enabled
-provider, computed as that provider's enabled accounts times its configured
-`max_connections` - is **validation arithmetic**. It is the configuration
-check that a declared public posture passes. It is not a count of reachable
-physical connections, not an available pool, and not a throughput figure.
+The `public` prerequisite - a physical upstream fan-in of at least 64 on one
+enabled provider, computed as the provider's shared direct pool (when any
+enabled account resolves no proxy) plus one pool per enabled account whose
+proxy resolves, times its configured `max_connections` - is **validation
+arithmetic**. It is the configuration check that a declared public posture
+passes. It is not a count of reachable physical connections, not an available
+pool, and not a throughput figure.
+
+Increasing the prerequisite is done inside one provider: raise
+`providers.<id>.max_connections` (within its validation range), give enabled
+accounts their own proxied pools, or stop declaring `public`. An instance that
+declared `public` while several unproxied accounts shared one pool and passed
+the old `enabled accounts x max_connections` arithmetic now refuses at the next
+restart with the same missing-prerequisite refusal until one of those changes
+is made. There is no grandfathering or warning-only mode.
 
 There is deliberately no combined formula here. An open-stream limit cannot
 be derived from the facts above, so none is published.
@@ -347,10 +358,14 @@ not a larger database.
 
 A tick never selects a pending request, a request that still holds an active
 reservation, or a consumed registration row: the consumed row is the durable
-address-to-member link password recovery follows. The console's runtime page
-states how many rows the last tick retired, how old the oldest retained
-request is, and whether the tick stopped on a bound (its row target or the
-time budget) rather than on an empty eligible set.
+address-to-member link password recovery follows. The same tick also retires
+model-info observations older than `[model_info].known_ttl_s` (seconds,
+default 86,400) and browser sessions that can no longer authenticate: a
+revoked session, an expired session, or a session unused for the shared
+12-hour idle window. A session that still authenticates is never selected.
+The console's runtime page states how many rows the last tick retired, how old
+the oldest retained request is, and whether the tick stopped on a bound (its
+row target or the time budget) rather than on an empty eligible set.
 
 ## Public site
 
@@ -592,21 +607,6 @@ omitted because routing is load-based; where providers disagree on a component, 
 value is published and the row is marked as an upper bound. Offers and prices are read per
 request, so an edit is live on the next request without a restart.
 
-**Operator assets.** `assets_dir` may contain a `logo` and a `favicon`, with an `svg`, `png`,
-`jpg`, `jpeg`, `webp`, or `ico` extension. The file name must be a bare name: a name with a
-path separator, a parent-directory sequence, or a leading dot is refused, as is a file larger than
-512 KiB. A refused asset does not fail the instance: that one slot falls back to the embedded
-default and the operator gets a diagnostic. An asset directory that is missing, is not a directory,
-or cannot be listed *is* an error, because the instance cannot honour what the operator declared.
-
-Assets are served from a digest-qualified URL, so a stale link never shows another generation's
-branding. The response is immutable, `nosniff`, and carries a `default-src 'none'` content
-security policy so a hostile SVG cannot act as a document.
-
-**The apex is yours.** EggPool serves the public pages under `/site`. Presenting them at the apex
-is an edge concern: terminate TLS and route the apex to `/site` in the proxy you already own.
-EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
-the edge.
 Visitor-independent public HTML carries a fresh `ETag` and `Cache-Control: no-cache`: the
 landing page, documentation, model directory, model pages, comparison page, fixed
 informational pages, and operator pages. The validator is computed from the same fresh
@@ -622,6 +622,21 @@ registration and sign-in surfaces, member and console pages, assets, robots, and
 carry no shared validator or shared cache header, and the public pricing projections are
 still read fresh on every request.
 
+**Operator assets.** `assets_dir` may contain a `logo` and a `favicon`, with an `svg`, `png`,
+`jpg`, `jpeg`, `webp`, or `ico` extension. The file name must be a bare name: a name with a
+path separator, a parent-directory sequence, or a leading dot is refused, as is a file larger than
+512 KiB. A refused asset does not fail the instance: that one slot falls back to the embedded
+default and the operator gets a diagnostic. An asset directory that is missing, is not a directory,
+or cannot be listed *is* an error, because the instance cannot honour what the operator declared.
+
+Assets are served from a digest-qualified URL, so a stale link never shows another generation's
+branding. The response is immutable, `nosniff`, and carries a `default-src 'none'` content
+security policy so a hostile SVG cannot act as a document.
+
+**The apex is yours.** EggPool serves the public pages under `/site`. Presenting them at the apex
+is an edge concern: terminate TLS and route the apex to `/site` in the proxy you already own.
+EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
+the edge.
 
 ### The declared public model offering
 
@@ -1452,7 +1467,9 @@ The CLI is fail-closed and never implicitly restarts the service.
 The optional `[admission_fairness]` short-window rates and principal-state
 bound are live-reloadable. They take effect for requests using the newly
 published generation; in-memory buckets are shared across generations and
-clamped to the active policy. Restart clears the ephemeral limiter state.
+clamped to the active policy, and the same bound sizes the generation's policy
+snapshot cache and requested-token buckets. Restart clears the ephemeral
+limiter state.
 See [model limits](model-limits.md#short-window-admission-fairness) for the
 rate bounds and client response contract.
 

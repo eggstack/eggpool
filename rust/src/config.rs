@@ -1396,6 +1396,9 @@ impl Default for LimitsConfig {
 
 /// Optional process-local fairness controls for authenticated inference.
 /// Both rates use a 60-second token bucket; `None` keeps that rule disabled.
+/// `max_tracked_principals` bounds per-principal fairness buckets, raw-body
+/// active keys, policy snapshots, and requested-token buckets; live changes
+/// apply to subsequent requests on the serving generation.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdmissionFairnessConfig {

@@ -258,6 +258,46 @@ impl AdmissionFairnessLimiter {
         AdmissionFairnessDecision::Allowed { remaining, scope }
     }
 
+    /// Certify a global refusal without changing any limiter state.
+    ///
+    /// The check is deliberately conservative: it requires the global bucket
+    /// to remain below one after the same refill used by the normal admission
+    /// decision, every tracked principal bucket to already hold at least one
+    /// token, and room for a new principal or a stale bucket that admission
+    /// could evict. Those conditions make the global bucket the first possible
+    /// refusal for every identity and member-rate shape. Anything uncertain
+    /// falls back to the normal admission decision.
+    pub(crate) fn certify_global_refusal(
+        &self,
+        policy: AdmissionFairnessPolicy,
+        now: Instant,
+    ) -> Option<AdmissionFairnessDecision> {
+        let capacity = policy.global_requests_per_minute?;
+        if capacity == 0 || policy.requests_per_minute_per_principal == Some(0) {
+            // A zero-valued rate cannot be proven identical to `admit_at`
+            // without evaluating its bucket precedence; fall back to it.
+            return None;
+        }
+        let state = lock(&self.inner);
+        let mut global = state.global?;
+        global.refill(capacity, now);
+        if global.tokens >= 1.0 || state.principals.values().any(|bucket| bucket.tokens < 1.0) {
+            return None;
+        }
+        if state.principals.len() >= policy.max_tracked_principals
+            && !state
+                .principals
+                .values()
+                .any(|bucket| now.saturating_duration_since(bucket.last_seen) >= STALE_AFTER)
+        {
+            return None;
+        }
+        Some(AdmissionFairnessDecision::Limited {
+            retry_after_seconds: global.retry_after(capacity),
+            scope: "global",
+        })
+    }
+
     #[cfg(test)]
     fn principal_count(&self) -> usize {
         lock(&self.inner).principals.len()
@@ -344,6 +384,126 @@ mod tests {
             }
         );
         assert_eq!(limiter.principal_count(), 1);
+    }
+
+    #[test]
+    fn global_refusal_certification_matches_without_consuming_state() {
+        let limiter = Limiter::default();
+        let start = Instant::now();
+        let policy = policy(Some(4), Some(1), 8);
+        assert!(matches!(
+            limiter.admit_at(policy, Some("member"), start),
+            Decision::Allowed { .. }
+        ));
+        let now = start + Duration::from_secs(1);
+        let (global_before, principal_before) = {
+            let state = lock(&limiter.inner);
+            (
+                state.global.expect("the global bucket exists"),
+                state
+                    .principals
+                    .get("member")
+                    .copied()
+                    .expect("the member bucket exists"),
+            )
+        };
+        let principals_before = limiter.principal_count();
+        let certified = limiter
+            .certify_global_refusal(policy, now)
+            .expect("the depleted global bucket is the first possible refusal");
+        let state_after_certification = lock(&limiter.inner);
+        let global_after = state_after_certification
+            .global
+            .expect("certification keeps the global bucket");
+        let principal_after = state_after_certification
+            .principals
+            .get("member")
+            .copied()
+            .expect("certification keeps the member bucket");
+        assert_eq!(global_after.tokens, global_before.tokens);
+        assert_eq!(global_after.updated_at, global_before.updated_at);
+        assert_eq!(global_after.last_seen, global_before.last_seen);
+        assert_eq!(principal_after.tokens, principal_before.tokens);
+        assert_eq!(principal_after.updated_at, principal_before.updated_at);
+        assert_eq!(principal_after.last_seen, principal_before.last_seen);
+        drop(state_after_certification);
+        assert_eq!(
+            certified,
+            limiter.admit_at(policy, Some("member"), now),
+            "certification preserves the exact scope and retry value"
+        );
+        assert_eq!(limiter.principal_count(), principals_before);
+        assert!(matches!(
+            certified,
+            Decision::Limited {
+                scope: "global",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn certification_falls_back_when_a_principal_bucket_can_refuse() {
+        let limiter = Limiter::default();
+        let start = Instant::now();
+        let policy = policy(Some(1), Some(1), 8);
+        assert!(matches!(
+            limiter.admit_at(policy, Some("member"), start),
+            Decision::Allowed { .. }
+        ));
+        let now = start + Duration::from_secs(1);
+        assert_eq!(limiter.certify_global_refusal(policy, now), None);
+        assert!(matches!(
+            limiter.admit_at(policy, Some("member"), now),
+            Decision::Limited {
+                scope: "principal",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn certification_falls_back_when_the_principal_rate_is_zero() {
+        let limiter = Limiter::default();
+        let start = Instant::now();
+        let draining = policy(None, Some(1), 8);
+        assert!(matches!(
+            limiter.admit_at(draining, Some("member"), start),
+            Decision::Allowed { .. }
+        ));
+        let zero_principal = policy(Some(0), Some(1), 8);
+        assert_eq!(
+            limiter.certify_global_refusal(zero_principal, start),
+            None,
+            "a zero principal rate makes the principal bucket refuse before the global one"
+        );
+        assert!(matches!(
+            limiter.admit_at(zero_principal, Some("member"), start),
+            Decision::Limited {
+                scope: "principal",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn certification_falls_back_when_no_new_principal_slot_is_available() {
+        let limiter = Limiter::default();
+        let start = Instant::now();
+        let policy = policy(Some(4), Some(1), 1);
+        assert!(matches!(
+            limiter.admit_at(policy, Some("first"), start),
+            Decision::Allowed { .. }
+        ));
+        let now = start + Duration::from_secs(1);
+        assert_eq!(limiter.certify_global_refusal(policy, now), None);
+        assert!(matches!(
+            limiter.admit_at(policy, Some("second"), now),
+            Decision::Limited {
+                scope: "principal_state_capacity",
+                ..
+            }
+        ));
     }
 
     #[test]

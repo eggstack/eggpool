@@ -1,13 +1,15 @@
 //! Integration evidence for the one fused admission read.
 //!
-//! The managed hot path reads its credential in one gate acquisition and its
-//! admission facts in one more. These tests assert the counts, the denial
-//! paths, that the legacy path still verifies no credential, and that a
-//! policy revision committed between two requests is observed by the second.
+//! The managed inference hot path composes credential and admission facts in
+//! one gate acquisition. These tests assert the count, denial paths, that the
+//! legacy path still verifies no credential, and that policy revisions remain
+//! per-request.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::Arc,
+    task::Poll,
 };
 
 use axum::{Router, body::Body};
@@ -31,6 +33,7 @@ use eggpool::{
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRouter},
     routing_policy::RoutingPolicyService,
+    runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
     server::{AppState, build_router},
     wire::{ConfiguredWireProfile, WireCodecId, WireProfileDefinition, WireRuntime, WireSurface},
 };
@@ -50,9 +53,19 @@ struct Fixture {
     app: Router,
     policy: ModelPolicyService,
     member_token: String,
+    runtime: Arc<RuntimeManager>,
+    config: Config,
 }
 
 async fn fixture(access_state: &str) -> Fixture {
+    fixture_with_rates(access_state, None, None).await
+}
+
+async fn fixture_with_rates(
+    access_state: &str,
+    per_principal_rate: Option<u32>,
+    global_rate: Option<u32>,
+) -> Fixture {
     let database = Database::open(DatabaseConfig::default())
         .await
         .expect("database opens");
@@ -116,6 +129,8 @@ async fn fixture(access_state: &str) -> Fixture {
         .token;
 
     let mut config = Config::default();
+    config.admission_fairness.requests_per_minute_per_principal = per_principal_rate;
+    config.admission_fairness.global_requests_per_minute = global_rate;
     let mut provider = ProviderConfig {
         id: PROVIDER_ID.to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
@@ -212,18 +227,22 @@ async fn fixture(access_state: &str) -> Fixture {
         Some(policy.clone()),
     )
     .with_routing_policy(RoutingPolicyService::new(database.clone()));
-    let app = build_router(AppState::from_inference(
-        config,
+    let app_state = AppState::from_inference(
+        config.clone(),
         database.clone(),
         clients,
         Arc::new(inference),
-    ));
+    );
+    let runtime = Arc::clone(&app_state.runtime);
+    let app = build_router(app_state);
 
     Fixture {
         database,
         app,
         policy,
         member_token,
+        runtime,
+        config,
     }
 }
 
@@ -258,6 +277,12 @@ fn inference_request(token: &str) -> Request<Body> {
         .expect("inference request builds")
 }
 
+fn inference_request_without_credential() -> Request<Body> {
+    let mut request = inference_request("unused-test-credential");
+    request.headers_mut().remove(header::AUTHORIZATION);
+    request
+}
+
 async fn credential_last_used_at(database: &Database) -> Option<String> {
     database
         .call(|connection| {
@@ -272,7 +297,7 @@ async fn credential_last_used_at(database: &Database) -> Option<String> {
 }
 
 #[tokio::test]
-async fn a_managed_request_performs_one_credential_read_and_one_admission_read() {
+async fn a_managed_request_performs_one_combined_credential_admission_read() {
     let fixture = fixture("managed").await;
     // The first request warms the owner's caches, exactly as it does in
     // production. The counts below describe the steady state.
@@ -293,14 +318,322 @@ async fn a_managed_request_performs_one_credential_read_and_one_admission_read()
     let after = fixture.database.read_counts();
 
     assert_eq!(
-        after.credential_reads - before.credential_reads,
+        after.credential_admission_reads - before.credential_admission_reads,
         1,
-        "one credential acquisition carries the access state and the credential"
+        "one combined acquisition carries credentials, policy revisions, and funding facts"
+    );
+    assert_eq!(
+        after.credential_reads - before.credential_reads,
+        0,
+        "the credential acquisition is not counted a second time"
+    );
+    assert_eq!(
+        after.admission_reads - before.admission_reads,
+        0,
+        "the admission acquisition is not counted a second time"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn a_generation_change_after_authentication_reloads_admission_facts() {
+    let fixture = fixture("managed").await;
+    let before = fixture.database.read_counts();
+    let mut request = Box::pin(
+        fixture
+            .app
+            .clone()
+            .oneshot(inference_request(&fixture.member_token)),
+    );
+
+    std::future::poll_fn(|context| match request.as_mut().poll(context) {
+        Poll::Pending => Poll::Ready(()),
+        Poll::Ready(_) => panic!("the request should suspend on its credential read"),
+    })
+    .await;
+    let suspended = fixture.database.read_counts();
+    assert_eq!(
+        suspended.credential_admission_reads - before.credential_admission_reads,
+        1,
+        "authentication has acquired its old-generation seed before the reload"
+    );
+
+    let process = ProcessRuntime::new(fixture.database.clone()).expect("process runtime builds");
+    let candidate = RuntimeGenerationFactory::prepare(
+        &process,
+        fixture.config.clone(),
+        "fused-generation-two".to_owned(),
+        2,
+    )
+    .await
+    .expect("replacement generation prepares");
+    let mut publication = fixture
+        .runtime
+        .stage(1, &candidate)
+        .expect("replacement generation stages");
+    publication
+        .commit_pointer()
+        .expect("replacement pointer commits");
+    publication
+        .accept()
+        .expect("replacement generation publishes");
+
+    let _response = request.await.expect("the request completes after reload");
+    let after = fixture.database.read_counts();
+    assert_eq!(fixture.runtime.active_slot().generation_id(), 2);
+    assert_eq!(
+        after.credential_admission_reads - before.credential_admission_reads,
+        1,
+        "credential and prepublication reads stay fused under the original lease"
     );
     assert_eq!(
         after.admission_reads - before.admission_reads,
         1,
-        "one admission acquisition carries the policy revisions and the funding facts"
+        "the stale facts are discarded and re-read under the newly active generation"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn an_unavailable_inference_lease_falls_back_to_credential_only_authentication() {
+    let fixture = fixture("managed").await;
+    fixture.runtime.shutdown();
+    let before = fixture.database.read_counts();
+
+    let invalid = fixture
+        .app
+        .clone()
+        .oneshot(inference_request("invalid-fallback-credential"))
+        .await
+        .expect("invalid credential refusal completes");
+    assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+
+    let valid = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("valid credential reaches the unavailable-generation response");
+    let after = fixture.database.read_counts();
+    assert_eq!(valid.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        after.credential_reads - before.credential_reads,
+        2,
+        "each lease-unavailable request still performs its credential-only read"
+    );
+    assert_eq!(
+        after.credential_admission_reads - before.credential_admission_reads,
+        0,
+        "no combined read is possible without a generation lease"
+    );
+    assert_eq!(
+        after.admission_reads - before.admission_reads,
+        0,
+        "an unavailable generation never reads admission facts"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn a_non_inference_credential_request_uses_one_credential_only_read() {
+    let fixture = fixture("managed").await;
+    let before = fixture.database.read_counts();
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/models")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", fixture.member_token),
+                )
+                .body(Body::empty())
+                .expect("model-list request builds"),
+        )
+        .await
+        .expect("model-list request completes");
+    let after = fixture.database.read_counts();
+
+    assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(after.credential_reads - before.credential_reads, 1);
+    assert_eq!(
+        after.credential_admission_reads - before.credential_admission_reads,
+        0
+    );
+    assert_eq!(after.admission_reads - before.admission_reads, 0);
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn authentication_and_scope_refusals_precede_a_certified_global_refusal() {
+    let fixture = fixture_with_rates("managed", Some(4), Some(1)).await;
+    let _first = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the first request reaches the normal admission path");
+
+    let before = fixture.database.read_counts();
+    let limited = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the global refusal completes");
+    let after = fixture.database.read_counts();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        limited
+            .headers()
+            .get("x-eggpool-admission-scope")
+            .and_then(|value| value.to_str().ok()),
+        Some("global")
+    );
+    let retry_after = limited
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("the certified refusal has a numeric retry value");
+    assert!((1..=60).contains(&retry_after));
+    assert_eq!(
+        after.credential_admission_reads - before.credential_admission_reads,
+        1,
+        "credential verification still precedes certification"
+    );
+    assert_eq!(
+        after.admission_reads - before.admission_reads,
+        0,
+        "a certified refusal skips the admission-fact read"
+    );
+
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE user_credentials SET scopes = 'discovery' WHERE user_id = ?1",
+                [MEMBER_ID],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the credential loses its inference scope");
+    let scope_denied = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("scope refusal completes before fairness");
+    assert_eq!(scope_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(scope_denied).await,
+        json!({ "detail": { "code": "required_scope_missing" } })
+    );
+
+    identity::revoke_user_api_tokens(&fixture.database, ADMIN_ID, MEMBER_ID)
+        .await
+        .expect("the member credential is revoked");
+    let invalid = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("invalid credential refusal completes before fairness");
+    assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        json_body(invalid).await,
+        json!({ "detail": "Invalid or missing personal API credential" })
+    );
+
+    let missing = fixture
+        .app
+        .clone()
+        .oneshot(inference_request_without_credential())
+        .await
+        .expect("missing credential refusal completes before fairness");
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        json_body(missing).await,
+        json!({ "detail": "Invalid or missing personal API credential" })
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn a_certified_global_refusal_takes_precedence_when_the_admission_fact_store_fails() {
+    let fixture = fixture_with_rates("managed", Some(4), Some(1)).await;
+    let _first = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the first request reaches the normal admission path");
+
+    // Break a table read only by the admission-fact statements. Credential
+    // verification still succeeds, while a non-certified admission would fail
+    // on the routing-policy revision statement.
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute("DROP TABLE routing_policy_state", [])?;
+            Ok(())
+        })
+        .await
+        .expect("the routing-policy revision table is dropped");
+    let broken = fixture
+        .database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT revision FROM routing_policy_state WHERE singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .await;
+    assert!(
+        broken.is_err(),
+        "the admission-fact statement must fail on the broken store"
+    );
+
+    let before = fixture.database.read_counts();
+    let refused = fixture
+        .app
+        .clone()
+        .oneshot(inference_request(&fixture.member_token))
+        .await
+        .expect("the certified refusal completes despite the broken store");
+    let after = fixture.database.read_counts();
+    assert_eq!(
+        refused.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "the certified global refusal wins over the admission-fact store failure"
+    );
+    assert_eq!(
+        refused
+            .headers()
+            .get("x-eggpool-admission-scope")
+            .and_then(|value| value.to_str().ok()),
+        Some("global")
+    );
+    let retry_after = refused
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("the certified refusal has a numeric retry value");
+    assert!((1..=60).contains(&retry_after));
+    assert_eq!(
+        after.credential_admission_reads - before.credential_admission_reads,
+        1,
+        "credential verification still occurs in the combined acquisition"
+    );
+    assert_eq!(
+        after.admission_reads - before.admission_reads,
+        0,
+        "no separate admission read occurs"
     );
     fixture.database.close().await.expect("database closes");
 }
@@ -323,14 +656,14 @@ async fn a_revoked_credential_is_refused_before_the_admission_read() {
 
     assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        after.credential_reads - before.credential_reads,
+        after.credential_admission_reads - before.credential_admission_reads,
         1,
-        "the refused credential is still read once"
+        "the combined acquisition authenticates before deciding whether to read facts"
     );
     assert_eq!(
         after.admission_reads - before.admission_reads,
         0,
-        "a refused credential never reaches the admission read"
+        "a refused credential executes no separate admission acquisition"
     );
     fixture.database.close().await.expect("database closes");
 }

@@ -1285,7 +1285,7 @@ fn retention_policy() -> RetentionCleanupPolicy {
         routing_decision_days: 1,
         rollup_days: 1,
         price_snapshot_days: 1,
-        model_info_observation_days: 1,
+        model_info_observation_seconds: 86_400,
         max_rows_per_batch: 500,
         max_batches: 5,
         max_tick_duration: Duration::from_secs(5),

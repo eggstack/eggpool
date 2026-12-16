@@ -29,6 +29,29 @@ pub struct DatabaseConfig {
     pub journal_size_limit: Option<u64>,
 }
 
+/// A retention window carried in the unit the operator configured it in.
+///
+/// Every historical table is configured in days, and its field keeps that
+/// meaning. Model-info observations are configured in seconds
+/// (`[model_info].known_ttl_s`), so their window cannot be passed through
+/// a days field: the typed value is what makes the unit explicit at the
+/// deletion boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetentionWindow {
+    Days(u64),
+    Seconds(u64),
+}
+
+impl RetentionWindow {
+    /// The SQLite modifier the window applies to `datetime('now')`.
+    fn modifier(self) -> String {
+        match self {
+            Self::Days(days) => format!("-{} days", days.max(1)),
+            Self::Seconds(seconds) => format!("-{} seconds", seconds.max(1)),
+        }
+    }
+}
+
 /// Bounded, generation-selected retention work.  Each loop iteration uses a
 /// separate SQLite transaction so maintenance never holds the write lock
 /// while yielding for another batch.
@@ -41,7 +64,7 @@ pub struct RetentionCleanupPolicy {
     pub routing_decision_days: u64,
     pub rollup_days: u64,
     pub price_snapshot_days: u64,
-    pub model_info_observation_days: u64,
+    pub model_info_observation_seconds: u64,
     pub max_rows_per_batch: u32,
     pub max_batches: u32,
     pub max_tick_duration: Duration,
@@ -167,6 +190,10 @@ pub enum ReadKind {
     /// The credential read: the access state and, when the access state
     /// allows it, the personal credential.
     Credential,
+    /// One inference acquisition that composes credential and admission facts.
+    CredentialAdmission,
+    /// The read-only browser-session authentication acquisition.
+    Session,
 }
 
 /// The bounded read counters a test asserts the request path against.
@@ -174,6 +201,8 @@ pub enum ReadKind {
 pub struct DatabaseReadCounts {
     pub admission_reads: u64,
     pub credential_reads: u64,
+    pub credential_admission_reads: u64,
+    pub session_reads: u64,
 }
 
 /// Internal policy for opportunistic maintenance checkpoints. SQLite's
@@ -283,6 +312,8 @@ struct DatabaseInner {
     transactions: AtomicU64,
     admission_reads: AtomicU64,
     credential_reads: AtomicU64,
+    credential_admission_reads: AtomicU64,
+    session_reads: AtomicU64,
     config: DatabaseConfig,
     #[cfg(feature = "qualification-persist-journal")]
     persist_journal_candidate: bool,
@@ -471,6 +502,8 @@ impl Database {
                 transactions: AtomicU64::new(0),
                 admission_reads: AtomicU64::new(0),
                 credential_reads: AtomicU64::new(0),
+                credential_admission_reads: AtomicU64::new(0),
+                session_reads: AtomicU64::new(0),
                 config,
                 #[cfg(feature = "qualification-persist-journal")]
                 persist_journal_candidate,
@@ -528,6 +561,11 @@ impl Database {
         DatabaseReadCounts {
             admission_reads: self.inner.admission_reads.load(Ordering::Relaxed),
             credential_reads: self.inner.credential_reads.load(Ordering::Relaxed),
+            credential_admission_reads: self
+                .inner
+                .credential_admission_reads
+                .load(Ordering::Relaxed),
+            session_reads: self.inner.session_reads.load(Ordering::Relaxed),
         }
     }
 
@@ -568,6 +606,11 @@ impl Database {
         let mut snapshot = self.inner.qualification.snapshot()?;
         snapshot.admission_reads = self.inner.admission_reads.load(Ordering::Relaxed);
         snapshot.credential_reads = self.inner.credential_reads.load(Ordering::Relaxed);
+        snapshot.credential_admission_reads = self
+            .inner
+            .credential_admission_reads
+            .load(Ordering::Relaxed);
+        snapshot.session_reads = self.inner.session_reads.load(Ordering::Relaxed);
         snapshot.checkpoint_maintenance = self
             .inner
             .checkpoint_stats
@@ -713,6 +756,14 @@ impl Database {
             }
             Some(ReadKind::Credential) => {
                 self.inner.credential_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ReadKind::CredentialAdmission) => {
+                self.inner
+                    .credential_admission_reads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ReadKind::Session) => {
+                self.inner.session_reads.fetch_add(1, Ordering::Relaxed);
             }
             None => {}
         }
@@ -1485,7 +1536,7 @@ impl Database {
                         "reservations",
                         "id",
                         "request_id IN (SELECT id FROM requests WHERE status != 'pending' AND started_at < datetime('now', ?1))",
-                        policy.request_days,
+                        RetentionWindow::Days(policy.request_days),
                         row_limit,
                     )?;
                     changed += delete_old_ordered(
@@ -1504,7 +1555,7 @@ impl Database {
                         // independent: a request becomes eligible in the same
                         // or the next batch, once its reservations are gone.
                         REQUEST_RETIREMENT_PREDICATE,
-                        policy.request_days,
+                        RetentionWindow::Days(policy.request_days),
                         row_limit,
                     )?;
                     changed += delete_old(
@@ -1512,7 +1563,7 @@ impl Database {
                         "account_events",
                         "id",
                         "created_at < datetime('now', ?1)",
-                        policy.event_days,
+                        RetentionWindow::Days(policy.event_days),
                         row_limit,
                     )?;
                     changed += delete_old(
@@ -1520,7 +1571,7 @@ impl Database {
                         "provider_pings",
                         "id",
                         "probed_at < datetime('now', ?1)",
-                        policy.ping_days,
+                        RetentionWindow::Days(policy.ping_days),
                         row_limit,
                     )?;
                     changed += delete_old(
@@ -1528,7 +1579,7 @@ impl Database {
                         "operational_events",
                         "id",
                         "occurred_at < datetime('now', ?1)",
-                        policy.operational_event_days,
+                        RetentionWindow::Days(policy.operational_event_days),
                         row_limit,
                     )?;
                     changed += delete_old(
@@ -1536,7 +1587,7 @@ impl Database {
                         "routing_decisions",
                         "id",
                         "decision_made_at < datetime('now', ?1)",
-                        policy.routing_decision_days,
+                        RetentionWindow::Days(policy.routing_decision_days),
                         row_limit,
                     )?;
                     changed += delete_old(
@@ -1544,7 +1595,7 @@ impl Database {
                         "usage_rollups",
                         "rowid",
                         "bucket_start < datetime('now', ?1)",
-                        policy.rollup_days,
+                        RetentionWindow::Days(policy.rollup_days),
                         row_limit,
                     )?;
                     changed += delete_old(
@@ -1552,15 +1603,20 @@ impl Database {
                         "model_price_snapshots",
                         "id",
                         "captured_at < datetime('now', ?1)",
-                        policy.price_snapshot_days,
+                        RetentionWindow::Days(policy.price_snapshot_days),
                         row_limit,
                     )?;
-                    changed += delete_old(
+                    // The observation window is configured in seconds.
+                    // Ordering by `observed_at` lets the statement seek
+                    // the age index instead of scanning the table when no
+                    // observation is old enough to retire.
+                    changed += delete_old_ordered(
                         connection,
                         "model_info_observations",
                         "id",
+                        "observed_at",
                         "observed_at < datetime('now', ?1)",
-                        policy.model_info_observation_days,
+                        RetentionWindow::Seconds(policy.model_info_observation_seconds),
                         row_limit,
                     )?;
                     // Registration rows expire on their own schedule, which is
@@ -1589,6 +1645,14 @@ impl Database {
                         "AND consumed_at IS NULL",
                         row_limit,
                     )?;
+                    // A browser session row is retired only once it can
+                    // no longer authenticate. `web_session::authenticate`
+                    // accepts a row only while it is not revoked, not
+                    // expired, and was used inside the idle window; the
+                    // session deletion matches those failures one
+                    // statement at a time so each selection rides the
+                    // index the schema carries for its column.
+                    changed += delete_unusable_web_sessions(connection, row_limit)?;
                     Ok(changed)
                 })
                 .await?;
@@ -2167,17 +2231,11 @@ fn delete_old(
     table: &str,
     id_column: &str,
     predicate: &str,
-    retain_days: u64,
+    window: RetentionWindow,
     limit: i64,
 ) -> Result<u64, SqliteError> {
     delete_old_ordered(
-        connection,
-        table,
-        id_column,
-        id_column,
-        predicate,
-        retain_days,
-        limit,
+        connection, table, id_column, id_column, predicate, window, limit,
     )
 }
 
@@ -2215,10 +2273,10 @@ fn delete_old_ordered(
     id_column: &str,
     order_column: &str,
     predicate: &str,
-    retain_days: u64,
+    window: RetentionWindow,
     limit: i64,
 ) -> Result<u64, SqliteError> {
-    let modifier = format!("-{} days", retain_days.max(1));
+    let modifier = window.modifier();
     let sql = delete_old_ordered_sql(table, id_column, order_column, predicate);
     let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![modifier, limit])?;
     Ok(changed as u64)
@@ -2263,6 +2321,53 @@ fn delete_expired(
     );
     let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![limit])?;
     Ok(changed as u64)
+}
+
+/// The statement that retires a revoked browser session.
+///
+/// A revoked row is one of the failures `web_session::authenticate`
+/// rejects on, and `revoked_at` is the index the schema carries for it,
+/// so the oldest revoked rows are a bounded indexed range.
+const WEB_SESSION_REVOKED_RETIREMENT: &str = "DELETE FROM web_sessions WHERE id IN (SELECT id FROM web_sessions WHERE revoked_at IS NOT NULL ORDER BY revoked_at LIMIT ?1)";
+
+/// The statement that retires an expired browser session.
+///
+/// An expired row is one of the failures `web_session::authenticate`
+/// rejects on, and `expires_at` is the index the schema carries for it,
+/// so the oldest expired rows are a bounded indexed range.
+const WEB_SESSION_EXPIRED_RETIREMENT: &str = "DELETE FROM web_sessions WHERE id IN (SELECT id FROM web_sessions WHERE expires_at <= CURRENT_TIMESTAMP ORDER BY expires_at LIMIT ?1)";
+
+/// The statement that retires a browser session idle past its window.
+///
+/// The modifier is bound from the same constant authentication uses, and
+/// `last_used_at` is the index the schema carries for it, so an idle row
+/// is retired without scanning the table.
+const WEB_SESSION_IDLE_RETIREMENT: &str = "DELETE FROM web_sessions WHERE id IN (SELECT id FROM web_sessions WHERE last_used_at <= datetime('now', ?1) ORDER BY last_used_at LIMIT ?2)";
+
+/// Delete browser sessions that can no longer authenticate.
+///
+/// Authentication accepts a row only while it is not revoked, not expired,
+/// and used inside the idle window, so each statement retires one of those
+/// failures. A row that still authenticates matches none of them, and each
+/// selection is bounded by the batch row limit.
+fn delete_unusable_web_sessions(
+    connection: &mut SqliteConnection,
+    limit: i64,
+) -> Result<u64, SqliteError> {
+    let mut changed = 0_u64;
+    changed += connection.execute(
+        WEB_SESSION_REVOKED_RETIREMENT,
+        tokio_rusqlite::rusqlite::params![limit],
+    )? as u64;
+    changed += connection.execute(
+        WEB_SESSION_EXPIRED_RETIREMENT,
+        tokio_rusqlite::rusqlite::params![limit],
+    )? as u64;
+    changed += connection.execute(
+        WEB_SESSION_IDLE_RETIREMENT,
+        tokio_rusqlite::rusqlite::params![crate::web_session::SESSION_IDLE_WINDOW, limit],
+    )? as u64;
+    Ok(changed)
 }
 
 /// A caller-controlled SQLite transaction.  It is deliberately not a general
@@ -3481,7 +3586,7 @@ mod retention_statement_tests {
                 routing_decision_days: 30,
                 rollup_days: 30,
                 price_snapshot_days: 30,
-                model_info_observation_days: 30,
+                model_info_observation_seconds: 2_592_000,
                 max_rows_per_batch: 10,
                 max_batches: 1,
                 max_tick_duration: Duration::from_secs(1),
@@ -3493,6 +3598,324 @@ mod retention_statement_tests {
         assert_eq!(report.batches_completed, 0);
         assert!(!report.target_reached);
         assert!(!report.exhausted);
+        database.close().await.expect("database closes");
+    }
+
+    /// A policy whose only small window is the observation seconds TTL.
+    fn observation_policy() -> RetentionCleanupPolicy {
+        RetentionCleanupPolicy {
+            request_days: 30,
+            event_days: 30,
+            ping_days: 30,
+            operational_event_days: 30,
+            routing_decision_days: 30,
+            rollup_days: 30,
+            price_snapshot_days: 30,
+            model_info_observation_seconds: 86_400,
+            max_rows_per_batch: 10,
+            max_batches: 2,
+            max_tick_duration: Duration::from_secs(1),
+            target_rows_per_tick: 1_000,
+        }
+    }
+
+    /// The default observation TTL is 86,400 seconds, not 86,400 days.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_configured_observation_ttl_is_seconds_not_days() {
+        let (_directory, database) = migrated_database().await;
+        database
+            .with_transaction(|connection| {
+                connection.execute(
+                    "INSERT INTO model_info_observations (source, source_model_id, observed_at, raw_hash) \
+                     VALUES ('fixture', 'older-than-ttl', datetime('now', '-2 days'), 'old-hash'), \
+                            ('fixture', 'inside-ttl', datetime('now', '-1 hour'), 'inside-hash'), \
+                            ('fixture', 'still-valid', datetime('now'), 'valid-hash')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed observations");
+
+        let report = database
+            .cleanup_retention(observation_policy())
+            .await
+            .expect("retention tick");
+        assert_eq!(
+            report.rows_changed, 1,
+            "only the observation past the configured seconds retires: {report:?}"
+        );
+
+        let survivors = database
+            .call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*), SUM(source_model_id = 'older-than-ttl') FROM model_info_observations",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+            })
+            .await
+            .expect("read observation survivors");
+        assert_eq!(
+            survivors,
+            (2, 0),
+            "the fresh and still-valid observations survive"
+        );
+        database.close().await.expect("database closes");
+    }
+
+    /// The shipped observation retirement must ride the observed-at index.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_shipped_observation_retirement_rides_the_observed_index() {
+        let (_directory, database) = migrated_database().await;
+        let plan = database
+            .call(|connection| {
+                let mut statement = connection.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    delete_old_ordered_sql(
+                        "model_info_observations",
+                        "id",
+                        "observed_at",
+                        "observed_at < datetime('now', ?1)",
+                    )
+                ))?;
+                let rows = statement.query_map(
+                    tokio_rusqlite::rusqlite::params!["-86400 seconds", 10],
+                    |row| row.get::<_, String>(3),
+                )?;
+                let mut details = Vec::new();
+                for row in rows {
+                    details.push(row?);
+                }
+                Ok(details)
+            })
+            .await
+            .expect("the query plan is readable");
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("idx_model_info_observations_observed")),
+            "the shipped observation retirement rides the age index: {plan:?}"
+        );
+        database.close().await.expect("database closes");
+    }
+
+    /// The shipped session retirements must ride their session indexes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_shipped_session_retirement_rides_the_session_indexes() {
+        let (_directory, database) = migrated_database().await;
+        let plans = database
+            .call(|connection| {
+                let mut details = Vec::new();
+                for (statement, expected) in [
+                    (WEB_SESSION_REVOKED_RETIREMENT, "idx_web_sessions_revoked"),
+                    (WEB_SESSION_EXPIRED_RETIREMENT, "idx_web_sessions_expiry"),
+                ] {
+                    let mut prepared =
+                        connection.prepare(&format!("EXPLAIN QUERY PLAN {statement}"))?;
+                    let rows = prepared
+                        .query_map(tokio_rusqlite::rusqlite::params![10], |row| {
+                            row.get::<_, String>(3)
+                        })?;
+                    let mut plan = Vec::new();
+                    for row in rows {
+                        plan.push(row?);
+                    }
+                    details.push((expected.to_owned(), plan.join("\n")));
+                }
+                let mut prepared = connection
+                    .prepare(&format!("EXPLAIN QUERY PLAN {WEB_SESSION_IDLE_RETIREMENT}"))?;
+                let rows = prepared.query_map(
+                    tokio_rusqlite::rusqlite::params![crate::web_session::SESSION_IDLE_WINDOW, 10],
+                    |row| row.get::<_, String>(3),
+                )?;
+                let mut plan = Vec::new();
+                for row in rows {
+                    plan.push(row?);
+                }
+                details.push(("idx_web_sessions_last_used".to_owned(), plan.join("\n")));
+                Ok(details)
+            })
+            .await
+            .expect("the session query plans are readable");
+        for (expected, plan) in plans {
+            assert!(
+                plan.contains(&expected),
+                "the shipped session retirement rides {expected}: {plan}"
+            );
+        }
+        database.close().await.expect("database closes");
+    }
+}
+
+#[cfg(test)]
+mod retention_session_tests {
+    use super::*;
+
+    /// A migrated database, so the session cases read the shipped schema.
+    async fn migrated_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("retention-session.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        crate::db::MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        (directory, database)
+    }
+
+    /// A policy with generous non-session windows and a broad row target.
+    fn session_policy() -> RetentionCleanupPolicy {
+        RetentionCleanupPolicy {
+            request_days: 30,
+            event_days: 30,
+            ping_days: 30,
+            operational_event_days: 30,
+            routing_decision_days: 30,
+            rollup_days: 30,
+            price_snapshot_days: 30,
+            model_info_observation_seconds: 86_400,
+            max_rows_per_batch: 10,
+            max_batches: 2,
+            max_tick_duration: Duration::from_secs(5),
+            target_rows_per_tick: 1_000,
+        }
+    }
+
+    /// The session rows reference an active member.
+    async fn seed_active_member(database: &Database) {
+        database
+            .with_transaction(|connection| {
+                connection.execute(
+                    "INSERT INTO users (id, username, normalized_username, role, state, password_hash) \
+                     VALUES ('retention-member', 'retention', 'retention', 'member', 'active', 'unused')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed the session user");
+    }
+
+    /// Move the newest session's last use one second inside the idle window.
+    async fn set_last_used_at_the_boundary(database: &Database) {
+        database
+            .with_transaction(|connection| {
+                connection.execute(
+                    "UPDATE web_sessions SET last_used_at = datetime('now', ?1, '+1 second') \
+                     WHERE rowid = (SELECT MAX(rowid) FROM web_sessions)",
+                    [crate::web_session::SESSION_IDLE_WINDOW],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("the edge session timestamp is set");
+    }
+
+    /// Move the newest session's last use by a SQLite time modifier.
+    async fn set_last_used(database: &Database, modifier: &'static str) {
+        database
+            .with_transaction(move |connection| {
+                connection.execute(
+                    "UPDATE web_sessions SET last_used_at = datetime('now', ?1) \
+                     WHERE rowid = (SELECT MAX(rowid) FROM web_sessions)",
+                    [modifier],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("the session timestamp is set");
+    }
+
+    /// Retention retires exactly the sessions authentication would reject.
+    #[tokio::test(flavor = "current_thread")]
+    async fn retention_retires_only_sessions_that_cannot_authenticate() {
+        let (_directory, database) = migrated_database().await;
+        seed_active_member(&database).await;
+
+        let fresh = crate::web_session::issue(&database, "retention-member")
+            .await
+            .expect("fresh session issues");
+        let revoked = crate::web_session::issue(&database, "retention-member")
+            .await
+            .expect("revoked session issues");
+        crate::web_session::revoke(&database, &revoked.session_token)
+            .await
+            .expect("the session revokes");
+        let expired = crate::web_session::issue(&database, "retention-member")
+            .await
+            .expect("expired session issues");
+        database
+            .with_transaction(|connection| {
+                connection.execute(
+                    "UPDATE web_sessions SET expires_at = datetime('now', '-1 second') \
+                     WHERE rowid = (SELECT MAX(rowid) FROM web_sessions)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("the session expires");
+        let idle = crate::web_session::issue(&database, "retention-member")
+            .await
+            .expect("idle session issues");
+        set_last_used(&database, "-13 hours").await;
+        let edge = crate::web_session::issue(&database, "retention-member")
+            .await
+            .expect("edge session issues");
+        set_last_used_at_the_boundary(&database).await;
+
+        let report = database
+            .cleanup_retention(session_policy())
+            .await
+            .expect("retention tick");
+        assert_eq!(
+            report.rows_changed, 3,
+            "a tick retires the revoked, expired, and idle sessions: {report:?}"
+        );
+
+        for token in [
+            &revoked.session_token,
+            &expired.session_token,
+            &idle.session_token,
+        ] {
+            assert!(
+                crate::web_session::authenticate(&database, token)
+                    .await
+                    .expect("the deleted session is checked")
+                    .is_none(),
+                "a retired session cannot authenticate"
+            );
+        }
+        for token in [&fresh.session_token, &edge.session_token] {
+            assert!(
+                crate::web_session::authenticate(&database, token)
+                    .await
+                    .expect("the surviving session is checked")
+                    .is_some(),
+                "a session that still authenticates survives retention"
+            );
+        }
+
+        let empty = database
+            .cleanup_retention(session_policy())
+            .await
+            .expect("empty retention tick");
+        assert_eq!(
+            empty.rows_changed, 0,
+            "a tick with no unusable session retires nothing: {empty:?}"
+        );
+        assert!(
+            empty.exhausted,
+            "an empty eligible set is exhausted: {empty:?}"
+        );
         database.close().await.expect("database closes");
     }
 }

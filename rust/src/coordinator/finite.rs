@@ -2372,7 +2372,8 @@ impl FiniteCoordinator {
                 identity: published.identity.clone(),
                 data,
                 claim: Some(published.claim.clone()),
-            })?;
+            })
+            .await?;
         Ok(handle.wait().await?)
     }
 
@@ -2683,7 +2684,7 @@ impl PendingFinalization {
             data: parts.data,
             claim: parts.claim,
         };
-        let handle = parts.supervisor.register(command)?;
+        let handle = parts.supervisor.register(command).await?;
         handle.wait().await
     }
 }
@@ -2702,7 +2703,8 @@ impl Drop for PendingFinalization {
             // ownership is not durable, so the claim is released here
             // instead of being dropped with the unreconciled command.
             tracing::error!(
-                "pending finalization dropped outside a runtime context;                  leaving the durable attempt for reconciliation"
+                "pending finalization could not register outside a runtime context; \
+                 the durable attempt remains for startup reconciliation"
             );
             if let Err(error) = release_claim(parts.claim.as_ref()) {
                 tracing::error!(
@@ -2721,11 +2723,22 @@ impl Drop for PendingFinalization {
             data,
             claim: parts.claim,
         };
-        let Ok(finalization) = supervisor.register(command) else {
-            return;
-        };
         handle.spawn(async move {
-            let _ = finalization.wait().await;
+            match supervisor.register(command).await {
+                Ok(finalization) => {
+                    let _ = finalization.wait().await;
+                }
+                Err(error) => {
+                    // The durable attempt is already retained, so the
+                    // startup reconciler converges it; the outcome is
+                    // stated and never described as lost.
+                    tracing::error!(
+                        class = error.class(),
+                        "dropped pending finalization did not register on the live \
+                         instance; the durable request remains for reconciliation"
+                    );
+                }
+            }
         });
     }
 }

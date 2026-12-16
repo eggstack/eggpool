@@ -1629,7 +1629,13 @@ pub(crate) fn admit_token_rate(
     let Some(tokens) = proof.and_then(single_attempt_worst_tokens) else {
         return TokenRateOutcome::NotEnforceable;
     };
-    match limiter.admit_at(limit, user_id, tokens, std::time::Instant::now()) {
+    match limiter.admit_at(
+        limit,
+        user_id,
+        tokens,
+        limiter.max_tracked_principals(),
+        std::time::Instant::now(),
+    ) {
         crate::request::TokenRateDecision::Allowed { .. } => TokenRateOutcome::Allowed,
         crate::request::TokenRateDecision::Limited { .. } => TokenRateOutcome::Exceeded,
     }
@@ -1953,7 +1959,7 @@ mod token_rate_tests {
 
     #[test]
     fn a_profile_ceiling_charges_the_worst_case_proof_once_per_request() {
-        let limiter = TokenRateLimiter::default();
+        let limiter = TokenRateLimiter::default().with_max_tracked_principals(2);
         assert_eq!(
             admit_token_rate(
                 Some(600),

@@ -12,7 +12,103 @@ use thiserror::Error;
 
 use crate::db::Database;
 
+// Non-serving policy services retain a small default; each serving generation
+// sizes its request snapshot cache from admission_fairness.max_tracked_principals.
 const POLICY_CACHE_CAPACITY: usize = 256;
+
+struct PolicyCacheEntry {
+    snapshot: Arc<ModelPolicySnapshot>,
+    last_access: u64,
+}
+
+struct PolicySnapshotCache {
+    entries: HashMap<String, PolicyCacheEntry>,
+    capacity: usize,
+    access_sequence: u64,
+}
+
+impl PolicySnapshotCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity: capacity.max(1),
+            access_sequence: 0,
+        }
+    }
+
+    fn cached_snapshot(
+        &mut self,
+        user_id: &str,
+        revision: i64,
+    ) -> Option<Arc<ModelPolicySnapshot>> {
+        let entry = self.entries.get(user_id)?;
+        if entry.snapshot.revision != revision {
+            return None;
+        }
+        let snapshot = Arc::clone(&entry.snapshot);
+        let last_access = self.next_access_sequence();
+        if let Some(entry) = self.entries.get_mut(user_id) {
+            entry.last_access = last_access;
+        }
+        Some(snapshot)
+    }
+
+    fn insert(&mut self, user_id: String, snapshot: Arc<ModelPolicySnapshot>) {
+        if !self.entries.contains_key(&user_id) && self.entries.len() >= self.capacity {
+            self.evict_lru();
+        }
+        let last_access = self.next_access_sequence();
+        self.entries.insert(
+            user_id,
+            PolicyCacheEntry {
+                snapshot,
+                last_access,
+            },
+        );
+    }
+
+    fn next_access_sequence(&mut self) -> u64 {
+        if self.access_sequence == u64::MAX {
+            self.rebase_access_sequence();
+        }
+        self.access_sequence += 1;
+        self.access_sequence
+    }
+
+    fn rebase_access_sequence(&mut self) {
+        let mut ordered = self
+            .entries
+            .iter()
+            .map(|(user_id, entry)| (user_id.clone(), entry.last_access))
+            .collect::<Vec<_>>();
+        ordered.sort_unstable_by(|(left_id, left_access), (right_id, right_access)| {
+            left_access
+                .cmp(right_access)
+                .then_with(|| left_id.cmp(right_id))
+        });
+        for (index, (user_id, _)) in ordered.into_iter().enumerate() {
+            if let Some(entry) = self.entries.get_mut(&user_id) {
+                entry.last_access = u64::try_from(index.saturating_add(1)).unwrap_or(u64::MAX);
+            }
+        }
+        self.access_sequence = u64::try_from(self.entries.len()).unwrap_or(u64::MAX);
+    }
+
+    fn evict_lru(&mut self) {
+        let eviction = self
+            .entries
+            .iter()
+            .min_by(|(left_id, left), (right_id, right)| {
+                left.last_access
+                    .cmp(&right.last_access)
+                    .then_with(|| left_id.cmp(right_id))
+            })
+            .map(|(user_id, _)| user_id.clone());
+        if let Some(user_id) = eviction {
+            self.entries.remove(&user_id);
+        }
+    }
+}
 
 /// Fixed upper bounds for a profile rate ceiling. A stored zero is invalid:
 /// an empty admin field maps to `None` (inherit), never to zero.
@@ -255,7 +351,7 @@ fn exact_effect<'a>(
 #[derive(Clone)]
 pub struct ModelPolicyService {
     database: Database,
-    cache: Arc<Mutex<HashMap<String, Arc<ModelPolicySnapshot>>>>,
+    cache: Arc<Mutex<PolicySnapshotCache>>,
     mutation_fence: Option<AdminSessionFence>,
 }
 
@@ -300,7 +396,11 @@ impl std::fmt::Debug for ModelPolicyService {
             .debug_struct("ModelPolicyService")
             .field(
                 "cached_users",
-                &self.cache.lock().map(|cache| cache.len()).unwrap_or(0),
+                &self
+                    .cache
+                    .lock()
+                    .map(|cache| cache.entries.len())
+                    .unwrap_or(0),
             )
             .finish()
     }
@@ -324,11 +424,26 @@ pub(crate) fn read_revision(
 
 impl ModelPolicyService {
     pub fn new(database: Database) -> Self {
+        Self::with_cache_capacity(database, POLICY_CACHE_CAPACITY)
+    }
+
+    /// Construct the service owned by one immutable serving generation.
+    /// Rebuilt generations receive the new configured bound on live reload.
+    pub(crate) fn for_generation(database: Database, config: &crate::config::Config) -> Self {
+        Self::with_cache_capacity(database, config.admission_fairness.max_tracked_principals)
+    }
+
+    pub(crate) fn with_cache_capacity(database: Database, capacity: usize) -> Self {
         Self {
             database,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Arc::new(Mutex::new(PolicySnapshotCache::new(capacity))),
             mutation_fence: None,
         }
+    }
+
+    #[cfg(test)]
+    fn cache_capacity(&self) -> Option<usize> {
+        self.cache.lock().ok().map(|cache| cache.capacity)
     }
 
     /// The store this service reads.
@@ -346,9 +461,7 @@ impl ModelPolicyService {
         user_id: &str,
         revision: i64,
     ) -> Option<Arc<ModelPolicySnapshot>> {
-        let cache = self.cache.lock().ok()?;
-        let snapshot = cache.get(user_id)?;
-        (snapshot.revision == revision).then(|| Arc::clone(snapshot))
+        self.cache.lock().ok()?.cached_snapshot(user_id, revision)
     }
 
     /// Fence browser-admin mutations against session revocation or user
@@ -1187,12 +1300,6 @@ impl ModelPolicyService {
             .ok_or(ModelPolicyError::UserUnavailable)?;
         let snapshot = Arc::new(snapshot);
         if let Ok(mut cache) = self.cache.lock() {
-            if cache.len() >= POLICY_CACHE_CAPACITY
-                && !cache.contains_key(&key)
-                && let Some(eviction) = cache.keys().next().cloned()
-            {
-                cache.remove(&eviction);
-            }
             cache.insert(key, snapshot.clone());
         }
         Ok(snapshot)
@@ -1284,3 +1391,91 @@ fn query_rules(
 }
 
 use tokio_rusqlite::rusqlite::OptionalExtension;
+
+#[cfg(test)]
+mod policy_cache_tests {
+    use super::*;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::Arc,
+    };
+
+    fn snapshot(revision: i64) -> Arc<ModelPolicySnapshot> {
+        Arc::new(ModelPolicySnapshot {
+            revision,
+            role: "member".to_owned(),
+            default_effect: None,
+            preferred_model_id: None,
+            profile_rules: BTreeMap::new(),
+            user_overrides: BTreeMap::new(),
+            rate_tier: ProfileRateTier::default(),
+            prepaid_rate_tier: ProfileRateTier::default(),
+            instance_denials: BTreeSet::new(),
+        })
+    }
+
+    #[test]
+    fn a_valid_cache_hit_promotes_the_snapshot_before_lru_eviction() {
+        let mut cache = PolicySnapshotCache::new(2);
+        let a = snapshot(1);
+        cache.insert("a".to_owned(), Arc::clone(&a));
+        cache.insert("b".to_owned(), snapshot(1));
+
+        assert!(Arc::ptr_eq(
+            &cache.cached_snapshot("a", 1).expect("revision matches"),
+            &a
+        ));
+        cache.insert("c".to_owned(), snapshot(1));
+
+        assert!(cache.cached_snapshot("a", 1).is_some());
+        assert!(cache.cached_snapshot("b", 1).is_none());
+        assert!(cache.cached_snapshot("c", 1).is_some());
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn capacity_one_and_revision_mismatch_never_serve_stale_snapshots() {
+        let mut cache = PolicySnapshotCache::new(1);
+        cache.insert("a".to_owned(), snapshot(1));
+        assert!(cache.cached_snapshot("a", 2).is_none());
+        assert_eq!(cache.cached_snapshot("a", 1).unwrap().revision(), 1);
+
+        cache.insert("b".to_owned(), snapshot(3));
+        assert!(cache.cached_snapshot("a", 1).is_none());
+        assert_eq!(cache.cached_snapshot("b", 3).unwrap().revision(), 3);
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_serving_generation_uses_its_configured_capacity_after_reload() {
+        let database = Database::open(crate::db::DatabaseConfig::default())
+            .await
+            .expect("in-memory database opens");
+        let mut initial_config = crate::config::Config::default();
+        initial_config.admission_fairness.max_tracked_principals = 2;
+        let initial = ModelPolicyService::for_generation(database.clone(), &initial_config);
+        assert_eq!(initial.cache_capacity(), Some(2));
+
+        let mut reloaded_config = initial_config.clone();
+        reloaded_config.admission_fairness.max_tracked_principals = 3;
+        let reloaded = ModelPolicyService::for_generation(database, &reloaded_config);
+        assert_eq!(reloaded.cache_capacity(), Some(3));
+        assert!(!Arc::ptr_eq(&initial.cache, &reloaded.cache));
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_cache_falls_back_instead_of_serving_a_snapshot() {
+        let database = Database::open(crate::db::DatabaseConfig::default())
+            .await
+            .expect("in-memory database opens");
+        let service = ModelPolicyService::new(database);
+        let cache = Arc::clone(&service.cache);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = cache.lock().expect("cache starts unpoisoned");
+            panic!("intentionally poison policy cache");
+        }));
+        assert!(result.is_err());
+        assert!(service.cached_snapshot("member", 0).is_none());
+    }
+}

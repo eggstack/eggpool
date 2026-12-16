@@ -2,6 +2,56 @@ use super::inference::{error_body_response, surface_for_path};
 use super::*;
 use crate::coordinator::endpoint_error_body;
 
+struct InferenceAdmissionSeed {
+    lease: std::sync::Arc<crate::runtime_lifecycle::GenerationLease>,
+    generation_id: u64,
+    facts: Option<crate::request::admission_facts::AdmissionFacts>,
+}
+
+impl InferenceAdmissionSeed {
+    fn for_request(
+        lease: std::sync::Arc<crate::runtime_lifecycle::GenerationLease>,
+        facts: Option<crate::request::admission_facts::AdmissionFacts>,
+    ) -> Self {
+        let generation_id = lease.generation_id();
+        Self {
+            lease,
+            generation_id,
+            facts,
+        }
+    }
+
+    fn matches_active_generation(&self, active_generation_id: u64) -> bool {
+        generation_seed_matches(
+            self.generation_id,
+            self.lease.generation_id(),
+            active_generation_id,
+        )
+    }
+}
+
+fn generation_seed_matches(
+    seed_generation_id: u64,
+    lease_generation_id: u64,
+    active_generation_id: u64,
+) -> bool {
+    seed_generation_id == lease_generation_id && seed_generation_id == active_generation_id
+}
+
+fn attach_inference_admission_seed(
+    request: &mut axum::http::Request<Body>,
+    lease: Option<std::sync::Arc<crate::runtime_lifecycle::GenerationLease>>,
+    facts: Option<crate::request::admission_facts::AdmissionFacts>,
+) {
+    if let Some(lease) = lease {
+        request
+            .extensions_mut()
+            .insert(std::sync::Arc::new(InferenceAdmissionSeed::for_request(
+                lease, facts,
+            )));
+    }
+}
+
 pub(super) async fn authenticate(
     State(state): State<AppState>,
     request: axum::http::Request<axum::body::Body>,
@@ -71,19 +121,97 @@ pub(super) async fn authenticate(
         );
         return unauthorized("Invalid or missing personal API credential");
     }
-    // The access state and the personal credential are read in one gate
-    // acquisition. The legacy shared key is a server-layer policy, so the
-    // caller decides whether the access state it reads permits a personal
-    // credential at all.
-    let (access_state, verified_principal) = match crate::identity::access_state_and_principal(
-        &state.database,
-        token_candidate,
-        |access_state| !legacy_server_key_allowed(Some(access_state)),
-    )
-    .await
-    {
-        Ok(facts) => facts,
-        Err(_) => return auth_unavailable(),
+    // Inference authentication tries to pin the generation before reading
+    // admission facts. If the lease is unavailable, fall back to the original
+    // credential-only read so an authentication refusal still precedes the
+    // later generation-unavailable response.
+    let mut inference_lease = if is_inference_path(&path) {
+        state.runtime.acquire().await.ok().map(std::sync::Arc::new)
+    } else {
+        None
+    };
+    let mut prepublication_facts = None;
+    let (access_state, verified_principal) = if let Some(lease) = inference_lease.as_ref() {
+        let model_policy_service = lease.generation().inference().model_policy_service();
+        let routing_policy_service = lease.generation().inference().routing_policy_service();
+        let fairness_policy = crate::request::resolve_effective_policy(
+            &lease.generation().config().admission_fairness,
+            None,
+            lease.generation().capacity().is_declared_public(),
+        );
+        let limiter = state.admission_fairness.clone();
+        let token = token_candidate.map(str::to_owned);
+        let required_scope = crate::identity::required_agent_scope(&path);
+        let accounting = state.server.accounting_enabled();
+        let read = state
+            .database
+            .call_with_read_kind(
+                crate::db::ReadKind::CredentialAdmission,
+                move |connection| {
+                    let (access_state, principal) =
+                        crate::identity::access_state_and_principal_with(
+                            connection,
+                            token.as_deref(),
+                            |access_state| !legacy_server_key_allowed(Some(access_state)),
+                        )?;
+                    let may_admit = principal.as_ref().is_some_and(|principal| {
+                        principal.user_id.is_some()
+                            && required_scope.is_none_or(|scope| principal.has_scope(scope))
+                    });
+                    let mut admission_facts = None;
+                    let mut admission_read_failed = false;
+                    if may_admit && let Some(service) = model_policy_service.as_ref() {
+                        let certified =
+                            limiter.certify_global_refusal(fairness_policy, Instant::now());
+                        if certified.is_none() {
+                            match crate::request::admission_facts::read_with_connection(
+                                connection,
+                                service,
+                                routing_policy_service.as_ref(),
+                                principal
+                                    .as_ref()
+                                    .and_then(|principal| principal.user_id.as_deref())
+                                    .unwrap_or_default(),
+                                accounting,
+                            ) {
+                                Ok(facts) => admission_facts = Some(facts),
+                                Err(_) => admission_read_failed = true,
+                            }
+                        }
+                    }
+                    Ok((
+                        access_state,
+                        principal,
+                        admission_facts,
+                        admission_read_failed,
+                    ))
+                },
+            )
+            .await;
+        match read {
+            Ok((access_state, principal, facts, admission_read_failed)) => {
+                prepublication_facts = facts;
+                if admission_read_failed {
+                    return policy_snapshot_error_response(
+                        surface_for_path(&path),
+                        crate::coordinator::EndpointError::Internal,
+                    );
+                }
+                (access_state, principal)
+            }
+            Err(_) => return auth_unavailable(),
+        }
+    } else {
+        match crate::identity::access_state_and_principal(
+            &state.database,
+            token_candidate,
+            |access_state| !legacy_server_key_allowed(Some(access_state)),
+        )
+        .await
+        {
+            Ok(facts) => facts,
+            Err(_) => return auth_unavailable(),
+        }
     };
     if legacy_server_key_allowed(Some(&access_state)) {
         if requires_browser_session(&path) {
@@ -109,6 +237,11 @@ pub(super) async fn authenticate(
                     .extensions_mut()
                     .insert(crate::identity::AuthenticatedPrincipal::legacy_shared_key());
             }
+            attach_inference_admission_seed(
+                &mut request,
+                inference_lease.take(),
+                prepublication_facts.take(),
+            );
             return next.run(request).await;
         }
         state.record_security_event(
@@ -142,6 +275,11 @@ pub(super) async fn authenticate(
         }
         let mut request = request;
         request.extensions_mut().insert(principal);
+        attach_inference_admission_seed(
+            &mut request,
+            inference_lease.take(),
+            prepublication_facts.take(),
+        );
         return next.run(request).await;
     }
     if personal_credential_allowed(&path) && token_candidate.is_some() {
@@ -304,6 +442,11 @@ pub(super) async fn authenticate(
             kind: crate::identity::PrincipalKind::BrowserSession,
         });
     request.extensions_mut().insert(principal);
+    attach_inference_admission_seed(
+        &mut request,
+        inference_lease.take(),
+        prepublication_facts.take(),
+    );
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -673,15 +816,24 @@ pub(super) async fn admit_inference_body(
         return next.run(request).await;
     }
     let surface = surface_for_path(request.uri().path());
-    let lease = match state.runtime.acquire().await {
-        Ok(lease) => lease,
-        Err(error) => {
-            return error_body_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                surface,
-                endpoint_error_body(surface, &error.to_string()),
-            );
+    let seed = request
+        .extensions_mut()
+        .remove::<std::sync::Arc<InferenceAdmissionSeed>>();
+    let active_generation_id = state.runtime.active_slot().generation_id();
+    let (lease, mut prepublication_facts) = match seed {
+        Some(seed) if seed.matches_active_generation(active_generation_id) => {
+            (std::sync::Arc::clone(&seed.lease), seed.facts.clone())
         }
+        Some(_) | None => match state.runtime.acquire().await {
+            Ok(lease) => (std::sync::Arc::new(lease), None),
+            Err(error) => {
+                return error_body_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    surface,
+                    endpoint_error_body(surface, &error.to_string()),
+                );
+            }
+        },
     };
     let Ok(limit) = usize::try_from(lease.generation().config().server.max_request_body_bytes)
     else {
@@ -719,22 +871,43 @@ pub(super) async fn admit_inference_body(
             );
         };
         let routing_policy_service = lease.generation().inference().routing_policy_service();
-        // One acquisition reads the member policy's revision, the routing
-        // policy's revision, and the funding facts the request already needs.
-        let facts = match crate::request::admission_facts::read(
-            &service,
-            routing_policy_service.as_ref(),
-            user_id,
-            state.server.accounting_enabled(),
-        )
-        .await
-        {
-            Ok(facts) => facts,
-            Err(_) => {
-                return policy_snapshot_error_response(
-                    surface,
-                    crate::coordinator::EndpointError::Internal,
-                );
+        let facts = if let Some(facts) = prepublication_facts.take() {
+            facts
+        } else {
+            // A browser session, or a request whose authentication lease was
+            // unavailable, reaches this point without pre-read facts. Certify
+            // only now, after authentication, and before issuing any admission
+            // fact statement.
+            let global_policy = crate::request::resolve_effective_policy(
+                active_fairness,
+                None,
+                lease.generation().capacity().is_declared_public(),
+            );
+            let certified = state
+                .admission_fairness
+                .certify_global_refusal(global_policy, Instant::now());
+            if let Some(crate::request::AdmissionFairnessDecision::Limited {
+                retry_after_seconds,
+                scope,
+            }) = certified
+            {
+                return fairness_limited_response(surface, retry_after_seconds, scope);
+            }
+            match crate::request::admission_facts::read(
+                &service,
+                routing_policy_service.as_ref(),
+                user_id,
+                state.server.accounting_enabled(),
+            )
+            .await
+            {
+                Ok(facts) => facts,
+                Err(_) => {
+                    return policy_snapshot_error_response(
+                        surface,
+                        crate::coordinator::EndpointError::Internal,
+                    );
+                }
             }
         };
         // A cached member policy that carries the probed revision is served
@@ -765,7 +938,11 @@ pub(super) async fn admit_inference_body(
                 lease.generation().config().deployment_profile(),
             ),
         ));
-        admission.token_rate = Some(state.token_rate.clone());
+        admission.token_rate = Some(
+            state
+                .token_rate
+                .with_max_tracked_principals(active_fairness.max_tracked_principals),
+        );
         admission.routing_policy = facts.routing_policy;
         // The rate buckets follow the source that will most likely fund the
         // request. It is a prediction only: money and concurrency are decided by
@@ -773,6 +950,22 @@ pub(super) async fn admit_inference_body(
         // for an unattributable caller, the member's own assignment set applies and
         // no extra read is issued.
         admission.predicted_source = facts.predicted_source;
+    } else {
+        let global_policy = crate::request::resolve_effective_policy(
+            active_fairness,
+            None,
+            lease.generation().capacity().is_declared_public(),
+        );
+        let certified = state
+            .admission_fairness
+            .certify_global_refusal(global_policy, Instant::now());
+        if let Some(crate::request::AdmissionFairnessDecision::Limited {
+            retry_after_seconds,
+            scope,
+        }) = certified
+        {
+            return fairness_limited_response(surface, retry_after_seconds, scope);
+        }
     }
     let profile_minute_rate = match admission.policy.as_ref() {
         Some(policy) => {
@@ -890,7 +1083,9 @@ pub(super) async fn admit_inference_body(
         }
     }
     let collected = Bytes::from(collected);
-    request.extensions_mut().insert(Arc::new(lease));
+    request
+        .extensions_mut()
+        .insert(std::sync::Arc::clone(&lease));
     request.extensions_mut().insert(Arc::new(reservation));
     request.extensions_mut().insert(admission);
     *request.body_mut() = Body::from(collected);
@@ -1113,9 +1308,10 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeploymentProfile, fixed_key, is_public_model_page_path, is_public_site_path,
-        is_unconditionally_public, legacy_server_key_allowed, personal_credential_allowed,
-        provided_api_key, requires_auth, sign_in_handoff_applies, verify_api_key,
+        DeploymentProfile, fixed_key, generation_seed_matches, is_public_model_page_path,
+        is_public_site_path, is_unconditionally_public, legacy_server_key_allowed,
+        personal_credential_allowed, provided_api_key, requires_auth, sign_in_handoff_applies,
+        verify_api_key,
     };
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -1128,6 +1324,19 @@ mod tests {
         assert!(!legacy_server_key_allowed(Some("admin_initialized")));
         assert!(!legacy_server_key_allowed(Some("managed")));
         assert!(!legacy_server_key_allowed(None));
+    }
+
+    #[test]
+    fn an_admission_seed_is_reused_only_for_its_still_active_generation() {
+        assert!(generation_seed_matches(7, 7, 7));
+        assert!(
+            !generation_seed_matches(7, 7, 8),
+            "a reload makes the old lease's admission facts stale for the new active generation"
+        );
+        assert!(
+            !generation_seed_matches(7, 8, 8),
+            "a seed cannot be paired with a different lease"
+        );
     }
 
     #[test]

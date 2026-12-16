@@ -125,8 +125,12 @@ persisted. Session lookup is by selector followed by a constant-time digest
 comparison, so a stolen selector alone is not a session.
 
 Session rows carry a 7-day expiry, a 12-hour idle-use window, and an explicit
-revocation timestamp. `last_used_at` is refreshed at most once every 15
-minutes. Both cookies are `HttpOnly; SameSite=Lax`, and both gain `Secure`
+revocation timestamp. A session check is one read-only `ReadKind::Session`
+acquisition (`web_session::authenticate`); the `last_used_at` refresh runs as
+a separate acquisition only when it is due, at most once every 15 minutes,
+and a refresh write failure still fails authentication closed. The idle
+window is one shared constant (`SESSION_IDLE_WINDOW`) for authentication, the
+session fence, and retention disposition. Both cookies are `HttpOnly; SameSite=Lax`, and both gain `Secure`
 when the request is determined to be secure. The CSRF cookie is deliberately
 not `Strict`: a `Strict` cookie is withheld on a cross-site top-level
 navigation, so a deep-linked operator's page would arrive without it, and the

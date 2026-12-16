@@ -132,7 +132,8 @@ async fn fixture(
             mode: "none".to_owned(),
             ..Default::default()
         },
-        max_connections: 32,
+        // The two enabled direct-route accounts share one physical pool.
+        max_connections: 64,
         pool_timeout_s: 10.0,
         ..Default::default()
     };

@@ -213,6 +213,7 @@ async fn failed_finalization_keeps_old_transport_open_and_isolated() {
     let publication = publish(&process, &manager, 1, 2).await;
     supervisor
         .register(command)
+        .await
         .expect("retained command registers");
     assert_eq!(publication.old_slot.terminal_reference_count(), 1);
     drop(lease);

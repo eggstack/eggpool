@@ -234,7 +234,14 @@ pub(super) async fn handle_finite_compact(
                 .await
             {
                 Ok(_) => (status, outgoing, body).into_response(),
-                Err(_) => {
+                Err(error) => {
+                    // The accepted terminal completion did not converge on
+                    // the live instance; the explicit failure surface stays
+                    // and the durable request remains reconcilable.
+                    tracing::error!(
+                        class = error.class(),
+                        "compact finalization did not converge on the live instance"
+                    );
                     let detail = endpoint_error_body(surface, "Finalization failed");
                     error_body_response_with_proxy_request_id(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -333,7 +340,14 @@ async fn finish_finite_execution(
         .await
     {
         Ok(_) => (status, outgoing, body).into_response(),
-        Err(_) => {
+        Err(error) => {
+            // The accepted terminal completion did not converge on the live
+            // instance; the explicit failure surface stays and the durable
+            // request remains reconcilable.
+            tracing::error!(
+                class = error.class(),
+                "finite finalization did not converge on the live instance"
+            );
             let detail = endpoint_error_body(surface, "Finalization failed");
             error_body_response_with_proxy_request_id(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -371,12 +385,17 @@ async fn finish_stream_execution(
         }
         // Best-effort: terminal convergence for the already-returned error
         // envelope; the client response is fixed above.
-        if execution
+        if let Err(error) = execution
             .complete(crate::coordinator::DownstreamResult::Delivered)
             .await
-            .is_err()
         {
-            tracing::warn!("stream error envelope finalization was lost");
+            // The error envelope is already fixed; the durable request is
+            // not lost, only deferred to reconciliation.
+            tracing::error!(
+                class = error.class(),
+                "stream error-envelope finalization did not converge on the live \
+                 instance; the durable request remains for reconciliation"
+            );
         }
         return (status, outgoing, error_body).into_response();
     }
@@ -395,19 +414,12 @@ async fn finish_stream_execution(
         let _lease = lease;
         let mut execution = execution;
         execution.mark_started();
-        loop {
+        let terminal = loop {
             tokio::select! {
                 _ = sender.closed() => {
                     // Client disconnected while awaiting upstream: stop
                     // pulling and finalize as cancelled.
-                    if execution
-                        .complete(crate::coordinator::DownstreamResult::Cancelled)
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!("cancelled-stream finalization was lost");
-                    }
-                    break;
+                    break crate::coordinator::DownstreamResult::Cancelled;
                 }
                 chunk = execution.next_chunk() => match chunk {
                 Some(Ok(chunk)) => {
@@ -420,19 +432,13 @@ async fn finish_stream_execution(
                                 "usage metrics coalescer dropped a cancelled-stream usage event"
                             );
                         }
-                        if execution
-                            .complete(crate::coordinator::DownstreamResult::Cancelled)
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!("cancelled-stream finalization was lost");
-                        }
-                        break;
+                        break crate::coordinator::DownstreamResult::Cancelled;
                     }
                 }
                 None => {
-                    // Best-effort: terminal usage/finalization after the stream
-                    // ends; the downstream body is already fixed.
+                    // Best-effort: terminal usage after the stream ends; the
+                    // downstream body is already fixed, and finalization runs
+                    // once the body is closed below.
                     if let Some(metrics) = &metrics
                         && let Some(event) = execution.usage_metric_event()
                         && metrics.record_usage_async(event).await.is_err()
@@ -441,14 +447,7 @@ async fn finish_stream_execution(
                             "usage metrics coalescer dropped a delivered-stream usage event"
                         );
                     }
-                    if execution
-                        .complete(crate::coordinator::DownstreamResult::Delivered)
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!("delivered-stream finalization was lost");
-                    }
-                    break;
+                    break crate::coordinator::DownstreamResult::Delivered;
                 }
                 Some(Err(_)) => {
                     // Midstream decode/transport failure after partial bytes is
@@ -463,17 +462,24 @@ async fn finish_stream_execution(
                             "usage metrics coalescer dropped a failed-stream usage event"
                         );
                     }
-                    if execution
-                        .complete(crate::coordinator::DownstreamResult::Cancelled)
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!("failed-stream finalization was lost");
-                    }
-                    break;
+                    break crate::coordinator::DownstreamResult::Cancelled;
                 }
                 }
             }
+        };
+        // End the downstream body before waiting for a finalization slot, so
+        // capacity backpressure never holds the client's stream open. The
+        // generation lease stays held until finalization returns.
+        drop(sender);
+        if let Err(error) = execution.complete(terminal).await {
+            // A completion the supervisor accepted is never described as
+            // lost: the durable request stays reconcilable, and the failure
+            // is classified without identifiers or raw detail.
+            tracing::error!(
+                class = error.class(),
+                "stream finalization did not converge on the live instance; the \
+                 durable request remains for reconciliation"
+            );
         }
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);

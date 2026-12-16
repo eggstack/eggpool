@@ -63,6 +63,10 @@ pub struct QualificationDbSnapshot {
     pub admission_reads: u64,
     /// The credential acquisitions the instance made.
     pub credential_reads: u64,
+    /// Inference acquisitions that compose credential and admission facts.
+    pub credential_admission_reads: u64,
+    /// Read-only browser-session authentication acquisitions.
+    pub session_reads: u64,
     #[cfg(feature = "qualification-persist-journal")]
     pub worker_io_attribution: QualificationWorkerIoAttribution,
     pub checkpoint_maintenance: QualificationCheckpointMaintenance,
@@ -259,7 +263,8 @@ impl QualificationCollector {
             dropped_records: self.dropped_records.load(Ordering::Relaxed),
             admission_reads: 0,
             credential_reads: 0,
-            #[cfg(feature = "qualification-persist-journal")]
+            credential_admission_reads: 0,
+            session_reads: 0,
             #[cfg(feature = "qualification-persist-journal")]
             worker_io_attribution: QualificationWorkerIoAttribution {
                 failed: self.worker_io_failure.load(Ordering::Relaxed) > 0,

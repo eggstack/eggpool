@@ -1209,4 +1209,21 @@ mod tests {
             ReloadDisposition::RestartRequired
         );
     }
+
+    #[test]
+    fn admission_fairness_principal_bound_changes_are_live() {
+        let old = Config::default();
+        let mut new = old.clone();
+        new.admission_fairness.max_tracked_principals = 8_192;
+
+        let transition = classify_transition(&old, &new).expect("classify transition");
+        let changes = &transition.diff().changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "admission_fairness.max_tracked_principals");
+        assert_eq!(changes[0].disposition, ReloadDisposition::Live);
+        assert_eq!(
+            disposition_for("admission_fairness.max_tracked_principals"),
+            ReloadDisposition::Live
+        );
+    }
 }

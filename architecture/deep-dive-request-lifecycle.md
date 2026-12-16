@@ -113,16 +113,28 @@ adapts the response, and converges durable state.
   `NativeFeatureSummary` counts only). `body.rs::encode_compact_json` is the
   single deterministic encoder; `limits.rs` owns overflow-safe token, media,
   and output-token estimates.
-- The managed hot path acquires the storage gate twice before publication: one
-  credential read that carries the access state and, when the access state
-  permits it, the personal credential, and one fused admission read
-  (`request/admission_facts.rs`) that carries the member-policy revision, the
+- A managed inference request acquires the storage gate once before
+  publication: the authentication middleware pins the active generation, then
+  one `ReadKind::CredentialAdmission` acquisition composes the access-state
+  and optional personal-credential read (`identity.rs`) with the
+  admission-facts read (`request/admission_facts.rs`: member-policy revision,
   routing-policy revision, and the funding-source facts the request already
-  needs. Each fact keeps its owner and its owner keeps its SQL; the composer
+  needs). Each fact keeps its owner and its owner keeps its SQL; the composer
   only sequences the owner-supplied connection-level reads inside one
-  acquisition. The revision probes stay per request, a cached snapshot that
-  does not carry the probed revision is left to the owner's own rebuild path,
-  and no fact survives the request that read it.
+  acquisition. The request-local seed carries that lease and those facts into
+  `admit_inference_body`; when the active generation has moved, or the lease
+  could not be acquired at authentication, the body path re-acquires and
+  re-reads admission facts rather than reusing stale policy. Browser-session
+  authentication uses one read-only `ReadKind::Session` acquisition and a
+  separate refresh acquisition only when `last_used_at` is older than 15
+  minutes. Before the admission-facts statement runs, a conservative
+  non-consuming `AdmissionFairnessLimiter::certify_global_refusal` may
+  short-circuit a provable global refusal; it falls back to the normal
+  `admit_at` path whenever a principal bucket or table-capacity outcome could
+  differ, never consumes a token, and is recomputed at the response boundary.
+  The revision probes stay per request, a cached snapshot that does not carry
+  the probed revision is left to the owner's own rebuild path, and no fact
+  survives the request that read it.
 - `AttemptPreparation` borrows generation/request data only synchronously;
   `PreparedUpstreamAttempt` is fully owned before `submit_once` is awaited
   (`coordinator/attempt.rs::prepare_borrowed`). Credentials render only at
@@ -157,6 +169,17 @@ adapts the response, and converges durable state.
   legacy/unattributed history. The worker survives caller cancellation and
   compensates lost delivery.
 - `FinalizationSupervisor::register`/`wait` retains terminal ownership;
+  registration is lossless at the job capacity: when the job map is full an
+  accepted completion waits for a released slot and re-checks duplicate and
+  compatibility under the jobs lock, so a burst above capacity converges on
+  the live instance rather than being refused. The waiting command owns its
+  finalization inputs; a cancellation or shutdown before admission releases
+  the selection claim, states that the durable attempt remains for startup
+  reconciliation, and never logs the completion as lost. `SupervisorSnapshot`
+  carries the bounded secret-free counters (`active_jobs`,
+  `waiting_registrations`, `capacity_waits`, `abandoned_registrations`,
+  `refused_registrations`, `failed_jobs`), and a capacity wave emits one
+  structured warning with scalar fields only.
   `DurableFinalizer::finalize_request` vs `finalize_failed_attempt` separate
   terminal from retry-cleanup convergence. `CrashReconciler::reconcile_once`
   converges crash leftovers to interrupted/released without replay or

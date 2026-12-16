@@ -17,7 +17,7 @@ Back to [Architecture](README.md). See also [overview.md §10](overview.md) and 
 | Name | Ownership | Default cadence | Gate |
 |---|---|---|---|
 | `catalog_refresh` | generation-leased (`ActiveGenerationLeased`) | 300s, no delay, not immediate | `models.refresh_interval_s` (0 disables) |
-| `retention_cleanup` | generation-leased (`ActiveGenerationLeased`) | 86400s, no delay, not immediate | `metrics.cleanup_interval_s`; one tick guarantees it retires eligible rows up to `metrics.cleanup_max_rows_per_pass`, stops on the target, an empty eligible set, or the maintenance time budget, and records the rows it retired in the runtime retention projection |
+| `retention_cleanup` | generation-leased (`ActiveGenerationLeased`) | 86400s, no delay, not immediate | `metrics.cleanup_interval_s`; one tick guarantees it retires eligible rows up to `metrics.cleanup_max_rows_per_pass`, stops on the target, an empty eligible set, or the maintenance time budget, also retires model-info observations past `[model_info].known_ttl_s` and browser sessions that can no longer authenticate (revoked, expired, or idle beyond the shared twelve-hour window), and records the rows it retired in the runtime retention projection |
 | `checkpoint` | process | 60s (`CHECKPOINT_POLL_INTERVAL_S`), immediate | always on |
 | `metrics_flush` | process | 30s interval, 5s delay, not immediate | skipped when `metrics.write_mode = "immediate"` |
 | `update_checker` | process | 86400s, immediate | `update_checker.enabled` (plus `include_update_checker` caller gate) |

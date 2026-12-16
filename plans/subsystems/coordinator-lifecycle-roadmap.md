@@ -73,6 +73,7 @@ own the filter and the refusal.
 
 - Durable publication handoff and post-commit compensation.
 - The typed attempt and provider-failure vocabulary.
+- M002: lossless terminal completion admission and bounded diagnostics when finalization capacity is saturated.
 
 ### Polish
 
@@ -222,6 +223,44 @@ Deferred work:
 - any change to the admission error vocabulary, which belongs to the
   admission owner.
 
+### Milestone 002 — Finalization capacity and never-lost completion
+
+Class: invariant
+
+Objective:
+
+A terminal completion the coordinator has accepted is never dropped because the in-process finalization supervisor is full. Every completed finite or streaming request either reaches durable finalization or leaves state the instance can state truthfully and reconcile; a response is never followed by a silent loss that leaves the request pending and its reservation active until restart.
+
+Dependencies:
+
+- No hard dependency. The finalization supervisor, the finite path, and the streaming path share one registration point; `deployment-capacity` M009 is the evidence this milestone attributes, not a dependency.
+
+Deliverable boundary:
+
+- lossless admission of terminal completion work under saturation, with an explicit bounded failure only when durable state cannot be written;
+- server-side attribution of the pending rows observed at client concurrency 1024/1025 under `deployment-capacity` M009, without claiming a cause the evidence does not show;
+- bounded, secret-free diagnostics and tests above the current 256-job capacity, including streaming completion and restart reconciliation;
+- no public status code, response header, retry rule, provider transport, schema, or configuration leaf unless the evidence requires it (then stop and re-evaluate).
+
+Identifier: `plans/implementation/coordinator-lifecycle/002-finalization-capacity-and-never-lost-completion.md`.
+
+User or operator value:
+
+A busy public instance does not leave completed requests stranded as pending with active reservations when terminal work arrives in a burst, and the operator can see which outcome occurred.
+
+Exit conditions:
+
+- the attribution work package records what caused the pending rows or states plainly what remains unproven;
+- a burst exceeding supervisor capacity leaves no accepted completion dropped: every completion durably finalizes or returns its typed failure and no request remains pending solely because of job-map saturation;
+- finite and streaming paths tested, restart reconciliation unchanged, strict Clippy, no-default parity, and the serial suite pass;
+- the closure record states what was not verified.
+
+Deferred work:
+
+- a durable finalization queue or cross-process ownership, which is an architecture/storage decision and needs its own accepted record;
+- runtime flavor, transport ceiling, or SQLite connection changes, which remain evidence-gated under ADR-0039 and ADR-0040;
+- admission refusal for a bounded publication queue, owned by another subsystem.
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: none. The milestone stores nothing and migrates nothing.
@@ -295,3 +334,4 @@ transport, wire codec, dependency, or configuration change.
 | Milestone | Status | Implementation plan | Closure record | Blockers |
 |---|---|---|---|---|
 | 001 — Content-coding integrity | closed | `plans/implementation/coordinator-lifecycle/001-content-coding-integrity.md` | `plans/closure/coordinator-lifecycle/001-status.md` | none. Implemented and closed at baseline `ef9e8975`. |
+| 002 — Finalization capacity and never-lost completion | closed | `plans/implementation/coordinator-lifecycle/002-finalization-capacity-and-never-lost-completion.md` | `plans/closure/coordinator-lifecycle/002-status.md` | none. |

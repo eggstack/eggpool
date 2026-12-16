@@ -1868,9 +1868,10 @@ mod tests {
     ///
     /// The posture is an independent axis, so the deployment profile stays
     /// `local` and the public prerequisites are exercised without the
-    /// operator-public profile's own prerequisites. Two enabled accounts at
-    /// thirty-two connections each reach the sixty-four connection fan-in a
-    /// declared public posture requires.
+    /// operator-public profile's own prerequisites. Enabled direct-route
+    /// accounts share one physical direct pool, so the provider's
+    /// `max_connections` of sixty-four reaches the physical fan-in a declared
+    /// public posture requires.
     fn capacity_config(posture: &str) -> Config {
         let mut config = Config::default();
         config.deployment.capacity = posture.to_owned();
@@ -1879,7 +1880,7 @@ mod tests {
             id: "provider".to_owned(),
             base_url: "http://127.0.0.1:1/v1".to_owned(),
             protocols: vec!["openai".to_owned()],
-            max_connections: 32,
+            max_connections: 64,
             pool_timeout_s: 10.0,
             ..Default::default()
         };

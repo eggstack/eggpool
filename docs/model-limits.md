@@ -171,7 +171,12 @@ Each principal's bucket is keyed by its authenticated user ID, so multiple
 agent credentials for one user share the same allowance. The global bucket,
 when configured, intersects the per-user rule. The per-principal rate is
 bounded to 1–60,000 requests per minute and the instance-wide rate to
-1–600,000; tracked principal state is bounded to 1–65,536 entries.
+1–600,000; tracked principal state is bounded to 1–65,536 entries. The same
+`max_tracked_principals` value bounds the short-window fairness table, the
+raw-body active-key table, the per-member policy snapshot cache
+(least-recently-used eviction), and the requested-tokens-per-second buckets
+(stale-first, then least-recently-seen eviction). A live reload applies the
+new bound to subsequent requests on the newly published generation.
 If the state table is full of recently active principals, a new principal is
 rejected with 429 until stale state can be reclaimed; EggPool does not evict a
 live bucket to grant extra traffic. Limiter state resets on restart, while

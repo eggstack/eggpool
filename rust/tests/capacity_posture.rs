@@ -33,17 +33,32 @@ enum Admission {
     Principal,
 }
 
+/// How the fixture's enabled accounts reach the provider.
+#[derive(Clone, Copy)]
+enum FanIn {
+    /// Every enabled account shares the provider's single direct pool.
+    Direct(u32),
+    /// Every enabled account resolves a proxied pool of its own.
+    Proxied(u32),
+}
+
 /// A configuration body with one provider and the named capacity leaf.
 ///
 /// The deployment profile stays `local`: the posture is an independent axis,
 /// so the public prerequisites are exercised without dragging the
-/// operator-public profile's own prerequisites into the fixture.
+/// operator-public profile's own prerequisites into the fixture. `fan_in`
+/// states how the enabled accounts reach the provider: either they share one
+/// direct pool, or each one resolves a proxied pool of its own.
 fn config_body(
     capacity: &str,
     accounts: usize,
+    fan_in: FanIn,
     pool_timeout_s: f64,
     admission: Admission,
 ) -> String {
+    let max_connections = match fan_in {
+        FanIn::Direct(connections) | FanIn::Proxied(connections) => connections,
+    };
     let mut body = String::new();
     body.push_str("[deployment]\nprofile = \"local\"\n");
     if !capacity.is_empty() {
@@ -55,12 +70,16 @@ fn config_body(
     body.push_str("base_url = \"https://provider-a.invalid/v1\"\n");
     body.push_str("protocols = [\"openai\"]\n");
     body.push_str(&format!(
-        "max_connections = 32\npool_timeout_s = {pool_timeout_s}\n\n"
+        "max_connections = {max_connections}\npool_timeout_s = {pool_timeout_s}\n\n"
     ));
     for index in 0..accounts {
         body.push_str(&format!(
-            "[[providers.provider-a.accounts]]\nname = \"account-{index}\"\nenabled = true\n\n"
+            "[[providers.provider-a.accounts]]\nname = \"account-{index}\"\nenabled = true\n"
         ));
+        if matches!(fan_in, FanIn::Proxied(_)) {
+            body.push_str("proxy_url = \"direct://\"\n");
+        }
+        body.push('\n');
     }
     body.push_str("[providers.provider-a.auth]\nmode = \"none\"\n");
     match admission {
@@ -100,7 +119,10 @@ fn check_config(path: &Path) -> (bool, String) {
 #[test]
 fn an_absent_capacity_leaf_inherits_the_local_posture() {
     let directory = tempdir().expect("temporary directory");
-    let path = write_config(directory.path(), &config_body("", 1, 30.0, Admission::None));
+    let path = write_config(
+        directory.path(),
+        &config_body("", 1, FanIn::Direct(32), 30.0, Admission::None),
+    );
     let (success, output) = check_config(&path);
     assert!(success, "check-config failed: {output}");
     assert!(
@@ -118,7 +140,7 @@ fn a_declared_local_posture_is_reported_as_declared() {
     let directory = tempdir().expect("temporary directory");
     let path = write_config(
         directory.path(),
-        &config_body("local", 1, 30.0, Admission::None),
+        &config_body("local", 1, FanIn::Direct(32), 30.0, Admission::None),
     );
     let (success, output) = check_config(&path);
     assert!(success, "check-config failed: {output}");
@@ -135,11 +157,11 @@ fn a_declared_local_posture_is_reported_as_declared() {
 #[test]
 fn a_declared_public_posture_with_satisfied_prerequisites_is_reported_as_declared() {
     let directory = tempdir().expect("temporary directory");
-    // Two enabled accounts at the default 32 connections reach the 64
-    // connection fan-in the public posture requires.
+    // One physical direct pool of 64 connections reaches the 64-connection
+    // fan-in the public posture requires.
     let path = write_config(
         directory.path(),
-        &config_body("public", 2, 10.0, Admission::Global),
+        &config_body("public", 1, FanIn::Direct(64), 10.0, Admission::Global),
     );
     let (success, output) = check_config(&path);
     assert!(success, "check-config failed: {output}");
@@ -163,7 +185,7 @@ fn a_declared_public_posture_accepts_the_half_the_code_owned_default_supplies() 
     let directory = tempdir().expect("temporary directory");
     let path = write_config(
         directory.path(),
-        &config_body("public", 2, 10.0, Admission::Principal),
+        &config_body("public", 2, FanIn::Proxied(32), 10.0, Admission::Principal),
     );
     let (success, output) = check_config(&path);
     assert!(success, "check-config failed: {output}");
@@ -176,17 +198,20 @@ fn a_declared_public_posture_accepts_the_half_the_code_owned_default_supplies() 
 #[test]
 fn a_declared_public_posture_without_enough_fan_in_is_refused() {
     let directory = tempdir().expect("temporary directory");
+    // Two enabled direct accounts share one 32-connection pool, which is the
+    // fixture the previous account-multiplied arithmetic accepted.
     let path = write_config(
         directory.path(),
-        &config_body("public", 1, 10.0, Admission::Global),
+        &config_body("public", 2, FanIn::Direct(32), 10.0, Admission::Global),
     );
     let (success, output) = check_config(&path);
-    assert!(!success, "a short fan-in must fail: {output}");
+    assert!(!success, "a shared 32-connection pool must fail: {output}");
     assert!(
         output.contains("providers.<id>.max_connections"),
         "{output}"
     );
     assert!(output.contains("64"), "{output}");
+    assert!(output.contains("physical"), "{output}");
     assert!(
         output.contains("capacity posture"),
         "the refusal names the posture: {output}"
@@ -202,7 +227,7 @@ fn a_declared_public_posture_with_a_slow_pool_wait_is_refused() {
     let directory = tempdir().expect("temporary directory");
     let path = write_config(
         directory.path(),
-        &config_body("public", 2, 30.0, Admission::Global),
+        &config_body("public", 2, FanIn::Direct(64), 30.0, Admission::Global),
     );
     let (success, output) = check_config(&path);
     assert!(!success, "a slow pool wait must fail: {output}");
@@ -214,7 +239,7 @@ fn a_declared_public_posture_without_an_admission_rate_is_refused() {
     let directory = tempdir().expect("temporary directory");
     let path = write_config(
         directory.path(),
-        &config_body("public", 2, 10.0, Admission::None),
+        &config_body("public", 2, FanIn::Direct(64), 10.0, Admission::None),
     );
     let (success, output) = check_config(&path);
     assert!(!success, "a missing admission rate must fail: {output}");
@@ -233,7 +258,7 @@ fn an_unknown_capacity_value_lists_the_accepted_vocabulary() {
     let directory = tempdir().expect("temporary directory");
     let path = write_config(
         directory.path(),
-        &config_body("datacenter", 1, 30.0, Admission::None),
+        &config_body("datacenter", 1, FanIn::Direct(32), 30.0, Admission::None),
     );
     let (success, output) = check_config(&path);
     assert!(!success, "an unknown posture must fail: {output}");
@@ -276,7 +301,9 @@ fn the_serving_process_prints_the_scenario_line_with_the_check_config_indent() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
     let port = listener.local_addr().expect("bound address").port();
     drop(listener);
-    let body = config_body("public", 2, 10.0, Admission::Global)
+    // Two proxied accounts at 32 connections each reach the same physical
+    // fan-in as one direct pool of 64.
+    let body = config_body("public", 2, FanIn::Proxied(32), 10.0, Admission::Global)
         .replace("port = 11300", &format!("port = {port}"));
     let path = write_config(directory.path(), &body);
 
@@ -336,5 +363,112 @@ fn the_serving_process_prints_the_scenario_line_with_the_check_config_indent() {
     assert!(
         line.contains("scenario concurrency = 20 requests."),
         "the startup line carries the same scenario facts: {line:?}"
+    );
+}
+
+/// The serve path loads the configuration through the same owner
+/// `check-config` uses, so its refusal is readable without starting a server.
+fn serve_load_refusal(path: &Path) -> Option<String> {
+    let content = fs::read(path).expect("config read");
+    match Config::from_toml_bytes(path, content.as_slice()) {
+        Ok(config) => config.capacity().err().map(|error| error.to_string()),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
+#[test]
+fn a_direct_only_shortfall_is_refused_by_check_config_and_by_serve() {
+    let directory = tempdir().expect("temporary directory");
+    // Two enabled direct accounts share one 32-connection pool, so the
+    // physical fan-in is 32 rather than the 64 the old arithmetic claimed.
+    let body = config_body("public", 2, FanIn::Direct(32), 10.0, Admission::Global);
+    let path = write_config(directory.path(), &body);
+
+    let (success, output) = check_config(&path);
+    assert!(!success, "a shared 32-connection pool must fail: {output}");
+    assert!(
+        output.contains("providers.<id>.max_connections"),
+        "{output}"
+    );
+    assert!(output.contains("physical"), "{output}");
+
+    let refusal = serve_load_refusal(&path).expect("the serve path refuses the shortfall");
+    assert!(
+        refusal.contains("providers.<id>.max_connections"),
+        "{refusal}"
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_eggpool"))
+        .arg("--config")
+        .arg(&path)
+        .args(["serve", "--as-root"])
+        .current_dir(directory.path())
+        .env("EGGPOOL_RUNTIME_DIR", directory.path())
+        .env("EGGPOOL_PID_FILE", directory.path().join("eggpool.pid"))
+        .output()
+        .expect("serve runs");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "serve must refuse: {combined}");
+    assert!(
+        combined.contains("providers.<id>.max_connections"),
+        "{combined}"
+    );
+}
+
+#[test]
+fn a_proxied_pair_is_accepted_by_check_config_and_by_serve() {
+    let directory = tempdir().expect("temporary directory");
+    // Two enabled accounts, each resolving its own 32-connection pool: the
+    // physical fan-in is 64 without any single pool reaching the
+    // threshold. The scenario-line test above starts the serving process
+    // with this same fixture.
+    let body = config_body("public", 2, FanIn::Proxied(32), 10.0, Admission::Global);
+    let path = write_config(directory.path(), &body);
+
+    let (success, output) = check_config(&path);
+    assert!(success, "check-config failed: {output}");
+    assert!(
+        output.contains("Capacity posture: public (declared)"),
+        "{output}"
+    );
+    assert_eq!(serve_load_refusal(&path), None, "serve accepts the pair");
+}
+
+/// The capacity prerequisite is resolved inside configuration validation
+/// before provider validation, so a shortfall is reported first. That
+/// ordering must not hide the proxy reference's own configuration error: it
+/// is reported by its existing owner as soon as the capacity prerequisite
+/// holds.
+#[test]
+fn a_capacity_refusal_does_not_hide_the_owning_configuration_error() {
+    let directory = tempdir().expect("temporary directory");
+    let with_broken_proxy = |fan_in: FanIn| {
+        config_body("public", 2, fan_in, 10.0, Admission::Global).replace(
+            "[providers.provider-a.auth]",
+            "[[providers.provider-a.accounts]]\nname = \"broken\"\nenabled = true\n\
+             proxy = \"missing-pool\"\n\n[providers.provider-a.auth]",
+        )
+    };
+
+    let path = write_config(directory.path(), &with_broken_proxy(FanIn::Direct(32)));
+    let (success, output) = check_config(&path);
+    assert!(!success, "the shortfall is refused: {output}");
+    assert!(
+        output.contains("providers.<id>.max_connections"),
+        "the capacity refusal is reported first: {output}"
+    );
+
+    // Doubling the shared pool satisfies the prerequisite, so the owning
+    // configuration error is reported instead.
+    let path = write_config(directory.path(), &with_broken_proxy(FanIn::Direct(64)));
+    let (success, output) = check_config(&path);
+    assert!(!success, "the proxy reference is refused: {output}");
+    assert!(
+        output.contains("unknown proxy"),
+        "the configuration error is not lost: {output}"
     );
 }

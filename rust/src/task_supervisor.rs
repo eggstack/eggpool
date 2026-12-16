@@ -682,7 +682,7 @@ impl TaskCallbackRegistry {
                         routing_decision_days: config.metrics.routing_decision_retain_days,
                         rollup_days: config.metrics.rollup_retain_days,
                         price_snapshot_days: 180,
-                        model_info_observation_days: config.model_info.known_ttl_s,
+                        model_info_observation_seconds: config.model_info.known_ttl_s,
                         max_rows_per_batch: config.maintenance.max_rows_per_batch,
                         max_batches: config.maintenance.max_batches_per_tick,
                         // `Duration::from_secs_f64` panics on a non-finite or
@@ -783,7 +783,7 @@ impl TaskCallbackRegistry {
                         .create(&database)
                         .await
                         .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
-                    let _ = service.prune(retain_count);
+                    let _ = service.prune_async(retain_count).await;
                     Ok(())
                 }
             }),
