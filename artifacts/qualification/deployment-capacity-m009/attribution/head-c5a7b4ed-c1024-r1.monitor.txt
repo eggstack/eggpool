@@ -5,7 +5,7 @@ LOADAVG_BEFORE=0.00 0.02 0.06 1/169 164329
 VMSTAT_BEFORE= 0  0      0 14943844 138832 1046516    0    0     0     0  112   66  0  0 100  0  0  0
 SERVER_PID=164371
 SERVER_EXE=/var/tmp/eg-m009/bin/eggpool-head-c5a7b4ed
-SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-head-c5a7b4ed --config /var/tmp/eg-m009/db/tmp/eggpool-q008-fgivbjvm/config.toml serve --verbose 
+SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-head-c5a7b4ed --config /var/tmp/eg-m009/db/tmp/eggpool-q008-fgivbjvm/config.toml serve --verbose
 FIRST_THREADS=2
 PEAK_THREADS=6
 DB_SNAPSHOT=present total_requests=2159 pending_requests=104 active_reservations=104

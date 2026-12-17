@@ -1837,9 +1837,7 @@ third",
         );
         assert!(
             body_paragraphs(
-                "   
-
-  "
+                "\x20\x20\x20\n\n  "
             )
             .is_empty()
         );

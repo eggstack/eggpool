@@ -1045,4 +1045,3 @@ Stop and report rather than improvise when:
   record names it as an out-of-scope finding.
 - **Untracked `artifacts/` stay untracked.** Four research directories are
   present in this worktree; they are not part of any milestone commit.
-

@@ -5,7 +5,7 @@ LOADAVG_BEFORE=0.09 0.20 0.16 1/172 124433
 VMSTAT_BEFORE= 0  0      0 15118896 121916 865560    0    0     0     0   81   40  0  0 100  0  0  0
 SERVER_PID=124470
 SERVER_EXE=/var/tmp/eg-m009/bin/eggpool-ctl-rt0-c1024
-SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-ctl-rt0-c1024 --config /var/tmp/eg-m009/db/tmp/eggpool-q008-90a8rjfl/config.toml serve --verbose 
+SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-ctl-rt0-c1024 --config /var/tmp/eg-m009/db/tmp/eggpool-q008-90a8rjfl/config.toml serve --verbose
   Serving capacity: runtime = single-threaded; max connections = 1024; max in-flight requests = 1024.
 FIRST_THREADS=2
 PEAK_THREADS=8
