@@ -10,16 +10,16 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-3--volume-proportional-retention`
 
-Repository baseline reviewed: `a1a6a2f9` on branch
+Repository baseline reviewed: `e3b81199` on branch
 `feat/routing-exposure-provider-family-correction`. The plan's stated baseline
-`9c583f9e` is its ancestor. The milestone was developed alongside M001 and
+`5d78693a` is its ancestor. The milestone was developed alongside M001 and
 M002 and committed after them; the three milestones touch disjoint files, so
 M003's evidence is produced on a tree that carries M001's and M002's
 closures.
 
 Implementation commits or pull requests:
 
-- `a1a6a2f9` — the implementation commit for M003: the row target and the
+- `e3b81199` — the implementation commit for M003: the row target and the
   stop conditions in `rust/src/db/connection.rs`, the retention projection
   in `rust/src/runtime_lifecycle/retention.rs` and
   `rust/src/runtime_lifecycle/diagnostics.rs`, the process wiring in

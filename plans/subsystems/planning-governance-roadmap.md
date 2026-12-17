@@ -234,4 +234,4 @@ guards that keep both true.
 |---|---|---|---|---|
 | 1 bootstrap | closed | `plans/implementation/planning-governance/001-planning-convention-bootstrap.md` | `plans/closure/planning-governance/001-status.md` | — |
 | 2 review index, ownership, and census reconciliation | closed | `plans/implementation/planning-governance/002-architecture-index-ownership-and-census-reconciliation.md` | `plans/closure/planning-governance/002-status.md` | none |
-| 3 milestone identifier and closure-claim discipline | closed | `plans/implementation/planning-governance/003-milestone-identifier-and-closure-claim-discipline.md` | `plans/closure/planning-governance/003-status.md` | none; the historical cross-subsystem sweep stays open as a recorded finding. Implemented and closed at baseline `53b9b85f`. |
+| 3 milestone identifier and closure-claim discipline | closed | `plans/implementation/planning-governance/003-milestone-identifier-and-closure-claim-discipline.md` | `plans/closure/planning-governance/003-status.md` | none; the historical cross-subsystem sweep stays open as a recorded finding. Implemented and closed at baseline `6e403f31`. |

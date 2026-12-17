@@ -10,16 +10,16 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-4--public-code-owned-admission-defaults`
 
-Repository baseline reviewed: `cf1bf521` on branch
+Repository baseline reviewed: `7c6b687d` on branch
 `feat/routing-exposure-provider-family-correction`. The plan's stated baseline
-is the deployment-capacity M001 closure commit `3ca5f04a`, which is its
+is the deployment-capacity M001 closure commit `c7aaf1b9`, which is its
 ancestor. M001, M002, and M003 were closed before this milestone was
 implemented, so its evidence is produced on a tree that carries all three
 closures.
 
 Implementation commits or pull requests:
 
-- `56cbe8e3` — the implementation commit for M004: the two
+- `2c02da30` — the implementation commit for M004: the two
   code-owned constants and the declared-public predicate in
   `rust/src/deployment.rs`, the rate resolver in
   `rust/src/request/admission_fairness.rs`, the posture projection in
@@ -31,7 +31,7 @@ Implementation commits or pull requests:
   `rust/tests/public_admission_defaults.rs`, the tooling guards in
   `tests/tooling/test_deployment_profile_vocabulary.py`, the operator
   template, the runtime asset manifest, and the documentation files.
-- `d7bbfb3c` — the end-to-end console evidence for M004: the profiles page of
+- `d7ae52fc` — the end-to-end console evidence for M004: the profiles page of
   a running instance under a declared public posture is asserted to state the
   effective ceiling, and the startup notice is asserted to read the posture
   the generation carries.

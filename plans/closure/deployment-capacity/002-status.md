@@ -10,15 +10,15 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-2--one-fused-admission-read`
 
-Repository baseline reviewed: `3ca5f04a` on branch
+Repository baseline reviewed: `c7aaf1b9` on branch
 `feat/routing-exposure-provider-family-correction`. The plan's stated baseline
-`9c583f9e` is its ancestor. The milestone was developed alongside M001 and
+`5d78693a` is its ancestor. The milestone was developed alongside M001 and
 committed after it; the two milestones touch disjoint files, so M002's
 evidence is produced on a tree that carries M001's closure.
 
 Implementation commits or pull requests:
 
-- `273a92d7` — the implementation commit for M002: the connection-level
+- `2d338fd6` — the implementation commit for M002: the connection-level
   read helpers and the fused read in `rust/src/request/admission_facts.rs`,
   the access-state-and-credential acquisition in `rust/src/identity.rs`, the
   funding-source read in `rust/src/billing/funding_source.rs`, the read-kind

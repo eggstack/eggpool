@@ -2,7 +2,7 @@
 
 Status: closed
 
-The implementation is committed as `8a5c901a`. No CI run has been made, so
+The implementation is committed as `32573f62`. No CI run has been made, so
 every result below is a local run rather than CI truth.
 
 Source implementation plan:
@@ -18,12 +18,12 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-10--m009-evidence-claims-and-record-corrections`
 
-Repository baseline reviewed: `8ae55bd5` on branch
+Repository baseline reviewed: `9ba84c4b` on branch
 `feat/routing-exposure-provider-family-correction`, schema head v86.
 
 Implementation commits or pull requests:
 
-- `8a5c901a` — the milestone's only commit. It carries the runner's
+- `32573f62` — the milestone's only commit. It carries the runner's
   `--stabilization-seconds` flag with the stamped window and the failed-cell
   posture, the Rust serving-process test, the three tooling guards, the eight
   corrections in the M009 record, its evidence index, the M008 record's two
@@ -114,7 +114,7 @@ no corrective plan.
 
 ## 4. Verification executed
 
-All results below are local runs on this working tree at `8ae55bd5` plus
+All results below are local runs on this working tree at `9ba84c4b` plus
 the change set. No CI run was made.
 
 ```bash
@@ -264,7 +264,7 @@ No critical or high finding is open, and no corrective plan is named.
 
 ## 11. Roadmap disposition
 
-Closed as a corrective; the implementation is committed as `8a5c901a`. The
+Closed as a corrective; the implementation is committed as `32573f62`. The
 deployment-capacity roadmap records M010 in its milestone status table with
 this record's disposition and carries the implementation resolution. M009
 stays closed with its negative outcome, and `public-deployment` M008 stays

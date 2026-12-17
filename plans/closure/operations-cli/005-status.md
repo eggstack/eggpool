@@ -10,12 +10,12 @@ Source subsystem roadmap:
 
 - `plans/subsystems/operations-cli-roadmap.md#milestone-005--backup-archive-assembly-off-the-reactor`
 
-Repository baseline reviewed: `4571f26b` on branch `feat/routing-exposure-provider-family-correction`.
+Repository baseline reviewed: `595db2e4` on branch `feat/routing-exposure-provider-family-correction`.
 
 Implementation commits or pull requests:
 
 - None yet — the implementation and this record are uncommitted working-tree
-  changes on top of `4571f26b`. The commit that carries them also carries the
+  changes on top of `595db2e4`. The commit that carries them also carries the
   roadmap and registry rows.
 
 ## 1. Executive finding

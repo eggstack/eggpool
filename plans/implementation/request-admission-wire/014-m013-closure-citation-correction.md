@@ -2,7 +2,7 @@
 
 Status: ready
 
-Repository baseline: `8ae55bd5` (branch
+Repository baseline: `9ba84c4b` (branch
 `feat/routing-exposure-provider-family-correction`), schema head v86. This
 milestone claims no migration and no production behavior change.
 
@@ -72,7 +72,7 @@ three citations that belong to this record.
 
 ## 3. Current implementation evidence
 
-At `8ae55bd5`:
+At `9ba84c4b`:
 
 - `plans/closure/request-admission-wire/013-status.md:51` cites
   `rust/src/deployment.rs:307` and `rust/src/deployment.rs:318` for the

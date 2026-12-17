@@ -10,18 +10,18 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-5--storage-read-isolation-or-the-removal-of-its-promise`
 
-Repository baseline reviewed: `96b28433` on branch
+Repository baseline reviewed: `22d502d3` on branch
 `feat/routing-exposure-provider-family-correction`. The plan stated the
 baseline `b485a854`, which was the accepted-ADR commit before a local history
 rewrite and is no longer reachable; the implementation was written on top of
-`96b28433`, the commit that registers the plan and carries the accepted
-ADR-0038 as `b3709161`. The plan baseline line was corrected to `96b28433`
+`22d502d3`, the commit that registers the plan and carries the accepted
+ADR-0038 as `e27acb65`. The plan baseline line was corrected to `22d502d3`
 in the same commit, and every baseline citation the plan makes still
 resolves against that commit.
 
 Implementation commits or pull requests:
 
-- `13431564` — the commit that carries this record: the retired leaf and its
+- `5038c392` — the commit that carries this record: the retired leaf and its
   one-release tolerance in `rust/src/config.rs`, the
   removed reload row in `rust/src/config_reload_policy.rs`, the bounded
   startup notice and the `check-config` line in `rust/src/runtime.rs`, the
@@ -327,4 +327,4 @@ closed, and adds a closed-milestone row pointing at
 to `closed` and fills in the closure-record path; and
 `plans/implementation/deployment-capacity/005-storage-read-isolation-promise-removal.md`
 moves its status from `ready` to `implemented` and its stated baseline from
-the unreachable `b485a854` to `96b28433`.
+the unreachable `b485a854` to `22d502d3`.

@@ -14,7 +14,7 @@ Repository baseline reviewed: b407ea6c0fae08702f9cf68fe039ce4570d1e70a on branch
 
 Implementation commits or pull requests:
 
-- `7efa58bb011422ac1e5162d954d57f90361bde5a` — the canonical usage boundary cases: the Anthropic streaming validation arm, one total-token rule in the wire kernel, the three persistence points that store the reported total, and the two observation fixtures. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
+- `2eced181d4fd3325f6d24ce6cd6f7722145fcba3` — the canonical usage boundary cases: the Anthropic streaming validation arm, one total-token rule in the wire kernel, the three persistence points that store the reported total, and the two observation fixtures. The baseline reviewed for this milestone is `b407ea6c0fae08702f9cf68fe039ce4570d1e70a`.
 
 ## 1. Executive finding
 

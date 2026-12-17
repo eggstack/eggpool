@@ -10,12 +10,12 @@ Source subsystem roadmap:
 
 - `plans/subsystems/coordinator-lifecycle-roadmap.md#milestone-002--finalization-capacity-and-never-lost-completion`
 
-Repository baseline reviewed: `4571f26b` on branch `feat/routing-exposure-provider-family-correction`.
+Repository baseline reviewed: `595db2e4` on branch `feat/routing-exposure-provider-family-correction`.
 
 Implementation commits or pull requests:
 
 - None yet — the implementation and this record are uncommitted working-tree
-  changes on top of `4571f26b`. The commit that carries them also carries the
+  changes on top of `595db2e4`. The commit that carries them also carries the
   roadmap and registry rows.
 
 ## 1. Executive finding

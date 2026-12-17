@@ -2,7 +2,7 @@
 
 Status: implemented
 
-Repository baseline: `9c583f9e` (branch `feat/routing-exposure-provider-family-correction`),
+Repository baseline: `5d78693a` (branch `feat/routing-exposure-provider-family-correction`),
 schema head v86. This milestone claims no migration: it reads what already
 exists.
 

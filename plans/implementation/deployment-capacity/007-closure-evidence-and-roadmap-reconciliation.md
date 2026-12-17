@@ -2,7 +2,7 @@
 
 Status: implemented
 
-Repository baseline: `c9069f51` (branch
+Repository baseline: `e7cd7f05` (branch
 `feat/routing-exposure-provider-family-correction`), schema head v86. This
 milestone claims no migration and no production behavior change.
 
@@ -13,7 +13,7 @@ Source roadmap:
 Source review:
 
 - The 2026-12-12 review of `plans/subsystems/deployment-capacity-roadmap.md`
-  at `c9069f51`, which found six bounded evidence and documentation defects
+  at `e7cd7f05`, which found six bounded evidence and documentation defects
   and one durable-guard weakness across the four closed milestones.
 
 Long-term requirements:
