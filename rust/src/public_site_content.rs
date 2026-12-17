@@ -1835,11 +1835,6 @@ third",
             paragraphs,
             vec!["first line still first", "second", "third"]
         );
-        assert!(
-            body_paragraphs(
-                "\x20\x20\x20\n\n  "
-            )
-            .is_empty()
-        );
+        assert!(body_paragraphs("\x20\x20\x20\n\n  ").is_empty());
     }
 }
