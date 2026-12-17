@@ -28,7 +28,7 @@ performance defaults. `[deployment].capacity` resolves `inherit`, `local`, or
 applies code-owned defaults. The operator documents state plainly that a
 posture is intent, not an envelope.
 
-The review that produced this record, taken at baseline `c5a7b4ed`, found
+The review that produced this record, taken at baseline `203ec895`, found
 that the downstream transport ceilings and runtime flavour are unconditional
 code-owned values rather than facts resolved from the existing capacity axis:
 

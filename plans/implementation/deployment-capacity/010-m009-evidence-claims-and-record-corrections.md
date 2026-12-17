@@ -2,7 +2,7 @@
 
 Status: implemented
 
-Repository baseline: `294c8008` (branch
+Repository baseline: `8ae55bd5` (branch
 `feat/routing-exposure-provider-family-correction`), schema head v86. This
 milestone claims no migration and no production behavior change.
 
@@ -59,7 +59,7 @@ without representative hardware; the one fact that needs hardware — a re-run o
 the local paced-stream controls — is registered as future evidence rather than
 claimed.
 
-The 2026-12-13 review of the three closures at `294c8008` found eight bounded
+The 2026-12-13 review of the three closures at `8ae55bd5` found eight bounded
 defects. This milestone is their corrective pass. It adds no capability, no
 policy, no measurement, and no wire surface.
 
@@ -92,7 +92,7 @@ policy, no measurement, and no wire surface.
 
 ## 3. Current implementation evidence
 
-At `294c8008`:
+At `8ae55bd5`:
 
 1. **The deciding metric is the fixture's counter.** `scripts/qualification_sbc.py:924`
    records `peak_active_streams` from the paced-stream fixture, and `:3080`
@@ -147,7 +147,7 @@ At `294c8008`:
    `cand-rt4-c1024`, and six local cells at concurrency 16. The
    `attribution` comparison ran five cells — three repetitions at 1024, one
    at 1025, one at 256 — of which only the 256 cell passed, and that cell
-   issued 256 requests (`attribution/head-c5a7b4ed-c256-r1.monitor.txt`:
+   issued 256 requests (`attribution/head-203ec895-c256-r1.monitor.txt`:
    `WORKERS=256 REQUESTS=256`) against the grid's 1000. The
    counts are already recorded per cell (`scripts/qualification_sbc.py:3074-3075`),
    so nothing is missing from the reports: the record states each cell's

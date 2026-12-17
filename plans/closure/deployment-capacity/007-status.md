@@ -10,14 +10,14 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-7--closure-evidence-and-roadmap-reconciliation-corrective`
 
-Repository baseline reviewed: `e413314b` on branch
+Repository baseline reviewed: `9b6beaf8` on branch
 `feat/routing-exposure-provider-family-correction`. The plan's stated baseline
-is `dc4e3608`; `e413314b` added the plan itself and its registry rows and
+is `c9069f51`; `9b6beaf8` added the plan itself and its registry rows and
 changed no runtime code.
 
 Implementation commits or pull requests:
 
-- `26020d6a` — the commit that carries this record: the implementation plan's
+- `da2bd020` — the commit that carries this record: the implementation plan's
   status change, the four corrected closure records, the roadmap row and its
   resolutions block, the registry rows, and the new tests. It changes no
   runtime behavior.

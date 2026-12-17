@@ -10,12 +10,12 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-11--retention-completeness-for-model-info-observations-and-browser-sessions`
 
-Repository baseline reviewed: `71fff4a3` on branch `feat/routing-exposure-provider-family-correction`.
+Repository baseline reviewed: `4571f26b` on branch `feat/routing-exposure-provider-family-correction`.
 
 Implementation commits or pull requests:
 
 - None yet — the implementation and this record are uncommitted working-tree
-  changes on top of `71fff4a3`. The commit that carries them also carries the
+  changes on top of `4571f26b`. The commit that carries them also carries the
   roadmap and registry rows.
 
 ## 1. Executive finding

@@ -2,7 +2,7 @@
 
 Status: closed — negative outcome; the comparison supports no runtime or transport change, and the implementation was reverted
 
-Repository baseline: `c5a7b4ed` plus the accepted ADR-0039 and the planning corrections registered with this plan.
+Repository baseline: `203ec895` plus the accepted ADR-0039 and the planning corrections registered with this plan.
 
 Source roadmap: `plans/subsystems/deployment-capacity-roadmap.md` (milestone 9).
 

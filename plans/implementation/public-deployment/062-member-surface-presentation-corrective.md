@@ -2,7 +2,7 @@
 
 Status: implemented
 
-Repository baseline: `71fff4a3` (branch `feat/routing-exposure-provider-family-correction`), schema head v87. The working tree already carries the closed public-deployment M060 plan and this milestone's own roadmap/registry registration; this plan neither reverts nor stages them. The dirty submodule `artifacts/eggpool-eggfetch-030` is untouched.
+Repository baseline: `4571f26b` (branch `feat/routing-exposure-provider-family-correction`), schema head v87. The working tree already carries the closed public-deployment M060 plan and this milestone's own roadmap/registry registration; this plan neither reverts nor stages them. The dirty submodule `artifacts/eggpool-eggfetch-030` is untouched.
 
 Source roadmap:
 

@@ -10,12 +10,12 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-8--declared-envelope-concurrency-diagnostics`
 
-Repository baseline reviewed: `c5a7b4ed` on branch
+Repository baseline reviewed: `203ec895` on branch
 feat/routing-exposure-provider-family-correction.
 
 Implementation commits or pull requests:
 
-- `a3d2d9ab` — the implementation commit for M008: the declared-public
+- `0542736a` — the implementation commit for M008: the declared-public
   scenario projection in `rust/src/deployment.rs`, the scenario line in
   `rust/src/runtime.rs`, the posture-qualification test in
   `rust/src/request/admission_fairness.rs`, the focused target in

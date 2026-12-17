@@ -10,12 +10,12 @@ Source subsystem roadmap:
 
 - `plans/subsystems/request-admission-wire-roadmap.md#milestone-013--principal-scoped-raw-body-admission`
 
-Repository baseline reviewed: `c5a7b4ed` on branch
+Repository baseline reviewed: `203ec895` on branch
 feat/routing-exposure-provider-family-correction.
 
 Implementation commits or pull requests:
 
-- `da794be0` — the implementation commit for M013: the principal-scoped
+- `850a48d1` — the implementation commit for M013: the principal-scoped
   retained-byte budget in `rust/src/request/resource_budget.rs`, the
   code-owned public ceilings in `rust/src/deployment.rs`, the request-path
   wiring in `rust/src/server/middleware.rs`, the admission context in

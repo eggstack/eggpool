@@ -10,14 +10,14 @@ Source subsystem roadmap:
 
 - `plans/subsystems/deployment-capacity-roadmap.md#milestone-1--capacity-posture-vocabulary-public-prerequisites-and-diagnostics`
 
-Repository baseline reviewed: `0cc52856` on branch
+Repository baseline reviewed: `e17ef3d2` on branch
 `feat/routing-exposure-provider-family-correction`. The plan's stated baseline
-`987c8398` is its ancestor; `0cc52856` added the roadmap, the three
+`9c583f9e` is its ancestor; `e17ef3d2` added the roadmap, the three
 implementation plans, and the registry rows, and changed no runtime code.
 
 Implementation commits or pull requests:
 
-- `fdb63064` — the implementation commit for M001: the capacity
+- `780b12af` — the implementation commit for M001: the capacity
   posture vocabulary and its single resolver in `rust/src/deployment.rs`, the
   `[deployment].capacity` leaf and its validation in `rust/src/config.rs`, the
   restart-required reload row in `rust/src/config_reload_policy.rs`, the

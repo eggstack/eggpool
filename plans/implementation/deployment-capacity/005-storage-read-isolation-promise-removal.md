@@ -2,11 +2,11 @@
 
 Status: implemented
 
-Repository baseline: `49bb064d` (branch
+Repository baseline: `96b28433` (branch
 `feat/routing-exposure-provider-family-correction`), the commit that registers
 this plan, schema head v86. The accepted decision it implements is
 `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md`, committed as
-`4d63b346`; the earlier `b485a854` baseline was that commit before the local
+`b3709161`; the earlier `b485a854` baseline was that commit before the local
 history rewrite and is no longer reachable.
 
 Source roadmap:

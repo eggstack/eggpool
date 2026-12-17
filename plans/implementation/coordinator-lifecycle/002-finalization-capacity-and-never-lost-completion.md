@@ -2,7 +2,7 @@
 
 Status: implemented
 
-Repository baseline: `71fff4a3` (branch `feat/routing-exposure-provider-family-correction`), schema head v86. The only working-tree change at baseline is the pre-existing dirty submodule `artifacts/eggpool-eggfetch-030`, which this milestone neither stages nor touches.
+Repository baseline: `4571f26b` (branch `feat/routing-exposure-provider-family-correction`), schema head v86. The only working-tree change at baseline is the pre-existing dirty submodule `artifacts/eggpool-eggfetch-030`, which this milestone neither stages nor touches.
 
 Source roadmap:
 
@@ -65,7 +65,7 @@ configuration leaf is required.
 - `deployment-capacity` M009 recorded that at client concurrency 1024 and
   1025 the paced-stream comparison left between 1 and 104 of 1,025 requests pending
   with active reservations, reproduced 3/3 times at 1024 on pristine baseline
-  `c5a7b4ed` while 256 passed. The retained `deployment-capacity` M009 reports contain no server
+  `203ec895` while 256 passed. The retained `deployment-capacity` M009 reports contain no server
   logs, so the link between that convergence failure and the 256-job cap is a
   leading hypothesis, not a proven cause. This milestone attributes it rather than
   assuming it.

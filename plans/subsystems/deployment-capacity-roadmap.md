@@ -155,7 +155,7 @@ It must not own, and must not create a second authority for:
 
 ## 4. Current state
 
-The state below is the audit baseline at `987c8398`. M002, M003, and M005 each
+The state below is the audit baseline at `9c583f9e`. M002, M003, and M005 each
 changed a fact it states; the M007 corrective records the implementation
 resolutions that replace the superseded statements in this section and in §5 to
 §7, and M005 retired the `worker_threads` leaf and the promise it carried.
@@ -215,7 +215,7 @@ silently fixed:
   `DatabaseConfig::from(&config::DatabaseConfig)` does not carry it, so the
   documented isolation does not exist. Removing that promise, or implementing
   it, was a storage-topology decision (M005), and M005 retired the leaf and the
-  promise; this bullet describes the baseline at `987c8398`.
+  promise; this bullet describes the baseline at `9c583f9e`.
 - Retention runs once a day with a bounded batch budget
   (`[metrics].cleanup_interval_s` default 86,400; `[maintenance]` 500 rows per
   batch and 4 batches per tick), while each request writes a request row, an
@@ -583,7 +583,7 @@ on the old sentences and on a stale citation, and pass on the corrected
 records; the full serial matrix passes.
 
 Implementation resolution: every work package is implemented and the change
-set is committed as `8116ab1b`. The runner offers
+set is committed as `8a5c901a`. The runner offers
 `--stabilization-seconds` with its unchanged 3.0-second default, stamps the
 window it used on a completed benchmark report, and records the window and
 the declared posture on a failed cell. The M009 record, its evidence index, the M008
