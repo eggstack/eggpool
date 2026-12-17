@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "plan": "O001",
-  "command_count": 74,
+  "command_count": 76,
   "commands": [
     {"path": "accounts", "owner": "O007", "options": []},
     {"path": "accounts explain", "owner": "O007", "options": ["--model", "--provider", "--protocol", "--scores", "--gates"]},
@@ -57,7 +57,9 @@
     {"path": "restart", "owner": "O003", "options": ["--timeout"]},
     {"path": "runtime-status", "owner": "O003", "options": ["--json"]},
     {"path": "serve", "owner": "O003", "options": ["--verbose", "--log-file", "--quiet", "--as-root"]},
-    {"path": "set", "owner": "O004", "options": []},
+    {"path": "settlements", "owner": "M007", "options": []},
+    {"path": "settlements export", "owner": "M007", "options": ["--limit", "--out", "--since", "--until"]},
+    {"path": "set",  "owner": "O004", "options": []},
     {"path": "stats", "owner": "O007", "options": []},
     {"path": "stats explain-dashboard", "owner": "O007", "options": ["--period", "--bucket", "--group-by", "--json"]},
     {"path": "stats recompute-costs", "owner": "O007", "options": ["--dry-run", "--apply", "--limit"]},

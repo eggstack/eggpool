@@ -12,6 +12,15 @@ implementation/<subsystem>/NNN-short-title.md
 
 Numbering local to the subsystem roadmap.
 
+## Milestone identifier form
+
+`NNN` is local to the subsystem, so this milestone is `M<NNN>` inside this
+plan, inside its closure record, and inside its roadmap row. A cross-reference
+to another subsystem's milestone names that subsystem: `<subsystem> M<NNN>`,
+for example `request-admission-wire M011`. A bare number that names a
+milestone of another subsystem is ambiguous and is rejected by
+`tests/tooling/test_milestone_identifiers.py`.
+
 ## Required implementation-plan template
 
 ```markdown

@@ -1,0 +1,8 @@
+[package]
+name = "probe-b"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+eggfetch-core = { version = "=0.2.2", default-features = false, features = ["native-http1", "tls-rustls"] }
+eggpass-auth = "=0.1.0"

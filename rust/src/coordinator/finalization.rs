@@ -2,13 +2,16 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_rusqlite::rusqlite::OptionalExtension;
 
 use crate::{
@@ -21,6 +24,15 @@ use super::{
 };
 
 const MAX_ERROR_DETAIL: usize = 512;
+/// Terminal jobs the supervisor admits before a completion waits for a slot.
+///
+/// The capacity bounds job bookkeeping, not terminal work: a completion
+/// above it waits for a slot and then finalizes, so the value is never a
+/// completion budget and never drops a completion the coordinator accepted.
+/// The retained 256 keeps the job map and its spawned workers bounded; the
+/// observed 1,024 in-flight ceiling on one paced-stream instance means at
+/// most 768 completions could wait at once, and the above-capacity burst
+/// fixture proves every one of them still converges.
 const DEFAULT_SUPERVISOR_CAPACITY: usize = 256;
 
 /// Placeholder substituted for removed credential material.
@@ -137,6 +149,12 @@ pub enum FinalizationError {
     TerminalConflict { status: String },
     #[error("runtime ownership release failed: {0}")]
     Claim(#[from] ClaimError),
+    /// The supervisor's job map was full.
+    ///
+    /// Retained as a typed outcome for compatibility. A terminal
+    /// completion registered through `FinalizationSupervisor::register`
+    /// waits for a job slot instead, so this variant is no longer produced
+    /// on that path and no accepted completion ends here.
     #[error("finalization supervisor is at capacity")]
     Capacity,
     #[error("durable finalization invariant failed for {entity} {id}: {reason}")]
@@ -171,12 +189,39 @@ impl FinalizationError {
                 | Self::AlreadyTransitioned
         )
     }
+
+    /// Secret-free classification for bounded diagnostics.
+    ///
+    /// A supervisor or server log names the failing kind instead of the raw
+    /// error string, which can carry a database path or raw error text.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Database(_) => "database",
+            Self::TerminalConflict { .. } => "terminal_conflict",
+            Self::Claim(_) => "claim",
+            Self::Capacity => "capacity",
+            Self::Invariant { .. } => "invariant",
+            Self::IncompatibleCommand => "incompatible_command",
+            Self::RetryExhausted(_) => "retry_exhausted",
+            Self::AlreadyTransitioned => "already_transitioned",
+            Self::Injected { .. } => "injected",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct DurableFinalizer {
     database: Database,
     fault_injector: Option<CoordinatorFaultInjector>,
+    /// Whether a completed billable request writes a settlement record. This is
+    /// the paid profile, and it stays exactly as closed in ADR-0014.
+    settlement_enabled: bool,
+    /// Whether the ledger is authoritative: a completed request debits the
+    /// split captured at admission.
+    accounting_enabled: bool,
+    /// Auto top-up defaults, present only when the payment boundary is
+    /// configured to deliver a request.
+    topup_defaults: Option<(i64, i64)>,
 }
 
 impl DurableFinalizer {
@@ -184,7 +229,21 @@ impl DurableFinalizer {
         Self {
             database,
             fault_injector: None,
+            settlement_enabled: false,
+            accounting_enabled: false,
+            topup_defaults: None,
         }
+    }
+
+    pub fn with_settlement_enabled(mut self, enabled: bool) -> Self {
+        self.settlement_enabled = enabled;
+        self
+    }
+
+    pub fn with_accounting(mut self, enabled: bool, topup_defaults: Option<(i64, i64)>) -> Self {
+        self.accounting_enabled = enabled;
+        self.topup_defaults = topup_defaults;
+        self
     }
 
     /// Attach a test-only crash fault injector. `None` (the default) keeps
@@ -337,14 +396,15 @@ impl DurableFinalizer {
         let data = data.clone();
         let target_status = data.outcome.request_status().to_owned();
         let detail = data.error_detail.as_deref().map(sanitize_detail);
+        let settlement_enabled = self.settlement_enabled;
+        let accounting_enabled = self.accounting_enabled;
+        let topup_defaults = self.topup_defaults;
         let result = self.database.with_named_transaction(
             crate::db::TransactionKind::Finalization,
             move |connection| {
             let request = crate::db::hot_statements::query_row(
                 connection,
-                    "SELECT account_id, model_id, provider_id, protocol, streamed, status,
-                            user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id
-                     FROM requests WHERE id = ?1",
+                    crate::db::hot_statements::BILLING_FINALIZATION_REQUEST_SQL,
                     [identity.db_request_id],
                     |row| {
                         Ok((
@@ -360,6 +420,9 @@ impl DurableFinalizer {
                             row.get::<_, String>(9)?,
                             row.get::<_, String>(10)?,
                             row.get::<_, Option<String>>(11)?,
+                            row.get::<_, Option<i64>>(12)?,
+                            row.get::<_, Option<String>>(13)?,
+                            row.get::<_, Option<i64>>(14)?,
                         ))
                     },
                 )
@@ -377,6 +440,9 @@ impl DurableFinalizer {
                 principal_kind,
                 request_kind,
                 parent_proxy_request_id,
+                tariff_revision,
+                plan_id,
+                plan_assignment_version,
             )) = request
             else {
                 return Ok(TxnResult::Invariant {
@@ -610,6 +676,144 @@ impl DurableFinalizer {
                     return Ok(TxnResult::Invariant { entity: "reservation", id: identity.reservation_id, reason: "zero-row reservation transition did not converge".into() });
                 }
             }
+            // A billable settlement is a local fact committed with this first
+            // logical completion. Estimates and defaulted missing token counts
+            // never enter this path.
+            let mut billable: Option<(crate::billing::settlement::SettlementTokens, i64)> = None;
+            let mut settlement_source: Option<String> = None;
+            if request_transitioned
+                && attempt_changed == 1
+                && terminalize_request
+                && data.outcome == FinalizationOutcome::Completed
+                && request_kind == "logical"
+                && tariff_revision.is_some()
+                && user_id.is_some()
+            {
+                let applied: Option<(i64, i64, i64, i64, i64)> =
+                    crate::db::hot_statements::query_row(
+                        connection,
+                        crate::db::hot_statements::BILLING_SETTLEMENT_PRICE_SQL,
+                        tokio_rusqlite::rusqlite::params![tariff_revision, provider_id, model_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    ).optional()?;
+                if let Some((input_price, output_price, cache_read_price, cache_write_price, free)) = applied {
+                    let price = crate::billing::tariff::TariffPrice {
+                        provider_id: provider_id.clone(), model_id: model_id.clone(), input_price,
+                        output_price, cache_read_price, cache_write_price, free: free != 0,
+                    };
+                    let reported = crate::billing::settlement::ReportedCounts {
+                        input: data.input_tokens_reported.is_some(),
+                        output: data.output_tokens_reported.is_some(),
+                        cache_read: data.cache_read_input_tokens.is_some(),
+                        cache_write: data.cache_write_input_tokens.is_some(),
+                    };
+                    if crate::billing::settlement::has_required_counts(&price, reported) {
+                        let tokens = crate::billing::settlement::SettlementTokens {
+                            input: data.input_tokens, output: data.output_tokens,
+                            cache_read: data.cache_read_tokens, cache_write: data.cache_write_tokens,
+                            reasoning: data.reasoning_tokens,
+                        };
+                        let amount = match crate::billing::settlement::amount_microdollars(&price, tokens) {
+                            Ok(amount) => amount,
+                            Err(_) => return Ok(TxnResult::Invariant {
+                                entity: "settlement", id: identity.db_request_id,
+                                reason: "billable amount is outside the supported integer range".into(),
+                            }),
+                        };
+                        billable = Some((tokens, amount));
+                        // Settlement recording stays owned by the paid profile:
+                        // accounting widens the admission snapshot only, so a
+                        // profile that writes no settlement still writes none.
+                        if settlement_enabled {
+                            let mut id_bytes = [0_u8; 16];
+                            if getrandom::fill(&mut id_bytes).is_err() {
+                                return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                            }
+                            let settlement_id = id_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                            let inserted = crate::db::hot_statements::execute(
+                                connection,
+                                crate::db::hot_statements::BILLING_SETTLEMENT_INSERT_SQL,
+                                tokio_rusqlite::rusqlite::params![
+                                    settlement_id, identity.proxy_request_id, user_id, plan_id,
+                                    plan_assignment_version, tariff_revision, tokens.input, tokens.output,
+                                    tokens.cache_read, tokens.cache_write, tokens.reasoning,
+                                    price.input_price, price.output_price, price.cache_read_price,
+                                    price.cache_write_price, amount, i64::from(price.free),
+                                ],
+                            )?;
+                            if inserted == 1 {
+                                crate::db::hot_statements::execute(
+                                    connection,
+                                    crate::db::hot_statements::BILLING_DELIVERY_INSERT_SQL,
+                                    [settlement_id.as_str()],
+                                )?;
+                                settlement_source = Some(settlement_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Accounting debits the settled amount against the split fixed at
+            // admission. A terminal request that settled nothing releases its
+            // hold, so a cancelled request never leaves money committed. The
+            // posting shares this transaction, so the ledger and the request
+            // either both move or neither does.
+            if accounting_enabled && terminalize_request {
+                match billable {
+                    Some((_tokens, amount)) => {
+                        let (source_kind, source_id) = match settlement_source {
+                            Some(settlement_id) => ("settlement", settlement_id),
+                            None => ("request", identity.db_request_id.to_string()),
+                        };
+                        let account_id = user_id.clone().unwrap_or_default();
+                        if let Some(outcome) = crate::billing::ledger::settle_usage(
+                            connection,
+                            identity.db_request_id,
+                            &account_id,
+                            amount,
+                            source_kind,
+                            &source_id,
+                        )? {
+                            if outcome.shortfall_microdollars > 0 {
+                                tracing::error!(
+                                    request_id = identity.db_request_id,
+                                    shortfall_microdollars = outcome.shortfall_microdollars,
+                                    "billing ledger shortfall: settled cost exceeded both buckets"
+                                );
+                            }
+                            if let Some((default_amount, default_threshold)) = topup_defaults {
+                                crate::billing::payments::maybe_enqueue_topup(
+                                    connection,
+                                    &account_id,
+                                    outcome.prepaid_posting_id,
+                                    default_amount,
+                                    default_threshold,
+                                )?;
+                            }
+                        }
+                    }
+                    None => {
+                        crate::billing::ledger::release_split(connection, identity.db_request_id)?;
+                    }
+                }
+            }
+
+            let budget_usage = crate::wire::ir::CanonicalUsage {
+                input_tokens: data.input_tokens_reported.map(|_| {
+                    u64::try_from(data.input_tokens.max(0)).unwrap_or_default()
+                }),
+                cache_read_input_tokens: data
+                    .cache_read_input_tokens
+                    .and_then(|value| u64::try_from(value.max(0)).ok()),
+                ..crate::wire::ir::CanonicalUsage::default()
+            };
+            let budget_input_tokens = budget_usage
+                .accounting()
+                .prompt_tokens
+                .or(budget_usage.input_tokens)
+                .and_then(|value| i64::try_from(value).ok())
+                .unwrap_or_default();
             crate::user_budget::record_attempt_and_maybe_settle(
                 connection,
                 crate::user_budget::BudgetAttemptSettlement {
@@ -617,7 +821,7 @@ impl DurableFinalizer {
                     attempt_id: identity.attempt_id,
                     attempt_transitioned: attempt_changed == 1,
                     terminalize_request,
-                    input_tokens: data.input_tokens,
+                    input_tokens: budget_input_tokens,
                     output_tokens: data.output_tokens,
                     cost_microdollars: data.cost_microdollars,
                     provider_reported_microdollars: data.provider_cost_microdollars,
@@ -642,7 +846,7 @@ impl DurableFinalizer {
                     attempt_id: identity.attempt_id,
                     attempt_transitioned: attempt_changed == 1,
                     terminalize_request,
-                    input_tokens: data.input_tokens,
+                    input_tokens: budget_input_tokens,
                     output_tokens: data.output_tokens,
                     cost_microdollars: data.cost_microdollars,
                     provider_reported_microdollars: data.provider_cost_microdollars,
@@ -1250,8 +1454,19 @@ impl FinalizationCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SupervisorSnapshot {
+    /// Jobs the supervisor is finalizing right now.
     pub active_jobs: usize,
+    /// Terminal completions waiting for a job slot (capacity handoff).
+    pub waiting_registrations: usize,
     pub capacity: usize,
+    /// Terminal completions that had to wait for a job slot.
+    pub capacity_waits: u64,
+    /// Completions abandoned before admission; their durable rows remain.
+    pub abandoned_registrations: u64,
+    /// Registrations refused as incompatible or injected.
+    pub refused_registrations: u64,
+    /// Jobs whose finalization did not converge on the live instance.
+    pub failed_jobs: u64,
     pub last_failure: Option<String>,
 }
 
@@ -1295,6 +1510,120 @@ struct JobEntry {
     terminal_reference: Option<Box<dyn TerminalReference>>,
 }
 
+/// Bounded, secret-free supervisor counters.
+///
+/// The values are scalar and aggregate-only: no request identifier, provider
+/// or account name, body, or error string enters them.
+#[derive(Debug, Default)]
+struct SupervisorCounters {
+    /// Terminal completions that had to wait for a job slot.
+    capacity_waits: AtomicU64,
+    /// Terminal completions currently waiting for a job slot.
+    waiting: AtomicUsize,
+    /// Completions abandoned before admission; their durable rows remain.
+    abandoned: AtomicU64,
+    /// Registrations refused as incompatible or injected.
+    refused: AtomicU64,
+    /// Jobs whose finalization did not converge on the live instance.
+    failed: AtomicU64,
+}
+
+/// A terminal command that owns its finalization inputs until admission.
+///
+/// `register` takes the command by value, so a cancelled wait or a refused
+/// registration would otherwise drop its `SelectionClaim` without releasing
+/// the account's active-request count. The guard releases it and leaves the
+/// durable request for startup reconciliation; the completion is never
+/// described as lost.
+struct WaitingRegistration<'a> {
+    command: Option<FinalizationCommand>,
+    counters: &'a SupervisorCounters,
+    waiting: bool,
+}
+
+impl<'a> WaitingRegistration<'a> {
+    fn new(command: FinalizationCommand, counters: &'a SupervisorCounters) -> Self {
+        Self {
+            command: Some(command),
+            counters,
+            waiting: false,
+        }
+    }
+
+    fn command(&self) -> &FinalizationCommand {
+        self.command
+            .as_ref()
+            .expect("a registration owns its command until admission")
+    }
+
+    /// Leave the waiting state, releasing the gauge exactly once.
+    fn disarm(&mut self) {
+        if self.waiting {
+            self.waiting = false;
+            self.counters.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&mut self) -> FinalizationCommand {
+        self.disarm();
+        self.command
+            .take()
+            .expect("a registration owns its command until admission")
+    }
+
+    /// Start waiting for a slot and report how many completions now wait.
+    fn begin_waiting(&mut self) -> usize {
+        if self.waiting {
+            return self.counters.waiting.load(Ordering::Relaxed);
+        }
+        self.waiting = true;
+        self.counters.capacity_waits.fetch_add(1, Ordering::Relaxed);
+        self.counters.waiting.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn refuse(mut self, error: FinalizationError) -> FinalizationError {
+        let command = self.take();
+        self.counters.refused.fetch_add(1, Ordering::Relaxed);
+        refuse_command(command, error)
+    }
+}
+
+impl Drop for WaitingRegistration<'_> {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.disarm();
+            self.counters.abandoned.fetch_add(1, Ordering::Relaxed);
+            // The durable attempt is already retained, so the startup
+            // reconciler converges it: the outcome is stated, and it is
+            // never logged as a lost completion.
+            tracing::error!(
+                "finalization registration was abandoned before admission; \
+                 the durable attempt remains for startup reconciliation"
+            );
+        }
+        let Some(mut command) = self.command.take() else {
+            return;
+        };
+        if let Err(error) = release_claim(command.take_claim().as_ref()) {
+            tracing::error!(
+                class = error.class(),
+                "abandoned finalization could not release its selection claim"
+            );
+        }
+    }
+}
+
+/// One admission attempt against the job map.
+enum Admission {
+    Admitted {
+        handle: FinalizationHandle,
+        sender: watch::Sender<Option<Result<FinalizationResult, String>>>,
+    },
+    Duplicate(FinalizationHandle),
+    Incompatible,
+    Full,
+}
+
 #[derive(Debug, Clone)]
 pub struct FinalizationSupervisor {
     inner: Arc<SupervisorInner>,
@@ -1306,6 +1635,9 @@ struct SupervisorInner {
     capacity: usize,
     retry_delay: Duration,
     jobs: Mutex<BTreeMap<(i64, i64), JobEntry>>,
+    /// Wakes terminal completions waiting for a job slot.
+    slot_released: Notify,
+    counters: SupervisorCounters,
     last_failure: Mutex<Option<String>>,
     terminal_owner: Mutex<Option<Arc<dyn TerminalReferenceOwner>>>,
     fault_injector: Option<CoordinatorFaultInjector>,
@@ -1434,6 +1766,8 @@ impl FinalizationSupervisor {
                 capacity: capacity.max(1),
                 retry_delay: Duration::from_millis(1),
                 jobs: Mutex::new(BTreeMap::new()),
+                slot_released: Notify::new(),
+                counters: SupervisorCounters::default(),
                 last_failure: Mutex::new(None),
                 terminal_owner: Mutex::new(None),
                 fault_injector: None,
@@ -1476,127 +1810,137 @@ impl FinalizationSupervisor {
             .unwrap_or_else(|e| e.into_inner()) = Some(owner);
     }
 
-    pub fn register(
+    /// Admit a terminal completion, waiting for a job slot at capacity.
+    ///
+    /// `register` takes the command by value, so a cancelled wait or a
+    /// refusal must not drop its claim on the floor. The waiting command
+    /// keeps its finalization inputs, and the durable request it describes
+    /// stays `pending` for startup reconciliation if the wait is cancelled
+    /// or the instance shuts down before admission.
+    pub async fn register(
         &self,
         command: FinalizationCommand,
     ) -> Result<FinalizationHandle, FinalizationError> {
+        let mut registration = WaitingRegistration::new(command, &self.inner.counters);
         if self.inner.fault_injector.as_ref().is_some_and(|injector| {
             injector.should_fail(CrashFaultPoint::TerminalJobRegistrationBefore)
         }) {
-            return Err(FinalizationError::Injected {
+            return Err(registration.refuse(FinalizationError::Injected {
                 point: CrashFaultPoint::TerminalJobRegistrationBefore,
-            });
+            }));
         }
         if let Some(injector) = self.inner.fault_injector.as_ref() {
             injector.pause_at(CrashFaultPoint::TerminalJobRegistrationBefore);
         }
-        let key = command.key();
-        let compatibility = command.compatibility();
-        let (sender, receiver) = watch::channel(None);
-        {
-            let mut jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = jobs.get(&key) {
-                if existing.compatibility != compatibility {
-                    return Err(refuse_command(
-                        command,
-                        FinalizationError::IncompatibleCommand,
-                    ));
+        let key = registration.command().key();
+        let compatibility = registration.command().compatibility();
+        loop {
+            // Register for the slot handoff before reading the job map, so a
+            // job that finishes between the check and the wait cannot be
+            // missed. `Notified::enable` registers the waiter; constructing
+            // the future alone does not.
+            let released = self.inner.slot_released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            match self.admit(key, &compatibility) {
+                Admission::Admitted { handle, sender } => {
+                    if self.inner.fault_injector.as_ref().is_some_and(|injector| {
+                        injector.should_fail(CrashFaultPoint::TerminalJobRegistrationAfter)
+                    }) {
+                        remove_job(&self.inner, key);
+                        return Err(registration.refuse(FinalizationError::Injected {
+                            point: CrashFaultPoint::TerminalJobRegistrationAfter,
+                        }));
+                    }
+                    if let Some(injector) = self.inner.fault_injector.as_ref() {
+                        injector.pause_at(CrashFaultPoint::TerminalJobRegistrationAfter);
+                    }
+                    let inner = Arc::clone(&self.inner);
+                    let command = registration.take();
+                    tokio::spawn(run_job(inner, key, command, sender));
+                    return Ok(handle);
                 }
-                return Ok(FinalizationHandle {
-                    receiver: existing.receiver.clone(),
-                });
+                Admission::Duplicate(handle) => {
+                    // A duplicate observes the job that owns the terminal
+                    // write; its copy of the claim belongs to that owner and
+                    // is released when the job converges.
+                    let _ = registration.take();
+                    return Ok(handle);
+                }
+                Admission::Incompatible => {
+                    return Err(registration.refuse(FinalizationError::IncompatibleCommand));
+                }
+                Admission::Full => {
+                    if registration.begin_waiting() == 1 {
+                        tracing::warn!(
+                            active_jobs = self.snapshot().active_jobs,
+                            capacity = self.inner.capacity,
+                            waiting_registrations = 1,
+                            "finalization supervisor is at capacity; terminal completions \
+                             wait for a job slot instead of being refused"
+                        );
+                    }
+                    released.await;
+                }
             }
-            if jobs.len() >= self.inner.capacity {
-                return Err(refuse_command(command, FinalizationError::Capacity));
-            }
-            let terminal_reference = self
-                .inner
-                .terminal_owner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|owner| owner.retain_terminal_reference());
-            jobs.insert(
-                key,
-                JobEntry {
-                    receiver: receiver.clone(),
-                    compatibility,
-                    terminal_reference,
-                },
-            );
         }
-        if self.inner.fault_injector.as_ref().is_some_and(|injector| {
-            injector.should_fail(CrashFaultPoint::TerminalJobRegistrationAfter)
-        }) {
-            self.inner
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-            return Err(FinalizationError::Injected {
-                point: CrashFaultPoint::TerminalJobRegistrationAfter,
+    }
+
+    /// One admission attempt against the job map.
+    ///
+    /// The duplicate check, the capacity check, and the insert happen under
+    /// the one jobs lock, so a concurrent registration can never over-admit.
+    fn admit(&self, key: (i64, i64), compatibility: &CommandCompatibility) -> Admission {
+        let mut jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = jobs.get(&key) {
+            if &existing.compatibility != compatibility {
+                return Admission::Incompatible;
+            }
+            return Admission::Duplicate(FinalizationHandle {
+                receiver: existing.receiver.clone(),
             });
         }
-        if let Some(injector) = self.inner.fault_injector.as_ref() {
-            injector.pause_at(CrashFaultPoint::TerminalJobRegistrationAfter);
+        if jobs.len() >= self.inner.capacity {
+            return Admission::Full;
         }
-        let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            if let Some(injector) = inner.fault_injector.as_ref() {
-                injector.pause_at(CrashFaultPoint::TerminalJobCompletionBefore);
-                if injector.should_fail(CrashFaultPoint::TerminalJobCompletionBefore) {
-                    *inner.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                        "injected crash fault at {:?}",
-                        CrashFaultPoint::TerminalJobCompletionBefore
-                    ));
-                    let _ = sender.send(Some(Err(format!(
-                        "injected crash fault at {:?}",
-                        CrashFaultPoint::TerminalJobCompletionBefore
-                    ))));
-                    remove_job(&inner, key);
-                    return;
-                }
-            }
-            let result = run_command(&inner.finalizer, command, inner.retry_delay).await;
-            if let Some(injector) = inner.fault_injector.as_ref() {
-                injector.pause_at(CrashFaultPoint::TerminalJobCompletionAfter);
-                if injector.should_fail(CrashFaultPoint::TerminalJobCompletionAfter) {
-                    *inner.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                        "injected crash fault at {:?}",
-                        CrashFaultPoint::TerminalJobCompletionAfter
-                    ));
-                    let _ = sender.send(Some(Err(format!(
-                        "injected crash fault at {:?}",
-                        CrashFaultPoint::TerminalJobCompletionAfter
-                    ))));
-                    remove_job(&inner, key);
-                    return;
-                }
-            }
-            let output = match result {
-                Ok(value) => Ok(value),
-                Err(error) => {
-                    let detail = sanitize_detail(&error.to_string());
-                    *inner.last_failure.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(detail.clone());
-                    Err(detail)
-                }
-            };
-            let _ = sender.send(Some(output));
-            remove_job(&inner, key);
-        });
-        Ok(FinalizationHandle { receiver })
+        let (sender, receiver) = watch::channel(None);
+        let terminal_reference = self
+            .inner
+            .terminal_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|owner| owner.retain_terminal_reference());
+        jobs.insert(
+            key,
+            JobEntry {
+                receiver: receiver.clone(),
+                compatibility: compatibility.clone(),
+                terminal_reference,
+            },
+        );
+        Admission::Admitted {
+            handle: FinalizationHandle { receiver },
+            sender,
+        }
     }
 
     pub fn snapshot(&self) -> SupervisorSnapshot {
+        let active_jobs = self
+            .inner
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let counters = &self.inner.counters;
         SupervisorSnapshot {
-            active_jobs: self
-                .inner
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
+            active_jobs,
+            waiting_registrations: counters.waiting.load(Ordering::Relaxed),
             capacity: self.inner.capacity,
+            capacity_waits: counters.capacity_waits.load(Ordering::Relaxed),
+            abandoned_registrations: counters.abandoned.load(Ordering::Relaxed),
+            refused_registrations: counters.refused.load(Ordering::Relaxed),
+            failed_jobs: counters.failed.load(Ordering::Relaxed),
             last_failure: self
                 .inner
                 .last_failure
@@ -1631,7 +1975,7 @@ impl FinalizationSupervisor {
                 if let Some(detail) = snapshot.last_failure.clone() {
                     return Err(FinalizationDrainError::WorkerFailure { detail });
                 }
-                if snapshot.active_jobs == 0 {
+                if snapshot.active_jobs == 0 && snapshot.waiting_registrations == 0 {
                     return Ok(snapshot);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1640,9 +1984,14 @@ impl FinalizationSupervisor {
         .await;
         match result {
             Ok(result) => result,
-            Err(_) => Err(FinalizationDrainError::Timeout {
-                active_jobs: self.snapshot().active_jobs,
-            }),
+            Err(_) => {
+                let snapshot = self.snapshot();
+                // Waiting completions are outstanding terminal work too, so
+                // the timeout reports the whole retained set.
+                Err(FinalizationDrainError::Timeout {
+                    active_jobs: snapshot.active_jobs + snapshot.waiting_registrations,
+                })
+            }
         }
     }
 
@@ -1662,6 +2011,60 @@ fn remove_job(inner: &SupervisorInner, key: (i64, i64)) {
         return;
     };
     drop(entry.terminal_reference);
+    // Wake every terminal completion waiting for a slot. Each waiter
+    // re-checks the job map after waking, so a racing registration can
+    // never over-admit.
+    inner.slot_released.notify_waiters();
+}
+
+fn record_failure(inner: &SupervisorInner, detail: &str) {
+    *inner.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(detail.to_owned());
+    inner.counters.failed.fetch_add(1, Ordering::Relaxed);
+}
+
+async fn run_job(
+    inner: Arc<SupervisorInner>,
+    key: (i64, i64),
+    command: FinalizationCommand,
+    sender: watch::Sender<Option<Result<FinalizationResult, String>>>,
+) {
+    if let Some(injector) = inner.fault_injector.as_ref() {
+        injector.pause_at(CrashFaultPoint::TerminalJobCompletionBefore);
+        if injector.should_fail(CrashFaultPoint::TerminalJobCompletionBefore) {
+            let detail = format!(
+                "injected crash fault at {:?}",
+                CrashFaultPoint::TerminalJobCompletionBefore
+            );
+            record_failure(&inner, &detail);
+            let _ = sender.send(Some(Err(detail)));
+            remove_job(&inner, key);
+            return;
+        }
+    }
+    let result = run_command(&inner.finalizer, command, inner.retry_delay).await;
+    if let Some(injector) = inner.fault_injector.as_ref() {
+        injector.pause_at(CrashFaultPoint::TerminalJobCompletionAfter);
+        if injector.should_fail(CrashFaultPoint::TerminalJobCompletionAfter) {
+            let detail = format!(
+                "injected crash fault at {:?}",
+                CrashFaultPoint::TerminalJobCompletionAfter
+            );
+            record_failure(&inner, &detail);
+            let _ = sender.send(Some(Err(detail)));
+            remove_job(&inner, key);
+            return;
+        }
+    }
+    let output = match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let detail = sanitize_detail(&error.to_string());
+            record_failure(&inner, &detail);
+            Err(detail)
+        }
+    };
+    let _ = sender.send(Some(output));
+    remove_job(&inner, key);
 }
 
 async fn run_command(

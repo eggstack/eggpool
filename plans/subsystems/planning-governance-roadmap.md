@@ -140,6 +140,55 @@ document attributes wire kernel implementation ownership to a root facade.
 Deferred work: the durable health documentation corrections, which belong to
 the routing selection subsystem that owns those claims.
 
+### Milestone 3 — Milestone identifier and closure-claim discipline
+
+Class: invariant
+
+Objective:
+
+A milestone identifier names exactly one milestone, and a closure record
+claims only what its evidence supports.
+
+Dependencies:
+
+- Hard: none. The templates already own the status vocabularies, and the
+  closure rules already forbid a closed disposition while a high-severity
+  defect remains.
+
+Deliverable boundary:
+
+- The canonical identifier form is stated in the templates and in the plan
+  skill: a milestone is identified by its subsystem and its local number, and
+  a cross-reference names the subsystem it points at.
+- The committed places that carry a bare cross-subsystem number are
+  corrected, including the closure-citation guard's own prose.
+- The requirement rows and sentences of the audited closure records state
+  what their cited evidence shows.
+- Two tooling guards keep both true: one resolves every milestone identifier
+  against the subsystem it is used in, and one rejects a closed closure record
+  that carries a high or critical unresolved finding or that names a
+  corrective plan.
+
+User or operator value:
+
+A reader can tell which milestone a sentence is about, and a closure record
+cannot certify something its evidence does not show.
+
+Exit conditions:
+
+- No artifact in the planning tree names a milestone by a number that does
+  not belong to the milestone the sentence is about.
+- The audited closure records' requirement rows are checkable against the
+  evidence they cite.
+- Each new guard fails on a deliberate violation and passes on the tree.
+- The tooling suite, the ruff gates, the pyright gate, and the release
+  document validator pass.
+
+Deferred work:
+
+- Closure records outside the audited set are not reopened, and a new guard
+  is narrowed rather than rewriting a historical record.
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: none (no runtime state). Protocol/compat: plan-header
@@ -170,6 +219,14 @@ index and the agent workflow index describe the shipped runtime accurately,
 with guards that keep their documented censuses and module map aligned with
 the code.
 
+M003 adds the milestone identifier and closure-claim discipline, registered
+after the audit at baseline `b407ea6c`, which found that one commit is
+described by a range that names three milestones across three subsystems and
+that the coordinator-lifecycle milestone is called by a number that belongs to
+another subsystem. The milestone states the canonical identifier form,
+corrects the audited records' claims against their evidence, and adds the two
+guards that keep both true.
+
 
 ## 12. Milestone status
 
@@ -177,3 +234,4 @@ the code.
 |---|---|---|---|---|
 | 1 bootstrap | closed | `plans/implementation/planning-governance/001-planning-convention-bootstrap.md` | `plans/closure/planning-governance/001-status.md` | — |
 | 2 review index, ownership, and census reconciliation | closed | `plans/implementation/planning-governance/002-architecture-index-ownership-and-census-reconciliation.md` | `plans/closure/planning-governance/002-status.md` | none |
+| 3 milestone identifier and closure-claim discipline | closed | `plans/implementation/planning-governance/003-milestone-identifier-and-closure-claim-discipline.md` | `plans/closure/planning-governance/003-status.md` | none; the historical cross-subsystem sweep stays open as a recorded finding. Implemented and closed at baseline `6e403f31`. |

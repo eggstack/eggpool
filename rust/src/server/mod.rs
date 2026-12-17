@@ -10,37 +10,69 @@ mod auth;
 mod dashboard;
 mod health;
 mod inference;
+mod member_surface;
 mod middleware;
+mod payments;
+mod public_site;
+mod registration;
 
+use crate::server::public_site::{
+    site_about, site_docs_api, site_docs_clients, site_docs_index, site_docs_limits,
+    site_docs_models, site_docs_quickstart, site_docs_troubleshooting, site_faq, site_favicon,
+    site_front_door, site_landing, site_logo, site_markdown_page, site_model, site_model_compare,
+    site_models, site_pricing, site_privacy, site_quickstart, site_robots, site_sitemap,
+    site_stats, site_terms,
+};
+use crate::server::registration::{
+    site_invite_page, site_invite_submit, site_recover_page, site_recover_submit,
+    site_register_page, site_register_submit, site_resend_page, site_resend_submit,
+    site_reset_page, site_reset_submit, site_verify,
+};
 use auth::{
     account_page, login_page, login_submit, logout_submit, member_landing_page, password_change,
 };
 use dashboard::{
-    accounts_page, add_member_upstream, assign_user_profile, audit_export, audit_page,
-    bandwidth_page, cache_page, create_personal_token, create_profile, create_user, delete_profile,
-    events_page, grouped_timeseries_api, issue_admin_token, latency_page, model_detail_page,
-    models_page, my_account_page, my_models_page, overview, pings_page, profiles_page,
-    reliability_page, remove_instance_budget, remove_member_upstream, remove_profile_rule,
-    remove_routing_metadata, remove_routing_model_policy, remove_upstream_account,
-    remove_user_override, reset_user_password, revoke_personal_token, revoke_user_tokens,
-    routing_page, routing_policy_page, runtime_page, set_default_member_profile,
-    set_instance_budget, set_profile_preference, set_profile_rule, set_routing_metadata,
-    set_routing_mode, set_routing_model_policy, set_upstream_default, set_upstream_grant,
-    set_user_budget, set_user_override, set_user_state, static_chart_js, static_css,
-    static_favicon, static_js, stats_cache_observability, stats_cache_stability,
-    stats_request_segmentation, stats_request_shaping, stats_transcoding, summary, sync_accounts,
-    theme_css, timeseries_api, timeseries_page, traces_page, update_profile, usage_page,
-    users_page,
+    accounts_page, add_member_upstream, adjust_account_balance, assign_user_plan,
+    assign_user_profile, audit_export, audit_page, bandwidth_page, billing_page, cache_page,
+    create_invitation, create_personal_token, create_profile, create_user, delete_profile,
+    events_page, grouped_timeseries_api, invitations_page, issue_admin_token, latency_page,
+    model_detail_page, models_page, my_account_page, my_models_page, overview, pings_page,
+    plans_page, profiles_page, registration_page, reliability_page, remove_instance_budget,
+    remove_member_upstream, remove_profile_rule, remove_routing_metadata,
+    remove_routing_model_policy, remove_upstream_account, remove_user_override,
+    reset_user_password, retry_billing_settlement, revoke_invitation, revoke_personal_token,
+    revoke_user_tokens, routing_page, routing_policy_page, runtime_page, set_billing_tariff,
+    set_default_member_profile, set_instance_budget, set_prepaid_profile, set_profile_preference,
+    set_profile_rule, set_registration_settings, set_routing_metadata, set_routing_mode,
+    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
+    set_user_override, set_user_state, static_chart_js, static_css, static_favicon, static_js,
+    stats_cache_observability, stats_cache_stability, stats_request_segmentation,
+    stats_request_shaping, stats_transcoding, summary, sync_accounts, theme_css, timeseries_api,
+    timeseries_page, traces_page, unassign_user_plan, update_profile, usage_page, users_page,
+};
+use dashboard::{
+    create_plan, offering_page, preview_markdown_page, remove_markdown_page, save_markdown_page,
+    set_model_facts, set_offering, set_plan_public_listing, set_public_site_page,
+    set_public_site_state, site_editor_page, site_page_editor, site_pages_page, update_plan,
+};
+use dashboard::{
+    grant_account_allowance, member_auto_topup, member_consent_submit, member_plan_checkout,
+    member_topup_checkout, reenable_account_topup, set_member_overflow,
+    set_member_spend_preference,
 };
 use health::{
     healthz, integration_profile, models_api, readyz, runtime_status, status_api, update_status,
     user_budget_api,
 };
 use inference::{chat_completions, embeddings, messages, responses, responses_compact};
+use member_surface::{
+    client_configuration_page, client_target_page, member_request_log_page, member_support_page,
+};
 use middleware::{
     admit_inference_body, authenticate, is_loopback_host, map_generation_error,
     validate_server_access, validate_server_key,
 };
+use payments::credit_grant;
 
 /// Loud startup warning while a legacy loopback instance remains keyless.
 fn warn_if_unauthenticated_loopback(config: &Config, access_state: &str) {
@@ -166,6 +198,7 @@ use crate::{
     Config,
     coordinator::{InferenceState, endpoint_error_body},
     db,
+    deployment::DeploymentProfile,
     operations::{paths::RuntimePaths, process},
     providers::ProviderClientPool,
     runtime_lifecycle::{
@@ -427,6 +460,7 @@ pub struct ServerRuntimeHandle {
 
 impl ServerRuntime {
     pub fn new(process: ProcessRuntime, manager: Arc<RuntimeManager>, config: Config) -> Self {
+        let server_state = ServerState::from_config(&config, process.database());
         Self {
             inner: Arc::new(ServerRuntimeInner {
                 process,
@@ -437,7 +471,7 @@ impl ServerRuntime {
                 signal_failure: std::sync::Mutex::new(None),
                 notify: Notify::new(),
             }),
-            server_state: ServerState::from_config(&config),
+            server_state,
             shutdown_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
             control_server: None,
         }
@@ -491,6 +525,7 @@ impl ServerRuntime {
             process: Some(self.inner.process.clone()),
             body_tasks: self.inner.body_tasks.clone(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+            token_rate: crate::request::TokenRateLimiter::default(),
         });
         let runtime_config =
             eggserve_runtime_config().map_err(|error| ServerError::EggServe(Box::new(error)))?;
@@ -780,6 +815,14 @@ impl ServerRuntimeHandle {
 #[derive(Clone)]
 pub struct ServerState {
     api_key: Option<String>,
+    /// The instance's exposure posture.
+    ///
+    /// This is not a second authority: the deployment profile is
+    /// restart-required, so the configuration that builds the router and the
+    /// published generation cannot diverge without a restart. The value is
+    /// read here from the same validated configuration the generation was
+    /// built from.
+    deployment_profile: DeploymentProfile,
     dashboard_enabled: bool,
     dashboard_public: bool,
     dashboard_theme: String,
@@ -789,12 +832,133 @@ pub struct ServerState {
     trusted_proxy_ips: Vec<String>,
     allow_insecure_web_auth: bool,
     started_at: Instant,
+    /// The self-service registration surface, when the profile and the
+    /// configuration both declare one.
+    ///
+    /// It is built here because every leaf that decides it is
+    /// restart-required: the mailer, the base URL, and the configured
+    /// verification baseline are published-generation facts, so a request can
+    /// never observe a different set than the one the router was built from.
+    self_service: Option<std::sync::Arc<crate::registration::RegistrationService>>,
+    /// Resolved public member-intake mount facts. These leaves are restart-required.
+    registration_enabled: bool,
+    invitations_enabled: bool,
+    /// The one origin this instance declares for an absolute public URL.
+    ///
+    /// It is `[registration].base_url` projected, not duplicated: that leaf
+    /// exists because a verification link must not be built from the request's
+    /// `Host` header, and a canonical link has exactly the same reason. An
+    /// empty leaf yields `None`, so a caller omits an absolute URL rather than
+    /// guessing one, and the trailing slash is already gone because every
+    /// caller joins a path onto it.
+    public_origin: Option<String>,
+    /// Whether admission is funded by a plan allowance and a prepaid balance.
+    ///
+    /// Restart-required, so the router mount, the published generation, and
+    /// this projection cannot disagree under one process. The field is a
+    /// projection, not a second authority: the coordinator reads the same leaf
+    /// from the generation it was built with.
+    accounting_enabled: bool,
+    /// The payment boundary as validated at load.
+    ///
+    /// Held whole rather than projected because its resolvers are the only
+    /// readers of its secrets, and every leaf is restart-required. The type's
+    /// Debug implementation is redacted; no leaf is rendered, exported, or
+    /// logged, exactly as for the settlement section.
+    payments: crate::config::PaymentsConfig,
 }
 
 impl ServerState {
-    fn from_config(config: &Config) -> Self {
+    /// The registration surface, if this instance serves one.
+    pub(crate) fn registration(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::registration::RegistrationService>> {
+        self.self_service.as_ref()
+    }
+
+    pub(crate) fn registration_enabled(&self) -> bool {
+        self.registration_enabled
+    }
+
+    pub(crate) fn invitations_enabled(&self) -> bool {
+        self.invitations_enabled
+    }
+
+    /// The declared origin for an absolute public URL, if the operator set one.
+    pub(crate) fn public_origin(&self) -> Option<&str> {
+        self.public_origin.as_deref()
+    }
+
+    /// Whether the prepaid ledger funds admission on this instance.
+    pub(crate) fn accounting_enabled(&self) -> bool {
+        self.accounting_enabled
+    }
+
+    /// The validated payment boundary.
+    pub(crate) fn payments(&self) -> &crate::config::PaymentsConfig {
+        &self.payments
+    }
+
+    /// Whether the operator's credit-grant route is mounted.
+    ///
+    /// The mount, the middleware exemption, and the handler's credential check
+    /// all read this one answer, so an instance without a configured operator
+    /// credential never exposes the path at all.
+    pub(crate) fn grants_mounted(&self) -> bool {
+        self.payments.grants_configured()
+    }
+}
+
+impl ServerState {
+    /// Build the process-fixed server facts.
+    ///
+    /// The registration surface is resolved here so the router mount and the
+    /// handler share one answer. Every leaf it reads is restart-required, so
+    /// the value cannot go stale under a running process.
+    fn from_config(config: &Config, database: db::Database) -> Self {
+        let public_profile = config.deployment_profile().is_operator_public();
+        let registration_enabled = public_profile && config.registration.is_enabled();
+        let invitations_enabled = public_profile && config.registration.is_inviting();
+        let self_service = if public_profile && config.registration.has_intake() {
+            let (mailer, email_error) = crate::email::build_mailer(&config.email);
+            if let Some(error) = email_error {
+                // One secret-free diagnostic: the category carries no host,
+                // address, body, or credential.
+                tracing::warn!(category = %error, "email configuration was not usable");
+            }
+            let summary = crate::email::EmailSettings::from_config(&config.email)
+                .ok()
+                .flatten()
+                .map(|settings| settings.describe());
+            Some(std::sync::Arc::new(
+                crate::registration::RegistrationService::new(
+                    database,
+                    mailer,
+                    config.registration.base_url.clone(),
+                    config.registration.verification_required,
+                    std::sync::Arc::new(crate::registration::RegistrationThrottle::new()),
+                )
+                .with_email_summary(summary),
+            ))
+        } else {
+            None
+        };
+        // One origin, projected from the leaf that already exists. The public
+        // surface may only publish an absolute URL the operator declared.
+        let public_origin = {
+            let declared = config.registration.base_url.trim().trim_end_matches('/');
+            // A published URL is one line. A leaf carrying a whitespace or
+            // control character is treated as undeclared rather than echoed
+            // into a canonical, a social tag, or a one-line document.
+            let usable = !declared.is_empty()
+                && !declared
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control());
+            usable.then(|| declared.to_owned())
+        };
         Self {
             api_key: config.resolved_server_api_key(),
+            deployment_profile: config.deployment_profile(),
             dashboard_enabled: config.dashboard.enabled,
             dashboard_public: config.dashboard.public,
             dashboard_theme: config.dashboard.theme.clone(),
@@ -806,6 +970,12 @@ impl ServerState {
             trusted_proxy_ips: config.security.trusted_proxies.clone(),
             allow_insecure_web_auth: config.security.allow_insecure_web_auth,
             started_at: Instant::now(),
+            self_service,
+            registration_enabled,
+            invitations_enabled,
+            public_origin,
+            accounting_enabled: config.billing.allowance_accounting,
+            payments: config.payments.clone(),
         }
     }
 }
@@ -818,6 +988,7 @@ pub struct AppState {
     process: Option<ProcessRuntime>,
     body_tasks: BodyTaskTracker,
     admission_fairness: crate::request::AdmissionFairnessLimiter,
+    token_rate: crate::request::TokenRateLimiter,
 }
 
 impl AppState {
@@ -850,12 +1021,13 @@ impl AppState {
         runtime: Arc<RuntimeManager>,
     ) -> Self {
         Self {
-            server: ServerState::from_config(&config),
+            server: ServerState::from_config(&config, database.clone()),
             database,
             runtime,
             process: None,
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+            token_rate: crate::request::TokenRateLimiter::default(),
         }
     }
 
@@ -868,20 +1040,24 @@ impl AppState {
         client_pool: ProviderClientPool,
         inference: Arc<InferenceState>,
     ) -> Self {
+        // This constructor is infallible and exists for embedding and tests,
+        // so it uses the embedded branding and never reads an operator file.
         let generation = RuntimeGeneration::from_inference(
             1,
             config.clone(),
             "runtime-config".to_owned(),
             inference,
             client_pool,
+            Arc::new(crate::public_site::default_for(&config)),
         );
         Self {
-            server: ServerState::from_config(&config),
+            server: ServerState::from_config(&config, database.clone()),
             database,
             runtime: Arc::new(RuntimeManager::new(generation)),
             process: None,
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+            token_rate: crate::request::TokenRateLimiter::default(),
         }
     }
 }
@@ -1036,12 +1212,13 @@ pub async fn run_with_digest(
     let config_path_for_control = process.config_path().map(Path::to_path_buf);
     let control_path = crate::operations::paths::RuntimePaths::resolve().control_socket;
     let status_state = AppState {
-        server: ServerState::from_config(&config),
+        server: ServerState::from_config(&config, database.clone()),
         database: database.clone(),
         runtime: Arc::clone(&manager),
         process: Some(process.clone()),
         body_tasks: BodyTaskTracker::new(),
         admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
+        token_rate: crate::request::TokenRateLimiter::default(),
     };
     let control_server = match crate::operations::control::start(control_path, move |request| {
         let reload_service = reload_service.clone();
@@ -1132,6 +1309,28 @@ pub async fn run_with_digest(
         return Err(error.into());
     }
     tracing::info!(address, "Rust development server listening");
+    if config.deployment_profile().is_operator_public() {
+        let defaults = crate::model_policy::OPERATOR_PUBLIC_MEMBER_DEFAULT_RATE_TIER;
+        tracing::info!(
+            max_concurrent = defaults.max_concurrent.unwrap_or_default(),
+            max_requests_per_minute = defaults.max_requests_per_minute.unwrap_or_default(),
+            max_tokens_per_second = defaults.max_tokens_per_second.unwrap_or_default(),
+            "operator-public member rate default applies"
+        );
+    }
+    // A declared public capacity posture supplies the admission rates the
+    // operator left unset. The notice names the two effective ceilings, so
+    // the number is never one only the code knows. It carries no account,
+    // credential, or upstream URL.
+    if let Some((requests_per_minute_per_principal, global_requests_per_minute)) =
+        declared_public_admission_ceilings(&config)
+    {
+        tracing::info!(
+            requests_per_minute_per_principal,
+            global_requests_per_minute,
+            "declared public capacity posture admission ceiling applies"
+        );
+    }
     let runtime = ServerRuntime::new(process, manager, config).with_control_server(control_server);
     let result = runtime.serve_listener(listener).await.map(|_| ());
     let clear_result = process::clear_pid_if_matches(&pid_path, std::process::id() as i32);
@@ -1140,6 +1339,31 @@ pub async fn run_with_digest(
         (Ok(()), Err(error)) => Err(ServerError::Process(error)),
         (Ok(()), Ok(_)) => Ok(()),
     }
+}
+
+/// The effective admission ceilings a declared public capacity posture
+/// applies.
+///
+/// The two integers are what the startup notice names, so the effective
+/// ceiling is never a number only the code knows. The function returns
+/// `None` for an instance that did not declare a public posture, and it carries
+/// no account, credential, or upstream URL.
+fn declared_public_admission_ceilings(config: &Config) -> Option<(u32, u32)> {
+    let declared = config
+        .capacity()
+        .ok()
+        .is_some_and(|capacity| capacity.is_declared_public());
+    if !declared {
+        return None;
+    }
+    let effective =
+        crate::request::resolve_effective_policy(&config.admission_fairness, None, true);
+    Some((
+        effective
+            .requests_per_minute_per_principal
+            .unwrap_or_default(),
+        effective.global_requests_per_minute.unwrap_or_default(),
+    ))
 }
 
 async fn ensure_start_state(config: &Config) -> Result<(), ServerError> {
@@ -1263,6 +1487,19 @@ pub async fn serve_listener_with_inference(
     listener: TcpListener,
 ) -> Result<(), ServerError> {
     validate_server_key(&config)?;
+    // A paid generation must be able to deliver: every settlement it wrote
+    // would otherwise be permanently pending. The factory path already fails
+    // closed, so this compatibility path must not publish a degraded
+    // generation.
+    if config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid {
+        config.deployment.resolve(&config).map_err(|error| {
+            ServerError::Generation(GenerationBuildError::Compilation {
+                detail: error.to_string(),
+            })
+        })?;
+        crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
+            .map_err(|_| ServerError::Generation(GenerationBuildError::BillingDeliveryClient))?;
+    }
     let access_state = crate::identity::access_state(&database).await?;
     validate_server_access(&config, &access_state)?;
     warn_if_unauthenticated_loopback(&config, &access_state);
@@ -1276,12 +1513,17 @@ pub async fn serve_listener_with_inference(
             return Err(error.into());
         }
     };
+    let public_site = Arc::new(
+        crate::public_site::resolve(&config, config.deployment_profile())
+            .map_err(|error| ServerError::Generation(error.into()))?,
+    );
     let manager = Arc::new(RuntimeManager::new(RuntimeGeneration::from_inference(
         1,
         config.clone(),
         "runtime-config".to_owned(),
         inference,
         client_pool,
+        public_site,
     )));
     if let Err(error) = process
         .install_initial_tasks((*manager).clone(), &config)
@@ -1302,6 +1544,15 @@ pub async fn serve_listener_with_inference(
 /// Build the testable Axum application for an already-open database.
 pub fn build_router(state: AppState) -> Router {
     let dashboard = state.server.dashboard_enabled;
+    // The public surface is mounted only under an operator-public profile. A
+    // closed profile serves no public path at all, exactly as any unknown
+    // path is served today.
+    let public_site = state.server.deployment_profile.is_operator_public();
+    // Each public intake arm has a restart-resolved mount predicate. The
+    // shared service is constructed for either arm, but invite-only instances
+    // must not accidentally expose open registration.
+    let registration = public_site && state.server.registration_enabled();
+    let invitations = public_site && state.server.invitations_enabled();
     let mut router = Router::new()
         .route("/v1/healthz", get(healthz))
         .route("/v1/readyz", get(readyz))
@@ -1328,6 +1579,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/static/favicon.svg", get(static_favicon))
         .route("/static/theme.css", get(theme_css));
 
+    // The operator's billing service is a machine caller, mounted only when a
+    // credential for it is configured and bounded before the handler sees a
+    // byte. It is deliberately outside every profile-conditional block: an
+    // instance that pays for requests needs it whether or not it serves a
+    // dashboard. An unconfigured instance never mounts the path.
+    if state.server.grants_mounted() {
+        // Registered as a literal because the route topology census reads this
+        // call site; `payments::GRANT_PATH` is the same string and the guard in
+        // `middleware.rs` uses it. The unit test beside that constant asserts the
+        // two cannot drift.
+        router = router.route(
+            "/payments/credit",
+            post(credit_grant).layer(axum::extract::DefaultBodyLimit::max(
+                crate::billing::payments::GRANT_PAYLOAD_MAX,
+            )),
+        );
+    }
+
     router = router
         .route("/login", get(login_page).post(login_submit))
         .route("/account", get(account_page))
@@ -1335,17 +1604,102 @@ pub fn build_router(state: AppState) -> Router {
         .route("/account/password", post(password_change))
         .route("/my-account", get(my_account_page))
         .route("/my-account/models", get(my_models_page))
+        .route("/my-account/clients", get(client_configuration_page))
+        .route("/my-account/clients/{target}", get(client_target_page))
+        .route("/my-account/requests", get(member_request_log_page))
         .route("/account/tokens", post(create_personal_token))
         .route("/account/tokens/revoke", post(revoke_personal_token))
         .route("/usage", get(usage_page))
         .route("/logout", post(logout_submit));
 
+    // The member money surfaces exist only where a ledger funds admission.
+    // Mounting them otherwise would advertise a control that cannot do
+    // anything, so an instance with accounting off answers 404 exactly as it
+    // does for any path it does not serve.
+    if state.server.accounting_enabled() {
+        router = router
+            .route("/account/billing/overflow", post(set_member_overflow))
+            .route(
+                "/account/billing/spend-order",
+                post(set_member_spend_preference),
+            )
+            .route("/account/billing/topup", post(member_topup_checkout))
+            .route("/account/billing/plan", post(member_plan_checkout))
+            .route("/account/billing/consent", post(member_consent_submit))
+            .route("/account/billing/auto-topup", post(member_auto_topup));
+    }
+
+    if public_site {
+        router = router
+            .route("/site", get(site_landing))
+            .route("/site/stats", get(site_stats))
+            .route("/site/models", get(site_models))
+            .route("/site/models/compare", get(site_model_compare))
+            .route("/site/models/{model_id}", get(site_model))
+            .route("/site/pricing", get(site_pricing))
+            .route("/site/about", get(site_about))
+            .route("/site/faq", get(site_faq))
+            .route("/site/terms", get(site_terms))
+            .route("/site/privacy", get(site_privacy))
+            .route("/site/quickstart", get(site_quickstart))
+            .route("/site/docs", get(site_docs_index))
+            .route("/site/docs/quickstart", get(site_docs_quickstart))
+            .route("/site/docs/api", get(site_docs_api))
+            .route("/site/docs/clients", get(site_docs_clients))
+            .route("/site/docs/models", get(site_docs_models))
+            .route("/site/docs/limits", get(site_docs_limits))
+            .route("/site/docs/troubleshooting", get(site_docs_troubleshooting))
+            // The operator's own Markdown pages. The namespace is bounded to
+            // exactly one slug-shaped segment, so a path under it that names
+            // no page answers the same not-found page as any other unknown
+            // path.
+            .route("/site/pages/{slug}", get(site_markdown_page))
+            .route("/site/static/logo/{digest}", get(site_logo))
+            .route("/site/static/favicon/{digest}", get(site_favicon))
+            // The two discovery documents are code-owned and describe what
+            // this instance publishes. They are mounted with the surface they
+            // describe, so a closed profile serves neither.
+            .route("/site/robots.txt", get(site_robots))
+            .route("/site/sitemap.xml", get(site_sitemap))
+            // The member's support surface belongs to the public product, so
+            // it is mounted with it: a closed instance mounts no support
+            // route and its console member surface stays unchanged.
+            .route("/my-account/support", get(member_support_page));
+    }
+
+    if registration {
+        router = router
+            .route(
+                "/site/register",
+                get(site_register_page).post(site_register_submit),
+            )
+            .route(
+                "/site/register/resend",
+                get(site_resend_page).post(site_resend_submit),
+            )
+            .route("/site/verify", get(site_verify))
+            .route(
+                "/site/recover",
+                get(site_recover_page).post(site_recover_submit),
+            )
+            .route("/site/reset", get(site_reset_page).post(site_reset_submit));
+    }
+
+    if invitations {
+        router = router.route(
+            "/site/invite",
+            get(site_invite_page).post(site_invite_submit),
+        );
+    }
+
     if dashboard {
         router = router
-            .route("/", get(overview))
             .route("/accounts", get(accounts_page))
             .route("/models", get(models_page))
             .route("/models/{*model_id}", get(model_detail_page))
+            // The operator's own facts about a model. The write goes through
+            // the same service the command line uses.
+            .route("/admin/models/facts", post(set_model_facts))
             .route("/latency", get(latency_page))
             .route("/events", get(events_page))
             .route("/timeseries", get(timeseries_page))
@@ -1360,6 +1714,45 @@ pub fn build_router(state: AppState) -> Router {
             .route("/users", get(users_page))
             .route("/profiles", get(profiles_page))
             .route("/admin/audit", get(audit_page))
+            .route("/admin/billing", get(billing_page))
+            .route("/admin/billing/tariff", post(set_billing_tariff))
+            .route(
+                "/admin/billing/settlements/{settlement_id}/retry",
+                post(retry_billing_settlement),
+            )
+            .route("/admin/billing/grant", post(grant_account_allowance))
+            .route("/admin/billing/adjustment", post(adjust_account_balance))
+            .route(
+                "/admin/billing/topup/reenable",
+                post(reenable_account_topup),
+            )
+            .route(
+                "/admin/registration",
+                get(registration_page).post(set_registration_settings),
+            )
+            .route("/admin/invitations", get(invitations_page))
+            .route("/admin/invitations/create", post(create_invitation))
+            .route("/admin/invitations/revoke", post(revoke_invitation))
+            .route("/admin/site", get(site_editor_page))
+            .route("/admin/site/state", post(set_public_site_state))
+            .route("/admin/site/page", post(set_public_site_page))
+            // The operator's declared public model offering: the editor and
+            // its mutations. Publication is a description of what the instance
+            // offers, and it grants no access.
+            .route(
+                "/admin/site/offering",
+                get(offering_page).post(set_offering),
+            )
+            // The operator's own Markdown pages: a list, one editor, and the
+            // three writes that create, change, and withdraw a page.
+            .route("/admin/site/pages", get(site_pages_page))
+            .route("/admin/site/pages/edit", get(site_page_editor))
+            .route("/admin/site/pages/save", post(save_markdown_page))
+            .route("/admin/site/pages/delete", post(remove_markdown_page))
+            .route("/admin/site/pages/preview", post(preview_markdown_page))
+            .route("/admin/plans/create", post(create_plan))
+            .route("/admin/plans/update", post(update_plan))
+            .route("/admin/plans/listing", post(set_plan_public_listing))
             .route("/admin/routing/mode", post(set_routing_mode))
             .route(
                 "/admin/routing/model-policy",
@@ -1383,6 +1776,9 @@ pub fn build_router(state: AppState) -> Router {
             .route("/admin/users/override", post(set_user_override))
             .route("/admin/users/override/remove", post(remove_user_override))
             .route("/admin/users/budget", post(set_user_budget))
+            .route("/admin/plans", get(plans_page))
+            .route("/admin/users/plan", post(assign_user_plan))
+            .route("/admin/users/plan/remove", post(unassign_user_plan))
             .route("/admin/users/upstream/default", post(set_upstream_default))
             .route("/admin/users/upstream/grant", post(set_upstream_grant))
             .route(
@@ -1398,6 +1794,7 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/admin/profiles/create", post(create_profile))
             .route("/admin/profiles/default", post(set_default_member_profile))
+            .route("/admin/profiles/prepaid", post(set_prepaid_profile))
             .route("/admin/profiles/update", post(update_profile))
             .route("/admin/profiles/delete", post(delete_profile))
             .route("/admin/profiles/rule", post(set_profile_rule))
@@ -1417,6 +1814,17 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/stats/request-shaping", get(stats_request_shaping))
             .route("/api/timeseries", get(timeseries_api))
             .route("/api/timeseries/grouped", get(grouped_timeseries_api));
+    }
+
+    // The front door. Under an operator-public profile the apex answers with
+    // the public site for a visitor who is not a signed-in operator, and with
+    // the console for one who is. A closed profile keeps the console at the
+    // apex and mounts no public front door, so the two branches stay
+    // mutually exclusive and the apex is mounted exactly once.
+    if public_site {
+        router = router.route("/", get(site_front_door));
+    } else if dashboard {
+        router = router.route("/", get(overview));
     }
 
     router
@@ -1456,6 +1864,90 @@ async fn shutdown_signal(handle: ServerRuntimeHandle) -> Result<(), SignalError>
 #[cfg(test)]
 mod tests {
     use super::{middleware::is_inference_path, middleware::requires_auth, *};
+    /// A configuration whose capacity posture is the named value.
+    ///
+    /// The posture is an independent axis, so the deployment profile stays
+    /// `local` and the public prerequisites are exercised without the
+    /// operator-public profile's own prerequisites. Enabled direct-route
+    /// accounts share one physical direct pool, so the provider's
+    /// `max_connections` of sixty-four reaches the physical fan-in a declared
+    /// public posture requires.
+    fn capacity_config(posture: &str) -> Config {
+        let mut config = Config::default();
+        config.deployment.capacity = posture.to_owned();
+        config.admission_fairness.global_requests_per_minute = Some(600_000);
+        let mut provider = crate::config::ProviderConfig {
+            id: "provider".to_owned(),
+            base_url: "http://127.0.0.1:1/v1".to_owned(),
+            protocols: vec!["openai".to_owned()],
+            max_connections: 64,
+            pool_timeout_s: 10.0,
+            ..Default::default()
+        };
+        for name in ["account-a", "account-b"] {
+            provider.accounts.push(crate::config::AccountConfig {
+                name: name.to_owned(),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+        config.providers.insert("provider".to_owned(), provider);
+        config
+    }
+
+    #[test]
+    fn a_declared_public_posture_names_both_effective_admission_ceilings() {
+        assert_eq!(
+            declared_public_admission_ceilings(&capacity_config("public")),
+            Some((120, 600_000)),
+            "the unset per-principal half is the code-owned default"
+        );
+
+        let mut configured = capacity_config("public");
+        configured
+            .admission_fairness
+            .requests_per_minute_per_principal = Some(45);
+        assert_eq!(
+            declared_public_admission_ceilings(&configured),
+            Some((45, 600_000)),
+            "a configured rate is the one in force"
+        );
+
+        assert_eq!(
+            declared_public_admission_ceilings(&capacity_config("local")),
+            None,
+            "an instance without a declared public posture states no ceiling"
+        );
+    }
+
+    #[test]
+    fn the_startup_notice_reads_the_posture_the_generation_carries() {
+        // The generation resolves the posture through the same accessor the
+        // notice reads, so the notice cannot name a posture the published
+        // generation does not carry, and the notice and the request path
+        // resolve one policy rather than two.
+        let config = capacity_config("public");
+        let projected = config.capacity().expect("the posture resolves");
+        assert!(
+            projected.is_declared_public(),
+            "the generation carries the declared posture the notice names"
+        );
+        let effective = crate::request::resolve_effective_policy(
+            &config.admission_fairness,
+            None,
+            projected.is_declared_public(),
+        );
+        assert_eq!(
+            declared_public_admission_ceilings(&config),
+            Some((
+                effective
+                    .requests_per_minute_per_principal
+                    .unwrap_or_default(),
+                effective.global_requests_per_minute.unwrap_or_default(),
+            )),
+            "the notice names the ceilings the request path enforces"
+        );
+    }
 
     #[test]
     fn eggserve_policy_defaults_remain_eggserve_owned() {
@@ -1479,6 +1971,9 @@ mod tests {
     fn state_with_dashboard(public: bool) -> ServerState {
         ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: public,
             dashboard_theme: "default".to_owned(),
@@ -1488,6 +1983,10 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
         }
     }
 

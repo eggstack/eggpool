@@ -25,7 +25,8 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
 
 - Runtime (authority): `rust/src/` — `main.rs`/`cli.rs`/`lib.rs` entry,
   `runtime.rs` CLI adapter, `config.rs` + `secret.rs` +
-  `config_reload_policy.rs` typed config and reload classification, `error.rs` exit codes, `version.rs`
+  `config_reload_policy.rs` typed config and reload classification, `deployment.rs`
+  deployment-profile vocabulary and fail-closed prerequisites, `error.rs` exit codes, `version.rs`
   package version, `server/` thin HTTP adapters, `coordinator/` +
   `coordinator/streaming/` (`coordinator.rs`, `execution.rs`, `terminal.rs`,
   `timeout.rs`, `types.rs`, `diagnostics.rs` behind `mod.rs`) request lifecycle,
@@ -34,11 +35,29 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   `catalog/` + `quota/` + `health/` selection, `model_router.rs` affinity,
   `identity.rs` + `web_session.rs` + `user_budget.rs` + `instance_budget.rs` +
   `model_policy.rs` + `routing_policy.rs` + `personal_upstream.rs` on-prem user access, `providers/` transport,
+  `commercial_plan.rs` durable commercial plan bundles,
+  `theme.rs` the shared console theme system and the derived public palette,
+  `public_latency.rs` the fixed first-token latency histogram both the
+  aggregate writer and the public reader share, `public_geo.rs` the bundled
+  country-granularity address index the ingress capture reads, `public_site.rs`
+  public-site branding snapshot, `public_site_content.rs`
+  stored public-site content and the plan listing flag, `public_site_markdown.rs`
+  the code-owned Markdown subset the operator's own pages are rendered from,
+  `public_site_docs.rs`
+  code-owned public documentation topics, `public_offering.rs`
+  the operator's stored public model offering and its published projection,
+  `public_model_facts.rs`
+  the pure model fact sheet and its provenance classes, `public_stats.rs`
+  disclosure-safe public statistics projections (a rollup-backed week and a
+  request-backed day), cache, and read budget,
+  `email.rs` outbound SMTP + `registration.rs` pending registrations,
+  tokens, and throttles (the non-admin authority path), `billing/` tariff,
+  settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v69 immutable.
+  `rust/assets/db/migrations/` v1–v87 immutable.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
-- Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
+- Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). `scripts/qualification_public_candidate_comparison.py` is non-shipping comparison tooling that drives that runner twice, refuses any config fixture that does not declare `[deployment].capacity = "public"`, and reports paired observed facts without a verdict; it authorizes no production change, and M009 ran the comparison and closed with a negative outcome, so the shipped runtime flavour and transport ceilings are unchanged. Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
 - Plans: `plans/` is append-only (`plans/README.md`, `plans/registry.md` is the control surface; pre-251 flat `001-*`…`250-*` are immutable history). See the `plan` skill before adding one. Past plan numbers in this file go stale — link the registry, never paste plan history here.
 
@@ -91,6 +110,24 @@ dir, then `serve` (it daemonizes), curl, `stop`.
 
 ## Conventions agents miss
 
+- The public model offering chooses what the public site lists and nothing else.
+  `public_offering.rs` is the only store, the published set is the operator's
+  declaration intersected with the routing owner's servable projection, and
+  publication is never admission: an omitted model stays callable, and
+  `/v1/models`, discovery, admission, authorization, routing, and health are
+  unchanged. A fact carries its class, and unknown is never zero.
+- The public model directory is derived from the offering projection, never
+  from the catalogue or from traffic: a published model with no traffic still
+  has a page, an unpublished identifier gets the uniform not-found response,
+  and the comparison page's only caller-controlled input is the bounded pair
+  drawn from the published vocabulary, with the canonical at the unfiltered
+  path. A page's fact sheet and its benchmark panel read one set of rows, so
+  a page never denies a score it shows, and a compared benchmark row names
+  the model it belongs to.
+- The model-info store's producer is the operator path, and no external
+  fetcher exists in this build: an enabled external model-info source
+  publishes nothing, the configuration says so, and the catalogue refresh
+  merges rather than replaces, so an operator's own facts survive it.
 - Operator routing policy lives in SQLite (v69), not configuration: a stored
   row overrides, absence inherits the config baseline and then the upstream
   fact, and an unreadable snapshot fails closed. `models.expose_mode` stays
@@ -103,6 +140,188 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   restart-required; diagnostics stay secret-free. `[integrations].advertise_base_url`
   is live-reloadable profile output only and never changes the listen socket;
   do not overload `[server].host` for client advertisement.
+- An `accounts.*` leaf that carries an authorization fact must pin a suffix
+  rule inside `config_reload_policy::disposition_for`. The `accounts.` prefix
+  arm is `Live`, and an exact `FIELD_DISPOSITIONS` row can never match a path
+  that carries an account id, so the redistribution attestation leaf is
+  classified there instead.
+- The public site is gated twice: the router mounts `/site` only under an
+  operator-public deployment profile, and `server/middleware.rs::authenticate`
+  returns early for a public path before the access-state read. Do not add
+  `/site` to `is_unconditionally_public`, which is profile-blind. Operator
+  assets are untrusted input: bare file names, an allowlisted media type, a
+  512 KiB cap, and `nosniff` plus `default-src 'none'` on the response.
+- The public documentation section is code-owned, not stored:
+  `rust/src/public_site_docs.rs` holds the fixed six-topic vocabulary, and the
+  seven `/site/docs` paths are exact literals in
+  `server/middleware.rs::is_public_site_path`. Extend the vocabulary in the
+  module, never in the database, and never as a stored page; the stored page
+  vocabulary stays at eight slugs. Discovery is code-owned too: `/site/robots.txt`
+  and `/site/sitemap.xml` are exact literals in the same predicate, never in
+  `is_unconditionally_public`, the robots document names neither the console nor
+  the API, and the sitemap is generated from `PAGE_SLUGS` plus `topic_path` rather
+  than from a second list. One origin supplies every absolute public URL —
+  canonical, social, sitemap, and the documentation `{origin}` token — and it is
+  `[registration].base_url` projected onto `ServerState`, never a reflected `Host`
+  header; a leaf carrying whitespace or a control character counts as undeclared.
+  The favicon fallback is same-origin (`/site/static/favicon/brand`) because
+  `img-src 'self'` would block a `data:` icon.
+- The public appearance is operator-stored on the existing `public_site_state`
+  singleton (nullable overrides added by migration v80), not configuration. The
+  stored theme has three states: empty renders the code-owned
+  `rust/src/theme.rs::PUBLIC_DEFAULT_PALETTE`, `console` renders
+  `[dashboard].theme`, and a bundled name renders that theme. A name that is
+  none of the three normalises to the public default, never to the console's
+  theme. Every stored colour is a seed for the same readability derivation as
+  the theme's own colours, and a theme-projected *neutral* is capped at 12%
+  saturation first; a stored colour is never capped. Do not add a public
+  appearance config leaf or a second state table, or bypass the derivation.
+- The public pricing page publishes an offer and rates, never a policy:
+  `rust/src/public_site_content.rs::listed_plans` selects no `policy_profile_id`
+  and no `enforcement`, and `server/public_site.rs` words a spend cap as a usage
+  cap. `public_rates` aggregates the highest `billing_tariff_revisions`
+  revision per `model_id` alone and never selects `provider_id`; when providers
+  disagree on a component the published value is the highest and the row is
+  marked an upper bound. Console plan authoring calls
+  `CommercialPlanService` under `with_browser_admin_session` and reuses
+  `parse_limit_spec`; do not write the plan tables from a handler, add a price
+  configuration leaf, or cache either projection.
+- The public statistics page accepts one of eight trailing periods, and nothing
+  else: `1h`, `6h`, `12h`, `24h`, `2d`, `7d`, `14d`, or `30d`; the period is its
+  only caller-controlled input. A span of at most twenty-four hours reads
+  `requests`, while a longer span reads `usage_rollups`. The week remains
+  aggregated from `usage_rollups` (every key dimension except the model summed
+  away), and the day remains scanned from `requests`, the only source of exact
+  p50/p99 time-to-first-token percentiles; a sum cannot produce them. Provider
+  share follows aggregate-backed periods only, geography request-backed periods
+  only, and the thirty-day period publishes estimated time-to-first-token
+  percentiles. Do not turn the week into a seven-day request scan or move the
+  day's SQL onto the aggregate store. No query parameter changes a granularity,
+  a series bound, a threshold, or a figure beyond the period. Newly stored
+  `input_tokens` excludes cache reads, so cache-read share is cache reads over
+  canonical prompt tokens (uncached input plus cache reads). The ratio is
+  derived once in `eggpool-wire`'s `CanonicalUsage` and projected by
+  `public_stats.rs::cache_read_share_pct`. Historical rows retain their earlier
+  input convention and can understate a mixed-window share. Never call this a
+  hit rate.
+- The public statistics page is interactive and runs no program (ADR-0028). The
+  metric control is a native radio group over the four already-published
+  metrics - requests, errors, input tokens, output tokens - and the stylesheet
+  shows exactly the checked panel. It carries no query parameter, no
+  fragment, no server-side view state, and no stored setting, so it is not
+  caller-controlled state and it does not reopen ADR-0024's window. Every
+  published figure is also text in a chart-aligned table; the tooltip is a
+  pointer and focus convenience, never the only copy; the cross-highlight
+  changes emphasis and never content. Keep the surface script-free: no
+  client program, no third-party asset, no web font, and no new colour
+  outside the projected palette roles.
+- `rust/src/public_site.rs::SITE_CSS` owns the public pixel design system. Its
+  geometry uses projected palette roles and works across all fifty bundled
+  themes; sprites are server-rendered SVG rectangles, not image assets. Keep the
+  surface script-free and free of third-party assets, and keep every animation
+  rule inside `@media (prefers-reduced-motion: no-preference)`.
+- The public data pages lead with a page head. The model page, the directory,
+  the comparison, and the statistics page render `site-page-head` with a
+  display title, and the model page adds a `site-crumbs` breadcrumb that keeps
+  the published identifier on the page. A fact sheet's label column is a label
+  and its value column is a metric, so both take the metric tile's roles, and
+  the class and the definition stay quiet because the methodology block states
+  them again. Only the text `public_model_facts::UNKNOWN` is set apart;
+  `NOT_PRICED` is a fact the instance holds, not an unknown one. The metric
+  strip is one strip divided by hairlines, not isolated cards, and the fact,
+  benchmark, and directory tables carry a width floor so a phone scrolls them
+  instead of crushing a column. A note is prose and reads at the reading
+  measure, and a table's column label reads as one word: the table scrolls
+  rather than splitting a label. Keep the published headings' text intact:
+  the closed milestones' tests pin it.
+- The public charts are drawn in the reference guide's two forms, and the pages
+  that carry them are flat. The statistics page's traffic chart is dense
+  columns with the period's labels across the top and a chip legend; the
+  model page's own daily traffic is a smooth area over a raw bar strip on a
+  dashed baseline with the days along the bottom, beside an aligned table of
+  the same figures. `rust/src/public_site.rs::SITE_CSS` owns the marks and
+  `server/public_site.rs` owns the renderers; the model's daily series is the
+  monthly projection the page already reads, so a model with no published row
+  states the empty state rather than drawing an empty chart. The statistics,
+  model, directory, and comparison pages render their sections through
+  `flat_sections`, so a section is separated by a hairline instead of nested
+  in a card, and a section head is a title and one sentence over a dotted
+  rule. Keep every published figure available as text, keep the marks inside
+  the projected palette roles, and keep the surface free of any program.
+- Public HTML carries its own stricter content security policy
+  (`default-src 'none'`, `style-src 'unsafe-inline'`, `img-src 'self'`), and
+  the console keeps its own. The statistics chart remains server-rendered
+  inline SVG.
+- The front door is a third, separate gate. Under an operator-public profile
+  the apex answers with the public site for a visitor who is not a signed-in
+  operator and with the console for one who is, so `build_router` mounts `/`
+  on exactly one branch and `server/middleware.rs::is_public_front_door` never
+  enters `is_unconditionally_public`. A closed instance keeps the console at
+  the apex.
+- The signed-in member's own surface is part of the public product, not a
+  doorway into the operator console. Under an operator-public profile the
+  sign-in page and every member page render in the public design language:
+  the operator's brand, the projected public palette, the public navigation,
+  a member navigation, and a route back to the public site. The member
+  surface is server-rendered and script-free, so it is served under the
+  public content security policy; the console keeps its own. One gate owns
+  the decision — `server/member_surface.rs::public_member_page` takes the
+  deployment profile and the principal's role — so a closed instance and an
+  administrator keep the console unchanged, and a second gate must never
+  appear. The member surface lives in `rust/src/server/member_surface.rs`;
+  `server/public_site.rs` exposes only the internals its shell needs. Do
+  not add a client program, a palette colour, or a console stylesheet to it.
+- The member's client configuration is rendered from a narrow snippet context,
+  never from the operator's. `operations/integrations.rs` owns the target
+  vocabulary and the eleven renderers; the member path reads
+  `ServerState::public_origin()` — `[registration].base_url` — and never
+  `resolve_advertised_base_url` or `detect_lan_ip`, and the rendered text
+  carries the name `EGGPOOL_API_KEY` where the operator's path embeds a
+  resolved key. The operator's command-line output stays byte-identical apart
+  from a renderer's own timestamped warning line; the member's path is a
+  separate entry point, not a widened operator context.
+  Every context that carries a base-URL root derives it through one rule —
+  the base URL without its `/v1` suffix — so a root means the same thing on
+  every path that carries one, and the member's context derives it from its
+  own normalised base URL. The member's model chooser carries its query value
+  percent-encoded, so an identifier that holds a reserved character still
+  resolves to the model it names.
+- The member's support page reads an allowlist, never the whole snapshot. The
+  operator's one stored contact destination lives on the `public_site_state`
+  singleton (migration v86) and is edited at `/admin/site`; the page states
+  the contact, the intake paths the instance serves, and the instance's own
+  condition, and publishes no provider, no upstream account, and no model
+  count. The route is mounted only under an operator-public profile.
+- Every post-admission inference response carries `x-eggpool-request-id`, and
+  the member's own request log reads the same identifier. The response also
+  carries `x-proxy-request-id`, the compatibility alias the gateway has
+  always written; both names carry the same bounded value and are written
+  from one place, so a later change must not treat the second name as a
+  defect. The identifier is response-only, bounded to 128 characters, and a
+  client-supplied copy of either name is never forwarded upstream. The log's
+  read is member-scoped, keeps the `request_kind = 'logical'` predicate, and
+  selects its columns explicitly: no provider, no upstream account, no client
+  address, and no raw error text.
+- Self-service registration is an unauthenticated write surface, fenced four
+  ways: the router mounts the five `/site/*` routes only when
+  the profile is operator-public *and* `[registration].enabled`; each handler
+  demands the sessionless `eggpool_public_csrf` double-submit cookie; each
+  action passes `RegistrationThrottle` and answers `429` at capacity; and only
+  a `selector`+`digest` pair is stored, never a raw token. A `pending_registrations`
+  row is written even when verification is off, because it is the only durable
+  address-to-member link recovery can follow — retention therefore deletes only
+  rows whose `consumed_at` is still NULL, and a consumed row outlives its
+  `expires_at` on purpose. The reserved audit actor
+  `REGISTRATION_ACTOR` (`registration`) is not a user id — never create a user
+  with that name. Do not add these paths to `is_unconditionally_public`.
+- Invitation acceptance is the other unauthenticated write path: mount `/site/invite`
+  only under an operator-public profile with `[registration].invitations_enabled`;
+  its POST requires the sessionless `eggpool_public_csrf` double-submit cookie and
+  the separate `ThrottleAction::Invite` budget, and invitation credentials stay
+  selector+digest only. The inviter still depends on a usable SMTP mailer, and
+  `[registration].base_url` remains the single origin prerequisite for
+  `public-paid`. Do not change `identity.rs::create_member_with_fence` or add this
+  path to `is_unconditionally_public`.
 - `rust/src/error.rs` owns process exit codes only (`AppError`/`BootstrapError`).
   HTTP/status mappings live with their owners: `coordinator/endpoints.rs`
   (`EndpointError::status`), `coordinator/finite.rs` (provider-failure

@@ -1,0 +1,148 @@
+# Declared-public-capacity benchmark fixture for the ordinary-server
+# qualification matrix.
+#
+# This fixture is the M008/M009 baseline configuration. It differs from
+# `sbc-benchmark.toml` only in what an operator must declare to publish a
+# public serving posture:
+#
+# * `[deployment].capacity = "public"` is declared explicitly. The posture is
+#   never inferred from the deployment profile, so a run proves which capacity
+#   posture produced it.
+# * Two enabled accounts at `max_connections = 32` clear the declared-public
+#   upstream fan-in prerequisite of 64.
+# * `pool_timeout_s = 10.0` is at the declared-public provider-wait ceiling.
+# * `[admission_fairness]` declares both rates so the short-window limiter
+#   is not the bottleneck of a serving-envelope measurement. Without an
+#   explicit declaration the declared-public posture applies its code-owned
+#   per-principal default, which throttles a concurrency cell long before the
+#   transport or runtime is exercised.
+#
+# Use only with `--benchmark-samples 1..=100`:
+#
+#     uv run python scripts/qualification_sbc.py \
+#       --target-class ordinary-server \
+#       --binary rust/target/release/eggpool \
+#       --config-fixture tests/tooling/fixtures/qualification/sbc-benchmark-public.toml \
+#       --benchmark-samples 30 \
+#       --provider-latency-profile paced-stream \
+#       --concurrency-workers 64 --concurrency-requests 1000 \
+#       --benchmark-principals 5 \
+#       --output artifacts/qualification/public-deployment/008-public-c64-run-1.json
+
+[deployment]
+capacity = "public"
+
+[admission_fairness]
+requests_per_minute_per_principal = 60000
+global_requests_per_minute = 600000
+
+[server]
+host = "127.0.0.1"
+port = __SBC_PORT__
+api_key = "q008-server-key"
+access_log = false
+threads = 1
+max_request_body_bytes = 1048576
+
+[database]
+path = "__SBC_DATABASE__"
+busy_timeout_ms = 10000
+wal = true
+synchronous = "NORMAL"
+journal_size_limit = 67108864
+
+[dashboard]
+enabled = true
+public = false
+
+[models]
+startup_refresh = true
+refresh_interval_s = 300
+
+[model_info]
+enabled = false
+startup_refresh = false
+
+[metrics]
+write_mode = "low_wear"
+flush_interval_s = 120
+max_buffered_events = 250
+aggregate_only = true
+event_loop_lag_enabled = false
+cleanup_interval_s = 86400
+
+[routing.trace]
+mode = "off"
+sample_rate = 0.0
+
+[backup]
+enabled = false
+interval_s = 86400
+retain_count = 2
+directory = "__SBC_BACKUP_DIR__"
+include_env = false
+
+[providers.fixture]
+id = "fixture"
+base_url = "__SBC_UPSTREAM__"
+protocols = ["openai", "anthropic"]
+pool_timeout_s = 10.0
+max_connections = 32
+
+[providers.fixture.auth]
+mode = "bearer"
+
+[providers.fixture.wire_surfaces.openai_chat_completions]
+path_template = "/chat/completions"
+priority = 100
+
+[providers.fixture.wire_surfaces.openai_chat_completions.auth]
+mode = "bearer"
+
+[providers.fixture.wire_surfaces.openai_responses]
+path_template = "/responses"
+priority = 100
+
+[providers.fixture.wire_surfaces.openai_responses.auth]
+mode = "bearer"
+
+[providers.fixture.wire_surfaces.anthropic_messages]
+path_template = "/messages"
+priority = 100
+
+[providers.fixture.wire_surfaces.anthropic_messages.auth]
+mode = "bearer"
+
+[providers.fixture.model_wire."q008-chat"]
+preferred_surface = "openai_chat_completions"
+fixed = true
+
+[providers.fixture.model_wire."q008-responses"]
+preferred_surface = "openai_responses"
+fixed = true
+
+[providers.fixture.model_wire."q008-messages"]
+preferred_surface = "anthropic_messages"
+fixed = true
+
+[[providers.fixture.static_models]]
+id = "q008-chat"
+protocol = "openai"
+
+[[providers.fixture.static_models]]
+id = "q008-responses"
+protocol = "openai"
+
+[[providers.fixture.static_models]]
+id = "q008-messages"
+protocol = "anthropic"
+
+[[providers.fixture.accounts]]
+name = "q008-account"
+api_key = "q008-provider-key"
+enabled = true
+
+[[providers.fixture.accounts]]
+name = "q008-account-2"
+api_key = "q008-provider-key-2"
+enabled = true

@@ -2,6 +2,56 @@ use super::inference::{error_body_response, surface_for_path};
 use super::*;
 use crate::coordinator::endpoint_error_body;
 
+struct InferenceAdmissionSeed {
+    lease: std::sync::Arc<crate::runtime_lifecycle::GenerationLease>,
+    generation_id: u64,
+    facts: Option<crate::request::admission_facts::AdmissionFacts>,
+}
+
+impl InferenceAdmissionSeed {
+    fn for_request(
+        lease: std::sync::Arc<crate::runtime_lifecycle::GenerationLease>,
+        facts: Option<crate::request::admission_facts::AdmissionFacts>,
+    ) -> Self {
+        let generation_id = lease.generation_id();
+        Self {
+            lease,
+            generation_id,
+            facts,
+        }
+    }
+
+    fn matches_active_generation(&self, active_generation_id: u64) -> bool {
+        generation_seed_matches(
+            self.generation_id,
+            self.lease.generation_id(),
+            active_generation_id,
+        )
+    }
+}
+
+fn generation_seed_matches(
+    seed_generation_id: u64,
+    lease_generation_id: u64,
+    active_generation_id: u64,
+) -> bool {
+    seed_generation_id == lease_generation_id && seed_generation_id == active_generation_id
+}
+
+fn attach_inference_admission_seed(
+    request: &mut axum::http::Request<Body>,
+    lease: Option<std::sync::Arc<crate::runtime_lifecycle::GenerationLease>>,
+    facts: Option<crate::request::admission_facts::AdmissionFacts>,
+) {
+    if let Some(lease) = lease {
+        request
+            .extensions_mut()
+            .insert(std::sync::Arc::new(InferenceAdmissionSeed::for_request(
+                lease, facts,
+            )));
+    }
+}
+
 pub(super) async fn authenticate(
     State(state): State<AppState>,
     request: axum::http::Request<axum::body::Body>,
@@ -9,6 +59,25 @@ pub(super) async fn authenticate(
 ) -> Response {
     let path = request.uri().path().to_owned();
     if is_unconditionally_public(&path) {
+        return next.run(request).await;
+    }
+    // The public site is unauthenticated under an operator-public profile.
+    // The check is state-aware and happens before the access-state read, so
+    // a public page never performs a SQLite lookup. The profile-blind
+    // unconditional-public list cannot express "this path exists only under
+    // a public profile", so the gate cannot live there.
+    if state.server.deployment_profile.is_operator_public() && is_public_site_path(&path) {
+        return next.run(request).await;
+    }
+    // The operator's billing service is a machine caller: not a browser
+    // session, not an agent credential, and not the shared inference key. The
+    // route compares the configured operator credential in constant time, and
+    // that comparison is the authorization, so the middleware steps aside. The
+    // exemption is state-aware for the same reason the public site is: the
+    // profile-blind unconditional-public list cannot express "this path exists
+    // only when a credential is configured", and listing it there would expose
+    // it on every instance.
+    if state.server.grants_mounted() && path == super::payments::GRANT_PATH {
         return next.run(request).await;
     }
     let supplied_key = provided_api_key(request.headers());
@@ -52,9 +121,97 @@ pub(super) async fn authenticate(
         );
         return unauthorized("Invalid or missing personal API credential");
     }
-    let access_state = match crate::identity::access_state(&state.database).await {
-        Ok(access_state) => access_state,
-        Err(_) => return auth_unavailable(),
+    // Inference authentication tries to pin the generation before reading
+    // admission facts. If the lease is unavailable, fall back to the original
+    // credential-only read so an authentication refusal still precedes the
+    // later generation-unavailable response.
+    let mut inference_lease = if is_inference_path(&path) {
+        state.runtime.acquire().await.ok().map(std::sync::Arc::new)
+    } else {
+        None
+    };
+    let mut prepublication_facts = None;
+    let (access_state, verified_principal) = if let Some(lease) = inference_lease.as_ref() {
+        let model_policy_service = lease.generation().inference().model_policy_service();
+        let routing_policy_service = lease.generation().inference().routing_policy_service();
+        let fairness_policy = crate::request::resolve_effective_policy(
+            &lease.generation().config().admission_fairness,
+            None,
+            lease.generation().capacity().is_declared_public(),
+        );
+        let limiter = state.admission_fairness.clone();
+        let token = token_candidate.map(str::to_owned);
+        let required_scope = crate::identity::required_agent_scope(&path);
+        let accounting = state.server.accounting_enabled();
+        let read = state
+            .database
+            .call_with_read_kind(
+                crate::db::ReadKind::CredentialAdmission,
+                move |connection| {
+                    let (access_state, principal) =
+                        crate::identity::access_state_and_principal_with(
+                            connection,
+                            token.as_deref(),
+                            |access_state| !legacy_server_key_allowed(Some(access_state)),
+                        )?;
+                    let may_admit = principal.as_ref().is_some_and(|principal| {
+                        principal.user_id.is_some()
+                            && required_scope.is_none_or(|scope| principal.has_scope(scope))
+                    });
+                    let mut admission_facts = None;
+                    let mut admission_read_failed = false;
+                    if may_admit && let Some(service) = model_policy_service.as_ref() {
+                        let certified =
+                            limiter.certify_global_refusal(fairness_policy, Instant::now());
+                        if certified.is_none() {
+                            match crate::request::admission_facts::read_with_connection(
+                                connection,
+                                service,
+                                routing_policy_service.as_ref(),
+                                principal
+                                    .as_ref()
+                                    .and_then(|principal| principal.user_id.as_deref())
+                                    .unwrap_or_default(),
+                                accounting,
+                            ) {
+                                Ok(facts) => admission_facts = Some(facts),
+                                Err(_) => admission_read_failed = true,
+                            }
+                        }
+                    }
+                    Ok((
+                        access_state,
+                        principal,
+                        admission_facts,
+                        admission_read_failed,
+                    ))
+                },
+            )
+            .await;
+        match read {
+            Ok((access_state, principal, facts, admission_read_failed)) => {
+                prepublication_facts = facts;
+                if admission_read_failed {
+                    return policy_snapshot_error_response(
+                        surface_for_path(&path),
+                        crate::coordinator::EndpointError::Internal,
+                    );
+                }
+                (access_state, principal)
+            }
+            Err(_) => return auth_unavailable(),
+        }
+    } else {
+        match crate::identity::access_state_and_principal(
+            &state.database,
+            token_candidate,
+            |access_state| !legacy_server_key_allowed(Some(access_state)),
+        )
+        .await
+        {
+            Ok(facts) => facts,
+            Err(_) => return auth_unavailable(),
+        }
     };
     if legacy_server_key_allowed(Some(&access_state)) {
         if requires_browser_session(&path) {
@@ -80,6 +237,11 @@ pub(super) async fn authenticate(
                     .extensions_mut()
                     .insert(crate::identity::AuthenticatedPrincipal::legacy_shared_key());
             }
+            attach_inference_admission_seed(
+                &mut request,
+                inference_lease.take(),
+                prepublication_facts.take(),
+            );
             return next.run(request).await;
         }
         state.record_security_event(
@@ -91,43 +253,44 @@ pub(super) async fn authenticate(
         return unauthorized("Invalid or missing API key");
     }
     if personal_credential_allowed(&path)
-        && let Some(token) = token_candidate
+        && let Some(principal) = verified_principal
     {
-        match crate::identity::verify_api_token_principal(&state.database, token).await {
-            Ok(Some(principal)) => {
-                if principal.kind == crate::identity::PrincipalKind::AgentToken
-                    && let Some(required_scope) = crate::identity::required_agent_scope(&path)
-                    && !principal.has_scope(required_scope)
-                {
-                    state.record_security_event(
-                        crate::security_events::SecurityEventCode::ScopeDenied,
-                        crate::security_events::SecurityEventOutcome::Denied,
-                        crate::security_events::SecurityPrincipalKind::AgentToken,
-                        principal.user_id.as_deref(),
-                    );
-                    return (
-                        StatusCode::FORBIDDEN,
-                        axum::Json(serde_json::json!({
-                            "detail": { "code": "required_scope_missing" }
-                        })),
-                    )
-                        .into_response();
-                }
-                let mut request = request;
-                request.extensions_mut().insert(principal);
-                return next.run(request).await;
-            }
-            Ok(None) => {
-                state.record_security_event(
-                    crate::security_events::SecurityEventCode::AgentTokenRejected,
-                    crate::security_events::SecurityEventOutcome::Refused,
-                    crate::security_events::SecurityPrincipalKind::AgentToken,
-                    None,
-                );
-                crate::web_session::record_personal_token_failure(token_peer);
-            }
-            Err(_) => return auth_unavailable(),
+        if principal.kind == crate::identity::PrincipalKind::AgentToken
+            && let Some(required_scope) = crate::identity::required_agent_scope(&path)
+            && !principal.has_scope(required_scope)
+        {
+            state.record_security_event(
+                crate::security_events::SecurityEventCode::ScopeDenied,
+                crate::security_events::SecurityEventOutcome::Denied,
+                crate::security_events::SecurityPrincipalKind::AgentToken,
+                principal.user_id.as_deref(),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "detail": { "code": "required_scope_missing" }
+                })),
+            )
+                .into_response();
         }
+        let mut request = request;
+        request.extensions_mut().insert(principal);
+        attach_inference_admission_seed(
+            &mut request,
+            inference_lease.take(),
+            prepublication_facts.take(),
+        );
+        return next.run(request).await;
+    }
+    if personal_credential_allowed(&path) && token_candidate.is_some() {
+        // The credential was presented and did not verify.
+        state.record_security_event(
+            crate::security_events::SecurityEventCode::AgentTokenRejected,
+            crate::security_events::SecurityEventOutcome::Refused,
+            crate::security_events::SecurityPrincipalKind::AgentToken,
+            None,
+        );
+        crate::web_session::record_personal_token_failure(token_peer);
     }
     if personal_credential_allowed(&path) && path != "/api/user-budget" {
         if token_candidate.is_none() {
@@ -142,6 +305,12 @@ pub(super) async fn authenticate(
     }
 
     let Some(session_token) = crate::web_session::session_cookie_value(request.headers()) else {
+        // The front door of a public instance needs no credential: it
+        // answers with the public site. The console it also serves is
+        // reached through a session, so an operator still signs in.
+        if is_public_front_door(&path, request.method(), &state.server) {
+            return next.run(request).await;
+        }
         // A presented credential is a machine client. Keep the JSON refusal
         // so a personal token cannot be turned into a browser sign-in.
         if supplied_key.is_none() && sign_in_handoff_applies(&path, request.method(), &access_state)
@@ -167,6 +336,12 @@ pub(super) async fn authenticate(
                 crate::security_events::SecurityPrincipalKind::BrowserSession,
                 None,
             );
+            // The credential was rejected, but the front door is a public
+            // surface: the visitor still gets the public site instead of a
+            // refusal.
+            if is_public_front_door(&path, request.method(), &state.server) {
+                return next.run(request).await;
+            }
             return unauthorized("Sign in required");
         }
         Err(_) => return auth_unavailable(),
@@ -180,12 +355,26 @@ pub(super) async fn authenticate(
             | "/api/user-budget"
             | "/my-account"
             | "/my-account/models"
+            | "/my-account/support"
+            | "/my-account/requests"
             | "/usage"
     );
     let account_surface = account_surface
+        || member_client_path(&path)
         || path.starts_with("/account/tokens")
+        // The member money surfaces are member self-service writes: every one
+        // takes the account from the session and none is administrative, so a
+        // member must reach them. Without this arm the mounted member billing
+        // routes answer 403 before their handler runs.
+        || path.starts_with("/account/billing/")
         || personal_upstream_member_path(&path);
-    if principal.role != "admin" && !account_surface {
+    // The front door is a public surface, so a member who is not an
+    // operator is a visitor there rather than an intruder: the front door
+    // answers with the public site instead of refusing the session.
+    if principal.role != "admin"
+        && !account_surface
+        && !is_public_front_door(&path, request.method(), &state.server)
+    {
         // A member is refused an administrative path with a page that names
         // the refusal and points at the member surface the member does have,
         // rather than a bare text body.
@@ -195,10 +384,7 @@ pub(super) async fn authenticate(
             crate::security_events::SecurityPrincipalKind::BrowserSession,
             Some(&principal.user_id),
         );
-        return super::auth::session_html_response(
-            StatusCode::FORBIDDEN,
-            super::auth::member_refusal_html(),
-        );
+        return super::auth::member_refusal_response(&state, &principal, request.headers()).await;
     }
     if principal.must_change_password
         && !matches!(path.as_str(), "/account" | "/account/password" | "/logout")
@@ -256,6 +442,11 @@ pub(super) async fn authenticate(
             kind: crate::identity::PrincipalKind::BrowserSession,
         });
     request.extensions_mut().insert(principal);
+    attach_inference_admission_seed(
+        &mut request,
+        inference_lease.take(),
+        prepublication_facts.take(),
+    );
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -283,11 +474,18 @@ fn requires_browser_session(path: &str) -> bool {
             | "/logout"
             | "/my-account"
             | "/my-account/models"
+            | "/my-account/support"
+            | "/my-account/requests"
             | "/usage"
             | "/users"
             | "/profiles"
             | "/routing/policy"
-    ) || path.starts_with("/account/tokens")
+    ) || member_client_path(path)
+        || path.starts_with("/account/tokens")
+        // Member money surfaces are session paths for the same reason the
+        // token controls are: the account they act on comes from the session,
+        // never from the form, so an agent credential must not stand in.
+        || path.starts_with("/account/billing/")
         || personal_upstream_member_path(path)
         || path.starts_with("/admin/")
         || path == "/api/admin/audit/export"
@@ -295,6 +493,14 @@ fn requires_browser_session(path: &str) -> bool {
 
 fn personal_upstream_member_path(path: &str) -> bool {
     path == "/my-account/upstreams" || path == "/my-account/upstreams/remove"
+}
+
+/// The member's own client-configuration paths.
+///
+/// The index and one page per target share a prefix, so a prefix arm covers
+/// both without naming every target the vocabulary holds.
+fn member_client_path(path: &str) -> bool {
+    path == "/my-account/clients" || path.starts_with("/my-account/clients/")
 }
 
 fn sign_in_handoff_applies(path: &str, method: &http::Method, access_state: &str) -> bool {
@@ -327,11 +533,14 @@ fn html_navigation_page(path: &str) -> bool {
                 | "/account/password"
                 | "/my-account"
                 | "/my-account/models"
+                | "/my-account/support"
+                | "/my-account/requests"
                 | "/usage"
                 | "/users"
                 | "/profiles"
                 | "/routing/policy"
         )
+        || member_client_path(path)
         || path.starts_with("/models/")
         || path.starts_with("/account/tokens")
         || path.starts_with("/admin/")
@@ -342,6 +551,99 @@ fn is_unconditionally_public(path: &str) -> bool {
         || path == "/v1/readyz"
         || path.starts_with("/static/")
         || path == "/login"
+}
+
+/// Whether a path belongs to the public site surface.
+///
+/// The public site is deliberately absent from `is_unconditionally_public`,
+/// which takes no state and therefore cannot express the profile gate.
+fn is_public_site_path(path: &str) -> bool {
+    // The public pages are listed exactly. The vocabulary is fixed, so a
+    // prefix rule would make every future /site route public by accident.
+    path == "/site"
+        || path == "/site/stats"
+        || path == "/site/pricing"
+        || path == "/site/about"
+        || path == "/site/faq"
+        || path == "/site/terms"
+        || path == "/site/privacy"
+        || path == "/site/quickstart"
+        // The code-owned documentation section. The seven paths are
+        // listed exactly, so an unknown topic slug is not a public path
+        // and is refused by the normal gate instead of being answered.
+        || path == "/site/docs"
+        || path == "/site/docs/quickstart"
+        || path == "/site/docs/api"
+        || path == "/site/docs/clients"
+        || path == "/site/docs/models"
+        || path == "/site/docs/limits"
+        || path == "/site/docs/troubleshooting"
+        // The two discovery documents. They describe the pages above and are
+        // listed exactly for the same reason: they exist only while the
+        // surface they describe is mounted.
+        || path == "/site/robots.txt"
+        || path == "/site/sitemap.xml"
+        || path.starts_with("/site/static/logo/")
+        || path.starts_with("/site/static/favicon/")
+        // Self-service registration and invitation acceptance. The six paths
+        // are listed exactly: a prefix rule would make every future /site route
+        // public by accident.
+        || path == "/site/register"
+        || path == "/site/register/resend"
+        || path == "/site/verify"
+        || path == "/site/recover"
+        || path == "/site/reset"
+        || path == "/site/invite"
+        // The operator's own Markdown pages. This is the one bounded rule
+        // the predicate carries: the path begins with /site/pages/, the
+        // remainder is exactly one segment with no slash in it, and that
+        // segment matches the slug grammar. A prefix rule would make every
+        // future /site route public by accident, which is what ADR-0019
+        // decision 8 refused.
+        || path == "/site/models"
+        || path == "/site/models/compare"
+        || is_public_model_page_path(path)
+        || is_public_markdown_page_path(path)
+}
+
+/// Whether a path names one bounded public model page.
+///
+/// The remainder is exactly one encoded path segment. The fixed `compare`
+/// route is reserved above and is not a per-model identifier.
+fn is_public_model_page_path(path: &str) -> bool {
+    let Some(model_id) = path.strip_prefix("/site/models/") else {
+        return false;
+    };
+    !model_id.is_empty() && !model_id.contains('/') && model_id != "compare"
+}
+
+/// Whether a path names one operator-authored Markdown page.
+///
+/// The namespace is bounded on purpose: the remainder after the prefix is
+/// exactly one segment, so /site/pages/ and /site/pages/a/b are not public
+/// paths, and the segment must match the slug grammar, so a malformed slug
+/// is refused by the same gate as any other unauthenticated path.
+fn is_public_markdown_page_path(path: &str) -> bool {
+    let Some(slug) = path.strip_prefix("/site/pages/") else {
+        return false;
+    };
+    !slug.is_empty()
+        && !slug.contains('/')
+        && crate::public_site_content::is_valid_markdown_slug(slug)
+}
+
+/// Whether a request addresses the front door of an operator-public instance.
+///
+/// The front door is a public surface: it answers with the public site for a
+/// visitor who is not a signed-in operator, and the console stays at the
+/// same path for one who is. The gate is state-aware for the same reason the
+/// public site is: the profile-blind unconditional-public list cannot express
+/// "this path is public only under a public profile", and a closed profile
+/// keeps the console at the apex.
+fn is_public_front_door(path: &str, method: &http::Method, server: &ServerState) -> bool {
+    server.deployment_profile.is_operator_public()
+        && path == "/"
+        && matches!(*method, http::Method::GET | http::Method::HEAD)
 }
 
 fn is_unsafe_method(method: &http::Method) -> bool {
@@ -371,6 +673,19 @@ pub(super) fn requires_auth(path: &str, method: &http::Method, server: &ServerSt
     if is_unconditionally_public(path) {
         return false;
     }
+    // The front door of an operator-public instance answers with the public
+    // site, so it needs no credential. The console it also serves is reached
+    // through a session, which this predicate does not model.
+    if server.deployment_profile.is_operator_public() && path == "/" {
+        return false;
+    }
+    // A machine credential authenticates this path, not a session or a key, so
+    // no key is required when the route is mounted. An instance without a
+    // configured operator credential keeps demanding authentication here and
+    // answers 404 from the router, which fails closed in both directions.
+    if path == super::payments::GRANT_PATH {
+        return !server.grants_mounted();
+    }
     if matches!(
         path,
         "/account"
@@ -379,8 +694,12 @@ pub(super) fn requires_auth(path: &str, method: &http::Method, server: &ServerSt
             | "/logout"
             | "/my-account"
             | "/my-account/models"
+            | "/my-account/support"
+            | "/my-account/requests"
             | "/usage"
-    ) || path.starts_with("/account/tokens")
+    ) || member_client_path(path)
+        || path.starts_with("/account/tokens")
+        || path.starts_with("/account/billing/")
         || personal_upstream_member_path(path)
         || path.starts_with("/admin/")
         || path == "/api/admin/audit/export"
@@ -497,15 +816,24 @@ pub(super) async fn admit_inference_body(
         return next.run(request).await;
     }
     let surface = surface_for_path(request.uri().path());
-    let lease = match state.runtime.acquire().await {
-        Ok(lease) => lease,
-        Err(error) => {
-            return error_body_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                surface,
-                endpoint_error_body(surface, &error.to_string()),
-            );
+    let seed = request
+        .extensions_mut()
+        .remove::<std::sync::Arc<InferenceAdmissionSeed>>();
+    let active_generation_id = state.runtime.active_slot().generation_id();
+    let (lease, mut prepublication_facts) = match seed {
+        Some(seed) if seed.matches_active_generation(active_generation_id) => {
+            (std::sync::Arc::clone(&seed.lease), seed.facts.clone())
         }
+        Some(_) | None => match state.runtime.acquire().await {
+            Ok(lease) => (std::sync::Arc::new(lease), None),
+            Err(error) => {
+                return error_body_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    surface,
+                    endpoint_error_body(surface, &error.to_string()),
+                );
+            }
+        },
     };
     let Ok(limit) = usize::try_from(lease.generation().config().server.max_request_body_bytes)
     else {
@@ -516,32 +844,167 @@ pub(super) async fn admit_inference_body(
         );
     };
     let active_fairness = &lease.generation().config().admission_fairness;
-    let fairness_policy = crate::request::AdmissionFairnessPolicy {
-        requests_per_minute_per_principal: active_fairness.requests_per_minute_per_principal,
-        global_requests_per_minute: active_fairness.global_requests_per_minute,
-        max_tracked_principals: active_fairness.max_tracked_principals,
-    };
     let principal_id = request
         .extensions()
         .get::<crate::identity::AuthenticatedPrincipal>()
-        .and_then(|principal| principal.user_id.as_deref());
-    let fairness_headers =
-        match state
-            .admission_fairness
-            .admit_at(fairness_policy, principal_id, Instant::now())
-        {
-            crate::request::AdmissionFairnessDecision::Disabled => None,
-            crate::request::AdmissionFairnessDecision::Allowed { remaining, scope } => {
-                Some((remaining, scope))
-            }
-            crate::request::AdmissionFairnessDecision::Limited {
+        .and_then(|principal| principal.user_id.clone());
+    let body_budget_policy = crate::request::resource_budget::RawBodyBudgetPolicy::resolve(
+        lease.generation().capacity().is_declared_public(),
+        limit,
+        active_fairness.max_tracked_principals,
+    );
+    let body_budget_context =
+        crate::request::resource_budget::RawBodyBudgetContext::new(body_budget_policy, None)
+            .for_user_id(principal_id.as_deref());
+    // Resolve the member policy and deployment-specific defaults once, before
+    // the body is read. The minute bucket and the coordinator reuse the same
+    // immutable snapshot for all three rate-limit dimensions.
+    let mut admission = crate::coordinator::AdmissionContext {
+        raw_body_budget: Some(body_budget_context.clone()),
+        ..crate::coordinator::AdmissionContext::default()
+    };
+    if let Some(user_id) = principal_id.as_deref() {
+        let Some(service) = lease.generation().inference().model_policy_service() else {
+            return policy_snapshot_error_response(
+                surface,
+                crate::coordinator::EndpointError::Internal,
+            );
+        };
+        let routing_policy_service = lease.generation().inference().routing_policy_service();
+        let facts = if let Some(facts) = prepublication_facts.take() {
+            facts
+        } else {
+            // A browser session, or a request whose authentication lease was
+            // unavailable, reaches this point without pre-read facts. Certify
+            // only now, after authentication, and before issuing any admission
+            // fact statement.
+            let global_policy = crate::request::resolve_effective_policy(
+                active_fairness,
+                None,
+                lease.generation().capacity().is_declared_public(),
+            );
+            let certified = state
+                .admission_fairness
+                .certify_global_refusal(global_policy, Instant::now());
+            if let Some(crate::request::AdmissionFairnessDecision::Limited {
                 retry_after_seconds,
                 scope,
-            } => {
+            }) = certified
+            {
                 return fairness_limited_response(surface, retry_after_seconds, scope);
             }
+            match crate::request::admission_facts::read(
+                &service,
+                routing_policy_service.as_ref(),
+                user_id,
+                state.server.accounting_enabled(),
+            )
+            .await
+            {
+                Ok(facts) => facts,
+                Err(_) => {
+                    return policy_snapshot_error_response(
+                        surface,
+                        crate::coordinator::EndpointError::Internal,
+                    );
+                }
+            }
         };
-    let ceiling = crate::request::resource_budget::effective_ceiling(limit);
+        // A cached member policy that carries the probed revision is served
+        // from the cache. A revision that moved leaves the owner to rebuild
+        // it on its own path, which is where a policy error is reported.
+        let policy = match facts.model_policy {
+            Some(policy) => policy,
+            None => match service.rebuild(user_id).await {
+                Ok(policy) => policy,
+                Err(error) => {
+                    let endpoint_error = match error {
+                        crate::model_policy::ModelPolicyError::UserUnavailable => {
+                            crate::coordinator::EndpointError::PrincipalChanged
+                        }
+                        crate::model_policy::ModelPolicyError::InvalidPolicyInput
+                        | crate::model_policy::ModelPolicyError::PreferredModelDenied
+                        | crate::model_policy::ModelPolicyError::DefaultProfileNotFound
+                        | crate::model_policy::ModelPolicyError::Database(_) => {
+                            crate::coordinator::EndpointError::Internal
+                        }
+                    };
+                    return policy_snapshot_error_response(surface, endpoint_error);
+                }
+            },
+        };
+        admission.policy = Some(std::sync::Arc::new(
+            policy.with_operator_public_member_rate_defaults(
+                lease.generation().config().deployment_profile(),
+            ),
+        ));
+        admission.token_rate = Some(
+            state
+                .token_rate
+                .with_max_tracked_principals(active_fairness.max_tracked_principals),
+        );
+        admission.routing_policy = facts.routing_policy;
+        // The rate buckets follow the source that will most likely fund the
+        // request. It is a prediction only: money and concurrency are decided by
+        // the split inside the admission transaction. With accounting disabled, or
+        // for an unattributable caller, the member's own assignment set applies and
+        // no extra read is issued.
+        admission.predicted_source = facts.predicted_source;
+    } else {
+        let global_policy = crate::request::resolve_effective_policy(
+            active_fairness,
+            None,
+            lease.generation().capacity().is_declared_public(),
+        );
+        let certified = state
+            .admission_fairness
+            .certify_global_refusal(global_policy, Instant::now());
+        if let Some(crate::request::AdmissionFairnessDecision::Limited {
+            retry_after_seconds,
+            scope,
+        }) = certified
+        {
+            return fairness_limited_response(surface, retry_after_seconds, scope);
+        }
+    }
+    let profile_minute_rate = match admission.policy.as_ref() {
+        Some(policy) => {
+            crate::model_policy::resolve_rate_tier(
+                policy.rate_tier(),
+                policy.prepaid_rate_tier(),
+                admission
+                    .predicted_source
+                    .unwrap_or(crate::model_policy::RateFundingSource::Plan),
+            )
+            .max_requests_per_minute
+        }
+        None => None,
+    };
+    // The capacity posture is projected onto the generation, so the request
+    // path reads a resolved value instead of re-resolving the posture. The
+    // precedence between the operator's rate, the member's tier, and the
+    // code-owned public default is stated once, in the resolver.
+    let fairness_policy = crate::request::resolve_effective_policy(
+        active_fairness,
+        profile_minute_rate,
+        lease.generation().capacity().is_declared_public(),
+    );
+    let fairness_headers = match state.admission_fairness.admit_at(
+        fairness_policy,
+        principal_id.as_deref(),
+        Instant::now(),
+    ) {
+        crate::request::AdmissionFairnessDecision::Disabled => None,
+        crate::request::AdmissionFairnessDecision::Allowed { remaining, scope } => {
+            Some((remaining, scope))
+        }
+        crate::request::AdmissionFairnessDecision::Limited {
+            retry_after_seconds,
+            scope,
+        } => {
+            return fairness_limited_response(surface, retry_after_seconds, scope);
+        }
+    };
     // Malformed Content-Length is a client error, not an absent value: fail
     // closed with 400 instead of granting the cheap 32 KiB reservation path.
     let declared_length = match request.headers().get(header::CONTENT_LENGTH) {
@@ -571,15 +1034,14 @@ pub(super) async fn admit_inference_body(
     let initial_reservation = declared_length
         .map(|length| length.min(INITIAL_RESERVATION_BYTES))
         .unwrap_or(INITIAL_RESERVATION_BYTES);
-    let Some(mut reservation) = crate::request::resource_budget::RawBodyReservation::try_acquire(
-        initial_reservation,
-        ceiling,
-    ) else {
-        return backpressure_response(
-            surface,
-            endpoint_error_body(surface, "Service busy: body budget exhausted"),
-        );
-    };
+    let mut reservation =
+        match crate::request::resource_budget::RawBodyReservation::try_acquire_for_request(
+            initial_reservation,
+            &body_budget_context,
+        ) {
+            Ok(reservation) => reservation,
+            Err(refusal) => return backpressure_response(surface, refusal),
+        };
     let body = std::mem::replace(request.body_mut(), Body::empty());
     // Stream the body in frames, growing the process budget incrementally so
     // a lying Content-Length cannot allocate up to `limit` before the 429.
@@ -604,11 +1066,8 @@ pub(super) async fn admit_inference_body(
                 }
                 if total > accounted {
                     let need = total - accounted;
-                    if !reservation.try_grow(need, ceiling) {
-                        return backpressure_response(
-                            surface,
-                            endpoint_error_body(surface, "Service busy: body budget exhausted"),
-                        );
+                    if let Err(refusal) = reservation.try_grow_for_request(need) {
+                        return backpressure_response(surface, refusal);
                     }
                     accounted = total;
                 }
@@ -624,8 +1083,11 @@ pub(super) async fn admit_inference_body(
         }
     }
     let collected = Bytes::from(collected);
-    request.extensions_mut().insert(Arc::new(lease));
+    request
+        .extensions_mut()
+        .insert(std::sync::Arc::clone(&lease));
     request.extensions_mut().insert(Arc::new(reservation));
+    request.extensions_mut().insert(admission);
     *request.body_mut() = Body::from(collected);
     let mut response = next.run(request).await;
     if let Some((remaining, scope)) = fairness_headers {
@@ -644,6 +1106,20 @@ pub(super) async fn admit_inference_body(
     response
 }
 
+/// A failed member-policy snapshot is terminal before the request body is read.
+/// The status comes from the endpoint's typed error mapping; the client-visible
+/// detail is fixed and contains no store or principal data.
+fn policy_snapshot_error_response(
+    surface: crate::wire::ir::ClientSurface,
+    error: crate::coordinator::EndpointError,
+) -> Response {
+    error_body_response(
+        error.status(),
+        surface,
+        endpoint_error_body(surface, "Member policy unavailable"),
+    )
+}
+
 pub(super) fn is_inference_path(path: &str) -> bool {
     matches!(
         path,
@@ -658,11 +1134,28 @@ pub(super) fn is_inference_path(path: &str) -> bool {
 /// Backpressure (body-budget exhaustion) is retryable client backoff, not an
 /// outage: 429 with `Retry-After` so clients back off instead of treating it
 /// as a 503 outage.
-fn backpressure_response(surface: crate::wire::ir::ClientSurface, detail: Vec<u8>) -> Response {
+fn backpressure_response(
+    surface: crate::wire::ir::ClientSurface,
+    refusal: crate::request::resource_budget::RawBodyBudgetRefusal,
+) -> Response {
+    let (scope, message) = match refusal {
+        crate::request::resource_budget::RawBodyBudgetRefusal::Global => {
+            ("body_global", "Service busy: global body budget exhausted")
+        }
+        crate::request::resource_budget::RawBodyBudgetRefusal::Principal => (
+            "body_principal",
+            "Service busy: principal body budget exhausted",
+        ),
+        crate::request::resource_budget::RawBodyBudgetRefusal::PrincipalKeyCapacity => (
+            "body_principal_state_capacity",
+            "Service busy: principal state capacity exhausted",
+        ),
+    };
+    let detail = endpoint_error_body(surface, message);
     let mut response = error_body_response(StatusCode::TOO_MANY_REQUESTS, surface, detail);
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    let headers = response.headers_mut();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    headers.insert("x-eggpool-admission-scope", HeaderValue::from_static(scope));
     response
 }
 
@@ -767,7 +1260,7 @@ pub(super) fn verify_api_key(headers: &HeaderMap, expected: &str) -> bool {
     (provided_ok & expected_ok & match_ok) == 1
 }
 
-fn provided_api_key(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn provided_api_key(headers: &HeaderMap) -> Option<&str> {
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -815,8 +1308,10 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        fixed_key, legacy_server_key_allowed, personal_credential_allowed, provided_api_key,
-        requires_auth, sign_in_handoff_applies, verify_api_key,
+        DeploymentProfile, fixed_key, generation_seed_matches, is_public_model_page_path,
+        is_public_site_path, is_unconditionally_public, legacy_server_key_allowed,
+        personal_credential_allowed, provided_api_key, requires_auth, sign_in_handoff_applies,
+        verify_api_key,
     };
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -829,6 +1324,19 @@ mod tests {
         assert!(!legacy_server_key_allowed(Some("admin_initialized")));
         assert!(!legacy_server_key_allowed(Some("managed")));
         assert!(!legacy_server_key_allowed(None));
+    }
+
+    #[test]
+    fn an_admission_seed_is_reused_only_for_its_still_active_generation() {
+        assert!(generation_seed_matches(7, 7, 7));
+        assert!(
+            !generation_seed_matches(7, 7, 8),
+            "a reload makes the old lease's admission facts stale for the new active generation"
+        );
+        assert!(
+            !generation_seed_matches(7, 8, 8),
+            "a seed cannot be paired with a different lease"
+        );
     }
 
     #[test]
@@ -937,6 +1445,9 @@ mod tests {
     fn unknown_and_encoded_api_paths_never_inherit_public_dashboard_access() {
         let public = ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: true,
             dashboard_theme: "default".to_owned(),
@@ -946,6 +1457,10 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
         };
         for path in [
             "/api/unknown",
@@ -1048,5 +1563,65 @@ mod tests {
         );
         assert_eq!(provided_api_key(&basic), None);
         assert!(!verify_api_key(&basic, expected));
+    }
+
+    #[test]
+    fn the_public_site_predicate_names_the_documentation_vocabulary_exactly() {
+        // The code-owned documentation section is a fixed vocabulary, so the
+        // predicate names each path exactly. A prefix rule would make every
+        // future /site route public by accident, and the profile-blind
+        // unconditional list cannot express the profile gate at all.
+        for path in [
+            "/site/docs",
+            "/site/docs/quickstart",
+            "/site/docs/api",
+            "/site/docs/clients",
+            "/site/docs/models",
+            "/site/docs/limits",
+            "/site/docs/troubleshooting",
+            // The discovery documents join the same gate, so a closed
+            // profile advertises nothing it does not serve.
+            "/site/robots.txt",
+            "/site/sitemap.xml",
+        ] {
+            assert!(is_public_site_path(path), "{path} is a public path");
+            assert!(
+                !is_unconditionally_public(path),
+                "{path} is not unconditionally public"
+            );
+        }
+        for path in [
+            "/site/models/alpha",
+            "/site/models/m042-probe%20alpha",
+            "/site/models/compare",
+        ] {
+            assert!(is_public_site_path(path), "{path} is a public path");
+            assert!(
+                !is_unconditionally_public(path),
+                "{path} is not unconditionally public"
+            );
+        }
+        assert!(is_public_model_page_path("/site/models/alpha"));
+        assert!(!is_public_model_page_path("/site/models/compare"));
+        for path in [
+            "/site/docs/unknown",
+            "/site/models/",
+            "/site/models/a/b",
+            "/site/models/compare/extra",
+            "/site/modelsindex",
+            "/site/models-foo",
+            "/site/docs/",
+            "/site/docs/quickstart/extra",
+            "/site/docsindex",
+            "/site/docs-api",
+            // The discovery documents are exact names, not a prefix: an
+            // operator cannot reach a public file through one.
+            "/site/robots",
+            "/site/robots.txt/extra",
+            "/site/sitemap",
+            "/site/sitemap.xml/extra",
+        ] {
+            assert!(!is_public_site_path(path), "{path} is not a public path");
+        }
     }
 }

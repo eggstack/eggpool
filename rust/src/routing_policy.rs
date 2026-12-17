@@ -169,6 +169,17 @@ impl RoutingPolicyService {
         }
     }
 
+    /// The cached snapshot, when it carries the revision the caller just
+    /// probed.
+    ///
+    /// A poisoned cache answers None, so the caller falls back to the
+    /// owner's own rebuild path instead of serving an unreadable snapshot.
+    pub(crate) fn cached_snapshot(&self, revision: i64) -> Option<Arc<RoutingPolicySnapshot>> {
+        let cache = self.cache.lock().ok()?;
+        let snapshot = cache.as_ref()?;
+        (snapshot.revision() == revision).then(|| Arc::clone(snapshot))
+    }
+
     /// Return the current snapshot. One indexed revision read per call; the
     /// rebuild happens only when the revision moved.
     pub async fn snapshot(&self) -> Result<Arc<RoutingPolicySnapshot>, RoutingPolicyError> {

@@ -30,12 +30,14 @@ pub(in crate::server) async fn static_favicon() -> Response {
 
 /// Always serves a complete variable set. `dashboard.css` declares no custom
 /// properties of its own, so an empty body here renders the whole page
-/// unstyled — every `var()` goes invalid, panels lose their backgrounds and
-/// the `.egg-background` watermark falls back to the SVG initial fill. Unknown
-/// names resolve through `selected_theme` to `DEFAULT_THEME` for the same
-/// reason; `theme=default` is a real alias for it (see `theme_bytes`).
+/// unstyled — every `var()` goes invalid and panels lose their backgrounds.
+/// The body is the console-only text projection, so every console text role
+/// reaches 4.5:1 in every bundled theme while the public palette output is
+/// unchanged. Unknown names resolve through `selected_theme` to
+/// `DEFAULT_THEME` for the same reason; `theme=default` is a real alias for
+/// it (see `theme_bytes`).
 pub(in crate::server) async fn theme_css(Query(query): Query<ThemeQuery>) -> Response {
     let requested = query.theme.as_deref().unwrap_or("default");
-    let css = theme_variables(selected_theme(requested));
+    let css = console_theme_variables(selected_theme(requested));
     static_response(css.as_bytes(), "text/css", "public, max-age=300")
 }

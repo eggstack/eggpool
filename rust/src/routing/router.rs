@@ -335,6 +335,22 @@ impl RoutingRouter {
             .exposed_model_ids()
     }
 
+    /// Resolve a requested model reference against the live catalog.
+    ///
+    /// Read-only: one catalog lock and no provider or database work. An exact
+    /// catalog id wins over a `model/provider` qualifier.
+    pub fn resolve_model_reference(
+        &self,
+        model_id: &str,
+        known_providers: &std::collections::BTreeSet<String>,
+    ) -> (String, Option<String>) {
+        self.state
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .resolve_model_reference(model_id, known_providers)
+    }
+
     /// Clone the generation-owned health manager for read-only status
     /// observation. The clone shares the underlying synchronous map; no
     /// probe is acquired and no breaker state is mutated.
@@ -597,15 +613,7 @@ impl RoutingRouter {
         // Saturate (not zero) on overflow: a corrupt huge usage must
         // over-count quota rather than vanish from the rolling window.
         // Missing usage stays zero.
-        let bounded = |value: Option<u64>| {
-            value
-                .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
-                .unwrap_or_default()
-        };
-        let tokens = bounded(usage.input_tokens)
-            .saturating_add(bounded(usage.output_tokens))
-            .saturating_add(bounded(usage.cache_read_input_tokens))
-            .saturating_add(bounded(usage.cache_write_input_tokens));
+        let tokens = i64::try_from(usage.accounting().quota_tokens).unwrap_or(i64::MAX);
         // No attempt carries provider-reported cost: use the same estimated
         // pricing `estimate_cost` admits with (overrides/family/global) so
         // the per-token EWMA learns instead of staying permanently empty.

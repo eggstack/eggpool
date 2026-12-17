@@ -5,7 +5,7 @@
       "path": "db/migrations/checksums.json",
       "category": "sqlite-migrations",
       "source": "rust/assets/db/migrations/checksums.json",
-      "sha256": "4c7d88f624410ddc5d9e1cbcc716a1ce758c4699b54e361096082fff2edba2d0",
+      "sha256": "1334741b22ed2e1e8065e0eba2e23b9e25ae5415ea3d315044328fbb3c41a1fe",
       "identity": "exact"
     },
     {
@@ -26,14 +26,14 @@
       "path": "config/config.example.toml",
       "category": "configuration-template",
       "source": "rust/config.example.toml",
-      "sha256": "e8a2aee919f2947e687e4e7072de4208a1807da22d732a49359d7c7c9e306946",
+      "sha256": "ec40ec5328bfc46517573dd56609afdfc13258901561809f12206c358ae5637b",
       "identity": "exact"
     },
     {
       "path": "config/config.sbc.example.toml",
       "category": "configuration-template",
       "source": "rust/config.sbc.example.toml",
-      "sha256": "e4597ffb3b36551ed8ac58f38d0b57d28a23fd477c1cf7fbbc9f5a492cf1576a",
+      "sha256": "d5ff014d514f210ed77e503967135a53bc3b44e62b244b82fb840a211f1222a5",
       "identity": "exact"
     },
     {
@@ -47,11 +47,18 @@
       "path": "dashboard/manifest.json",
       "category": "dashboard-assets",
       "source": "rust/assets/dashboard/manifest.json",
-      "sha256": "621fb2f91f0817f02d368df72748d79d76a4b38df0ad72dae38bc9ce6a60b0cb",
+      "sha256": "7610668905f814c92f961e20f8744ef3e80f41b024ff21154ded381b7140cfe2",
+      "identity": "exact"
+    },
+    {
+      "path": "geo/ip_country.deflate",
+      "category": "geolocation",
+      "source": "rust/assets/geo/ip_country.deflate",
+      "sha256": "a1d142ecfce15ab641c81a87519b01f2bb570e3e3e6c160c1a9fd5b435f399d6",
       "identity": "exact"
     }
   ],
-  "schema_migration_count": 69,
+  "schema_migration_count": 87,
   "schema_change": true,
   "ownership": "Rust build/runtime embeds these assets; source paths are canonical repository inputs",
   "rollback": "restore the source tree from Git history"

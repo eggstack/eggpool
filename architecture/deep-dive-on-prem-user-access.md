@@ -125,8 +125,12 @@ persisted. Session lookup is by selector followed by a constant-time digest
 comparison, so a stolen selector alone is not a session.
 
 Session rows carry a 7-day expiry, a 12-hour idle-use window, and an explicit
-revocation timestamp. `last_used_at` is refreshed at most once every 15
-minutes. Both cookies are `HttpOnly; SameSite=Lax`, and both gain `Secure`
+revocation timestamp. A session check is one read-only `ReadKind::Session`
+acquisition (`web_session::authenticate`); the `last_used_at` refresh runs as
+a separate acquisition only when it is due, at most once every 15 minutes,
+and a refresh write failure still fails authentication closed. The idle
+window is one shared constant (`SESSION_IDLE_WINDOW`) for authentication, the
+session fence, and retention disposition. Both cookies are `HttpOnly; SameSite=Lax`, and both gain `Secure`
 when the request is determined to be secure. The CSRF cookie is deliberately
 not `Strict`: a `Strict` cookie is withheld on a cross-site top-level
 navigation, so a deep-linked operator's page would arrive without it, and the
@@ -210,6 +214,31 @@ Denial precedes upstream dispatch. The policy also filters the model catalog
 and the authorized virtual-model ids a member can see, so a denied model is
 not discoverable either.
 
+### Funding-source rate ceilings
+
+`model_policy.rs` owns the plan and prepaid rate-tier candidates and the
+`resolve_rate_tier` boundary. For allowance-accounted admission, publication
+chooses the actual funding source from the split and resolves the corresponding
+ceiling set: plan-funded requests use the plan tier, while prepaid-funded and
+zero-hold/free requests use the prepaid tier. With accounting disabled there is
+no funding-source split or prediction, so the existing assignment-based tier
+continues to apply.
+
+Rate-tier selection changes ceilings, not the authorization decision above.
+The resulting limits remain additional to per-member rules and instance
+ceilings; they cannot widen either, and the shared concurrency pool remains per
+member rather than per funding source.
+
+On an operator-public profile, each source-specific tier is resolved for a
+non-administrator before request-body reading. If the selected plan or prepaid
+tier is wholly empty, the effective tier is the code-owned default: 2 concurrent
+requests, 30 requests per minute, and 20,000 tokens per second. A partial tier
+is used exactly as stored; unset dimensions do not inherit the default.
+Administrators and `local` instances are unchanged. The request-rate check and
+the token/concurrency consumers share the same admission snapshot, while
+ADR-0016 still selects the funding source. This default is not a spend cap and
+does not create profile or budget state.
+
 ## Budget intersection
 
 `user_budget.rs` and `instance_budget.rs` share one contract. A rule names a
@@ -250,6 +279,35 @@ requests. When no instance rule exists, publication takes no instance hold and
 writes no instance rows, so a single-administrator workload is unchanged apart
 from the measured lookup overhead.
 
+## Commercial plans
+
+A commercial plan is a named bundle of model authorization and per-window
+limits. It is not a second evaluator: `rust/src/commercial_plan.rs` is the
+only writer of plan-sourced budget rules, and it materializes them into the
+ordinary `user_budget_rules` table, which the existing evaluator already
+reads.
+
+`user_budget_rules` gained a `source` column (`adhoc` or `plan`) and a
+`plan_id`, and the unique scope index widened to
+`(user_id, ifnull(model_id, ''), window, source)` so one ad-hoc and one
+plan rule may coexist for the same model and window. Both rows are evaluated,
+so a plan can only tighten: the tighter cap decides, exactly as an
+instance-global ceiling intersects a user rule. The ad-hoc mutations are
+scoped to `source = 'adhoc'`, so an operator's own rule is never destroyed
+by a plan operation and a plan operation never touches one.
+
+The durable tables are `commercial_plans`, `commercial_plan_limits`, and
+`user_plan_assignments`. Assignment is one transaction: it validates the
+actor and the user, bumps the assignment version by compare-and-swap, removes
+the rows the previous plan created, inserts the new plan's rows, upserts the
+policy-profile assignment, and appends the audit row. A failure at any step
+rolls back all of them together. A plan that references a policy profile
+records the displaced profile so clearing the plan restores the operator's own
+assignment. Deleting a plan that is still assigned is refused, not cascaded.
+
+The plan's price and interval are display metadata. Nothing in admission,
+settlement, or diagnostics treats them as money owed.
+
 ## Admin and member surfaces
 
 `server/dashboard/admin.rs` owns the HTML surfaces and their form handlers.
@@ -280,6 +338,18 @@ links in the navigation of `/my-account`, `/my-account/models`, and `/usage`.
 An administrator keeps the operator navigation on those pages. An administrator who signs in lands on
 `/account`, which links back to the dashboard overview.
 
+The administrator's `/account` page renders inside the console shell
+(`dashboard_standalone_page`) with the configured theme, topbar, navigation,
+`dashboard.css`, and `theme.css`; the overview link and the password and logout
+forms remain. Its password form uses the shared `.form-stack` and `.form-field`
+layout with the label above the control and help below it, states `Use at least
+12 characters.` in a `.field-help` line tied to `new_password` by
+`aria-describedby`, and has no confirmation field; field names, action, CSRF,
+autocomplete, `minlength`, `maxlength`, `required`, statuses, redirects, and the
+12-character validation are unchanged. A public-member branch still returns
+`member_surface::member_document`, and the non-admin closed-instance branch
+keeps its current document.
+
 Usage projections stay inside one window kind. The administrator usage page
 shows the current UTC day and the current UTC month as separate tables.
 A member sees their own rows labeled day or month, the remaining allowance
@@ -301,6 +371,171 @@ The local CLI surface is `eggpool users`, whose subcommands are `bootstrap`,
 `defaults`, and `upstream`. `upstream add` reads the key from a TTY or
 `--secret-stdin` and writes it only to the config-adjacent `.env`.
 
+## Public site content and stats
+
+The console-owned public site store lives in `rust/src/public_site_content.rs` and migration
+v79. `public_site_state` is the instance singleton for the stats switch, currency label, and
+nullable branding overrides; `public_site_pages` holds the fixed page slugs and their bounded
+plain-text fields. A stored value wins over its configured `[public_site]` leaf. If there is no
+stored override, the configured baseline is used, then the embedded default.
+
+The editor is `/admin/site`. `write_state`, `write_page`, and `set_plan_listed` each write
+the corresponding `user_admin_audit` row in the same transaction as the change. The plan's
+`commercial_plans.listed_publicly` flag defaults to hidden.
+
+The code-owned documentation lives in `rust/src/public_site_docs.rs`. `DOC_TOPICS` defines the
+fixed six-topic vocabulary in navigation order: `quickstart`, `api`, `clients`, `models`, `limits`,
+and `troubleshooting`; `DOC_TOPIC_STORAGE` is its compiled static lookup copy. The documentation
+is not stored in the database or operator-editable. `public_site_content.rs::PAGE_SLUGS` remains
+the separate eight-slug stored-page vocabulary. The router mounts seven exact `GET` paths:
+`/site/docs`, `/site/docs/quickstart`, `/site/docs/api`, `/site/docs/clients`,
+`/site/docs/models`, `/site/docs/limits`, and `/site/docs/troubleshooting`.
+
+A code-owned topic title never repeats a stored page title. The two vocabularies are visible on
+one screen — the navigation lists the stored pages and the card grid lists the topics — so the
+stored `quickstart` page (*Quickstart*) and the code-owned quickstart topic (*Endpoint
+quickstart*) carry different names. A unit test in `public_site_docs.rs` holds the rule, and an
+operator who renames a stored page into a topic title is overriding the operator's own copy.
+
+Visitors find the section through the two landing-page hero links, the always-present Documentation
+card and one code-owned card per topic, and the Documentation and Troubleshooting links in the
+footer on non-registration pages. The documentation index lists the same topics; each topic page
+has a sidebar that marks the current topic. The top-level site navigation remains limited to enabled
+stored pages; this milestone adds no Documentation entry there.
+
+`rust/src/server/middleware.rs::is_public_site_path` names the seven documentation paths as exact
+literals. A `/site/docs/` prefix rule would admit arbitrary future `/site` routes to the public
+bypass. The router mounts the routes only under an operator-public profile, and these paths remain
+absent from `is_unconditionally_public`, which cannot express that profile condition. An unknown
+topic slug is not a public path and falls through the normal refusal for a nonexistent route; it
+does not render a public shell or styled documentation error page.
+
+Public statistics use separate cached repository projections rather than the dashboard rows, and
+they come in two windows. The week is aggregated from `usage_rollups` across every key dimension
+except the model, buckets by day with `date(bucket_start)`, and uses the busiest-25-model set for
+its series. The day keeps the request-backed totals, per-model, and hourly-series projections;
+its series query buckets by hour and excludes `__deprecated__`. Neither query accepts a
+caller-supplied period, and neither can be widened by a request. The switch defaults off, so an
+upgrade publishes no statistics until an administrator enables it. The page now includes a
+one-sentence summary, a freshness line naming when figures were generated and stating that the
+window cannot be changed by a visitor, and an inline SVG “Traffic by hour” chart stacked by model
+across hours that carry traffic. It uses no script, chart library, or third-party asset.
+
+`rust/src/server/dashboard/response.rs::PUBLIC_CSP` gives public HTML a separate policy:
+`default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action
+'self'; frame-ancestors 'none'`. The console retains its own policy.
+
+The public surface is themed by the console. `rust/src/theme.rs` owns the bundled theme assets
+and the projection of a selected theme onto the public roles, so `[dashboard].theme` drives both
+surfaces and no second palette can drift from the other. The projection derives each public role
+from the console token that already carries it and moves a colour only when it would otherwise
+ship unreadable: text, muted text, and the accent clear 4.5:1 against the page, the card, and the
+tinted surface; a control boundary clears 3:1 against the page; and the text on a filled button
+clears 4.5:1 against that fill. The theme block is emitted after the stylesheet, so it wins over
+the embedded defaults, and it declares `color-scheme` rather than deferring to the operating
+system's colour preference — that preference was the source of the unreadable dark palette. The
+chart's six categorical series are not themed, because a monochrome theme cannot supply six
+hue-distinct series; the chart's axis text, grid, and legend take the theme's muted and border
+colours.
+
+## Public front door
+
+Under an operator-public deployment profile the instance root is a public surface.
+`rust/src/server/public_site.rs::site_front_door` is mounted at `/` by `build_router` on
+the operator-public branch, and the apex is mounted exactly once: a closed profile keeps
+`overview` there. The handler serves the console overview to a signed-in operator session and
+the public landing page to everyone else.
+
+`rust/src/server/middleware.rs::is_public_front_door` is the profile-aware gate. It lets an
+anonymous `GET /` reach the handler instead of the sign-in handoff, and it lets a rejected
+session reach it too, because a public surface does not depend on session state. The gate is
+separate from `is_public_site_path`, which owns the `/site` subtree, and from
+`is_unconditionally_public`, which is profile-blind, so neither a `/site` path nor the apex
+can leak into a closed instance.
+
+A member session is a visitor at the front door rather than an intruder: the member is served
+the public page there and is still refused every console page. The session's own fences still
+apply, so a session that must change its password is redirected before the front door answers.
+
+## Self-service registration and recovery
+
+A stranger becomes a member through one path, and it is not the admin's. The
+five routes in `rust/src/server/registration.rs` (`/site/register`,
+`/site/register/resend`, `/site/verify`, `/site/recover`, `/site/reset`) are
+mounted only when the deployment profile is operator-public *and*
+`[registration].enabled` is set, so a `local` instance registers no handler
+and answers 404 for every one of them. `server/middleware.rs::is_public_site_path`
+lets them through `authenticate` before any access state is read; that list is
+exact-path and profile-blind on purpose, and the profile gate is the router
+mount, not the middleware.
+
+`rust/src/registration.rs` owns the flow and nothing else writes
+`pending_registrations` or `email_tokens`. A registration writes the pending
+row and an email token in one transaction, commits, and only then spawns the
+bounded send (`email::MAIL_CONCURRENCY`), so a cancelled request leaves either
+a redeemable pending row or nothing — never a partial user. A `pending_registrations`
+row is written even when verification is off and is consumed in the same
+transaction that creates the member, because it is the only durable
+address-to-member link recovery can follow: the schema has no `users.email`.
+
+The member a registration creates is an ordinary `member`/`active` user with
+the default profile assignment and `must_change_password = 0` (the person chose
+their own password). The two defects that made the admin creation path
+unusable for this are that it sets `must_change_password = 1` and that it
+requires an administrator actor. Registration therefore calls
+`identity::hash_password` and `identity::transition_to_managed` directly and
+writes its own audit rows under the reserved actor `registration`
+(`REGISTRATION_ACTOR`). That literal is not a user id and no user may be
+created with that name; admin-created members keep their genuine admin actor.
+
+**Tokens.** A raw token is 32 CSPRNG bytes rendered as 64 lowercase hex
+characters and exists only in the message and in the handler's stack frame.
+Only two derived values are stored: `selector` (the first 16 hex characters,
+unique, the lookup key) and `digest` (SHA-256 of the whole token). Redemption
+is a single statement that requires `consumed_at IS NULL AND expires_at >
+datetime('now')` on the matching selector *and* a digest match, so a replay, an
+expired token, a wrong-purpose token, and another user's token all fail without
+a side effect. Verification tokens live 24 hours, recovery tokens 60 minutes,
+and a resend invalidates the previous token and is refused inside a 60-second
+cooldown.
+
+**Recovery** revokes the user's web sessions and personal credentials, bumps
+`auth_epoch`, and replaces the password hash in one transaction — the same set
+the admin reset performs, reached through a token instead of an administrator.
+A recovery token is accepted only for its own purpose; a verification token
+presented at `/site/reset` is refused exactly like an unknown selector.
+
+**Enumeration and abuse.** Registration, resend, and recovery answer
+identically for a known and an unknown address, and a duplicate username or
+address is refused without creating anything. Each unauthenticated route
+carries a sessionless double-submit CSRF cookie (`eggpool_public_csrf`,
+`HttpOnly`, `SameSite=Lax`, 30-minute lifetime, `Secure` on a secure
+transport), compared in constant time; a missing or wrong value is refused and
+recorded as `csrf_rejected`. `RegistrationThrottle` bounds each action per
+client address in a fixed 15-minute bucket, denies at capacity instead of
+evicting another client's entry, and the route answers `429` with
+`Retry-After: 900`. Rejections are recorded as `registration_throttled`,
+`verification_rejected`, and `recovery_throttled`, which are counts and
+categories only: no address, username, or token is stored.
+
+**Recovery scope.** The only address-to-member link is
+`pending_registrations.consumed_user_id`, because `users` carries no email
+column. Recovery therefore reaches a member who registered themselves, and a
+member an administrator created at the console is reset from the console. A
+consumed pending row outlives its own `expires_at` for exactly this reason and
+retention deletes only rows whose `consumed_at` is still NULL.
+
+**Verification is a stored policy.** `policy_state.registration_verification_required`
+is nullable and `NULL` inherits `[registration].verification_required`, so an
+operator who toggles nothing gets the configured baseline. The admin page
+(`GET /admin/registration`) shows the effective value, the configured value,
+the pending count, and a secret-free one-line mail summary, and
+`POST /admin/registration` writes one `registration_settings` audit row. It
+refuses to turn verification on while no mailer is configured. The stored
+override applies to the next registration because `effective_verification` reads
+it per call; only the configured baseline and the routes themselves are
+restart-required, and the page says exactly that.
+
 ## Durable tables
 
 Identity, session, policy, budget, upstream, and security-event tables are additive migrations of the embedded chain:
@@ -318,7 +553,23 @@ Identity, session, policy, budget, upstream, and security-event tables are addit
 | 63 `default_member_profile` | `policy_state.default_member_profile_id` |
 | 66 `personal_upstream` | `personal_upstream_grants`, `personal_upstream_bindings` |
 | 67 `security_events` | `security_events` |
+| 70 `anchored_budget_windows` | `window` CHECK widened on `user_budget_rules`, `user_budget_usage`, `user_budget_rule_audit`, `instance_budget_rules`, `instance_budget_usage`, `instance_budget_rule_audit`; `user_budget_periods`, `instance_budget_periods`; `five_hour_start` and `week_start` on both reservation tables |
+| 72 `registration` | `policy_state.registration_verification_required`, `pending_registrations`, `email_tokens` |
+| 73 `security_event_registration_codes` | `security_events` rebuilt to add `registration_throttled`, `verification_rejected`, `recovery_throttled` |
 
+Anchored budget windows keep their start in `user_budget_periods` and
+`instance_budget_periods` rather than deriving it from the clock. `BudgetWindow`
+in `user_budget.rs` is the single vocabulary owner: `day` and `month` are
+calendar windows read from SQLite, while `five_hour` and `week` carry an
+`anchor_seconds` length. Admission claims a prospective start read-only and
+persists it only in `insert_reservation`, so a denied request never opens a
+session; `check_retry` reuses the anchors already stored on the reservation and
+fails closed when an anchor for a needed window is missing rather than
+re-claiming. The persistence statement is guarded by
+`WHERE excluded.period_start > …`, so a concurrent or repeated claimant cannot
+move a period backwards. Both reservation tables keep their anchors nullable: a
+row admitted before v70 has no period for windows that did not exist, and the
+projection treats NULL as not applicable, never as an epoch.
 `requests.user_id` is a nullable column without a foreign key, so disabling
 or removing a local user cannot erase request attribution. Internal semantic
 selector rows carry a parent proxy request id and are excluded from logical
@@ -342,6 +593,12 @@ digests only, plus the environment file when the backup includes it.
   disablement fails closed at commit time.
 - A policy snapshot is immutable for the request that admitted it.
 - Downstream user budgets and upstream provider quota remain independent.
+- An anchored budget period starts only from an admitted request: a denial
+  leaves no period, a retry reuses its request's periods, a request keeps
+  counting against the period it was admitted in, and a period never moves
+  backwards. Usage rows are keyed by `window_start`, so one period is shared
+  per user and window (and per window at instance scope) rather than per rule
+  scope.
 - A personal upstream account is selectable only by its owner. No binding
   means the account stays shared. The instance grant defaults to deny and
   does not change routing. Disabling a user withdraws that user's active

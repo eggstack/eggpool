@@ -80,7 +80,7 @@ the threshold or set `mode = "off"` and accept the gap.
 Reservations are released at finalization. If the count grows, the
 finalizer is not running for some requests. Walk through:
 
-1. Confirm the finalization supervisor is running and not at capacity.
+1. Confirm the finalization supervisor is running; a completion that reaches job capacity waits for a slot instead of being refused, so the request should converge on the live instance unless the process is shutting down.
 2. Confirm `_crash_recovery` ran at startup (look for the
    "Recovered N pending requests" log line in supervisor output).
 3. Run `eggpool stats repair-costs` to reconcile any stale cost data.
@@ -112,13 +112,13 @@ For OpenCode-style workloads, budget these limits:
   completions or extended thinking.
 - `pool_timeout_s`: 60 s. Anything shorter causes spurious 502s
   during burst startup.
-- `database.worker_threads`: 2 is sufficient for dashboards; raise
-  to 4 if the dashboard itself lags.
 
 Keep `server.threads = 1`; there is one Tokio current-thread runtime. The event loop
 multiplexes dashboard work and active streams; connection-pool sizing is
 controlled by the provider connection-pool settings. Adding workers multiplies the
-connection budget per upstream IP and is not supported.
+connection budget per upstream IP and is not supported. SQLite is not a budgeted
+axis here: the runtime keeps one read/write connection behind one serialized
+gate, reported as the "Stats DB" card on the console's runtime page.
 
 ## Closure validation
 
@@ -156,7 +156,7 @@ A clean run should produce:
 - `leaked_pending_rows == 0`
 - `leaked_active_reservations == 0`
 - `router_active_requests_after == 0`
-- finalization supervisor `active_count` returns to zero
+- finalization supervisor `active_jobs` and `waiting_registrations` return to zero
 - `quota_reserved_cost_delta == 0`
 - DB lock p95/max present when contention was observed (concurrency > 1)
 - Stream diagnostics `stream_completed` delta matches the number of non-cancelled streams

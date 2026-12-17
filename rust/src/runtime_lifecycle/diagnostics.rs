@@ -16,7 +16,26 @@ pub struct RuntimeDiagnosticsSnapshot {
     pub startup_recovery: Option<StartupRecoveryReport>,
     pub shutdown: ShutdownDiagnostics,
     pub counters: RuntimeDiagnosticCounters,
+    /// The bounded retention projection, once a tick has run.
+    pub retention: Option<RetentionStatus>,
     pub metrics: crate::operations::metrics::MetricsSnapshot,
+}
+
+/// The bounded retention projection.
+///
+/// The three numbers answer one question: is the instance retiring its
+/// history as fast as it produces it? The rows one tick retired, the oldest
+/// request still retained, and whether the tick stopped on a bound rather
+/// than on an empty eligible set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct RetentionStatus {
+    /// The rows the last retention tick retired.
+    pub rows_deleted_last_tick: u64,
+    /// The oldest retained request's start.
+    pub oldest_retained_request_at: Option<String>,
+    /// The last tick stopped on a bound, so it may not have retired
+    /// everything that was eligible.
+    pub behind: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

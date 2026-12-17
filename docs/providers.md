@@ -556,17 +556,20 @@ deployments. Note the two pool scopes: `[upstream]` defaults to
 `max_connections = 16`, while each `[providers.<id>]` block defaults to
 `max_connections = 32` and `max_keepalive = 8` (`read_timeout_s = 300`,
 `pool_timeout_s = 30`). The runtime
-settings split into three independent axes that are easy to confuse:
+settings split into two independent axes that are easy to confuse:
 
 | Setting | Scope | Effect |
 |---------|-------|--------|
 | `server.threads` | Compatibility/diagnostic value | Accepted within the validated range; does not select Tokio workers |
-| `database.worker_threads` | Read-only stats DB connections | Dashboard / metrics concurrency |
 | `<provider>.max_connections` | Native connection pool per provider | Outbound HTTP connection parallelism |
 
 Increasing `server.threads` does **not** raise provider connection limits,
-and increasing `max_connections` does not raise SQLite worker threads.
+and increasing `max_connections` does not change SQLite concurrency.
 Each axis must be tuned for its bottleneck.
+
+SQLite is not one of these axes. The runtime owns one read/write connection
+behind one serialized gate, with one worker, and the console's runtime page
+reports that as the "Stats DB" card.
 
 ### Low-power default
 
@@ -577,9 +580,6 @@ state:
 ```toml
 [server]
 threads = 1
-
-[database]
-worker_threads = 2
 
 [providers.opencode-go]
 max_connections = 32
@@ -600,9 +600,6 @@ read timeout to absorb slow model first-token latencies:
 ```toml
 [server]
 threads = 1
-
-[database]
-worker_threads = 2
 
 [providers.opencode-go]
 max_connections = 256

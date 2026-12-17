@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(in crate::server::dashboard) struct UserAdminFacts {
     pub profile_id: Option<String>,
@@ -9,6 +10,8 @@ pub(in crate::server::dashboard) struct UserAdminFacts {
     pub upstream_grant: String,
     /// Provider, account name, and binding state. No secret and no env var.
     pub upstreams: Vec<(String, String, String)>,
+    /// Member-only read-only spend preference; administrators have no such fact.
+    pub spend_preference: Option<crate::billing::ledger::SpendPreferenceState>,
 }
 
 pub(in crate::server::dashboard) fn render_users_admin(
@@ -87,6 +90,57 @@ pub(in crate::server::dashboard) fn render_users_admin(
                 }
                 None => "No profile assignment.".to_owned(),
             };
+            let spend_preference = match facts.spend_preference.as_ref() {
+                None => {
+                    "<h3>Member spend preference</h3><p>Not applicable.</p>".to_owned()
+                }
+                Some(preference) => {
+                    let expired = preference.preference
+                        == crate::billing::ledger::SpendPreference::PrepaidFirst
+                        && preference.effective_order
+                            != crate::billing::ledger::SpendOrder::PrepaidFirst;
+                    let preference_label = if expired {
+                        format!(
+                            "{} (ended)",
+                            html_escape(preference.preference.as_str())
+                        )
+                    } else {
+                        html_escape(preference.preference.as_str())
+                    };
+                    let expiry = match preference.preference {
+                        crate::billing::ledger::SpendPreference::Auto
+                        | crate::billing::ledger::SpendPreference::PlanOnly => {
+                            "none".to_owned()
+                        }
+                        crate::billing::ledger::SpendPreference::PrepaidFirst if expired => {
+                            preference.until.as_deref().map_or_else(
+                                || "ended".to_owned(),
+                                |until| format!("ended at {}", html_escape(until)),
+                            )
+                        }
+                        crate::billing::ledger::SpendPreference::PrepaidFirst => preference
+                            .until
+                            .as_deref()
+                            .map(html_escape)
+                            .unwrap_or_else(|| "none".to_owned()),
+                    };
+                    let acknowledged = match preference.preference {
+                        crate::billing::ledger::SpendPreference::Auto
+                        | crate::billing::ledger::SpendPreference::PlanOnly => {
+                            "none".to_owned()
+                        }
+                        crate::billing::ledger::SpendPreference::PrepaidFirst => preference
+                            .acknowledged_at
+                            .as_deref()
+                            .map(html_escape)
+                            .unwrap_or_else(|| "none".to_owned()),
+                    };
+                    format!(
+                        "<h3>Member spend preference</h3><p>Preference: {preference_label}; effective order: {}; expiry: {expiry}; acknowledged: {acknowledged}.</p>",
+                        html_escape(preference.effective_order.as_str())
+                    )
+                }
+            };
             let state_form = format!(
                 "<form method=\"post\" action=\"/admin/users/state\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><input type=\"hidden\" name=\"enabled\" value=\"{}\"><button type=\"submit\">{}</button></form>",
                 html_escape(csrf), html_escape(&user.id), !active, state_label
@@ -108,7 +162,7 @@ pub(in crate::server::dashboard) fn render_users_admin(
                 html_escape(csrf), html_escape(&user.id)
             );
             let budget_form = format!(
-                "<details><summary>Set budget</summary><form method=\"post\" action=\"/admin/users/budget\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars (integer microdollars) <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Save budget</button></form></details><p>Hard token rules admit only requests with an explicit caller output cap and reserve a worst-case bound; hard USD rules additionally require an operator tariff in provider configuration. Estimated rules use approximate holds and are never a hard ceiling. The stored unit is microdollars.</p>",
+                "<details><summary>Set budget</summary><form method=\"post\" action=\"/admin/users/budget\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"five_hour\">5-hour session</option><option value=\"week\">Weekly session</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars (integer microdollars) <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Save budget</button></form></details><p>Hard token rules admit only requests with an explicit caller output cap and reserve a worst-case bound; hard USD rules additionally require an operator tariff in provider configuration. Estimated rules use approximate holds and are never a hard ceiling. The stored unit is microdollars.</p>",
                 html_escape(csrf), html_escape(&user.id)
             );
             let override_list = if facts.overrides.is_empty() {
@@ -198,7 +252,7 @@ pub(in crate::server::dashboard) fn render_users_admin(
                 html_escape(&user.id)
             );
             let actions = format!(
-                "<section><h3>Profile</h3><p>{profile_status}</p>{profile_form}<h3>Overrides</h3>{override_list}{override_form}{remove_override_form}<h3>Budget rules</h3>{budget_list}{budget_form}<h3>Credentials</h3>{credential_list}{token_form}<h3>Personal upstream</h3><ul>{upstream_rows}</ul>{grant_form}<p>Changing the grant does not remove an account. Adding an account for this user stays a command-line action.</p><h3>Account</h3>{state_form}{password_form}</section>"
+                "<section><h3>Profile</h3><p>{profile_status}</p>{profile_form}{spend_preference}<h3>Overrides</h3>{override_list}{override_form}{remove_override_form}<h3>Budget rules</h3>{budget_list}{budget_form}<h3>Credentials</h3>{credential_list}{token_form}<h3>Personal upstream</h3><ul>{upstream_rows}</ul>{grant_form}<p>Changing the grant does not remove an account. Adding an account for this user stays a command-line action.</p><h3>Account</h3>{state_form}{password_form}</section>"
             );
             format!(
                 "<tr><th scope=\"row\">{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -233,7 +287,7 @@ pub(in crate::server::dashboard) fn render_users_admin(
         })
         .collect::<String>();
     let instance_section = format!(
-        "<section class=\"panel\"><h2>Instance budget ceilings</h2><p>One instance-wide ceiling intersected with every per-user rule: an admitted call must satisfy all applicable instance and user limits. Absent rules mean no additional cap. Members never see other users' usage here. Hard token rules need an explicit caller output cap; hard USD rules need an operator tariff in provider configuration.</p><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Instance budget rules\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Model</th><th>Window</th><th>Mode</th><th>Max requests</th><th>Max tokens</th><th>Max microdollars</th><th>Max concurrent</th><th>Actions</th></tr></thead><tbody>{instance_rows}</tbody></table></div><details><summary>Set instance ceiling</summary><form method=\"post\" action=\"/admin/budget/instance\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Save instance ceiling</button></form></details></section>",
+        "<section class=\"panel\"><h2>Instance budget ceilings</h2><p>One instance-wide ceiling intersected with every per-user rule: an admitted call must satisfy all applicable instance and user limits. Absent rules mean no additional cap. Members never see other users' usage here. Hard token rules need an explicit caller output cap; hard USD rules need an operator tariff in provider configuration.</p><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Instance budget rules\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Model</th><th>Window</th><th>Mode</th><th>Max requests</th><th>Max tokens</th><th>Max microdollars</th><th>Max concurrent</th><th>Actions</th></tr></thead><tbody>{instance_rows}</tbody></table></div><details><summary>Set instance ceiling</summary><form method=\"post\" action=\"/admin/budget/instance\"><label>Exact model (blank for all) <input name=\"model_id\" maxlength=\"512\"></label><label>Window <select name=\"window\"><option value=\"day\">UTC day</option><option value=\"five_hour\">5-hour session</option><option value=\"week\">Weekly session</option><option value=\"month\">UTC month</option></select></label><label>Mode <select name=\"enforcement\"><option value=\"estimated\">Estimated (approximate hold)</option><option value=\"hard\">Hard (prove worst-case bound or deny)</option></select></label><label>Max requests <input type=\"number\" min=\"1\" name=\"max_requests\"></label><label>Max tokens <input type=\"number\" min=\"1\" name=\"max_tokens\"></label><label>Max microdollars <input type=\"number\" min=\"1\" name=\"max_microdollars\"></label><label>Max concurrent <input type=\"number\" min=\"1\" name=\"max_concurrent\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Save instance ceiling</button></form></details></section>",
         html_escape(csrf)
     );
     let grant_section = format!(
@@ -309,11 +363,362 @@ pub(in crate::server::dashboard) fn render_member_upstream(
     )
 }
 
+/// The plans administration page.
+///
+/// A plan bundles model authorization with per-window limits. Assigning one
+/// materializes ordinary budget rules and a policy-profile assignment, so a
+/// plan can only tighten an existing rule. The price shown here is display
+/// metadata and is never an invoice.
+fn interval_select(interval: &str) -> String {
+    let mut options = String::new();
+    for value in ["none", "day", "week", "month"] {
+        let selected = if value == interval { " selected" } else { "" };
+        options.push_str(&format!(
+            r#"<option value="{value}"{selected}>{value}</option>"#
+        ));
+    }
+    format!(r#"<label>Interval <select name="interval">{options}</select></label>"#)
+}
+
+/// The shared field set of the create and edit forms.
+///
+/// The create form owns the id; the edit form carries it hidden, so a stored
+/// plan is never silently renamed. The limit textarea uses the CLI grammar, so
+/// a plan round-trips between the two surfaces unchanged.
+struct PlanFormFields<'a> {
+    plan_id: &'a str,
+    editable_id: bool,
+    name: &'a str,
+    description: &'a str,
+    price_microdollars: i64,
+    interval: &'a str,
+    profile: &'a str,
+    limits: &'a str,
+}
+
+fn plan_fields(fields: PlanFormFields<'_>) -> String {
+    let PlanFormFields {
+        plan_id,
+        editable_id,
+        name,
+        description,
+        price_microdollars,
+        interval,
+        profile,
+        limits,
+    } = fields;
+    let id_field = if editable_id {
+        format!(
+            r#"<label>Plan id <input name="plan_id" value="{}" maxlength="64" required></label>"#,
+            html_escape(plan_id)
+        )
+    } else {
+        format!(
+            r#"<input type="hidden" name="plan_id" value="{}">"#,
+            html_escape(plan_id)
+        )
+    };
+    let interval_select = interval_select(interval);
+    format!(
+        r#"{id_field}<label>Name <input name="name" value="{}" maxlength="64" required></label><label>Description <textarea name="description" maxlength="512" rows="2">{}</textarea></label><label>Price in microdollars (15 USD = 15000000) <input type="number" min="0" step="1" name="price_microdollars" value="{price_microdollars}"></label>{interval_select}<label>Policy profile id (optional) <input name="policy_profile_id" value="{}" maxlength="64"></label><label>Limits, one comma-separated line per cap <textarea name="limits" rows="3" placeholder="window=day,max_requests=100">{}</textarea></label><button type="submit">Save plan</button>"#,
+        html_escape(name),
+        html_escape(description),
+        html_escape(profile),
+        html_escape(limits),
+    )
+}
+
+/// One stored limit in the grammar `parse_limit_spec` accepts.
+fn limit_spec(limit: &crate::commercial_plan::CommercialPlanLimit) -> String {
+    let mut parts = vec![format!("window={}", limit.window.as_str())];
+    if let Some(model_id) = limit.model_id.as_deref() {
+        parts.push(format!("model_id={model_id}"));
+    }
+    if let Some(value) = limit.max_requests {
+        parts.push(format!("max_requests={value}"));
+    }
+    if let Some(value) = limit.max_tokens {
+        parts.push(format!("max_tokens={value}"));
+    }
+    if let Some(value) = limit.max_microdollars {
+        parts.push(format!("max_microdollars={value}"));
+    }
+    if let Some(value) = limit.max_concurrent {
+        parts.push(format!("max_concurrent={value}"));
+    }
+    parts.push(format!("enforcement={}", limit.enforcement.as_str()));
+    parts.join(",")
+}
+
+pub(in crate::server::dashboard) fn render_plans_admin(
+    plans: &[crate::commercial_plan::CommercialPlanDetail],
+    assignments: &[crate::commercial_plan::PlanAssignment],
+    users: &BTreeMap<String, String>,
+    csrf: &str,
+    listing_flags: Option<&BTreeMap<String, bool>>,
+) -> String {
+    let plan_options = plans
+        .iter()
+        .map(|detail| {
+            format!(
+                "<option value=\"{}\">{}</option>",
+                html_escape(&detail.plan.id),
+                html_escape(&detail.plan.name)
+            )
+        })
+        .collect::<String>();
+    let user_options = users
+        .iter()
+        .map(|(user_id, username)| {
+            format!(
+                "<option value=\"{}\">{}</option>",
+                html_escape(user_id),
+                html_escape(username)
+            )
+        })
+        .collect::<String>();
+    let plan_sections = plans
+        .iter()
+        .map(|detail| {
+            let limits = detail
+                .limits
+                .iter()
+                .map(|limit| {
+                    format!(
+                        "<li>model {} · window {} · requests {} · tokens {} · microdollars {} · concurrent {} · {}</li>",
+                        html_escape(limit.model_id.as_deref().unwrap_or("(all models)")),
+                        limit.window.as_str(),
+                        limit.max_requests.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.max_tokens.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.max_microdollars.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.max_concurrent.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                        limit.enforcement.as_str(),
+                    )
+                })
+                .collect::<String>();
+            let listing_status = listing_flags
+                .map(|flags| flags.get(&detail.plan.id).copied().unwrap_or(false));
+            let status_label = match listing_status {
+                Some(true) => "Publicly listed",
+                Some(false) => "Not listed",
+                None => "Public listing status unknown",
+            };
+            let listing_buttons = match listing_status {
+                Some(true) => {
+                    "<button type=\"submit\" name=\"listed\" value=\"0\">Remove from public list</button>"
+                }
+                Some(false) => {
+                    "<button type=\"submit\" name=\"listed\" value=\"1\">List publicly</button>"
+                }
+                None => {
+                    "<button type=\"submit\" name=\"listed\" value=\"1\">List publicly</button><button type=\"submit\" name=\"listed\" value=\"0\">Remove from public list</button>"
+                }
+            };
+            let listing_controls = format!(
+                "<form method=\"post\" action=\"/admin/plans/listing\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"plan_id\" value=\"{}\">{listing_buttons}</form>",
+                html_escape(csrf),
+                html_escape(&detail.plan.id),
+            );
+            let limit_lines = detail
+                .limits
+                .iter()
+                .map(limit_spec)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let edit_form = format!(
+                r#"<details class="plan-editor"><summary>Edit plan</summary><form method="post" action="/admin/plans/update"><input type="hidden" name="csrf" value="{}">{}</form></details>"#,
+                html_escape(csrf),
+                plan_fields(PlanFormFields {
+                    plan_id: &detail.plan.id,
+                    editable_id: false,
+                    name: &detail.plan.name,
+                    description: &detail.plan.description,
+                    price_microdollars: detail.plan.price_microdollars,
+                    interval: &detail.plan.interval,
+                    profile: detail.plan.policy_profile_id.as_deref().unwrap_or(""),
+                    limits: &limit_lines,
+                }),
+            );
+            format!(
+                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · interval: {} · profile: {}</p><p>{}</p><p>{status_label}</p>{listing_controls}{edit_form}<ul>{limits}</ul></section>",
+                html_escape(&detail.plan.name),
+                html_escape(&detail.plan.id),
+                detail.plan.price_microdollars,
+                html_escape(&detail.plan.interval),
+                html_escape(detail.plan.policy_profile_id.as_deref().unwrap_or("-")),
+                html_escape(&detail.plan.description),
+            )
+        })
+        .collect::<String>();
+    let assignment_rows = assignments
+        .iter()
+        .map(|assignment| {
+            format!(
+                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/admin/users/plan/remove\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Clear plan</button></form></td></tr>",
+                html_escape(
+                    users
+                        .get(&assignment.user_id)
+                        .map(String::as_str)
+                        .unwrap_or(assignment.user_id.as_str())
+                ),
+                html_escape(&assignment.plan_id),
+                assignment.version,
+                html_escape(assignment.displaced_profile_id.as_deref().unwrap_or("-")),
+                html_escape(csrf),
+                html_escape(&assignment.user_id),
+            )
+        })
+        .collect::<String>();
+    let create_form = format!(
+        r#"<section class="panel"><h3>Create a plan</h3><p>A listed plan publishes its name, description, price, interval, and offer caps. It never publishes its policy profile or enforcement mode. The price is display metadata and is never an invoice.</p><form method="post" action="/admin/plans/create"><input type="hidden" name="csrf" value="{}">{}</form></section>"#,
+        html_escape(csrf),
+        plan_fields(PlanFormFields {
+            plan_id: "",
+            editable_id: true,
+            name: "",
+            description: "",
+            price_microdollars: 0,
+            interval: "month",
+            profile: "",
+            limits: "",
+        }),
+    );
+    format!(
+        "<h2>Plans</h2><p>A plan bundles model authorization with per-window limits. Assigning a plan materializes ordinary budget rules and a policy-profile assignment, so a plan can only tighten a rule and never loosens one. The price is display metadata and is never an invoice.</p><section class=\"panel\"><h3>Assign a plan</h3><form method=\"post\" action=\"/admin/users/plan\"><label>Plan <select name=\"plan_id\" required>{plan_options}</select></label><label>User <select name=\"user_id\" required>{user_options}</select></label><label>Expected version <input name=\"expected_version\" inputmode=\"numeric\"></label><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button type=\"submit\">Assign plan</button></form></section><section class=\"panel\"><h3>Current assignments</h3><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Plan assignments\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>User</th><th>Plan</th><th>Version</th><th>Displaced profile</th><th>Actions</th></tr></thead><tbody>{assignment_rows}</tbody></table></div></section>{create_form}<section class=\"panel\"><h3>Defined plans</h3>{plan_sections}</section>",
+        plan_options = plan_options,
+        user_options = user_options,
+        csrf = html_escape(csrf),
+        assignment_rows = assignment_rows,
+        plan_sections = plan_sections,
+    )
+}
+
+/// The live admission facts the console states.
+///
+/// The posture and the operator's own rates travel together because the
+/// console states the effective ceiling, and the effective ceiling is the
+/// posture applied to the operator's configuration.
+pub(in crate::server::dashboard) struct AdmissionCeiling {
+    /// The capacity posture the active generation was published under.
+    pub capacity: crate::deployment::ResolvedCapacity,
+    /// The operator's own short-window admission rates.
+    pub fairness: crate::config::AdmissionFairnessConfig,
+}
+
 pub(in crate::server::dashboard) fn render_profiles_admin(
     profiles: &[crate::model_policy::PolicyProfileSummary],
     rules: &[crate::model_policy::PolicyProfileRuleSummary],
     csrf: &str,
+    prepaid_profile_id: Option<&str>,
+    deployment_profile: crate::deployment::DeploymentProfile,
+    admission: &AdmissionCeiling,
+    instance_budget_rules: &[crate::instance_budget::InstanceBudgetRule],
 ) -> String {
+    let default_profile_id = profiles
+        .iter()
+        .find(|profile| profile.is_default_member_profile)
+        .map(|profile| profile.id.as_str());
+    let default_options = profiles
+        .iter()
+        .map(|profile| {
+            format!(
+                "<option value=\"{}\"{}>{}</option>",
+                html_escape(&profile.id),
+                if default_profile_id == Some(profile.id.as_str()) {
+                    " selected"
+                } else {
+                    ""
+                },
+                html_escape(&profile.name)
+            )
+        })
+        .collect::<String>();
+    let prepaid_options = profiles
+        .iter()
+        .map(|profile| {
+            format!(
+                "<option value=\"{}\"{}>{}</option>",
+                html_escape(&profile.id),
+                if prepaid_profile_id == Some(profile.id.as_str()) {
+                    " selected"
+                } else {
+                    ""
+                },
+                html_escape(&profile.name)
+            )
+        })
+        .collect::<String>();
+    let default_control = format!(
+        "<form method=\"post\" action=\"/admin/profiles/default\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Default member profile <select name=\"profile_id\"><option value=\"\"{}>No default profile</option>{default_options}</select></label><button type=\"submit\">Save default</button></form>",
+        html_escape(csrf),
+        if default_profile_id.is_none() {
+            " selected"
+        } else {
+            ""
+        },
+    );
+    let prepaid_control = format!(
+        "<form method=\"post\" action=\"/admin/profiles/prepaid\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Prepaid rate tier <select name=\"profile_id\"><option value=\"\"{}>Member's own profile fallback</option>{prepaid_options}</select></label><button type=\"submit\">Save prepaid tier</button></form>",
+        html_escape(csrf),
+        if prepaid_profile_id.is_none() {
+            " selected"
+        } else {
+            ""
+        },
+    );
+    let public_default = if deployment_profile.is_operator_public() {
+        let defaults = crate::model_policy::OPERATOR_PUBLIC_MEMBER_DEFAULT_RATE_TIER;
+        let default_profile = if profiles
+            .iter()
+            .any(|profile| profile.is_default_member_profile)
+        {
+            "configured"
+        } else {
+            "missing"
+        };
+        let instance_budget = if instance_budget_rules.is_empty() {
+            "missing"
+        } else {
+            "configured"
+        };
+        format!(
+            "<section class=\"panel\"><h2>Operator-public member rate default</h2><p>When the selected rate tier is wholly empty, non-administrator members on this instance are limited to {} concurrent requests, {} requests per minute, and {} tokens per second. Any configured ceiling in the selected tier wins unchanged; for example, configuring only concurrency leaves request-rate and token-rate ceilings unset.</p><p>Readiness (does not block startup): designated default member profile: {default_profile}; instance budget rule: {instance_budget}.</p><p>No spend cap is implied or provisioned. User and instance spend budgets remain separately operator-configured on Users and are visible on Usage.</p></section>",
+            defaults.max_concurrent.unwrap_or_default(),
+            defaults.max_requests_per_minute.unwrap_or_default(),
+            defaults.max_tokens_per_second.unwrap_or_default(),
+        )
+    } else {
+        String::new()
+    };
+    // The effective admission ceiling is never a number only the code knows.
+    // The resolver is the same one the request path uses, so the console
+    // states the ceiling that is actually in force.
+    let public_admission = if admission.capacity.is_declared_public() {
+        let effective = crate::request::resolve_effective_policy(&admission.fairness, None, true);
+        let per_principal_source = if admission
+            .fairness
+            .requests_per_minute_per_principal
+            .is_some()
+        {
+            "operator-configured"
+        } else {
+            "code-owned default"
+        };
+        let global_source = if admission.fairness.global_requests_per_minute.is_some() {
+            "operator-configured"
+        } else {
+            "code-owned default"
+        };
+        format!(
+            "<section class=\"panel\"><h2>Declared public admission ceiling</h2><p>This instance declares the public capacity posture, so the code-owned defaults fill any admission rate the operator left unset: {} requests per minute per principal ({per_principal_source}) and {} requests per minute across the instance ({global_source}). A configured rate always wins and is never replaced, rounded, or lowered; a member's own rate tier narrows the per-principal rate and is never raised by the default.</p><p>The refusal is the instance's existing short-window admission refusal: the same status, the same scope header, and the same retry delay as an operator-configured rate produces.</p></section>",
+            effective
+                .requests_per_minute_per_principal
+                .unwrap_or_default(),
+            effective.global_requests_per_minute.unwrap_or_default(),
+        )
+    } else {
+        String::new()
+    };
     let rows = profiles
         .iter()
         .map(|profile| {
@@ -328,13 +733,26 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
                     )
                 })
                 .collect::<String>();
-            let default_control = if profile.is_default_member_profile {
-                format!("<p>Default for newly created members</p><form method=\"post\" action=\"/admin/profiles/default\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"\"><button type=\"submit\">Clear default for future members</button></form>", html_escape(csrf))
-            } else {
-                format!("<form method=\"post\" action=\"/admin/profiles/default\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><button type=\"submit\">Set as default for new members</button></form>", html_escape(csrf), html_escape(&profile.id))
-            };
+            let rate_concurrent = profile
+                .rate_tier
+                .max_concurrent
+                .map_or_else(String::new, |value| value.to_string());
+            let rate_minute = profile
+                .rate_tier
+                .max_requests_per_minute
+                .map_or_else(String::new, |value| value.to_string());
+            let rate_tokens = profile
+                .rate_tier
+                .max_tokens_per_second
+                .map_or_else(String::new, |value| value.to_string());
+            let tier_facts = format!(
+                "concurrency {}, minute rate {}, token rate {}",
+                if rate_concurrent.is_empty() { "inherit" } else { &rate_concurrent },
+                if rate_minute.is_empty() { "inherit" } else { &rate_minute },
+                if rate_tokens.is_empty() { "inherit" } else { &rate_tokens },
+            );
             format!(
-                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · default: {} · version: {} · assigned users: {} · exact model rules: {}</p>{default_control}<form method=\"post\" action=\"/admin/profiles/update\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><label>Name <input name=\"name\" value=\"{}\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"allow\"{}>Allow</option><option value=\"deny\"{}>Deny</option></select></label><button type=\"submit\">Save profile</button></form><form method=\"post\" action=\"/admin/profiles/rule\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Exact model ID <input name=\"model_id\" maxlength=\"512\" required></label><label>Effect <select name=\"effect\"><option>allow</option><option>deny</option></select></label><button type=\"submit\">Add or update rule</button></form><ul>{profile_rules}</ul><form method=\"post\" action=\"/admin/profiles/prefer\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Preferred model ID <input name=\"model_id\" maxlength=\"512\" value=\"{}\"></label><button type=\"submit\">Save recommendation</button></form><form method=\"post\" action=\"/admin/profiles/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\">Delete unassigned profile</button></form></section>",
+                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · default: {} · version: {} · assigned users: {} · exact model rules: {} · rate ceilings: {tier_facts}</p><form method=\"post\" action=\"/admin/profiles/update\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><label>Name <input name=\"name\" value=\"{}\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"allow\"{}>Allow</option><option value=\"deny\"{}>Deny</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' value='{rate_concurrent}' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' value='{rate_minute}' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' value='{rate_tokens}' placeholder='inherit'></label><button type=\"submit\">Save profile</button></form><form method=\"post\" action=\"/admin/profiles/rule\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Exact model ID <input name=\"model_id\" maxlength=\"512\" required></label><label>Effect <select name=\"effect\"><option>allow</option><option>deny</option></select></label><button type=\"submit\">Add or update rule</button></form><ul>{profile_rules}</ul><form method=\"post\" action=\"/admin/profiles/prefer\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><label>Preferred model ID <input name=\"model_id\" maxlength=\"512\" value=\"{}\"></label><button type=\"submit\">Save recommendation</button></form><form method=\"post\" action=\"/admin/profiles/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"profile_id\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\">Delete unassigned profile</button></form></section>",
                 html_escape(&profile.name), html_escape(&profile.id), html_escape(&profile.default_effect),
                 profile.version, profile.assigned_users, profile.model_rules,
                 html_escape(csrf), html_escape(&profile.id), profile.version, html_escape(&profile.name),
@@ -347,16 +765,10 @@ pub(in crate::server::dashboard) fn render_profiles_admin(
         })
         .collect::<String>();
     format!(
-        "<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
+        "{public_default}{public_admission}<section class=\"panel\"><h2>Profiles</h2><p>Profiles control model access and client recommendations. The default member profile affects future members only. The prepaid tier applies to prepaid-funded and free requests; clearing it uses each member's own profile, then the default member profile. Budget rules remain separately configured per user and instance; no budget template is copied. Provider topology and upstream secrets remain in operator-owned configuration.</p><div class=\"profile-designations\">{default_control}{prepaid_control}</div></section><section class=\"panel\"><h2>Create profile</h2><form method=\"post\" action=\"/admin/profiles/create\"><label>Profile ID <input name=\"profile_id\" maxlength=\"64\" required></label><label>Name <input name=\"name\" maxlength=\"64\" required></label><label>Default <select name=\"default_effect\"><option value=\"deny\">Deny unless allowed</option><option value=\"allow\">Allow unless denied</option></select></label><label>Max concurrent <input type='number' min='1' max='1000' name='max_concurrent' placeholder='inherit'></label><label>Max requests per minute <input type='number' min='1' max='100000' name='max_requests_per_minute' placeholder='inherit'></label><label>Max tokens per second <input type='number' min='1' max='10000000' name='max_tokens_per_second' placeholder='inherit'></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Create profile</button></form></section>{rows}",
         html_escape(csrf)
     )
 }
-
-/// The row cap the usage queries apply.
-///
-/// The disclosure on the page is derived from this same number, so the page
-/// cannot claim a complete table when the query truncated it.
-pub(in crate::server::dashboard) const USAGE_ROW_CAP: usize = 500;
 
 /// The disclosure a truncated usage table carries.
 pub(in crate::server::dashboard) fn usage_truncation_notice(row_count: usize) -> String {
@@ -366,24 +778,6 @@ pub(in crate::server::dashboard) fn usage_truncation_notice(row_count: usize) ->
     format!(
         "<p class=\"sub\" role=\"status\">Showing the first {USAGE_ROW_CAP} rows returned by the usage query. The usage table is truncated.</p>"
     )
-}
-
-/// USD text for a stored microdollar integer. The stored unit does not change.
-pub(in crate::server::dashboard) fn format_microdollar_usd(microdollars: i64) -> String {
-    let negative = microdollars < 0;
-    let value = microdollars.unsigned_abs();
-    let whole = value / 1_000_000;
-    let fraction = value % 1_000_000;
-    let mut text = if fraction == 0 {
-        whole.to_string()
-    } else {
-        let digits = format!("{fraction:06}");
-        format!("{whole}.{}", digits.trim_end_matches('0'))
-    };
-    if negative {
-        text.insert(0, '-');
-    }
-    format!("{text} USD")
 }
 
 fn money_cell(microdollars: i64) -> String {
@@ -587,4 +981,148 @@ pub(in crate::server::dashboard) fn render_my_usage(
             html_escape(user)
         ),
     )
+}
+
+#[cfg(test)]
+mod operator_public_rate_default_tests {
+    use super::{AdmissionCeiling, render_profiles_admin};
+    use crate::config::AdmissionFairnessConfig;
+    use crate::deployment::{CapacityDeclaration, CapacityPosture, DeploymentProfile};
+
+    /// The admission facts for the combinations the console distinguishes.
+    fn ceiling(
+        posture: CapacityPosture,
+        declaration: CapacityDeclaration,
+        fairness: &AdmissionFairnessConfig,
+    ) -> AdmissionCeiling {
+        AdmissionCeiling {
+            capacity: crate::deployment::ResolvedCapacity {
+                posture,
+                declaration,
+            },
+            fairness: fairness.clone(),
+        }
+    }
+
+    #[test]
+    fn public_profiles_show_default_and_readiness_but_local_does_not() {
+        let public = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Local,
+                CapacityDeclaration::Inherited,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
+        assert!(public.contains(
+            "2 concurrent requests, 30 requests per minute, and 20000 tokens per second"
+        ));
+        assert!(public.contains(
+            "designated default member profile: missing; instance budget rule: missing."
+        ));
+        assert!(public.contains("No spend cap is implied or provisioned"));
+
+        let local = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::Local,
+            &ceiling(
+                CapacityPosture::Local,
+                CapacityDeclaration::Inherited,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
+        assert!(!local.contains("Operator-public member rate default"));
+    }
+
+    #[test]
+    fn a_declared_public_posture_states_both_effective_admission_ceilings() {
+        let page = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Public,
+                CapacityDeclaration::Declared,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
+        assert!(page.contains("Declared public admission ceiling"));
+        assert!(page.contains("120 requests per minute per principal (code-owned default)"));
+        assert!(
+            page.contains("180000 requests per minute across the instance (code-owned default)")
+        );
+        // The notice states the precedence and names no account, credential,
+        // or upstream URL. The assertion is scoped to the notice, because the
+        // surrounding page legitimately names rate units such as tokens per
+        // second.
+        assert!(page.contains("A configured rate always wins"));
+        let notice = page
+            .split("<h2>Declared public admission ceiling</h2>")
+            .nth(1)
+            .and_then(|rest| rest.split("</section>").next())
+            .expect("the notice section is present");
+        for forbidden in ["api_key", "http://", "https://", "@", "password", "secret"] {
+            assert!(
+                !notice.contains(forbidden),
+                "{forbidden} must not be named by the notice"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_rate_is_stated_as_the_operator_s_own_value() {
+        let configured = AdmissionFairnessConfig {
+            requests_per_minute_per_principal: Some(45),
+            global_requests_per_minute: Some(9_000),
+            ..AdmissionFairnessConfig::default()
+        };
+        let page = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Public,
+                CapacityDeclaration::Declared,
+                &configured,
+            ),
+            &[],
+        );
+        assert!(page.contains("45 requests per minute per principal (operator-configured)"));
+        assert!(
+            page.contains("9000 requests per minute across the instance (operator-configured)")
+        );
+        assert!(!page.contains("120 requests per minute per principal"));
+    }
+
+    #[test]
+    fn an_inherited_public_posture_states_no_admission_ceiling() {
+        let page = render_profiles_admin(
+            &[],
+            &[],
+            "",
+            None,
+            DeploymentProfile::PublicInvited,
+            &ceiling(
+                CapacityPosture::Public,
+                CapacityDeclaration::Inherited,
+                &AdmissionFairnessConfig::default(),
+            ),
+            &[],
+        );
+        assert!(!page.contains("Declared public admission ceiling"));
+    }
 }

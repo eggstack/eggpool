@@ -260,11 +260,11 @@ impl Drop for FlightGuard {
         if !self.armed {
             return;
         }
-        if let Ok(mut state) = self.owner.lock()
-            && state
-                .flights
-                .get(&self.key)
-                .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+        let mut state = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .flights
+            .get(&self.key)
+            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
         {
             state.flights.remove(&self.key);
             self.flight.result.send_replace(Some(FlightResult::Aborted));
@@ -660,5 +660,123 @@ impl ModelRouterAffinity {
 impl Default for ModelRouterAffinity {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{Arc, Mutex},
+    };
+
+    use tokio::sync::watch;
+
+    use super::{
+        AffinityKey, AffinityState, Flight, FlightGuard, FlightResult, ModelRouterAffinity,
+    };
+
+    fn key(name: &str) -> AffinityKey {
+        AffinityKey {
+            virtual_model: name.into(),
+            fingerprint: "test-fingerprint".into(),
+            session_digest: [0; 32],
+        }
+    }
+
+    fn flight() -> (Arc<Flight>, watch::Receiver<Option<FlightResult>>) {
+        let (result, receiver) = watch::channel(None);
+        (Arc::new(Flight { result }), receiver)
+    }
+
+    fn register_flight(owner: &Arc<Mutex<AffinityState>>, key: AffinityKey, flight: Arc<Flight>) {
+        owner.lock().unwrap().flights.insert(key, flight);
+    }
+
+    fn assert_aborted_once(receiver: &mut watch::Receiver<Option<FlightResult>>) {
+        assert!(matches!(
+            receiver.borrow_and_update().as_ref(),
+            Some(FlightResult::Aborted)
+        ));
+        assert!(!receiver.has_changed().unwrap());
+    }
+
+    fn poison_state(owner: &Arc<Mutex<AffinityState>>) {
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _state = owner.lock().unwrap();
+            panic!("intentional affinity state mutex poison");
+        }));
+        std::panic::set_hook(previous_hook);
+        assert!(result.is_err(), "the affinity state mutex must be poisoned");
+    }
+
+    #[test]
+    fn flight_guard_drop_recovers_poison_and_preserves_release_ownership() {
+        let owner = ModelRouterAffinity::new().state;
+
+        let normal_key = key("normal");
+        let (normal_flight, mut normal_receiver) = flight();
+        register_flight(&owner, normal_key.clone(), normal_flight.clone());
+        drop(FlightGuard {
+            owner: owner.clone(),
+            key: normal_key.clone(),
+            flight: normal_flight.clone(),
+            armed: true,
+        });
+        assert!(!owner.lock().unwrap().flights.contains_key(&normal_key));
+        assert_aborted_once(&mut normal_receiver);
+
+        let unarmed_key = key("unarmed");
+        let (unarmed_flight, unarmed_receiver) = flight();
+        register_flight(&owner, unarmed_key.clone(), unarmed_flight.clone());
+        drop(FlightGuard {
+            owner: owner.clone(),
+            key: unarmed_key.clone(),
+            flight: unarmed_flight.clone(),
+            armed: false,
+        });
+        assert!(Arc::ptr_eq(
+            owner.lock().unwrap().flights.get(&unarmed_key).unwrap(),
+            &unarmed_flight
+        ));
+        assert!(unarmed_receiver.borrow().is_none());
+
+        let identity_key = key("identity");
+        let (stale_flight, stale_receiver) = flight();
+        let (replacement_flight, replacement_receiver) = flight();
+        register_flight(&owner, identity_key.clone(), replacement_flight.clone());
+        drop(FlightGuard {
+            owner: owner.clone(),
+            key: identity_key.clone(),
+            flight: stale_flight.clone(),
+            armed: true,
+        });
+        assert!(Arc::ptr_eq(
+            owner.lock().unwrap().flights.get(&identity_key).unwrap(),
+            &replacement_flight
+        ));
+        assert!(stale_receiver.borrow().is_none());
+        assert!(replacement_receiver.borrow().is_none());
+
+        let poisoned_key = key("poisoned");
+        let (poisoned_flight, mut poisoned_receiver) = flight();
+        register_flight(&owner, poisoned_key.clone(), poisoned_flight.clone());
+        poison_state(&owner);
+        drop(FlightGuard {
+            owner: owner.clone(),
+            key: poisoned_key.clone(),
+            flight: poisoned_flight.clone(),
+            armed: true,
+        });
+
+        let state = owner.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(
+            !state.flights.contains_key(&poisoned_key),
+            "guard must remove its owned flight even after state mutex poisoning"
+        );
+        drop(state);
+        assert_aborted_once(&mut poisoned_receiver);
     }
 }

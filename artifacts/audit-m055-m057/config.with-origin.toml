@@ -1,0 +1,35 @@
+[deployment]
+profile = "public-invited"
+
+[server]
+host = "127.0.0.1"
+port = 11971
+log_level = "INFO"
+
+[database]
+path = "/Users/davidbowman/projects/gorouter/.worktrees/feat-auto-20261114-af958a2f/artifacts/audit-m055-m057/usage.sqlite3"
+
+[registration]
+enabled = true
+verification_required = false
+base_url = "http://127.0.0.1:11971"
+
+[public_site]
+brand_name = "Audit Gateway"
+tagline = "One pooled endpoint for every model your team uses."
+intro = "Audit Gateway fronts several upstream providers behind one OpenAI-compatible endpoint."
+
+[dashboard]
+enabled = true
+public = true
+
+[providers.acme-upstream]
+id = "acme-upstream"
+base_url = "http://127.0.0.1:11972/v1"
+protocols = ["openai"]
+
+[[providers.acme-upstream.accounts]]
+name = "primary"
+api_key_env = "EGGPOOL_DEMO_PROVIDER_KEY"
+weight = 1.0
+redistribution_approved = true

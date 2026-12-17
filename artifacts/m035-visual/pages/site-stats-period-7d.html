@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service statistics</title>
+<meta name="description" content="Totals and per-model latency for a period you choose.">
+<link rel="canonical" href="http://127.0.0.1:11891/site/stats">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Acme Inference"><meta property="og:title" content="Service statistics"><meta property="og:description" content="Totals and per-model latency for a period you choose."><meta property="og:url" content="http://127.0.0.1:11891/site/stats"><meta name="twitter:card" content="summary"><meta name="twitter:title" content="Service statistics"><meta name="twitter:description" content="Totals and per-model latency for a period you choose.">
+<link rel="icon" href="/site/static/favicon/brand">
+<style>
+:root{
+--site-page:#101213;
+--site-surface:#212427;
+--site-surface-2:#2d3033;
+--site-text:#e9ebed;
+--site-muted:#9ca3ab;
+--site-border:#2c3035;
+--site-border-strong:#5e6973;
+--site-primary:#eef0f2;
+--site-primary-text:#000000;
+--site-accent:#f39f3f;
+--site-accent-text:#000000;
+--site-shadow:0 18px 44px -28px #070808;
+--site-raise:0 1px 2px #070808,0 12px 28px -14px #070808;
+--site-radius-sm:6px;
+--site-radius:10px;
+--site-radius-lg:18px;
+--site-step:3px;
+--site-max:72rem;
+--site-measure:68ch;
+--site-rhythm:clamp(2.75rem,6vw,4.5rem);
+--site-font:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+--site-mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+--chart-1:#3b82f6;
+--chart-2:#8b5cf6;
+--chart-3:#10b981;
+--chart-4:#f59e0b;
+--chart-5:#ef4444;
+--chart-6:#94a3b8;
+}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;min-width:0}
+body{margin:0;font-family:var(--site-font);font-size:17px;line-height:1.65;color:var(--site-text);
+background-color:var(--site-page);overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
+a{color:var(--site-accent);text-underline-offset:.18em}
+a:hover{color:var(--site-text)}
+h1,h2,h3{font-family:var(--site-font);font-weight:700;line-height:1.2;letter-spacing:-.018em;margin:0 0 .5rem}
+p{margin:0 0 .9rem}
+p:last-child{margin-bottom:0}
+:focus-visible{outline:2px solid var(--site-accent);outline-offset:3px;border-radius:2px}
+.site-skip{position:absolute;top:-3.5rem;left:1rem;z-index:5;padding:.55rem .9rem;background:var(--site-surface);
+color:var(--site-text);border:1px solid var(--site-border-strong);border-radius:var(--site-radius-sm);
+font-size:.84rem;text-decoration:none}
+.site-skip:focus{top:.75rem}
+.site-shell{width:100%;max-width:var(--site-max);margin:0 auto;padding:0 clamp(1rem,4vw,1.5rem)}
+.site-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;
+padding-block:clamp(1.1rem,3vw,1.6rem);min-width:0}
+.site-identity{display:flex;align-items:center;gap:.7rem;min-width:0}
+.site-logo{width:2.25rem;height:2.25rem;flex:0 0 auto;border-radius:var(--site-radius-sm);
+border:1px solid var(--site-border);background:var(--site-surface);object-fit:contain}
+.site-brand-text{display:flex;flex-direction:column;min-width:0}
+.site-brand{font-size:1.05rem;font-weight:700;margin:0;color:var(--site-text);text-decoration:none;letter-spacing:-.012em}
+.site-brand-text>.site-sprite{color:var(--site-accent)}
+.site-tagline{margin:.05rem 0 0;color:var(--site-muted);font-size:.82rem}
+.site-main{display:block;min-width:0}
+.site-nav{display:flex;align-items:center;gap:.15rem;min-width:0;margin:0 0 2.5rem;padding:0 0 .35rem;
+border-bottom:1px solid var(--site-border);overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
+.site-nav a{display:inline-flex;align-items:center;flex:0 0 auto;min-height:44px;padding:0 .7rem;
+color:var(--site-muted);font-size:.9rem;font-weight:500;text-decoration:none;white-space:nowrap;
+border-radius:var(--site-radius-sm)}
+.site-nav a:hover{color:var(--site-text);background:var(--site-surface)}
+.site-nav a[aria-current=page]{color:var(--site-text);font-weight:600;box-shadow:inset 0 -2px 0 var(--site-accent)}
+.site-nav.site-back{margin-bottom:1rem}
+.site-legal-link{color:var(--site-accent);font-weight:600}
+.site-band{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius-lg);
+padding:clamp(1.5rem,4vw,2.75rem);margin:0 0 var(--site-rhythm)}
+.site-band-head{margin:0 0 1.25rem}
+.site-band-head h2{margin:0 0 .4rem;font-size:clamp(1.3rem,2.6vw,1.75rem);letter-spacing:-.022em}
+.site-band-head p{margin:0;max-width:var(--site-measure);color:var(--site-muted);font-size:.98rem}
+.site-section{margin:0 0 var(--site-rhythm)}
+.site-section-head{margin:0 0 1.35rem}
+.site-section-head h2{margin:0 0 .4rem;font-size:clamp(1.3rem,2.6vw,1.75rem);letter-spacing:-.022em}
+.site-section-head p{margin:0;max-width:var(--site-measure);color:var(--site-muted);font-size:.98rem}
+.site-hero{margin:0 0 var(--site-rhythm);padding:clamp(1.75rem,5vw,3.5rem);background:var(--site-surface);
+border:1px solid var(--site-border);border-radius:var(--site-radius-lg);box-shadow:var(--site-raise)}
+.site-hero-landing{background:linear-gradient(180deg,var(--site-surface),var(--site-surface-2))}
+.site-hero-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:clamp(1.5rem,4vw,3rem);align-items:center}
+.site-hero-lead{min-width:0}
+.site-eyebrow{display:inline-flex;align-items:center;gap:.5rem;margin:0 0 1rem;color:var(--site-accent);
+font-family:var(--site-mono);font-size:.72rem;font-weight:700;letter-spacing:.13em;text-transform:uppercase}
+.site-pip{width:.45rem;height:.45rem;border-radius:999px;background:var(--site-accent);flex:0 0 auto}
+.site-display{margin:0 0 .8rem;font-size:clamp(2.3rem,5.4vw,3.9rem);line-height:1.04;letter-spacing:-.032em;
+font-weight:700;text-wrap:balance}
+.site-hero-subtitle{margin:0 0 .9rem;font-size:clamp(1.05rem,2vw,1.2rem);font-weight:600;letter-spacing:-.012em}
+.site-hero-copy{margin:0;max-width:var(--site-measure);color:var(--site-muted);font-size:1.04rem}
+.site-hero-copy p{margin:0 0 .7rem}
+.site-hero-copy p:last-child{margin-bottom:0}
+.site-intro{font-size:1.04rem}
+.site-terminal{position:relative;min-width:0;background:var(--site-surface-2);border:1px solid var(--site-border);
+border-radius:var(--site-radius);overflow:hidden}
+.site-terminal-bar{display:flex;align-items:center;gap:.55rem;padding:.6rem .9rem;background:var(--site-surface);
+color:var(--site-muted);border-bottom:1px solid var(--site-border);font-family:var(--site-mono);font-size:.74rem}
+.site-terminal-method{color:var(--site-accent);font-weight:700;letter-spacing:.06em}
+.site-terminal-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.site-terminal-tag{margin-left:auto;color:var(--site-muted);font-size:.64rem;letter-spacing:.13em;text-transform:uppercase}
+.site-terminal-block{padding:.95rem 1.05rem;border-bottom:1px solid var(--site-border)}
+.site-terminal-block:last-child{border-bottom:0}
+.site-terminal-label{display:block;margin:0 0 .45rem;color:var(--site-muted);
+font-family:var(--site-mono);font-size:.66rem;letter-spacing:.14em;text-transform:uppercase}
+.site-terminal-body{margin:0;font-family:var(--site-mono);font-size:.82rem;line-height:1.6;color:var(--site-text);
+white-space:pre-wrap;overflow-wrap:anywhere}
+.site-terminal-body code{font:inherit}
+.site-terminal-key{color:var(--site-accent);font-weight:700}
+.site-terminal-response{color:var(--site-muted)}
+.site-terminal-caret{display:inline-block;width:.42rem;height:.95rem;border-radius:1px;background:var(--site-accent);
+vertical-align:-.16rem;margin-left:.12rem}
+.site-spec{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));margin:0;
+border:1px solid var(--site-border);border-radius:var(--site-radius);overflow:hidden;background:var(--site-surface-2)}
+.site-spec-item{padding:.95rem 1.15rem;border-left:1px solid var(--site-border);min-width:0}
+.site-spec-item:first-child{border-left:0}
+.site-spec-term{display:block;color:var(--site-muted);font-family:var(--site-mono);font-size:.68rem;
+letter-spacing:.13em;text-transform:uppercase}
+.site-spec-value{display:block;margin-top:.35rem;font-family:var(--site-mono);font-size:.88rem;overflow-wrap:anywhere}
+.site-capabilities{display:flex;flex-wrap:wrap;gap:.5rem .6rem;margin:0 0 var(--site-rhythm);padding:0;list-style:none}
+.site-capabilities li{display:inline-flex;align-items:center;gap:.5rem;padding:.38rem .75rem;
+border:1px solid var(--site-border);border-radius:999px;background:var(--site-surface);color:var(--site-muted);
+font-family:var(--site-mono);font-size:.73rem;letter-spacing:.04em}
+.site-capabilities li::before{content:"";width:.35rem;height:.35rem;border-radius:999px;background:var(--site-accent);flex:0 0 auto}
+.site-pipeline{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto minmax(0,1fr);
+gap:.75rem;align-items:stretch;margin:0 0 var(--site-rhythm)}
+.site-pipeline-node{min-width:0;padding:1.2rem 1.25rem;background:var(--site-surface);border:1px solid var(--site-border);
+border-radius:var(--site-radius)}
+.site-pipeline-index{display:block;font-family:var(--site-mono);font-size:.68rem;font-weight:700;
+letter-spacing:.16em;color:var(--site-accent)}
+.site-pipeline-node h3{margin:.45rem 0 .4rem;font-size:1rem;letter-spacing:-.012em}
+.site-pipeline-node p{margin:0;color:var(--site-muted);font-size:.92rem}
+.site-pipeline-arrow{display:flex;align-items:center;justify-content:center;color:var(--site-border-strong)}
+.site-chevron{display:block;width:18px;height:18px;flex:0 0 auto}
+.site-sprite{display:inline-block;width:24px;height:24px;vertical-align:-6px;fill:currentColor}
+.site-summary{margin:.25rem 0 0;max-width:var(--site-measure);font-size:1.04rem}
+.site-freshness{margin:.6rem 0 1.4rem;color:var(--site-muted);font-size:.87rem}
+.site-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:.85rem;margin:0 0 var(--site-rhythm)}
+.site-card-link{display:block;padding:1.15rem 1.25rem;background:var(--site-surface);border:1px solid var(--site-border);
+border-radius:var(--site-radius);text-decoration:none;color:inherit;overflow-wrap:anywhere;
+}
+.site-card-link:hover{border-color:var(--site-border-strong);background:var(--site-surface-2)}
+.site-card-link h3{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem;margin:0 0 .4rem;font-size:1rem;
+letter-spacing:-.01em}
+.site-card-link h3::after{content:"\2192";color:var(--site-accent)}
+.site-card-link p{margin:0;color:var(--site-muted);font-size:.92rem}
+.site-card{min-width:0;background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);
+padding:clamp(1.25rem,3vw,2rem);margin-bottom:1.85rem;overflow-wrap:anywhere}
+.site-card h1{margin:0 0 .5rem;font-size:clamp(1.6rem,4vw,2.2rem);letter-spacing:-.026em}
+.site-card h2{margin:0 0 .85rem;font-size:1.16rem}
+.site-subtitle{margin:0 0 1.15rem;color:var(--site-muted);font-size:1.02rem}
+.site-note{color:var(--site-muted)}
+.site-prose p{margin:0 0 1rem;max-width:var(--site-measure)}
+.site-prose p:last-child{margin-bottom:0}
+.site-transparency h2{margin:0 0 .5rem}
+.site-transparency .site-facts{margin:.9rem 0 1.3rem}
+.site-actions{display:flex;flex-wrap:wrap;gap:.65rem;margin:1.75rem 0 0}
+.site-header .site-actions{margin:0}
+.site-button{display:inline-flex;align-items:center;justify-content:center;min-height:44px;max-width:100%;
+padding:.65rem 1.15rem;border:1px solid var(--site-border-strong);border-radius:var(--site-radius-sm);
+background:var(--site-surface);color:var(--site-text);font-size:.92rem;font-weight:600;text-decoration:none;
+text-align:center;overflow-wrap:anywhere}
+.site-button:hover{border-color:var(--site-accent);color:var(--site-accent)}
+.site-button.alt{background:var(--site-primary);color:var(--site-primary-text);border-color:var(--site-primary);
+box-shadow:var(--site-raise)}
+.site-button.alt:hover{background:var(--site-accent);color:var(--site-accent-text);border-color:var(--site-accent)}
+.site-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10.5rem),1fr));gap:.75rem;margin:0 0 1.4rem}
+.site-metric{min-width:0;padding:.95rem 1.05rem;background:var(--site-surface-2);border:1px solid var(--site-border);
+border-radius:var(--site-radius)}
+.site-metric dt{color:var(--site-muted);font-size:.72rem;font-family:var(--site-mono);letter-spacing:.1em;text-transform:uppercase}
+.site-metric dd{margin:.4rem 0 0;font-size:1.5rem;font-weight:700;font-variant-numeric:tabular-nums;
+font-family:var(--site-mono);letter-spacing:-.02em}
+.site-table-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;
+-webkit-overflow-scrolling:touch;margin:.85rem 0 1.15rem;border:1px solid var(--site-border);
+border-radius:var(--site-radius);background:var(--site-surface)}
+.site-table-wrap table{width:100%;min-width:38rem;border-collapse:collapse;background:transparent;font-variant-numeric:tabular-nums}
+.site-facts table{min-width:0}
+.site-facts th{text-transform:none;font-size:.9rem;color:var(--site-text);font-weight:600;font-family:var(--site-font);letter-spacing:0}
+.site-table-wrap th,.site-table-wrap td{padding:.65rem .8rem;border-bottom:1px solid var(--site-border);text-align:left;
+vertical-align:top;overflow-wrap:anywhere}
+.site-table-wrap th{background:var(--site-surface-2);color:var(--site-muted);font-family:var(--site-mono);
+font-size:.7rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.site-table-wrap tbody tr:last-child td{border-bottom:0}
+.site-table-wrap tbody tr:hover{background:var(--site-surface-2)}
+.site-chart-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;
+-webkit-overflow-scrolling:touch;margin:.85rem 0 1.15rem}
+.site-plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr));gap:1rem;margin:1.85rem 0 2.35rem}
+.site-plan{display:flex;flex-direction:column;gap:.75rem;min-width:0;padding:1.3rem 1.35rem;background:var(--site-surface);
+border:1px solid var(--site-border);border-radius:var(--site-radius)}
+.site-plan h2{margin:0;font-size:1.12rem}
+.site-plan-price{display:flex;flex-wrap:wrap;align-items:baseline;gap:.35rem;margin:0;font-family:var(--site-mono);color:var(--site-text)}
+.site-plan-amount{font-size:2rem;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.site-plan-currency,.site-plan-interval{font-size:.74rem;color:var(--site-muted);letter-spacing:.08em;text-transform:uppercase}
+.site-plan-copy{margin:0;color:var(--site-muted)}
+.site-plan-limits{display:grid;gap:.45rem;margin:0;padding:0;list-style:none}
+.site-plan-limits li{position:relative;padding-left:.9rem;color:var(--site-muted)}
+.site-plan-limits li::before{content:"";position:absolute;left:0;top:.66em;width:.4rem;height:1px;background:var(--site-accent)}
+.site-plan .site-button{margin-top:auto}
+.site-rates{margin-top:2.35rem}
+.site-rate-bound{font-family:var(--site-mono);font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:var(--site-accent)}
+.site-main form p{margin:.95rem 0}
+.site-main label{font-weight:600}
+.site-main input{width:100%;max-width:30rem;min-height:44px;padding:.6rem .7rem;border:1px solid var(--site-border-strong);
+border-radius:var(--site-radius-sm);background:var(--site-surface);color:var(--site-text);font:inherit}
+.site-main button{min-height:44px;padding:.65rem 1.15rem;border:1px solid var(--site-primary);border-radius:var(--site-radius-sm);
+background:var(--site-primary);color:var(--site-primary-text);font:inherit;font-weight:700;cursor:pointer}
+.site-main .status{padding:.75rem .9rem;border-left:var(--site-step) solid var(--site-accent);background:var(--site-surface-2);
+border-radius:0 var(--site-radius-sm) var(--site-radius-sm) 0}
+.site-footer{margin-top:3.25rem;padding:2rem 0 2.75rem;border-top:1px solid var(--site-border);
+display:grid;grid-template-columns:minmax(0,1.6fr) repeat(3,minmax(0,1fr));gap:1.85rem;font-size:.88rem;color:var(--site-muted)}
+.site-footer-brand{display:block;font-weight:700;font-size:.95rem;letter-spacing:-.01em;color:var(--site-text)}
+.site-footer-tagline{display:block;margin-top:.35rem}
+.site-footer-col{display:flex;flex-direction:column;gap:.4rem;min-width:0}
+.site-footer-heading{margin:0 0 .2rem;font-size:.7rem;font-weight:700;letter-spacing:.14em;
+text-transform:uppercase;color:var(--site-text)}
+.site-footer-links{display:flex;flex-direction:column;gap:.4rem}
+.site-footer a{color:var(--site-muted);text-decoration:none}
+.site-footer a:hover{color:var(--site-accent)}
+.site-docs{display:grid;grid-template-columns:minmax(0,15rem) minmax(0,1fr);gap:2rem;align-items:start}
+.site-docs-nav{padding:1rem 1.05rem;background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius)}
+.site-docs-nav-title{margin:0 0 .65rem;color:var(--site-muted);font-size:.68rem;font-family:var(--site-mono);font-weight:700;
+letter-spacing:.14em;text-transform:uppercase}
+.site-docs-nav ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:.1rem}
+.site-docs-nav a{display:block;padding:.5rem .6rem;color:var(--site-text);font-size:.93rem;text-decoration:none;
+border-radius:var(--site-radius-sm)}
+.site-docs-nav a:hover{background:var(--site-surface-2)}
+.site-docs-nav a[aria-current=page]{background:var(--site-surface-2);color:var(--site-accent);font-weight:600}
+.site-docs-body{min-width:0}
+.site-doc-section{margin:0 0 1.85rem}
+.site-doc-section h2{margin:0 0 .6rem;font-size:1.12rem}
+.site-doc-section p{margin:0 0 .85rem;max-width:var(--site-measure)}
+.site-list{margin:0 0 .85rem;padding-left:1.15rem}
+.site-list li{margin:.25rem 0}
+.site-quote{margin:0 0 1rem;padding:.35rem 0 .35rem 1rem;border-left:var(--site-step) solid var(--site-border-strong);
+color:var(--site-muted);max-width:var(--site-measure)}
+.site-rule{border:0;border-top:1px solid var(--site-border);margin:1.6rem 0}
+.site-code{margin:0 0 1rem;padding:1rem 1.1rem;background:var(--site-surface-2);border:1px solid var(--site-border);
+border-radius:var(--site-radius);overflow-x:auto;font-family:var(--site-mono);font-size:.84rem;line-height:1.6;white-space:pre}
+.site-code code{font:inherit}
+.site-chart{display:block;width:100%;height:auto;margin:0 0 .85rem;overflow:visible}
+.site-chart-grid line{stroke:var(--site-border);stroke-width:1}
+.site-chart-grid text,.site-chart-axis text{fill:var(--site-muted);font-family:var(--site-mono);font-size:12px;
+font-variant-numeric:tabular-nums}
+.site-chart-axis text{text-anchor:middle}
+
+.site-chart-seg-0{fill:var(--chart-1)}
+.site-chart-seg-1{fill:var(--chart-2)}
+.site-chart-seg-2{fill:var(--chart-3)}
+.site-chart-seg-3{fill:var(--chart-4)}
+.site-chart-seg-4{fill:var(--chart-5)}
+.site-chart-other{fill:var(--chart-6)}
+.site-legend{display:flex;flex-wrap:wrap;gap:.35rem 1.15rem;margin:0;padding:0;list-style:none;font-size:.88rem;color:var(--site-muted)}
+.site-legend li{display:flex;align-items:center;gap:.45rem;min-width:0;overflow-wrap:anywhere}
+.site-swatch{width:.65rem;height:.65rem;border-radius:2px;flex:0 0 auto}
+.site-swatch-0{background:var(--chart-1)}
+.site-swatch-1{background:var(--chart-2)}
+.site-swatch-2{background:var(--chart-3)}
+.site-swatch-3{background:var(--chart-4)}
+.site-swatch-4{background:var(--chart-5)}
+.site-swatch-other{background:var(--chart-6)}
+.site-metric-control{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:0 0 1.25rem;min-width:0}
+.site-metric-control-title{color:var(--site-muted);font-family:var(--site-mono);font-size:.72rem;
+font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.site-metric-control-options{display:flex;flex-wrap:wrap;gap:.5rem;min-width:0}
+.site-main input.site-metric-choice{position:absolute;width:1px;height:1px;min-height:0;margin:-1px;padding:0;
+border:0;background:transparent;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;
+pointer-events:none}
+.site-metric-label{display:inline-flex;align-items:center;justify-content:center;min-height:44px;
+padding:.5rem 1rem;border:1px solid var(--site-border-strong);border-radius:999px;
+background:var(--site-surface-2);color:var(--site-muted);font-size:.88rem;font-weight:600;cursor:pointer;
+user-select:none;white-space:nowrap}
+.site-metric-label:hover{border-color:var(--site-accent);color:var(--site-text)}
+.site-metric-choice:checked+.site-metric-label{background:var(--site-accent);border-color:var(--site-accent);
+color:var(--site-accent-text)}
+.site-metric-choice:focus-visible+.site-metric-label{outline:2px solid var(--site-accent);outline-offset:3px}
+.site-window{min-width:0}
+.site-window-control{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:0 0 1.25rem;min-width:0}
+.site-period-control{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin:0 0 1.25rem;min-width:0}
+.site-period-control label{color:var(--site-muted);font-family:var(--site-mono);font-size:.72rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.site-period-control select,.site-period-submit{min-height:44px;padding:.5rem .8rem;border:1px solid var(--site-border-strong);border-radius:var(--site-radius);background:var(--site-surface-2);color:var(--site-text);font:inherit}
+.site-period-submit{font-weight:600;cursor:pointer}
+.site-period-control :focus-visible{outline:2px solid var(--site-accent);outline-offset:3px}
+.site-window-control-title{color:var(--site-muted);font-family:var(--site-mono);font-size:.72rem;
+font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.site-window-control-options{display:flex;flex-wrap:wrap;gap:.5rem;min-width:0}
+.site-main input.site-window-choice{position:absolute;width:1px;height:1px;min-height:0;margin:-1px;padding:0;
+border:0;background:transparent;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;
+pointer-events:none}
+.site-window-label{display:inline-flex;align-items:center;justify-content:center;min-height:44px;
+padding:.5rem 1rem;border:1px solid var(--site-border-strong);border-radius:999px;
+background:var(--site-surface-2);color:var(--site-muted);font-size:.88rem;font-weight:600;cursor:pointer;
+user-select:none;white-space:nowrap}
+.site-window-label:hover{border-color:var(--site-accent);color:var(--site-text)}
+.site-window-choice:checked+.site-window-label{background:var(--site-accent);border-color:var(--site-accent);
+color:var(--site-accent-text)}
+.site-window-choice:focus-visible+.site-window-label{outline:2px solid var(--site-accent);outline-offset:3px}
+.site-window-panels{min-width:0}
+.site-window-panel{display:none;min-width:0}
+.site-window:has(#site-stats-window-day:checked) .site-window-panel-day{display:block}
+.site-window:has(#site-stats-window-week:checked) .site-window-panel-week{display:block}
+.site-window:has(#site-stats-window-month:checked) .site-window-panel-month{display:block}
+.site-panels{min-width:0}
+.site-panel{display:none;min-width:0}
+.site-traffic:has(#site-stats-metric-requests:checked) .site-panel-requests{display:block}
+.site-traffic:has(#site-stats-metric-errors:checked) .site-panel-errors{display:block}
+.site-traffic:has(#site-stats-metric-input:checked) .site-panel-input{display:block}
+.site-traffic:has(#site-stats-metric-output:checked) .site-panel-output{display:block}
+.site-chart-hit{fill:transparent;pointer-events:all}
+.site-chart-col{cursor:pointer}
+.site-chart-tip{opacity:0;pointer-events:none}
+.site-chart-col:hover .site-chart-tip,.site-chart-col:focus .site-chart-tip{opacity:1}
+.site-chart-tip-bg{fill:var(--site-surface-2);stroke:var(--site-border-strong);stroke-width:1}
+.site-chart-tip-title{fill:var(--site-text);font-size:13px;font-weight:700}
+.site-chart-tip-total{fill:var(--site-accent);font-size:13px;font-weight:600}
+.site-chart-tip-line{fill:var(--site-muted);font-size:12px}
+.site-aligned table{min-width:52rem}
+.site-caption{padding:.75rem .8rem;color:var(--site-muted);font-size:.82rem;text-align:left}
+.site-aligned th,.site-aligned td{white-space:nowrap}
+.site-aligned-total{font-weight:700}
+.site-share-cell{white-space:nowrap}
+.site-share{display:inline-block;width:4.5rem;height:.55rem;border-radius:999px;background:var(--site-surface-2);
+overflow:hidden;vertical-align:middle}
+.site-share-fill{display:block;height:100%;background:var(--site-accent)}
+.site-share-value{margin-left:.45rem;color:var(--site-muted);font-variant-numeric:tabular-nums}
+.site-legend-name{color:var(--site-text)}
+.site-legend-item-other .site-legend-name{color:var(--site-muted)}
+.site-legend-value{margin-left:.15rem;color:var(--site-muted);font-variant-numeric:tabular-nums}
+.site-panel:has(.site-aligned-col-0:hover) .site-chart-seg:not(.site-chart-seg-0),
+.site-panel:has(.site-legend-item-0:hover) .site-chart-seg:not(.site-chart-seg-0),
+.site-panel:has(.site-aligned-col-1:hover) .site-chart-seg:not(.site-chart-seg-1),
+.site-panel:has(.site-legend-item-1:hover) .site-chart-seg:not(.site-chart-seg-1),
+.site-panel:has(.site-aligned-col-2:hover) .site-chart-seg:not(.site-chart-seg-2),
+.site-panel:has(.site-legend-item-2:hover) .site-chart-seg:not(.site-chart-seg-2),
+.site-panel:has(.site-aligned-col-3:hover) .site-chart-seg:not(.site-chart-seg-3),
+.site-panel:has(.site-legend-item-3:hover) .site-chart-seg:not(.site-chart-seg-3),
+.site-panel:has(.site-aligned-col-4:hover) .site-chart-seg:not(.site-chart-seg-4),
+.site-panel:has(.site-legend-item-4:hover) .site-chart-seg:not(.site-chart-seg-4),
+.site-panel:has(.site-legend-item-other:hover) .site-chart-seg:not(.site-chart-other){opacity:.3}
+.site-panel:has(.site-chart-col-0:hover) .site-aligned-row-0,
+.site-panel:has(.site-chart-col-1:hover) .site-aligned-row-1,
+.site-panel:has(.site-chart-col-2:hover) .site-aligned-row-2,
+.site-panel:has(.site-chart-col-3:hover) .site-aligned-row-3,
+.site-panel:has(.site-chart-col-4:hover) .site-aligned-row-4,
+.site-panel:has(.site-chart-col-5:hover) .site-aligned-row-5,
+.site-panel:has(.site-chart-col-6:hover) .site-aligned-row-6,
+.site-panel:has(.site-chart-col-7:hover) .site-aligned-row-7{background:var(--site-surface-2)}
+.site-window-panel-month:has(.site-aligned-col-0:hover) .site-chart-seg:not(.site-chart-seg-0),
+.site-window-panel-month:has(.site-aligned-col-1:hover) .site-chart-seg:not(.site-chart-seg-1),
+.site-window-panel-month:has(.site-aligned-col-2:hover) .site-chart-seg:not(.site-chart-seg-2),
+.site-window-panel-month:has(.site-aligned-col-3:hover) .site-chart-seg:not(.site-chart-seg-3),
+.site-window-panel-month:has(.site-aligned-col-4:hover) .site-chart-seg:not(.site-chart-seg-4){opacity:.3}
+.site-window-panel-month:has(.site-chart-col-0:hover) .site-aligned-row-0,
+.site-window-panel-month:has(.site-chart-col-1:hover) .site-aligned-row-1,
+.site-window-panel-month:has(.site-chart-col-2:hover) .site-aligned-row-2,
+.site-window-panel-month:has(.site-chart-col-3:hover) .site-aligned-row-3,
+.site-window-panel-month:has(.site-chart-col-4:hover) .site-aligned-row-4,
+.site-window-panel-month:has(.site-chart-col-5:hover) .site-aligned-row-5,
+.site-window-panel-month:has(.site-chart-col-6:hover) .site-aligned-row-6,
+.site-window-panel-month:has(.site-chart-col-7:hover) .site-aligned-row-7,
+.site-window-panel-month:has(.site-chart-col-8:hover) .site-aligned-row-8,
+.site-window-panel-month:has(.site-chart-col-9:hover) .site-aligned-row-9,
+.site-window-panel-month:has(.site-chart-col-10:hover) .site-aligned-row-10,
+.site-window-panel-month:has(.site-chart-col-11:hover) .site-aligned-row-11,
+.site-window-panel-month:has(.site-chart-col-12:hover) .site-aligned-row-12,
+.site-window-panel-month:has(.site-chart-col-13:hover) .site-aligned-row-13,
+.site-window-panel-month:has(.site-chart-col-14:hover) .site-aligned-row-14,
+.site-window-panel-month:has(.site-chart-col-15:hover) .site-aligned-row-15,
+.site-window-panel-month:has(.site-chart-col-16:hover) .site-aligned-row-16,
+.site-window-panel-month:has(.site-chart-col-17:hover) .site-aligned-row-17,
+.site-window-panel-month:has(.site-chart-col-18:hover) .site-aligned-row-18,
+.site-window-panel-month:has(.site-chart-col-19:hover) .site-aligned-row-19,
+.site-window-panel-month:has(.site-chart-col-20:hover) .site-aligned-row-20,
+.site-window-panel-month:has(.site-chart-col-21:hover) .site-aligned-row-21,
+.site-window-panel-month:has(.site-chart-col-22:hover) .site-aligned-row-22,
+.site-window-panel-month:has(.site-chart-col-23:hover) .site-aligned-row-23,
+.site-window-panel-month:has(.site-chart-col-24:hover) .site-aligned-row-24,
+.site-window-panel-month:has(.site-chart-col-25:hover) .site-aligned-row-25,
+.site-window-panel-month:has(.site-chart-col-26:hover) .site-aligned-row-26,
+.site-window-panel-month:has(.site-chart-col-27:hover) .site-aligned-row-27,
+.site-window-panel-month:has(.site-chart-col-28:hover) .site-aligned-row-28,
+.site-window-panel-month:has(.site-chart-col-29:hover) .site-aligned-row-29,
+.site-window-panel-month:has(.site-chart-col-30:hover) .site-aligned-row-30{background:var(--site-surface-2)}
+.site-period-panel:has(.site-chart-col-0:is(:hover,:focus)) .site-aligned-row-0,
+.site-period-panel:has(.site-chart-col-1:is(:hover,:focus)) .site-aligned-row-1,
+.site-period-panel:has(.site-chart-col-2:is(:hover,:focus)) .site-aligned-row-2,
+.site-period-panel:has(.site-chart-col-3:is(:hover,:focus)) .site-aligned-row-3,
+.site-period-panel:has(.site-chart-col-4:is(:hover,:focus)) .site-aligned-row-4,
+.site-period-panel:has(.site-chart-col-5:is(:hover,:focus)) .site-aligned-row-5,
+.site-period-panel:has(.site-chart-col-6:is(:hover,:focus)) .site-aligned-row-6,
+.site-period-panel:has(.site-chart-col-7:is(:hover,:focus)) .site-aligned-row-7,
+.site-period-panel:has(.site-chart-col-8:is(:hover,:focus)) .site-aligned-row-8,
+.site-period-panel:has(.site-chart-col-9:is(:hover,:focus)) .site-aligned-row-9,
+.site-period-panel:has(.site-chart-col-10:is(:hover,:focus)) .site-aligned-row-10,
+.site-period-panel:has(.site-chart-col-11:is(:hover,:focus)) .site-aligned-row-11,
+.site-period-panel:has(.site-chart-col-12:is(:hover,:focus)) .site-aligned-row-12,
+.site-period-panel:has(.site-chart-col-13:is(:hover,:focus)) .site-aligned-row-13,
+.site-period-panel:has(.site-chart-col-14:is(:hover,:focus)) .site-aligned-row-14,
+.site-period-panel:has(.site-chart-col-15:is(:hover,:focus)) .site-aligned-row-15,
+.site-period-panel:has(.site-chart-col-16:is(:hover,:focus)) .site-aligned-row-16,
+.site-period-panel:has(.site-chart-col-17:is(:hover,:focus)) .site-aligned-row-17,
+.site-period-panel:has(.site-chart-col-18:is(:hover,:focus)) .site-aligned-row-18,
+.site-period-panel:has(.site-chart-col-19:is(:hover,:focus)) .site-aligned-row-19,
+.site-period-panel:has(.site-chart-col-20:is(:hover,:focus)) .site-aligned-row-20,
+.site-period-panel:has(.site-chart-col-21:is(:hover,:focus)) .site-aligned-row-21,
+.site-period-panel:has(.site-chart-col-22:is(:hover,:focus)) .site-aligned-row-22,
+.site-period-panel:has(.site-chart-col-23:is(:hover,:focus)) .site-aligned-row-23,
+.site-period-panel:has(.site-chart-col-24:is(:hover,:focus)) .site-aligned-row-24,
+.site-period-panel:has(.site-chart-col-25:is(:hover,:focus)) .site-aligned-row-25,
+.site-period-panel:has(.site-chart-col-26:is(:hover,:focus)) .site-aligned-row-26,
+.site-period-panel:has(.site-chart-col-27:is(:hover,:focus)) .site-aligned-row-27,
+.site-period-panel:has(.site-chart-col-28:is(:hover,:focus)) .site-aligned-row-28,
+.site-period-panel:has(.site-chart-col-29:is(:hover,:focus)) .site-aligned-row-29,
+.site-period-panel:has(.site-chart-col-30:is(:hover,:focus)) .site-aligned-row-30{background:var(--site-surface-2)}
+.site-leaderboard-section .site-leaderboard{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.75rem;margin:0;padding:0;list-style:none}
+.site-leaderboard-item{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.2rem .65rem;align-items:baseline;
+min-width:0;padding:.9rem 1rem;background:var(--site-surface-2);border:1px solid var(--site-border);
+border-radius:var(--site-radius)}
+.site-leaderboard-rank{color:var(--site-muted);font-family:var(--site-mono);font-size:.68rem;letter-spacing:.14em}
+.site-leaderboard-model{font-weight:700;font-size:.98rem;overflow-wrap:anywhere}
+.site-leaderboard-tokens{grid-column:1/-1;font-family:var(--site-mono);font-size:1.3rem;font-weight:700;
+font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.site-leaderboard-change{grid-column:1/-1;color:var(--site-muted);font-family:var(--site-mono);font-size:.78rem;
+letter-spacing:.02em}
+.site-leaderboard-share{grid-column:1/-1;display:flex;align-items:center;gap:.45rem}
+.site-leaderboard-facts{grid-column:1/-1;color:var(--site-muted);font-size:.78rem;line-height:1.55}
+.site-methodology .site-facts th[scope="row"]{width:11rem}
+.site-model-table table{min-width:74rem}
+.site-model-table th,.site-model-table td{white-space:nowrap}
+.site-page-body{max-width:var(--site-measure)}
+@media(min-width:52.0625rem){
+ .site-docs-nav{position:sticky;top:1.25rem;box-shadow:var(--site-shadow)}
+}
+@media(max-width:62rem){
+ .site-hero-grid{grid-template-columns:1fr}
+ .site-pipeline{grid-template-columns:1fr}
+ .site-pipeline-arrow{justify-content:flex-start;padding-left:.5rem;transform:rotate(90deg)}
+ .site-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .site-footer{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:52rem){
+ .site-docs{grid-template-columns:1fr}
+ .site-docs-nav ul{flex-direction:row;flex-wrap:wrap}
+ .site-docs-nav a{border-left:0;padding:.4rem .55rem}
+ .site-spec-item{border-left:0;padding-left:0}
+ .site-spec-item+.site-spec-item{border-top:1px solid var(--site-border);padding-top:.8rem;margin-top:.5rem}
+}
+@media(max-width:40rem){
+ .site-cards{grid-template-columns:1fr}
+ .site-footer{grid-template-columns:1fr}
+ .site-footer-links a,.site-docs-nav a{display:flex;align-items:center;min-height:44px}
+ .site-skip{display:flex;align-items:center;min-height:44px}
+ .site-brand{display:flex;align-items:center;min-height:44px}
+ .site-doc-facts{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
+ .site-doc-facts table{min-width:min-content}
+ .site-doc-facts th,.site-doc-facts td{overflow-wrap:normal;word-break:normal}
+ .site-chart-wrap{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
+ .site-chart{min-width:960px}
+ .site-metric-control{flex-direction:column;align-items:flex-start;gap:.5rem}
+ .site-metric-control-options{flex-wrap:nowrap;max-width:100%;overflow-x:auto;
+ overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;padding-bottom:.15rem}
+ .site-metric-label{flex:0 0 auto}
+ .site-window-control{flex-direction:column;align-items:flex-start;gap:.5rem}
+ .site-window-control-options{flex-wrap:nowrap;max-width:100%;overflow-x:auto;
+ overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;padding-bottom:.15rem}
+ .site-window-label{flex:0 0 auto}
+ .site-nav:after{content:"";position:sticky;right:0;z-index:1;flex:0 0 2.5rem;margin-left:-2.5rem;
+ background:linear-gradient(90deg,transparent,var(--site-page));pointer-events:none}
+ .site-nav a:focus-visible{scroll-margin-inline-end:2.5rem}
+ .site-band{padding:1.5rem 1rem}
+ .site-hero{padding:1.5rem 1rem}
+ .site-actions{flex-direction:column;align-items:stretch}
+}
+@media(max-width:26rem){
+ .site-metrics{grid-template-columns:1fr}
+ .site-actions{gap:.5rem}
+ .site-card{padding:1rem}
+}
+@media (prefers-reduced-motion: no-preference){
+a{transition:color .16s ease}
+.site-nav a{transition:color .16s ease,background-color .16s ease}
+.site-card-link{transition:border-color .16s ease,background-color .16s ease}
+.site-button{transition:border-color .16s ease,background-color .16s ease,color .16s ease}
+.site-chart-seg,.site-chart-tip{transition:opacity .12s ease}
+.site-metric-label,.site-window-label{transition:border-color .16s ease,background-color .16s ease,color .16s ease}
+@keyframes site-rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.site-hero-lead{animation:site-rise .45s cubic-bezier(.2,.7,.3,1) both}
+}
+
+:root{
+--site-page:#101213;
+--site-surface:#212427;
+--site-surface-2:#2d2f32;
+--site-text:#e9ebed;
+--site-muted:#9ca3ab;
+--site-border:#2c3035;
+--site-border-strong:#5e6973;
+--site-primary:#5b636b;
+--site-primary-text:#ffffff;
+--site-accent:#69a289;
+--site-accent-text:#000000;
+--site-shadow:0 18px 44px -28px #070808;
+--site-raise:0 1px 2px #070808,0 12px 28px -14px #070808;
+--site-step:3px;
+color-scheme:dark;
+}
+</style>
+</head>
+<body>
+<a class="site-skip" href="#main">Skip to content</a>
+<div class="site-shell">
+<header class="site-header">
+<div class="site-identity"><svg class="site-sprite" viewBox="0 0 8 8" width="16" height="16" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><rect x="3" y="0" width="1" height="1"/><rect x="4" y="0" width="1" height="1"/><rect x="2" y="1" width="1" height="1"/><rect x="3" y="1" width="1" height="1"/><rect x="4" y="1" width="1" height="1"/><rect x="5" y="1" width="1" height="1"/><rect x="1" y="2" width="1" height="1"/><rect x="2" y="2" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="6" y="2" width="1" height="1"/><rect x="0" y="3" width="1" height="1"/><rect x="1" y="3" width="1" height="1"/><rect x="6" y="3" width="1" height="1"/><rect x="7" y="3" width="1" height="1"/><rect x="0" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="6" y="4" width="1" height="1"/><rect x="7" y="4" width="1" height="1"/><rect x="1" y="5" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/><rect x="5" y="5" width="1" height="1"/><rect x="6" y="5" width="1" height="1"/><rect x="2" y="6" width="1" height="1"/><rect x="3" y="6" width="1" height="1"/><rect x="4" y="6" width="1" height="1"/><rect x="5" y="6" width="1" height="1"/><rect x="3" y="7" width="1" height="1"/><rect x="4" y="7" width="1" height="1"/></svg><div class="site-brand-text"><a class="site-brand" href="/site">Acme Inference</a><p class="site-tagline">One gateway, many upstreams.</p></div></div>
+<div class="site-actions"><a class="site-button" href="/login">Sign in</a><a class="site-button alt" href="/site/register">Create an account</a></div>
+</header>
+<nav class="site-nav" aria-label="Public site"><a href="/site/docs">Documentation</a><a href="/site/quickstart">Quickstart</a><a href="/site/pricing">Pricing</a><a href="/site/stats" aria-current="page">Statistics</a><a href="/site/about">About</a><a href="/site/faq">FAQ</a></nav>
+<main class="site-main" id="main"><article class="site-card"><h1>Service statistics</h1><p class="site-subtitle">Totals and per-model latency for a period you choose.</p><p>These figures describe the whole instance. They name the models in use and how quickly they answer. They publish a share of requests per upstream provider, and they never name an account, a credential, or a member.</p><p class="site-freshness">Traffic covers the last 7 days from flushed usage aggregates and is grouped by day. Figures generated at <time datetime="2026-12-09T17:31:37Z">2026-12-09 17:31:37</time> UTC. Aggregates are flushed periodically, so the newest minutes can lag behind the request log.</p><form class="site-period-control" method="get" action="/site/stats"><label for="site-stats-period">Period</label><select id="site-stats-period" name="period"><option value="1h">Last 1 hour</option><option value="6h">Last 6 hours</option><option value="12h">Last 12 hours</option><option value="24h">Last 24 hours</option><option value="2d">Last 2 days</option><option value="7d" selected>Last 7 days</option><option value="14d">Last 14 days</option><option value="30d">Last 30 days</option></select><button class="site-period-submit" type="submit">Show period</button></form><p class="site-summary">Over the trailing 7 days this instance served 439 requests across 3 models, with 20 errors.</p><section class="site-card"><h2>Traffic totals for the last 7 days</h2><dl class="site-metrics"><div class="site-metric"><dt>Requests</dt><dd>439</dd></div><div class="site-metric"><dt>Successes</dt><dd>419</dd></div><div class="site-metric"><dt>Errors</dt><dd>20</dd></div><div class="site-metric"><dt>Input tokens</dt><dd>513,845</dd></div><div class="site-metric"><dt>Output tokens</dt><dd>170,397</dd></div><div class="site-metric"><dt>Cache reads</dt><dd>87,642</dd></div><div class="site-metric"><dt>Cache writes</dt><dd>18,976</dd></div><div class="site-metric"><dt>Average latency (ms)</dt><dd>1056</dd></div><div class="site-metric"><dt>Tokens per second</dt><dd>367.70</dd></div><div class="site-metric"><dt>Distinct models</dt><dd>3</dd></div><div class="site-metric"><dt>Cache read share</dt><dd>14.6%</dd></div></dl></section><section class="site-card"><h2>Member activity</h2><dl class="site-metrics"><div class="site-metric"><dt>Unique members, 24h</dt><dd>6</dd></div><div class="site-metric"><dt>Weekly retention, 30d</dt><dd>50.0% (3 of 6 members)</dd></div></dl><p class="site-note">The member count uses its fixed trailing 24-hour request window. Retention uses its fixed trailing 30-day window and the first seven days as its cohort. Shared-key requests without a member identity are excluded from the member count.</p></section><section class="site-card"><h2>Author share, the last 7 days</h2><div class="site-table-wrap"><table><thead><tr><th scope="col">Author</th><th scope="col">Requests</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">Unmapped models</th><td>67</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:15.3%"></span></span><span class="site-share-value">15.3%</span></td></tr><tr><th scope="row">Moonshot AI</th><td>114</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:26.0%"></span></span><span class="site-share-value">26.0%</span></td></tr><tr><th scope="row">Zhipu AI</th><td>258</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:58.8%"></span></span><span class="site-share-value">58.8%</span></td></tr></tbody></table></div></section><section class="site-card"><h2>Provider share, the last 7 days</h2><p class="site-note">Providers below one percent are grouped as Other providers.</p><div class="site-table-wrap"><table><thead><tr><th scope="col">Provider</th><th scope="col">Requests</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">opencode-go</th><td>332</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:75.6%"></span></span><span class="site-share-value">75.6%</span></td></tr><tr><th scope="row">egress-eu</th><td>92</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:21.0%"></span></span><span class="site-share-value">21.0%</span></td></tr><tr><th scope="row">tier2-cn</th><td>10</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:2.3%"></span></span><span class="site-share-value">2.3%</span></td></tr><tr><th scope="row">tiny-ie</th><td>5</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:1.1%"></span></span><span class="site-share-value">1.1%</span></td></tr></tbody></table></div></section><section class="site-card site-leaderboard-section"><h2>Model leaderboard, last 7 days</h2><p class="site-note">The change is against the same seven-day window one period earlier.</p><ol class="site-leaderboard"><li class="site-leaderboard-item"><span class="site-leaderboard-rank">01</span><span class="site-leaderboard-model">glm-5.3-flash</span><span class="site-leaderboard-tokens">393,306</span><span class="site-leaderboard-change">+132.4%</span><span class="site-leaderboard-share"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:57.5%"></span></span><span class="site-share-value">57.5%</span></span><span class="site-leaderboard-facts">258 requests &middot; 13 errors &middot; cache read share 15.3% &middot; mean latency 1015 ms</span></li><li class="site-leaderboard-item"><span class="site-leaderboard-rank">02</span><span class="site-leaderboard-model">kimi-k3</span><span class="site-leaderboard-tokens">179,576</span><span class="site-leaderboard-change">+167.4%</span><span class="site-leaderboard-share"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:26.2%"></span></span><span class="site-share-value">26.2%</span></span><span class="site-leaderboard-facts">114 requests &middot; 7 errors &middot; cache read share 13.2% &middot; mean latency 1205 ms</span></li><li class="site-leaderboard-item"><span class="site-leaderboard-rank">03</span><span class="site-leaderboard-model">deepseek-v4.1</span><span class="site-leaderboard-tokens">111,360</span><span class="site-leaderboard-change">+174.7%</span><span class="site-leaderboard-share"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:16.3%"></span></span><span class="site-share-value">16.3%</span></span><span class="site-leaderboard-facts">67 requests &middot; 0 errors &middot; cache read share 13.9% &middot; mean latency 956 ms</span></li></ol></section><section class="site-card site-traffic site-period-panel"><h2>Traffic by day</h2><div class="site-metric-control"><span class="site-metric-control-title" id="site-metric-control-title">Metric</span><div class="site-metric-control-options" role="group" aria-labelledby="site-metric-control-title"><input type="radio" name="site-stats-metric" id="site-stats-metric-requests" class="site-metric-choice" checked><label class="site-metric-label" for="site-stats-metric-requests">Requests</label><input type="radio" name="site-stats-metric" id="site-stats-metric-errors" class="site-metric-choice"><label class="site-metric-label" for="site-stats-metric-errors">Errors</label><input type="radio" name="site-stats-metric" id="site-stats-metric-input" class="site-metric-choice"><label class="site-metric-label" for="site-stats-metric-input">Input tokens</label><input type="radio" name="site-stats-metric" id="site-stats-metric-output" class="site-metric-choice"><label class="site-metric-label" for="site-stats-metric-output">Output tokens</label></div></div><div class="site-panels"><div class="site-panel site-panel-requests" id="site-stats-panel-requests"><div class="site-chart-wrap"><svg class="site-chart" viewBox="0 0 960 300" role="group" aria-label="Requests per day over the last 7 days"><g class="site-chart-grid" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="50.0" y="258.0" text-anchor="end">0</text><line x1="58.0" y1="195.0" x2="944.0" y2="195.0"></line><text x="50.0" y="199.0" text-anchor="end">25</text><line x1="58.0" y1="136.0" x2="944.0" y2="136.0"></line><text x="50.0" y="140.0" text-anchor="end">50</text><line x1="58.0" y1="77.0" x2="944.0" y2="77.0"></line><text x="50.0" y="81.0" text-anchor="end">75</text><line x1="58.0" y1="18.0" x2="944.0" y2="18.0"></line><text x="50.0" y="22.0" text-anchor="end">100</text></g><g class="site-chart-axis" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="121.3" y="274.0">12-03</text><text x="501.0" y="274.0">12-06</text><text x="880.7" y="274.0">12-09</text></g><rect class="site-chart-seg-0 site-chart-seg" x="78.3" y="166.7" width="86.1" height="87.3"></rect><rect class="site-chart-seg-1 site-chart-seg" x="78.3" y="133.6" width="86.1" height="33.0"></rect><rect class="site-chart-seg-2 site-chart-seg" x="78.3" y="110.0" width="86.1" height="23.6"></rect><g class="site-chart-col site-chart-col-0" tabindex="0" role="img" aria-label="12-03: 61 requests; glm-5.3-flash 37; kimi-k3 14; deepseek-v4.1 10"><rect class="site-chart-hit" x="58.0" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(58.0,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-03</text><text class="site-chart-tip-total" x="10" y="31.0">61 requests</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 37</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 14</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 10</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="204.8" y="164.3" width="86.1" height="89.7"></rect><rect class="site-chart-seg-1 site-chart-seg" x="204.8" y="128.9" width="86.1" height="35.4"></rect><rect class="site-chart-seg-2 site-chart-seg" x="204.8" y="105.3" width="86.1" height="23.6"></rect><g class="site-chart-col site-chart-col-1" tabindex="0" role="img" aria-label="12-04: 63 requests; glm-5.3-flash 38; kimi-k3 15; deepseek-v4.1 10"><rect class="site-chart-hit" x="184.6" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(143.9,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-04</text><text class="site-chart-tip-total" x="10" y="31.0">63 requests</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 38</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 15</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 10</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="331.4" y="173.8" width="86.1" height="80.2"></rect><rect class="site-chart-seg-1 site-chart-seg" x="331.4" y="143.1" width="86.1" height="30.7"></rect><rect class="site-chart-seg-2 site-chart-seg" x="331.4" y="121.8" width="86.1" height="21.2"></rect><g class="site-chart-col site-chart-col-2" tabindex="0" role="img" aria-label="12-05: 56 requests; glm-5.3-flash 34; kimi-k3 13; deepseek-v4.1 9"><rect class="site-chart-hit" x="311.1" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(270.4,26.8)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-05</text><text class="site-chart-tip-total" x="10" y="31.0">56 requests</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 34</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 13</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 9</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="458.0" y="171.4" width="86.1" height="82.6"></rect><rect class="site-chart-seg-1 site-chart-seg" x="458.0" y="128.9" width="86.1" height="42.5"></rect><rect class="site-chart-seg-2 site-chart-seg" x="458.0" y="107.7" width="86.1" height="21.2"></rect><g class="site-chart-col site-chart-col-3" tabindex="0" role="img" aria-label="12-06: 62 requests; glm-5.3-flash 35; kimi-k3 18; deepseek-v4.1 9"><rect class="site-chart-hit" x="437.7" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(397.0,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-06</text><text class="site-chart-tip-total" x="10" y="31.0">62 requests</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 35</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 18</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 9</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="584.5" y="166.7" width="86.1" height="87.3"></rect><rect class="site-chart-seg-1 site-chart-seg" x="584.5" y="110.0" width="86.1" height="56.6"></rect><rect class="site-chart-seg-2 site-chart-seg" x="584.5" y="88.8" width="86.1" height="21.2"></rect><g class="site-chart-col site-chart-col-4" tabindex="0" role="img" aria-label="12-07: 70 requests; glm-5.3-flash 37; kimi-k3 24; deepseek-v4.1 9"><rect class="site-chart-hit" x="564.3" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(523.6,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-07</text><text class="site-chart-tip-total" x="10" y="31.0">70 requests</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 37</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 24</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 9</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="711.1" y="164.3" width="86.1" height="89.7"></rect><rect class="site-chart-seg-1 site-chart-seg" x="711.1" y="131.3" width="86.1" height="33.0"></rect><rect class="site-chart-seg-2 site-chart-seg" x="711.1" y="107.7" width="86.1" height="23.6"></rect><g class="site-chart-col site-chart-col-5" tabindex="0" role="img" aria-label="12-08: 62 requests; glm-5.3-flash 38; kimi-k3 14; deepseek-v4.1 10"><rect class="site-chart-hit" x="690.9" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(650.1,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-08</text><text class="site-chart-tip-total" x="10" y="31.0">62 requests</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 38</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 14</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 10</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="837.7" y="162.0" width="86.1" height="92.0"></rect><rect class="site-chart-seg-1 site-chart-seg" x="837.7" y="124.2" width="86.1" height="37.8"></rect><rect class="site-chart-seg-2 site-chart-seg" x="837.7" y="100.6" width="86.1" height="23.6"></rect><g class="site-chart-col site-chart-col-6" tabindex="0" role="img" aria-label="12-09: 65 requests; glm-5.3-flash 39; kimi-k3 16; deepseek-v4.1 10"><rect class="site-chart-hit" x="817.4" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(736.0,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-09</text><text class="site-chart-tip-total" x="10" y="31.0">65 requests</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 39</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 16</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 10</text></g></g></svg></div><ul class="site-legend"><li class="site-legend-item-0"><span class="site-swatch site-swatch-0"></span><span class="site-legend-name">glm-5.3-flash</span><span class="site-legend-value">258</span></li><li class="site-legend-item-1"><span class="site-swatch site-swatch-1"></span><span class="site-legend-name">kimi-k3</span><span class="site-legend-value">114</span></li><li class="site-legend-item-2"><span class="site-swatch site-swatch-2"></span><span class="site-legend-name">deepseek-v4.1</span><span class="site-legend-value">67</span></li></ul><div class="site-table-wrap site-aligned"><table><caption class="site-caption">Requests by day and model. Figures cover the 25 busiest models of the window; Total is their sum, not the window total.</caption><thead><tr><th scope="col">Day</th><th scope="col" class="site-aligned-col-0">glm-5.3-flash</th><th scope="col" class="site-aligned-col-1">kimi-k3</th><th scope="col" class="site-aligned-col-2">deepseek-v4.1</th><th scope="col">Total</th></tr></thead><tbody><tr class="site-aligned-row-0"><th scope="row">12-03</th><td>37</td><td>14</td><td>10</td><td class="site-aligned-total">61</td></tr><tr class="site-aligned-row-1"><th scope="row">12-04</th><td>38</td><td>15</td><td>10</td><td class="site-aligned-total">63</td></tr><tr class="site-aligned-row-2"><th scope="row">12-05</th><td>34</td><td>13</td><td>9</td><td class="site-aligned-total">56</td></tr><tr class="site-aligned-row-3"><th scope="row">12-06</th><td>35</td><td>18</td><td>9</td><td class="site-aligned-total">62</td></tr><tr class="site-aligned-row-4"><th scope="row">12-07</th><td>37</td><td>24</td><td>9</td><td class="site-aligned-total">70</td></tr><tr class="site-aligned-row-5"><th scope="row">12-08</th><td>38</td><td>14</td><td>10</td><td class="site-aligned-total">62</td></tr><tr class="site-aligned-row-6"><th scope="row">12-09</th><td>39</td><td>16</td><td>10</td><td class="site-aligned-total">65</td></tr></tbody></table></div></div><div class="site-panel site-panel-errors" id="site-stats-panel-errors"><div class="site-chart-wrap"><svg class="site-chart" viewBox="0 0 960 300" role="group" aria-label="Errors per day over the last 7 days"><g class="site-chart-grid" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="50.0" y="258.0" text-anchor="end">0</text><line x1="58.0" y1="206.8" x2="944.0" y2="206.8"></line><text x="50.0" y="210.8" text-anchor="end">1</text><line x1="58.0" y1="159.6" x2="944.0" y2="159.6"></line><text x="50.0" y="163.6" text-anchor="end">2</text><line x1="58.0" y1="112.4" x2="944.0" y2="112.4"></line><text x="50.0" y="116.4" text-anchor="end">3</text><line x1="58.0" y1="18.0" x2="944.0" y2="18.0"></line><text x="50.0" y="22.0" text-anchor="end">5</text></g><g class="site-chart-axis" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="121.3" y="274.0">12-03</text><text x="501.0" y="274.0">12-06</text><text x="880.7" y="274.0">12-09</text></g><rect class="site-chart-seg-0 site-chart-seg" x="78.3" y="159.6" width="86.1" height="94.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="78.3" y="112.4" width="86.1" height="47.2"></rect><g class="site-chart-col site-chart-col-0" tabindex="0" role="img" aria-label="12-03: 3 errors; glm-5.3-flash 2; kimi-k3 1"><rect class="site-chart-hit" x="58.0" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(58.0,32.4)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="72.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-03</text><text class="site-chart-tip-total" x="10" y="31.0">3 errors</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 2</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 1</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="204.8" y="159.6" width="86.1" height="94.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="204.8" y="112.4" width="86.1" height="47.2"></rect><g class="site-chart-col site-chart-col-1" tabindex="0" role="img" aria-label="12-04: 3 errors; glm-5.3-flash 2; kimi-k3 1"><rect class="site-chart-hit" x="184.6" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(143.9,32.4)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="72.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-04</text><text class="site-chart-tip-total" x="10" y="31.0">3 errors</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 2</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 1</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="331.4" y="206.8" width="86.1" height="47.2"></rect><rect class="site-chart-seg-1 site-chart-seg" x="331.4" y="159.6" width="86.1" height="47.2"></rect><g class="site-chart-col site-chart-col-2" tabindex="0" role="img" aria-label="12-05: 2 errors; glm-5.3-flash 1; kimi-k3 1"><rect class="site-chart-hit" x="311.1" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(270.4,79.6)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="72.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-05</text><text class="site-chart-tip-total" x="10" y="31.0">2 errors</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 1</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 1</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="458.0" y="159.6" width="86.1" height="94.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="458.0" y="112.4" width="86.1" height="47.2"></rect><g class="site-chart-col site-chart-col-3" tabindex="0" role="img" aria-label="12-06: 3 errors; glm-5.3-flash 2; kimi-k3 1"><rect class="site-chart-hit" x="437.7" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(397.0,32.4)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="72.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-06</text><text class="site-chart-tip-total" x="10" y="31.0">3 errors</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 2</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 1</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="584.5" y="159.6" width="86.1" height="94.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="584.5" y="112.4" width="86.1" height="47.2"></rect><g class="site-chart-col site-chart-col-4" tabindex="0" role="img" aria-label="12-07: 3 errors; glm-5.3-flash 2; kimi-k3 1"><rect class="site-chart-hit" x="564.3" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(523.6,32.4)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="72.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-07</text><text class="site-chart-tip-total" x="10" y="31.0">3 errors</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 2</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 1</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="711.1" y="159.6" width="86.1" height="94.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="711.1" y="112.4" width="86.1" height="47.2"></rect><g class="site-chart-col site-chart-col-5" tabindex="0" role="img" aria-label="12-08: 3 errors; glm-5.3-flash 2; kimi-k3 1"><rect class="site-chart-hit" x="690.9" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(650.1,32.4)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="72.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-08</text><text class="site-chart-tip-total" x="10" y="31.0">3 errors</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 2</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 1</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="837.7" y="159.6" width="86.1" height="94.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="837.7" y="112.4" width="86.1" height="47.2"></rect><g class="site-chart-col site-chart-col-6" tabindex="0" role="img" aria-label="12-09: 3 errors; glm-5.3-flash 2; kimi-k3 1"><rect class="site-chart-hit" x="817.4" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(736.0,32.4)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="72.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-09</text><text class="site-chart-tip-total" x="10" y="31.0">3 errors</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 2</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 1</text></g></g></svg></div><ul class="site-legend"><li class="site-legend-item-0"><span class="site-swatch site-swatch-0"></span><span class="site-legend-name">glm-5.3-flash</span><span class="site-legend-value">13</span></li><li class="site-legend-item-1"><span class="site-swatch site-swatch-1"></span><span class="site-legend-name">kimi-k3</span><span class="site-legend-value">7</span></li><li class="site-legend-item-2"><span class="site-swatch site-swatch-2"></span><span class="site-legend-name">deepseek-v4.1</span><span class="site-legend-value">0</span></li></ul><div class="site-table-wrap site-aligned"><table><caption class="site-caption">Errors by day and model. Figures cover the 25 busiest models of the window; Total is their sum, not the window total.</caption><thead><tr><th scope="col">Day</th><th scope="col" class="site-aligned-col-0">glm-5.3-flash</th><th scope="col" class="site-aligned-col-1">kimi-k3</th><th scope="col" class="site-aligned-col-2">deepseek-v4.1</th><th scope="col">Total</th></tr></thead><tbody><tr class="site-aligned-row-0"><th scope="row">12-03</th><td>2</td><td>1</td><td>0</td><td class="site-aligned-total">3</td></tr><tr class="site-aligned-row-1"><th scope="row">12-04</th><td>2</td><td>1</td><td>0</td><td class="site-aligned-total">3</td></tr><tr class="site-aligned-row-2"><th scope="row">12-05</th><td>1</td><td>1</td><td>0</td><td class="site-aligned-total">2</td></tr><tr class="site-aligned-row-3"><th scope="row">12-06</th><td>2</td><td>1</td><td>0</td><td class="site-aligned-total">3</td></tr><tr class="site-aligned-row-4"><th scope="row">12-07</th><td>2</td><td>1</td><td>0</td><td class="site-aligned-total">3</td></tr><tr class="site-aligned-row-5"><th scope="row">12-08</th><td>2</td><td>1</td><td>0</td><td class="site-aligned-total">3</td></tr><tr class="site-aligned-row-6"><th scope="row">12-09</th><td>2</td><td>1</td><td>0</td><td class="site-aligned-total">3</td></tr></tbody></table></div></div><div class="site-panel site-panel-input" id="site-stats-panel-input"><div class="site-chart-wrap"><svg class="site-chart" viewBox="0 0 960 300" role="group" aria-label="Input tokens per day over the last 7 days"><g class="site-chart-grid" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="50.0" y="258.0" text-anchor="end">0</text><line x1="58.0" y1="195.0" x2="944.0" y2="195.0"></line><text x="50.0" y="199.0" text-anchor="end">25000</text><line x1="58.0" y1="136.0" x2="944.0" y2="136.0"></line><text x="50.0" y="140.0" text-anchor="end">50000</text><line x1="58.0" y1="77.0" x2="944.0" y2="77.0"></line><text x="50.0" y="81.0" text-anchor="end">75000</text><line x1="58.0" y1="18.0" x2="944.0" y2="18.0"></line><text x="50.0" y="22.0" text-anchor="end">100000</text></g><g class="site-chart-axis" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="121.3" y="274.0">12-03</text><text x="501.0" y="274.0">12-06</text><text x="880.7" y="274.0">12-09</text></g><rect class="site-chart-seg-0 site-chart-seg" x="78.3" y="166.6" width="86.1" height="87.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="78.3" y="129.2" width="86.1" height="37.4"></rect><rect class="site-chart-seg-2 site-chart-seg" x="78.3" y="94.2" width="86.1" height="35.0"></rect><g class="site-chart-col site-chart-col-0" tabindex="0" role="img" aria-label="12-03: 67,702 input tokens; glm-5.3-flash 37,020; kimi-k3 15,862; deepseek-v4.1 14,820"><rect class="site-chart-hit" x="58.0" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(58.0,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-03</text><text class="site-chart-tip-total" x="10" y="31.0">67,702 input tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 37,020</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 15,862</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 14,820</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="204.8" y="146.5" width="86.1" height="107.5"></rect><rect class="site-chart-seg-1 site-chart-seg" x="204.8" y="97.3" width="86.1" height="49.2"></rect><rect class="site-chart-seg-2 site-chart-seg" x="204.8" y="62.7" width="86.1" height="34.6"></rect><g class="site-chart-col site-chart-col-1" tabindex="0" role="img" aria-label="12-04: 81,053 input tokens; glm-5.3-flash 45,558; kimi-k3 20,835; deepseek-v4.1 14,660"><rect class="site-chart-hit" x="184.6" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(143.9,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-04</text><text class="site-chart-tip-total" x="10" y="31.0">81,053 input tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 45,558</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 20,835</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 14,660</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="331.4" y="145.4" width="86.1" height="108.6"></rect><rect class="site-chart-seg-1 site-chart-seg" x="331.4" y="116.2" width="86.1" height="29.3"></rect><rect class="site-chart-seg-2 site-chart-seg" x="331.4" y="95.0" width="86.1" height="21.2"></rect><g class="site-chart-col site-chart-col-2" tabindex="0" role="img" aria-label="12-05: 67,390 input tokens; glm-5.3-flash 46,006; kimi-k3 12,402; deepseek-v4.1 8,982"><rect class="site-chart-hit" x="311.1" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(270.4,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-05</text><text class="site-chart-tip-total" x="10" y="31.0">67,390 input tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 46,006</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 12,402</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 8,982</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="458.0" y="158.1" width="86.1" height="95.9"></rect><rect class="site-chart-seg-1 site-chart-seg" x="458.0" y="107.9" width="86.1" height="50.1"></rect><rect class="site-chart-seg-2 site-chart-seg" x="458.0" y="82.5" width="86.1" height="25.4"></rect><g class="site-chart-col site-chart-col-3" tabindex="0" role="img" aria-label="12-06: 72,657 input tokens; glm-5.3-flash 40,650; kimi-k3 21,243; deepseek-v4.1 10,764"><rect class="site-chart-hit" x="437.7" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(397.0,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-06</text><text class="site-chart-tip-total" x="10" y="31.0">72,657 input tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 40,650</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 21,243</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 10,764</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="584.5" y="150.6" width="86.1" height="103.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="584.5" y="93.2" width="86.1" height="57.5"></rect><rect class="site-chart-seg-2 site-chart-seg" x="584.5" y="71.1" width="86.1" height="22.1"></rect><g class="site-chart-col site-chart-col-4" tabindex="0" role="img" aria-label="12-07: 77,506 input tokens; glm-5.3-flash 43,799; kimi-k3 24,356; deepseek-v4.1 9,351"><rect class="site-chart-hit" x="564.3" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(523.6,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-07</text><text class="site-chart-tip-total" x="10" y="31.0">77,506 input tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 43,799</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 24,356</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 9,351</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="711.1" y="144.3" width="86.1" height="109.7"></rect><rect class="site-chart-seg-1 site-chart-seg" x="711.1" y="107.2" width="86.1" height="37.1"></rect><rect class="site-chart-seg-2 site-chart-seg" x="711.1" y="80.5" width="86.1" height="26.7"></rect><g class="site-chart-col site-chart-col-5" tabindex="0" role="img" aria-label="12-08: 73,508 input tokens; glm-5.3-flash 46,500; kimi-k3 15,708; deepseek-v4.1 11,300"><rect class="site-chart-hit" x="690.9" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(650.1,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-08</text><text class="site-chart-tip-total" x="10" y="31.0">73,508 input tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 46,500</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 15,708</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 11,300</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="837.7" y="159.4" width="86.1" height="94.6"></rect><rect class="site-chart-seg-1 site-chart-seg" x="837.7" y="112.4" width="86.1" height="46.9"></rect><rect class="site-chart-seg-2 site-chart-seg" x="837.7" y="79.3" width="86.1" height="33.2"></rect><g class="site-chart-col site-chart-col-6" tabindex="0" role="img" aria-label="12-09: 74,029 input tokens; glm-5.3-flash 40,091; kimi-k3 19,888; deepseek-v4.1 14,050"><rect class="site-chart-hit" x="817.4" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(736.0,20.0)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-09</text><text class="site-chart-tip-total" x="10" y="31.0">74,029 input tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 40,091</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 19,888</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 14,050</text></g></g></svg></div><ul class="site-legend"><li class="site-legend-item-0"><span class="site-swatch site-swatch-0"></span><span class="site-legend-name">glm-5.3-flash</span><span class="site-legend-value">299,624</span></li><li class="site-legend-item-1"><span class="site-swatch site-swatch-1"></span><span class="site-legend-name">kimi-k3</span><span class="site-legend-value">130,294</span></li><li class="site-legend-item-2"><span class="site-swatch site-swatch-2"></span><span class="site-legend-name">deepseek-v4.1</span><span class="site-legend-value">83,927</span></li></ul><div class="site-table-wrap site-aligned"><table><caption class="site-caption">Input tokens by day and model. Figures cover the 25 busiest models of the window; Total is their sum, not the window total.</caption><thead><tr><th scope="col">Day</th><th scope="col" class="site-aligned-col-0">glm-5.3-flash</th><th scope="col" class="site-aligned-col-1">kimi-k3</th><th scope="col" class="site-aligned-col-2">deepseek-v4.1</th><th scope="col">Total</th></tr></thead><tbody><tr class="site-aligned-row-0"><th scope="row">12-03</th><td>37,020</td><td>15,862</td><td>14,820</td><td class="site-aligned-total">67,702</td></tr><tr class="site-aligned-row-1"><th scope="row">12-04</th><td>45,558</td><td>20,835</td><td>14,660</td><td class="site-aligned-total">81,053</td></tr><tr class="site-aligned-row-2"><th scope="row">12-05</th><td>46,006</td><td>12,402</td><td>8,982</td><td class="site-aligned-total">67,390</td></tr><tr class="site-aligned-row-3"><th scope="row">12-06</th><td>40,650</td><td>21,243</td><td>10,764</td><td class="site-aligned-total">72,657</td></tr><tr class="site-aligned-row-4"><th scope="row">12-07</th><td>43,799</td><td>24,356</td><td>9,351</td><td class="site-aligned-total">77,506</td></tr><tr class="site-aligned-row-5"><th scope="row">12-08</th><td>46,500</td><td>15,708</td><td>11,300</td><td class="site-aligned-total">73,508</td></tr><tr class="site-aligned-row-6"><th scope="row">12-09</th><td>40,091</td><td>19,888</td><td>14,050</td><td class="site-aligned-total">74,029</td></tr></tbody></table></div></div><div class="site-panel site-panel-output" id="site-stats-panel-output"><div class="site-chart-wrap"><svg class="site-chart" viewBox="0 0 960 300" role="group" aria-label="Output tokens per day over the last 7 days"><g class="site-chart-grid" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="50.0" y="258.0" text-anchor="end">0</text><line x1="58.0" y1="195.0" x2="944.0" y2="195.0"></line><text x="50.0" y="199.0" text-anchor="end">12500</text><line x1="58.0" y1="136.0" x2="944.0" y2="136.0"></line><text x="50.0" y="140.0" text-anchor="end">25000</text><line x1="58.0" y1="77.0" x2="944.0" y2="77.0"></line><text x="50.0" y="81.0" text-anchor="end">37500</text><line x1="58.0" y1="18.0" x2="944.0" y2="18.0"></line><text x="50.0" y="22.0" text-anchor="end">50000</text></g><g class="site-chart-axis" aria-hidden="true"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="121.3" y="274.0">12-03</text><text x="501.0" y="274.0">12-06</text><text x="880.7" y="274.0">12-09</text></g><rect class="site-chart-seg-0 site-chart-seg" x="78.3" y="194.5" width="86.1" height="59.5"></rect><rect class="site-chart-seg-1 site-chart-seg" x="78.3" y="162.8" width="86.1" height="31.7"></rect><rect class="site-chart-seg-2 site-chart-seg" x="78.3" y="140.1" width="86.1" height="22.8"></rect><g class="site-chart-col site-chart-col-0" tabindex="0" role="img" aria-label="12-03: 24,139 output tokens; glm-5.3-flash 12,613; kimi-k3 6,706; deepseek-v4.1 4,820"><rect class="site-chart-hit" x="58.0" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(58.0,45.1)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-03</text><text class="site-chart-tip-total" x="10" y="31.0">24,139 output tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 12,613</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 6,706</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 4,820</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="204.8" y="195.6" width="86.1" height="58.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="204.8" y="170.1" width="86.1" height="25.6"></rect><rect class="site-chart-seg-2 site-chart-seg" x="204.8" y="156.3" width="86.1" height="13.7"></rect><g class="site-chart-col site-chart-col-1" tabindex="0" role="img" aria-label="12-04: 20,691 output tokens; glm-5.3-flash 12,366; kimi-k3 5,415; deepseek-v4.1 2,910"><rect class="site-chart-hit" x="184.6" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(143.9,61.3)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-04</text><text class="site-chart-tip-total" x="10" y="31.0">20,691 output tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 12,366</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 5,415</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 2,910</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="331.4" y="194.7" width="86.1" height="59.3"></rect><rect class="site-chart-seg-1 site-chart-seg" x="331.4" y="164.4" width="86.1" height="30.3"></rect><rect class="site-chart-seg-2 site-chart-seg" x="331.4" y="143.2" width="86.1" height="21.2"></rect><g class="site-chart-col site-chart-col-2" tabindex="0" role="img" aria-label="12-05: 23,475 output tokens; glm-5.3-flash 12,566; kimi-k3 6,409; deepseek-v4.1 4,500"><rect class="site-chart-hit" x="311.1" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(270.4,48.2)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-05</text><text class="site-chart-tip-total" x="10" y="31.0">23,475 output tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 12,566</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 6,409</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 4,500</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="458.0" y="206.5" width="86.1" height="47.5"></rect><rect class="site-chart-seg-1 site-chart-seg" x="458.0" y="174.9" width="86.1" height="31.5"></rect><rect class="site-chart-seg-2 site-chart-seg" x="458.0" y="152.9" width="86.1" height="22.0"></rect><g class="site-chart-col site-chart-col-3" tabindex="0" role="img" aria-label="12-06: 21,419 output tokens; glm-5.3-flash 10,073; kimi-k3 6,684; deepseek-v4.1 4,662"><rect class="site-chart-hit" x="437.7" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(397.0,57.9)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-06</text><text class="site-chart-tip-total" x="10" y="31.0">21,419 output tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 10,073</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 6,684</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 4,662</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="584.5" y="184.0" width="86.1" height="70.0"></rect><rect class="site-chart-seg-1 site-chart-seg" x="584.5" y="136.7" width="86.1" height="47.3"></rect><rect class="site-chart-seg-2 site-chart-seg" x="584.5" y="124.5" width="86.1" height="12.3"></rect><g class="site-chart-col site-chart-col-4" tabindex="0" role="img" aria-label="12-07: 27,444 output tokens; glm-5.3-flash 14,827; kimi-k3 10,016; deepseek-v4.1 2,601"><rect class="site-chart-hit" x="564.3" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(523.6,29.5)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-07</text><text class="site-chart-tip-total" x="10" y="31.0">27,444 output tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 14,827</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 10,016</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 2,601</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="711.1" y="190.0" width="86.1" height="64.0"></rect><rect class="site-chart-seg-1 site-chart-seg" x="711.1" y="160.0" width="86.1" height="30.0"></rect><rect class="site-chart-seg-2 site-chart-seg" x="711.1" y="140.7" width="86.1" height="19.3"></rect><g class="site-chart-col site-chart-col-5" tabindex="0" role="img" aria-label="12-08: 24,006 output tokens; glm-5.3-flash 13,560; kimi-k3 6,356; deepseek-v4.1 4,090"><rect class="site-chart-hit" x="690.9" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(650.1,45.7)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-08</text><text class="site-chart-tip-total" x="10" y="31.0">24,006 output tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 13,560</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 6,356</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 4,090</text></g></g><rect class="site-chart-seg-0 site-chart-seg" x="837.7" y="170.6" width="86.1" height="83.4"></rect><rect class="site-chart-seg-1 site-chart-seg" x="837.7" y="134.2" width="86.1" height="36.3"></rect><rect class="site-chart-seg-2 site-chart-seg" x="837.7" y="116.1" width="86.1" height="18.2"></rect><g class="site-chart-col site-chart-col-6" tabindex="0" role="img" aria-label="12-09: 29,223 output tokens; glm-5.3-flash 17,677; kimi-k3 7,696; deepseek-v4.1 3,850"><rect class="site-chart-hit" x="817.4" y="18.0" width="126.6" height="236.0"></rect><g class="site-chart-tip" transform="translate(736.0,21.1)"><rect class="site-chart-tip-bg" x="0" y="0" width="208.0" height="87.0" rx="4"></rect><text class="site-chart-tip-title" x="10" y="16.0">12-09</text><text class="site-chart-tip-total" x="10" y="31.0">29,223 output tokens</text><text class="site-chart-tip-line" x="10" y="46.0">glm-5.3-flash 17,677</text><text class="site-chart-tip-line" x="10" y="61.0">kimi-k3 7,696</text><text class="site-chart-tip-line" x="10" y="76.0">deepseek-v4.1 3,850</text></g></g></svg></div><ul class="site-legend"><li class="site-legend-item-0"><span class="site-swatch site-swatch-0"></span><span class="site-legend-name">glm-5.3-flash</span><span class="site-legend-value">93,682</span></li><li class="site-legend-item-1"><span class="site-swatch site-swatch-1"></span><span class="site-legend-name">kimi-k3</span><span class="site-legend-value">49,282</span></li><li class="site-legend-item-2"><span class="site-swatch site-swatch-2"></span><span class="site-legend-name">deepseek-v4.1</span><span class="site-legend-value">27,433</span></li></ul><div class="site-table-wrap site-aligned"><table><caption class="site-caption">Output tokens by day and model. Figures cover the 25 busiest models of the window; Total is their sum, not the window total.</caption><thead><tr><th scope="col">Day</th><th scope="col" class="site-aligned-col-0">glm-5.3-flash</th><th scope="col" class="site-aligned-col-1">kimi-k3</th><th scope="col" class="site-aligned-col-2">deepseek-v4.1</th><th scope="col">Total</th></tr></thead><tbody><tr class="site-aligned-row-0"><th scope="row">12-03</th><td>12,613</td><td>6,706</td><td>4,820</td><td class="site-aligned-total">24,139</td></tr><tr class="site-aligned-row-1"><th scope="row">12-04</th><td>12,366</td><td>5,415</td><td>2,910</td><td class="site-aligned-total">20,691</td></tr><tr class="site-aligned-row-2"><th scope="row">12-05</th><td>12,566</td><td>6,409</td><td>4,500</td><td class="site-aligned-total">23,475</td></tr><tr class="site-aligned-row-3"><th scope="row">12-06</th><td>10,073</td><td>6,684</td><td>4,662</td><td class="site-aligned-total">21,419</td></tr><tr class="site-aligned-row-4"><th scope="row">12-07</th><td>14,827</td><td>10,016</td><td>2,601</td><td class="site-aligned-total">27,444</td></tr><tr class="site-aligned-row-5"><th scope="row">12-08</th><td>13,560</td><td>6,356</td><td>4,090</td><td class="site-aligned-total">24,006</td></tr><tr class="site-aligned-row-6"><th scope="row">12-09</th><td>17,677</td><td>7,696</td><td>3,850</td><td class="site-aligned-total">29,223</td></tr></tbody></table></div></div></div></section><section class="site-card"><h2>By model, last 7 days</h2><div class="site-table-wrap site-model-table"><table><thead><tr><th>Rank</th><th>Model</th><th>Requests</th><th>Request share</th><th>Tokens</th><th>Token share</th><th>Token change</th><th>Errors</th><th>Input tokens</th><th>Output tokens</th><th>Cache reads</th><th>Cache writes</th><th>Cache read share</th><th>Average latency (ms)</th></tr></thead><tbody><tr><td>01</td><th scope="row">glm-5.3-flash</th><td>258</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:58.8%"></span></span><span class="site-share-value">58.8%</span></td><td>393,306</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:57.5%"></span></span><span class="site-share-value">57.5%</span></td><td>+132.4%</td><td>13</td><td>299,624</td><td>93,682</td><td>54,224</td><td>11,847</td><td>15.3%</td><td>1015</td></tr><tr><td>02</td><th scope="row">kimi-k3</th><td>114</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:26.0%"></span></span><span class="site-share-value">26.0%</span></td><td>179,576</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:26.2%"></span></span><span class="site-share-value">26.2%</span></td><td>+167.4%</td><td>7</td><td>130,294</td><td>49,282</td><td>19,891</td><td>4,595</td><td>13.2%</td><td>1205</td></tr><tr><td>03</td><th scope="row">deepseek-v4.1</th><td>67</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:15.3%"></span></span><span class="site-share-value">15.3%</span></td><td>111,360</td><td class="site-share-cell"><span class="site-share" aria-hidden="true"><span class="site-share-fill" style="width:16.3%"></span></span><span class="site-share-value">16.3%</span></td><td>+174.7%</td><td>0</td><td>83,927</td><td>27,433</td><td>13,527</td><td>2,534</td><td>13.9%</td><td>956</td></tr></tbody></table></div></section><section class="site-card"><h2>Benchmark scores</h2><section class="site-benchmark"><h3>glm-5.3-flash</h3><p class="site-note">No benchmark scores are available for this model.</p></section><section class="site-benchmark"><h3>kimi-k3</h3><p class="site-note">No benchmark scores are available for this model.</p></section><section class="site-benchmark"><h3>deepseek-v4.1</h3><p class="site-note">No benchmark scores are available for this model.</p></section></section><section class="site-card site-methodology"><h2>Methodology</h2><div class="site-table-wrap site-facts"><table><thead><tr><th scope="col">Figure</th><th scope="col">Definition</th></tr></thead><tbody><tr><th scope="row">Selected traffic</th><td>Totals, models, the traffic series, and the author shares cover the period the visitor selected and the store that period answers.</td></tr><tr><th scope="row">Request totals</th><td>Requests, successes, and errors count the traffic in the selected period.</td></tr><tr><th scope="row">Token totals</th><td>Input, output, cache-read, and cache-write tokens are the selected period&#x27;s own counters.</td></tr><tr><th scope="row">Cache read share</th><td>Cache read share is cache-read tokens over input tokens plus cache-read tokens.</td></tr><tr><th scope="row">Average latency</th><td>Average latency is the selected period&#x27;s mean upstream latency in milliseconds.</td></tr><tr><th scope="row">Tokens per second</th><td>Tokens per second is the selected period&#x27;s output tokens over its summed upstream latency.</td></tr><tr><th scope="row">Exact time to first token</th><td>The twenty-four-hour period publishes the exact p50 and p99 computed from the request log.</td></tr><tr><th scope="row">Estimated time to first token</th><td>The thirty-day period publishes an estimated p50 and p99 read from the aggregate histogram, with the histogram&#x27;s widest finite band as its resolution.</td></tr><tr><th scope="row">Token change</th><td>The token change is the model&#x27;s tokens against the same window one period earlier, and a model with no earlier traffic carries no change.</td></tr><tr><th scope="row">Distinct members</th><td>Distinct members count the members in the trailing twenty-four-hour request window, and a window with fewer than five carries no number.</td></tr><tr><th scope="row">Weekly retention</th><td>Weekly retention is the share of the thirty-day cohort that returned inside that same window, and a cohort below five carries no number.</td></tr><tr><th scope="row">Provider share</th><td>Provider share is each provider&#x27;s share of the period&#x27;s requests, and providers below one percent are grouped as other providers.</td></tr><tr><th scope="row">Author share</th><td>Author share is the mapped models&#x27; share of the period&#x27;s requests, unmapped models stay in one unmapped row, and the mapping is operator-set.</td></tr><tr><th scope="row">Geography</th><td>Geography is each country&#x27;s share of the period&#x27;s requests, and countries below five requests are grouped as other countries.</td></tr><tr><th scope="row">Benchmarks</th><td>Benchmark observations include their recorded age and are shown in a separate model panel.</td></tr><tr><th scope="row">Coverage</th><td>Charts and aligned tables cover at most the busiest models of the period, and the table&#x27;s Total is the sum of the displayed series.</td></tr></tbody></table></div></section></article></main>
+<footer class="site-footer"><div><span class="site-footer-brand">Acme Inference</span><span class="site-footer-tagline">One gateway, many upstreams.</span></div><div class="site-footer-col"><span class="site-footer-heading">Product</span><div class="site-footer-links"><a href="/site/docs">Documentation</a><a href="/site/quickstart">Quickstart</a><a href="/site/docs/models">Models and routing</a></div></div><div class="site-footer-col"><span class="site-footer-heading">Service</span><div class="site-footer-links"><a href="/site/about">About</a><a href="/site/pricing">Pricing</a><a href="/site/stats">Statistics</a><a href="/site/faq">FAQ</a></div></div><div class="site-footer-col"><span class="site-footer-heading">Legal</span><div class="site-footer-links"><a href="/site/terms">Terms of use</a><a href="/site/privacy">Privacy</a><a href="/site/docs/troubleshooting">Troubleshooting</a></div></div></footer>
+</div>
+</body>
+</html>

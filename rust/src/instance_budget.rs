@@ -21,7 +21,8 @@ use crate::{
     db::{Database, DatabaseError},
     user_budget::{
         BudgetAttemptSettlement, BudgetCheck, BudgetEnforcement, BudgetHold, BudgetLimits,
-        BudgetPriceSource, BudgetProof, BudgetWindow, exceeds, hold_for_admission, hold_for_retry,
+        BudgetPriceSource, BudgetProof, BudgetWindow, PeriodScope, claimed_start, exceeds,
+        hold_for_admission, hold_for_retry, parse_window, persist_period,
     },
 };
 
@@ -336,24 +337,31 @@ impl InstanceBudgetService {
     }
 }
 
-fn parse_window(value: &str) -> BudgetWindow {
-    if value == "month" {
-        BudgetWindow::Month
-    } else {
-        BudgetWindow::Day
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct InstancePermit {
     pub policy_version: i64,
     pub day_start: String,
     pub month_start: String,
+    /// Anchored period starts claimed by this admission; see
+    /// [`crate::user_budget::BudgetPermit`].
+    pub five_hour_start: Option<String>,
+    pub week_start: Option<String>,
+}
+
+impl InstancePermit {
+    pub(crate) fn window_start(&self, window: BudgetWindow) -> Option<&str> {
+        match window {
+            BudgetWindow::Day => Some(&self.day_start),
+            BudgetWindow::Month => Some(&self.month_start),
+            BudgetWindow::FiveHour => self.five_hour_start.as_deref(),
+            BudgetWindow::Week => self.week_start.as_deref(),
+        }
+    }
 }
 
 struct LoadedInstanceRule {
     scope_model: Option<String>,
-    window: String,
+    window: BudgetWindow,
     max_requests: Option<i64>,
     max_tokens: Option<i64>,
     max_cost: Option<i64>,
@@ -371,22 +379,45 @@ pub(crate) fn check_initial(
     microdollars: i64,
     proof: Option<&BudgetProof>,
 ) -> Result<(BudgetCheck, Option<InstancePermit>, BudgetHold), tokio_rusqlite::rusqlite::Error> {
-    let (policy_version, day_start, month_start): (i64, String, String) =
+    // One clock read per admission; the instance scope shares the same
+    // instant as the user scope in the same transaction.
+    let (policy_version, day_start, month_start, now): (i64, String, String, String) =
         crate::db::hot_statements::query_row(
             connection,
-            "SELECT revision, date('now'), strftime('%Y-%m-01', 'now') FROM policy_state WHERE singleton = 1",
+            "SELECT revision, date('now'), strftime('%Y-%m-01', 'now'), datetime('now') \
+             FROM policy_state WHERE singleton = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-    let permit = InstancePermit {
-        policy_version,
-        day_start,
-        month_start,
-    };
     let rules = load_matching_rules(connection, model_id)?;
     if rules.is_empty() {
         return Ok((BudgetCheck::Allowed, None, BudgetHold::empty()));
     }
+    let five_hour_start = if rules
+        .iter()
+        .any(|rule| rule.window == BudgetWindow::FiveHour)
+    {
+        claimed_start(
+            connection,
+            PeriodScope::Instance,
+            BudgetWindow::FiveHour,
+            &now,
+        )?
+    } else {
+        None
+    };
+    let week_start = if rules.iter().any(|rule| rule.window == BudgetWindow::Week) {
+        claimed_start(connection, PeriodScope::Instance, BudgetWindow::Week, &now)?
+    } else {
+        None
+    };
+    let permit = InstancePermit {
+        policy_version,
+        day_start,
+        month_start,
+        five_hour_start,
+        week_start,
+    };
     let hard_token = rules
         .iter()
         .any(|rule| rule.enforcement == BudgetEnforcement::Hard && rule.max_tokens.is_some());
@@ -428,7 +459,8 @@ pub(crate) fn check_retry(
 ) -> Result<(BudgetCheck, Option<BudgetHold>), tokio_rusqlite::rusqlite::Error> {
     let reservation = crate::db::hot_statements::query_row(
         connection,
-        "SELECT model_id, policy_version, day_start, month_start
+        "SELECT model_id, policy_version, day_start, month_start,
+                    five_hour_start, week_start
              FROM instance_budget_reservations WHERE request_id = ?1 AND status = 'active'",
         [request_id],
         |row| {
@@ -437,17 +469,25 @@ pub(crate) fn check_retry(
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         },
     )
     .optional()?;
-    let Some((model_id, policy_version, day_start, month_start)) = reservation else {
+    let Some((model_id, policy_version, day_start, month_start, five_hour_start, week_start)) =
+        reservation
+    else {
         return Ok((BudgetCheck::Allowed, None));
     };
+    // Reuse the periods the request was admitted under; a missing anchor for a
+    // window the rules now need fails closed inside `rules_exceeded`.
     let permit = InstancePermit {
         policy_version,
         day_start,
         month_start,
+        five_hour_start,
+        week_start,
     };
     let rules = load_matching_rules(connection, &model_id)?;
     let hard_token = rules
@@ -492,14 +532,27 @@ pub(crate) fn insert_reservation(
     spec: InstanceReservationSpec<'_>,
     permit: &InstancePermit,
 ) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+    // Claim the anchored periods only for an admitted request.
+    if let Some(start) = permit.five_hour_start.as_deref() {
+        persist_period(
+            connection,
+            PeriodScope::Instance,
+            BudgetWindow::FiveHour,
+            start,
+        )?;
+    }
+    if let Some(start) = permit.week_start.as_deref() {
+        persist_period(connection, PeriodScope::Instance, BudgetWindow::Week, start)?;
+    }
     crate::db::hot_statements::execute(
         connection,
         "INSERT INTO instance_budget_reservations(
             request_id, model_id, policy_version, day_start, month_start,
             held_tokens, held_microdollars, status, expires_at,
-            enforcement, bound_tokens, bound_microdollars, price_source)
+            enforcement, bound_tokens, bound_microdollars, price_source,
+            five_hour_start, week_start)
           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active',
-                  datetime('now', '+' || ?8 || ' seconds'), ?9, ?10, ?11, ?12)",
+                  datetime('now', '+' || ?8 || ' seconds'), ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             spec.request_id,
             spec.model_id,
@@ -513,6 +566,8 @@ pub(crate) fn insert_reservation(
             spec.hold.bound_tokens,
             spec.hold.bound_microdollars,
             spec.hold.price_source.map(BudgetPriceSource::as_str),
+            permit.five_hour_start,
+            permit.week_start,
         ],
     )?;
     Ok(())
@@ -552,9 +607,10 @@ fn load_matching_rules(
     statement
         .query_map(params![model_id], |row| {
             let enforcement: String = row.get(6)?;
+            let window: String = row.get(1)?;
             Ok(LoadedInstanceRule {
                 scope_model: row.get(0)?,
-                window: row.get(1)?,
+                window: parse_window(&window),
                 max_requests: row.get(2)?,
                 max_tokens: row.get(3)?,
                 max_cost: row.get(4)?,
@@ -581,10 +637,10 @@ fn rules_exceeded(
     new_request: bool,
 ) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
     for rule in rules {
-        let window_start = if rule.window == "day" {
-            &permit.day_start
-        } else {
-            &permit.month_start
+        let Some(window_start) = permit.window_start(rule.window) else {
+            // No period was claimed for this window, so the ceiling cannot be
+            // evaluated. Fail closed rather than skip an instance cap.
+            return Ok(true);
         };
         let window = rule.window.as_str();
         let token_add = if rule.enforcement == BudgetEnforcement::Hard && rule.max_tokens.is_some()
@@ -629,12 +685,18 @@ fn rules_exceeded(
                     connection,
                     "SELECT coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                               OR (?2 = 'month' AND month_start = ?3)
+                                              OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                              OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_requests ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                               OR (?2 = 'month' AND month_start = ?3)
+                                              OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                              OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_tokens ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                               OR (?2 = 'month' AND month_start = ?3)
+                                              OR (?2 = 'five_hour' AND five_hour_start = ?3)
+                                              OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
                       FROM instance_budget_reservations WHERE model_id = ?1
                         AND status = 'active'",
@@ -646,12 +708,18 @@ fn rules_exceeded(
                     connection,
                     "SELECT coalesce(sum(CASE WHEN (?1 = 'day' AND day_start = ?2)
                                               OR (?1 = 'month' AND month_start = ?2)
+                                              OR (?1 = 'five_hour' AND five_hour_start = ?2)
+                                              OR (?1 = 'week' AND week_start = ?2)
                                          THEN held_requests ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?1 = 'day' AND day_start = ?2)
                                               OR (?1 = 'month' AND month_start = ?2)
+                                              OR (?1 = 'five_hour' AND five_hour_start = ?2)
+                                              OR (?1 = 'week' AND week_start = ?2)
                                          THEN held_tokens ELSE 0 END), 0),
                             coalesce(sum(CASE WHEN (?1 = 'day' AND day_start = ?2)
                                               OR (?1 = 'month' AND month_start = ?2)
+                                              OR (?1 = 'five_hour' AND five_hour_start = ?2)
+                                              OR (?1 = 'week' AND week_start = ?2)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
                       FROM instance_budget_reservations WHERE status = 'active'",
                     params![window, window_start],
@@ -696,7 +764,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
     let reservation = crate::db::hot_statements::query_row(
         connection,
         "SELECT model_id, day_start, month_start, held_tokens,
-                    held_microdollars, status
+                    held_microdollars, status, five_hour_start, week_start
              FROM instance_budget_reservations WHERE request_id = ?1",
         [request_id],
         |row| {
@@ -707,11 +775,22 @@ pub(crate) fn record_attempt_and_maybe_settle(
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         },
     )
     .optional()?;
-    let Some((model_id, day_start, month_start, held_tokens, held_cost, status)) = reservation
+    let Some((
+        model_id,
+        day_start,
+        month_start,
+        held_tokens,
+        held_cost,
+        status,
+        five_hour_start,
+        week_start,
+    )) = reservation
     else {
         return Ok(());
     };
@@ -762,7 +841,17 @@ pub(crate) fn record_attempt_and_maybe_settle(
         observed_cost
     };
     let fallback_cost = (charged_cost - provider_cost - local_cost).max(0);
-    for (window, start) in [("day", day_start.as_str()), ("month", month_start.as_str())] {
+    let mut windows = vec![
+        (BudgetWindow::Day, day_start.as_str()),
+        (BudgetWindow::Month, month_start.as_str()),
+    ];
+    if let Some(start) = five_hour_start.as_deref() {
+        windows.push((BudgetWindow::FiveHour, start));
+    }
+    if let Some(start) = week_start.as_deref() {
+        windows.push((BudgetWindow::Week, start));
+    }
+    for (window, start) in windows {
         crate::db::hot_statements::execute(connection,
             "INSERT INTO instance_budget_usage(
                 model_id, window, window_start, request_count, token_count,
@@ -782,7 +871,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
                  updated_at = CURRENT_TIMESTAMP",
             params![
                 model_id,
-                window,
+                window.as_str(),
                 start,
                 charged_tokens,
                 charged_cost,

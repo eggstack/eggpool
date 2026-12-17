@@ -100,16 +100,28 @@ async fn user_request_history_is_bounded_and_excludes_selector_children() {
                  VALUES ('model-a', 'openai', 'provider-a', 'resolved')",
                 [],
             )?;
-            for (proxy_id, user_id, request_kind) in [
-                ("logical-a", "user-a", "logical"),
-                ("selector-a", "user-a", "internal_selector"),
-                ("logical-b", "user-b", "logical"),
+            for (proxy_id, user_id, request_kind, started_at) in [
+                ("logical-a", "user-a", "logical", "2026-01-02T00:00:00Z"),
+                (
+                    "selector-a",
+                    "user-a",
+                    "internal_selector",
+                    "2026-01-03T00:00:00Z",
+                ),
+                (
+                    "logical-a-older",
+                    "user-a",
+                    "logical",
+                    "2026-01-01T00:00:00Z",
+                ),
+                ("logical-b", "user-b", "logical", "2026-01-04T00:00:00Z"),
             ] {
                 connection.execute(
-                    "INSERT INTO requests\
-                     (account_id, model_id, provider_id, proxy_request_id, user_id, request_kind)\
-                     VALUES (1, 'model-a', 'provider-a', ?1, ?2, ?3)",
-                    (proxy_id, user_id, request_kind),
+                    r#"INSERT INTO requests
+                       (account_id, model_id, provider_id, proxy_request_id, user_id,
+                        request_kind, started_at, credential_id)
+                       VALUES (1, 'model-a', 'provider-a', ?1, ?2, ?3, ?4, 'removed-key')"#,
+                    (proxy_id, user_id, request_kind, started_at),
                 )?;
             }
             Ok(())
@@ -117,22 +129,45 @@ async fn user_request_history_is_bounded_and_excludes_selector_children() {
         .await
         .unwrap();
 
-    let user_a = identity::recent_user_requests(&database, "user-a", 50)
+    let user_a = identity::recent_user_requests(&database, "user-a", 50, None)
         .await
         .unwrap();
-    assert_eq!(user_a.len(), 1);
+    assert_eq!(user_a.len(), 2);
     assert_eq!(user_a[0].proxy_request_id.as_deref(), Some("logical-a"));
     assert_eq!(user_a[0].model_id, "model-a");
-    assert!(
-        identity::recent_user_requests(&database, "user-b", 0)
-            .await
-            .unwrap()
-            .iter()
-            .all(|row| row.proxy_request_id.as_deref() == Some("logical-b"))
+    assert_eq!(user_a[0].credential_label, None);
+    assert_eq!(user_a[0].principal_kind, "legacy_shared_key");
+    assert!(!user_a[0].streamed);
+    assert_eq!(user_a[0].retry_count, 0);
+
+    let first_page = identity::recent_user_requests(&database, "user-a", 1, None)
+        .await
+        .unwrap();
+    assert_eq!(first_page.len(), 1);
+    let last = first_page.last().expect("first request page");
+    let cursor = (last.started_at.clone(), last.id);
+    let next_page = identity::recent_user_requests(&database, "user-a", 1, Some(cursor))
+        .await
+        .unwrap();
+    assert_eq!(next_page.len(), 1);
+    assert_eq!(
+        next_page[0].proxy_request_id.as_deref(),
+        Some("logical-a-older")
     );
+
+    let user_b = identity::recent_user_requests(&database, "user-b", 0, None)
+        .await
+        .unwrap();
+    assert_eq!(user_b.len(), 1);
+    assert_eq!(user_b[0].proxy_request_id.as_deref(), Some("logical-b"));
+    assert!(user_a.iter().all(|row| {
+        !matches!(
+            row.proxy_request_id.as_deref(),
+            Some("logical-b" | "selector-a")
+        )
+    }));
     database.close().await.unwrap();
 }
-
 async fn provider_fixture(listener: TcpListener) {
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut request = Vec::new();
@@ -333,6 +368,39 @@ async fn managed_inference_ignores_spoofed_user_headers_and_persists_token_owner
 
     let response = inference_request(address, &credential.token).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response_proxy_request_id = response
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-eggpool-request-id")
+                .then_some(value.trim().to_owned())
+        })
+        .filter(|request_id| !request_id.is_empty())
+        .expect("inference response includes recorded request ID");
+    let response_alias_request_id = response
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-proxy-request-id")
+                .then_some(value.trim().to_owned())
+        })
+        .filter(|request_id| !request_id.is_empty())
+        .expect("inference response includes the compatibility alias");
+    assert_eq!(
+        response_proxy_request_id, response_alias_request_id,
+        "the member-facing name and the alias carry the same identifier"
+    );
+    assert_eq!(
+        response
+            .lines()
+            .filter(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("x-proxy-request-id"))
+            })
+            .count(),
+        1,
+        "the alias is written once"
+    );
     ModelPolicyService::new(database.clone())
         .set_instance_denial("attribution-model", &admin.id, true)
         .await
@@ -373,11 +441,11 @@ async fn managed_inference_ignores_spoofed_user_headers_and_persists_token_owner
         "{member_other_budget}"
     );
     let persisted = database
-        .call(|connection| {
+        .call(move |connection| {
             connection.query_row(
                 "SELECT user_id, credential_id, auth_epoch, principal_kind, request_kind \
-                 FROM requests ORDER BY id DESC LIMIT 1",
-                [],
+                 FROM requests WHERE proxy_request_id = ?1",
+                [response_proxy_request_id.as_str()],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,

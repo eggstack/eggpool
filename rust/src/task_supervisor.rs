@@ -99,7 +99,7 @@ pub(crate) fn validate_qualification_checkpoint_interval() -> Result<(), crate::
 }
 
 /// The canonical task names frozen by R001.
-pub const RUNTIME_TASK_NAMES: [&str; 7] = [
+pub const RUNTIME_TASK_NAMES: [&str; 8] = [
     "catalog_refresh",
     "retention_cleanup",
     "checkpoint",
@@ -107,6 +107,7 @@ pub const RUNTIME_TASK_NAMES: [&str; 7] = [
     "security_events",
     "update_checker",
     "automatic_backup",
+    "billing_delivery",
 ];
 
 /// Whether a task is bound to process state or leases generation state per
@@ -311,6 +312,17 @@ pub fn runtime_task_inventory() -> Vec<RuntimeTaskSpec> {
             &[],
             &["db"],
         ),
+        spec(
+            "billing_delivery",
+            15.0,
+            None,
+            false,
+            TaskOwnership::ActiveGenerationLeased,
+            "Deliver due settlements, expire plan periods, and request top-ups",
+            &[],
+            &["billing", "payments"],
+            &["db"],
+        ),
     ]
 }
 
@@ -342,6 +354,16 @@ pub fn runtime_task_specs_for_config(
                 task.interval_s = config.backup.interval_s as f64;
                 task.initial_delay_s = Some(config.backup.startup_delay_s as f64);
                 task.enabled = config.backup.enabled && task.interval_s > 0.0;
+            }
+            "billing_delivery" => {
+                // The same leased loop expires plan periods and delivers
+                // top-up requests, so it is enabled by any of the three
+                // duties rather than by the paid profile alone.
+                let paid =
+                    config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
+                task.enabled = (paid && config.billing.is_deliverable())
+                    || config.billing.allowance_accounting
+                    || config.payments.topup_configured();
             }
             _ => {}
         }
@@ -431,6 +453,52 @@ impl std::fmt::Debug for TaskCallbackRegistry {
     }
 }
 
+/// Run one retention tick and record its bounded projection.
+///
+/// The supervised task calls this, and a test calls it directly so the
+/// projection can be observed without waiting for the cadence. The tick
+/// retires eligible history under the policy's row target and time budget,
+/// retires the durable health rows on the same schedule, and then reads the
+/// oldest retained request through the started index.
+///
+/// The tick holds the gate only inside a batch, so another request gets the
+/// connection between batches.
+pub async fn run_retention_cleanup(
+    database: &crate::db::Database,
+    policy: crate::db::RetentionCleanupPolicy,
+    status: &crate::runtime_lifecycle::RetentionStatusStore,
+) -> Result<(), TaskCallbackError> {
+    let report = database
+        .cleanup_retention(policy)
+        .await
+        .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
+    // Expired durable health rows are retired on the same bounded maintenance
+    // schedule as the rest of the database, so a stale backoff or quarantine
+    // cannot suppress routing indefinitely.
+    let now = crate::routing::epoch_seconds() as f64;
+    crate::health::AccountBackoffRepository::new(database)
+        .expire_old(now)
+        .await
+        .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
+    crate::health::ModelQuarantineRepository::new(database)
+        .expire_old(now)
+        .await
+        .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
+    let oldest_retained_request_at = database
+        .oldest_retained_request_at()
+        .await
+        .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
+    status.record(crate::runtime_lifecycle::RetentionStatus {
+        rows_deleted_last_tick: report.rows_changed,
+        oldest_retained_request_at,
+        // The tick is behind when it stopped on a bound rather than on an
+        // empty eligible set: it reached its target, or it ran out of budget
+        // with eligible rows left.
+        behind: report.target_reached || report.budget_exhausted,
+    });
+    Ok(())
+}
+
 impl TaskCallbackRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -512,8 +580,74 @@ impl TaskCallbackRegistry {
     /// Register the M5 catalog refresh and bounded historical retention
     /// callbacks. Both callbacks receive a fresh generation lease for each
     /// tick; no generation service is retained by the process supervisor.
-    pub fn with_generation_maintenance(database: Database) -> Self {
+    pub fn with_generation_maintenance(
+        database: Database,
+        retention_status: std::sync::Arc<crate::runtime_lifecycle::RetentionStatusStore>,
+    ) -> Self {
         let mut registry = Self::with_checkpoint(database.clone());
+        registry.register(
+            "billing_delivery",
+            task_callback({
+                let database = database.clone();
+                move |context| {
+                    let database = database.clone();
+                    async move {
+                        let TaskTickContext::Generation(lease) = context else {
+                            return Err(TaskCallbackError::Failed);
+                        };
+                        // One leased loop, three duties. Settlement delivery is
+                        // still paid-profile-only; plan-period expiry follows
+                        // accounting; top-up requests follow the payment
+                        // boundary. No second scheduler exists for money.
+                        let paid = lease.generation().deployment_profile()
+                            == crate::deployment::DeploymentProfile::PublicPaid;
+                        let config = lease.generation().config();
+                        let accounting = config.billing.allowance_accounting;
+                        let payments = config.payments.clone();
+                        let deliver_settlements = paid && config.billing.is_deliverable();
+                        let mut failed = false;
+                        if accounting
+                            && crate::billing::ledger::expire_due_periods(&database, 256)
+                                .await
+                                .is_err()
+                        {
+                            failed = true;
+                        }
+                        if deliver_settlements {
+                            match lease.generation().billing_delivery_client() {
+                                Some(billing) => {
+                                    if crate::billing::delivery::run_pass(&database, billing)
+                                        .await
+                                        .is_err()
+                                    {
+                                        failed = true;
+                                    }
+                                }
+                                None => failed = true,
+                            }
+                        }
+                        if accounting && payments.topup_configured() {
+                            match crate::billing::payments::TopupDeliveryClient::new(&payments) {
+                                Ok(client) => {
+                                    if crate::billing::payments::run_topup_pass(&database, &client)
+                                        .await
+                                        .is_err()
+                                    {
+                                        failed = true;
+                                    }
+                                }
+                                Err(_) => failed = true,
+                            }
+                        }
+                        if failed {
+                            Err(TaskCallbackError::Failed)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }),
+        );
         registry.register(
             "catalog_refresh",
             task_callback(|context| async move {
@@ -534,6 +668,7 @@ impl TaskCallbackRegistry {
             "retention_cleanup",
             task_callback(move |context| {
                 let database = database.clone();
+                let retention_status = std::sync::Arc::clone(&retention_status);
                 async move {
                     let TaskTickContext::Generation(lease) = context else {
                         return Err(TaskCallbackError::Failed);
@@ -547,7 +682,7 @@ impl TaskCallbackRegistry {
                         routing_decision_days: config.metrics.routing_decision_retain_days,
                         rollup_days: config.metrics.rollup_retain_days,
                         price_snapshot_days: 180,
-                        model_info_observation_days: config.model_info.known_ttl_s,
+                        model_info_observation_seconds: config.model_info.known_ttl_s,
                         max_rows_per_batch: config.maintenance.max_rows_per_batch,
                         max_batches: config.maintenance.max_batches_per_tick,
                         // `Duration::from_secs_f64` panics on a non-finite or
@@ -561,25 +696,12 @@ impl TaskCallbackRegistry {
                                 .clamp(1.0, 86_400_000.0)
                                 / 1000.0,
                         ),
+                        // The configured row target is what one tick
+                        // retires. The maintenance budget stays the inner
+                        // bound that keeps one batch small.
+                        target_rows_per_tick: config.metrics.cleanup_max_rows_per_pass,
                     };
-                    database
-                        .cleanup_retention(policy)
-                        .await
-                        .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
-                    // Expired durable health rows are retired on the same
-                    // bounded maintenance schedule as the rest of the
-                    // database, so a stale backoff or quarantine cannot
-                    // suppress routing indefinitely.
-                    let now = crate::routing::epoch_seconds() as f64;
-                    crate::health::AccountBackoffRepository::new(&database)
-                        .expire_old(now)
-                        .await
-                        .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
-                    crate::health::ModelQuarantineRepository::new(&database)
-                        .expire_old(now)
-                        .await
-                        .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
-                    Ok(())
+                    run_retention_cleanup(&database, policy, &retention_status).await
                 }
             }),
         );
@@ -661,7 +783,7 @@ impl TaskCallbackRegistry {
                         .create(&database)
                         .await
                         .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
-                    let _ = service.prune(retain_count);
+                    let _ = service.prune_async(retain_count).await;
                     Ok(())
                 }
             }),
@@ -686,6 +808,7 @@ impl TaskCallbackRegistry {
                         "security_events" => "M003 authentication event audit",
                         "update_checker" => "M9 operational update capability",
                         "automatic_backup" => "M9 backup/recovery capability",
+                        "billing_delivery" => "M007 billing settlement delivery, M009 ledger expiry, M010 top-up delivery",
                         _ => "future runtime maintenance plan",
                     };
                     (

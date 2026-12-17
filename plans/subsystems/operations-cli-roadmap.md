@@ -88,6 +88,8 @@ entry for this surface.
 
 - Decomposing the largest dispatch functions in `rust/src/runtime.rs` when a
   correctness correction already touches them.
+- M005: moving backup archive assembly and prune off the runtime thread while
+  preserving archive, permission, and restore contracts.
 
 ## 3. Non-goals
 
@@ -301,6 +303,111 @@ Deferred work:
 - `rust/src/runtime.rs` size reduction.
 - Process-supervision redesign owned by `rust/src/runtime_lifecycle/`.
 
+### Milestone 004 — Operator cost re-pricing convention boundary
+
+Class: invariant
+
+Objective:
+
+The operator's cost re-pricing prices every stored row under the convention
+that row was written with, so a cached token is billed once, and the operator
+surface states the boundary of the figure it reports.
+
+Dependencies:
+
+- Hard: none. ADR-0037 is accepted and decides the convention and the
+  boundary rule. The audit at baseline `b407ea6c` is the evidence this
+  milestone is written against.
+
+Deliverable boundary:
+
+- One per-row convention decision, owned by this subsystem, reads stored facts
+  the runtime populates.
+- The priced counter follows that decision, and the applied amount is the
+  corrected amount.
+- The re-pricing summary reports how many rows were priced under each
+  convention, and the operator surface states the boundary in one sentence.
+- No tariff, price snapshot, settlement arithmetic, quota fold, schema,
+  migration, configuration leaf, or dependency changes.
+
+User or operator value:
+
+A re-pricing run corrects a row instead of over-billing it, and the operator
+can see which rows the reported total covers.
+
+Exit conditions:
+
+- A row written before the convention change is re-priced with its cached
+  tokens counted once.
+- A row written after it is re-priced exactly as before this milestone, and an
+  Anthropic-shaped row is never under-priced.
+- The summary reports the per-convention counts and the operator surface
+  states the boundary.
+- The full workspace and tooling suites pass.
+
+Deferred work:
+
+- No backfill, no stored marker, and no migration; ADR-0037 decision 5
+  forbids them here.
+
+### Milestone 005 — Backup archive assembly off the reactor
+
+Class: polish
+
+Objective:
+
+Asynchronous backup creation performs its synchronous filesystem and ZIP
+archive work on a blocking task instead of the Tokio `current_thread`
+reactor, so a large backup does not stall request handling or scheduled
+tasks, and the automatic backup path's synchronous retention prune is moved
+off the reactor as well. Archive format, members, permissions, collision
+suffixes, atomic publication, timeout/cleanup behavior, and restore semantics
+stay the same.
+
+Dependencies:
+
+- No hard dependency. The backup module already separates the awaited SQLite
+  online-backup step from its synchronous file and archive helpers; existing
+  backup and restore tests pin the format.
+
+Deliverable boundary:
+
+- `BackupService::create` moves preflight, staging, stable reads, archive
+  copy/fsync/publish, and cleanup into `spawn_blocking`, with a bounded
+  chunked copy, a cancellation guard that removes temp and staging artifacts,
+  and explicit join-error mapping;
+- an async prune wrapper used by the automatic backup task and async CLI
+  callers, leaving the synchronous `prune` API for sync callers;
+- deterministic reactor-progress and cancellation cleanup tests using a
+  test-only handshake seam rather than fixed sleeps;
+- no change to `database.backup_to` or its SQLite gate tenure, no schema,
+  migration, configuration leaf, archive format, or restore behavior change.
+
+Identifier: `plans/implementation/operations-cli/005-backup-archive-off-the-reactor.md`.
+
+User or operator value:
+
+Periodic automatic backups no longer freeze request handling on a
+single-threaded runtime while the snapshot is packed and synced, and a
+failed or cancelled backup leaves no partial archive.
+
+Exit conditions:
+
+- while the archive work is parked at a test boundary, an async task on the
+  same `current_thread` runtime completes within a bounded timeout;
+- a timeout or dropped create future removes temp and staging artifacts and
+  never publishes a partial archive;
+- archive members, bytes, permissions, collision suffixes, and restore results
+  are unchanged, and `operations_o006` passes;
+- full matrix passes; closure states what was not verified.
+
+Deferred work:
+
+- changing the SQLite online-backup duration or gate tenure, which is a
+  persistence decision;
+- archive compression, encryption, remote destinations, or restore-path
+  async conversion.
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: none. Neither milestone introduces or alters a migration.
@@ -360,9 +467,17 @@ before closure.
 
 ## 11. Completion definition
 
-This roadmap closes when M001 and M002 are closed with correctness evidence.
-No operator-facing CLI contract may regress, and the offline and online status
-projections must remain schema-identical.
+This roadmap closes when M001 and M002 are closed with correctness evidence,
+and when M004's operator re-pricing correction is closed. No operator-facing
+CLI contract may regress, and the offline and online status projections must
+remain schema-identical.
+
+M004 was registered after the audit at baseline `b407ea6c`, which found that
+the operator re-pricing path applies the current token convention to every
+stored row and writes the result back, so a row written under the earlier
+convention has its cached tokens counted twice. The milestone is the
+per-row convention decision, the corrected priced counter, and the stated
+boundary.
 
 ## 12. Milestone status
 
@@ -371,3 +486,5 @@ projections must remain schema-identical.
 | 001 — operator status projection fidelity | closed | plans/implementation/operations-cli/001-operator-status-projection-fidelity.md | plans/closure/operations-cli/001-status.md | none |
 | 002 — local process lifecycle safety | closed | plans/implementation/operations-cli/002-local-process-lifecycle-safety.md | plans/closure/operations-cli/002-status.md | none; closed through M003 |
 | 003 — watchdog start-guard ownership correction | closed | plans/implementation/operations-cli/003-watchdog-start-guard-ownership-correction.md | plans/closure/operations-cli/003-status.md | none |
+| 004 — operator cost re-pricing convention boundary | closed | plans/implementation/operations-cli/004-operator-cost-repricing-convention-boundary.md | plans/closure/operations-cli/004-status.md | none; ADR-0037 is accepted and decides the convention and the boundary rule. The audit at baseline `b407ea6c` is the evidence the milestone is written against. Implemented and closed at baseline `3813ef74`. |
+| 005 — backup archive assembly off the reactor | closed | plans/implementation/operations-cli/005-backup-archive-off-the-reactor.md | plans/closure/operations-cli/005-status.md | none |

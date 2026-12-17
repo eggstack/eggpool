@@ -24,9 +24,15 @@ Unless `[backup].directory` is set, `$XDG_BACKUP_HOME/eggpool` is used when
 `~/backups/eggpool/` for personal installs.
 
 The automatic task uses the tokio-rusqlite `backup_to` API for consistent
-snapshots and writes archives atomically (write-to-temp + rename). Snapshot,
-archive-copy, and staging cleanup work uses bounded native task scheduling.
-No external `sqlite3` binary is required.
+snapshots and writes archives atomically (write-to-temp plus hard-link
+publication). Preflight, staging, stable reads, archive assembly, cleanup,
+and retention pruning run on blocking workers rather than the runtime reactor;
+the database copy uses bounded chunks that observe cancellation, and the
+60-second create budget covers preflight, snapshot, and archive assembly. A
+timeout or dropped caller stops the copy and removes temporary archives and
+staging directories; if cancellation arrives after the hard link succeeds, the
+published archive is complete and is kept. No external `sqlite3` binary is
+required.
 
 The `eggpool deploy backup-cron` path remains available for operators
 who prefer external scheduling or want backups even when the server

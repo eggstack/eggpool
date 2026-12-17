@@ -24,10 +24,10 @@ pub(in crate::server::dashboard) fn overview_metric_card(
         ),
         "Request shaping" => Some("Request shaping"),
         "Cache reads" => Some(
-            "Provider-reported prompt-cache read tokens. The subtext shows the bounded read share cache_read / (input + cache_read + cache_write) and the cache write volume.",
+            "Provider-reported prompt-cache read tokens. The subtext shows cache_read / (uncached input + cache_read), alongside cache-write volume.",
         ),
-        "Provider cache hit rate" => Some(
-            "Overview summary estimate: cache-read tokens as a share of total input tokens. The cache page reports the protocol-aware rate (cache_read / cache_eligible_input), which this page does not load.",
+        "Cache-read share" => Some(
+            "Cache-read share is cache-read tokens divided by uncached input tokens plus cache-read tokens. Rows written before the canonical input-token convention retain their earlier convention, so mixed windows can understate the share.",
         ),
         "Cache write/warmup rate" => Some(
             "Cache write (creation) tokens as a share of eligible input. These populate cache entries and are not cache hits.",
@@ -398,9 +398,8 @@ pub(in crate::server::dashboard) fn render_overview(
             format!("{:.2}%", variance.sqrt() / mean * 100.0)
         }
     };
-    // One denominator for the cache read ratio: the page and the JSON
-    // projection report the same share of total input tokens.
-    let cache_hit_rate = format_ratio_percent(cache_read_ratio(summary));
+    // The card and summary JSON share the canonical prompt-token derivation.
+    let cache_read_share = format_ratio_percent(cache_read_ratio(summary));
     let cards_second = format!(
         "<section class=\"cards system-health\">{}{}{}{}{}</section>",
         overview_metric_card(
@@ -462,9 +461,9 @@ pub(in crate::server::dashboard) fn render_overview(
             )
         ),
         overview_metric_card(
-            "Provider cache hit rate",
-            cache_hit_rate,
-            "cache reads / total input"
+            "Cache-read share",
+            cache_read_share,
+            "cache reads / (uncached input + cache reads)"
         ),
         overview_metric_card(
             "Reasoning tokens",
@@ -635,24 +634,19 @@ pub(in crate::server::dashboard) fn render_overview(
     )
 }
 
-/// The cache read ratio: provider cache-read tokens as a share of total input
-/// tokens.
-///
-/// The denominator is `input + cache_read + cache_write`. The dashboard
-/// counts "input tokens" without the cache counters, so the total input
-/// tokens a provider was asked to read are the fresh input plus the tokens
-/// it served from cache plus the tokens it wrote to cache. The page and the
-/// JSON projection both read this one definition, so the same installation
-/// never reports two cache read ratios.
+/// Return the canonical cache-read share as the ratio expected by the
+/// dashboard formatter. The public projection owns the rounded percentage
+/// and its denominator (`input + cache_read`); cache writes are excluded.
 fn cache_read_ratio(summary: &db::DashboardSummary) -> Option<f64> {
-    let denominator = summary
-        .total_input_tokens
-        .saturating_add(summary.total_cache_read_tokens)
-        .saturating_add(summary.total_cache_write_tokens);
-    if denominator <= 0 {
+    if summary.total_input_tokens <= 0 && summary.total_cache_read_tokens <= 0 {
         return None;
     }
-    Some(summary.total_cache_read_tokens as f64 / denominator as f64)
+    Some(
+        crate::public_stats::cache_read_share_pct(
+            summary.total_cache_read_tokens,
+            summary.total_input_tokens,
+        ) / 100.0,
+    )
 }
 
 pub(in crate::server::dashboard) fn summary_json(

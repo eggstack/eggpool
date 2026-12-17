@@ -84,6 +84,12 @@ features and input modalities intersect, reasoning efforts intersect, and
 unknown on any required candidate remains unknown. It never publishes the
 union of possible features.
 
+The effective exposure mode governs the id shape on both `/v1/models` and
+the agent-configuration projection: consolidated mode emits canonical model
+ids, while separate mode emits one `model/provider` id per enabled pair.
+`models.collapse_models` is a legacy fallback only when no policy snapshot
+is available; it does not override an effective exposure mode.
+
 ## Codex provider contract
 
 The portable crate owns `codex.rs::render_codex_toml()` /

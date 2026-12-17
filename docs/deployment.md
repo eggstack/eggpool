@@ -9,6 +9,1168 @@ macOS arm64; Windows and other unqualified targets are unsupported. See
 [Upgrade and rollback](upgrading.md) for exact cross-era transitions and the
 standalone raw-binary authority.
 
+## Deployment profile
+
+`[deployment].profile` states what an installation serves, and each profile
+owns its prerequisites. It defaults to `local`, which is the posture every
+existing installation already runs:
+
+```toml
+[deployment]
+profile = "local"
+```
+
+| Profile | Serves | Availability |
+|---|---|---|
+| `local` | The operator, over loopback or a trusted LAN | Available |
+| `public-invited` | Invited users who sign in, behind the public prerequisites | Available with its prerequisites |
+| `public-paid` | Paying customers, behind the public prerequisites plus a settlement record | Available with its prerequisites |
+
+`local` stays the default and changes nothing: no public route is mounted and
+`/v1` keeps its existing authentication. The two operator-public values are
+opt-in, and each starts only when its own prerequisites hold. `public-invited`
+requires at least one enabled attested account, one member-intake arm
+(`[registration].enabled` or `[registration].invitations_enabled`), the declared
+public origin (`[registration].base_url`), and a configured `[email]` section
+while verification is in effect or invitations are enabled. `public-paid`
+requires an attested account, a usable `[billing]` endpoint with a resolved
+secret, and the same declared public origin; it adds no intake requirement of
+its own. A missing item is refused, naming the configuration key, instead of
+starting a half-configured instance. A public profile can never widen exposure
+by being mistyped: an unrecognised value is refused and lists the accepted ones.
+
+**The declared public origin.** `[registration].base_url` is the one place an
+operator writes down the public host: the canonical link, the social tags, the
+sitemap, the robots document, the documentation examples, the verification and
+recovery links, and the invitation link are all built from it. A link is never
+built from the request's `Host` header, which the client controls. Every
+operator-public profile needs it, and a value carrying whitespace or a control
+character counts as undeclared rather than published.
+
+**Ingress and TLS are yours.** EggPool speaks plain HTTP to its own listener. On
+an operator-public instance that listener is reachable from outside the host,
+so the inference credentials every `/v1` request carries cross the network in
+clear text unless a proxy terminates TLS in front of it. Terminate TLS in your
+reverse proxy, forward to the listener over loopback or a private network, and
+declare that proxy's exact peer in `[security].trusted_proxies`. A non-loopback
+operator-public listener with no declared proxy keeps running but logs one
+secret-free warning per start, and `eggpool check-config` prints the bind scope
+(loopback, wildcard, or a specific host) beside whether a trusted proxy is
+declared. The warning names no peer and no credential. See `docs/firewall.md`.
+
+The profile is checked twice - by `Config::validate` at load and again when a
+runtime generation is built - so a caller that constructs a generation directly
+cannot publish a profile that was never resolved. It is restart-required:
+`eggpool rehash` classifies `deployment.profile` as a restart because the
+profile decides which routes and prerequisites exist at startup.
+
+`eggpool check-config` prints the resolved profile as its first detail line. It also
+prints `Attested accounts: {attested} of {enabled}` so a `local` operator can see what would
+qualify before switching profiles. The line is a count: no account name, key, or environment
+value is echoed.
+
+### Upstream redistribution attestation
+
+An operator-public profile requires at least one upstream account the operator has attested may
+be redistributed to people the operator did not create offline. The attestation is a per-account
+configuration fact, not a durable record: there is no timestamp, actor, or attestation history,
+and configuration is the authority.
+
+```toml
+[[providers.opencode-go.accounts]]
+name = "personal"
+redistribution_approved = true
+```
+
+The key is absent by default, and absence means *not approved*: the closed posture is the default.
+It is inert under `local`, which never requires an attestation and never filters an account
+because of it.
+
+Under an operator-public profile the key is a startup prerequisite. A configuration with no
+enabled attested account is refused with a message that names the profile and the exact
+configuration path:
+
+```
+deployment profile "public-invited" requires at least one enabled upstream account with `redistribution_approved = true` under `[[providers.<id>.accounts]]`
+```
+
+An operator-public profile starts once its own prerequisites hold, and then it
+serves the public site and the member-intake arm it declared. The refusal never
+names an account, a key, or an environment value: it is a count-based statement
+about the configuration.
+
+When an operator-public profile does start, an account without the attestation is never offered as
+a routing candidate, and the exclusion is recorded as `redistribution_unattested`. That is an
+authorization decision, not a health signal: the account keeps its health, quota, and dashboard
+rows, and it is excluded before scoring rather than ranked lower. Flipping the key is
+restart-required, so a running instance keeps the eligible set it was published with.
+
+### Capacity posture
+
+`[deployment].capacity` states what capacity the instance is running for. It
+is a second axis beside the deployment profile: the profile says *who* the
+instance serves, and the posture says *what it is sized for*. It defaults to
+`inherit`, which changes nothing.
+
+```toml
+[deployment]
+capacity = "inherit"
+```
+
+| Value | Posture | Prerequisites | Effect on an existing instance |
+|---|---|---|---|
+| `inherit` (default) | from the deployment profile | none | none |
+| `local` | local | none | none |
+| `public` | public | checked, fail closed | only after you opt in |
+
+`inherit` derives the posture from the deployment profile and never refuses to
+start: an operator-public instance that never writes the leaf keeps running
+exactly as it does today. `local` states that the instance fronts a local or
+on-prem model and keeps the generous local defaults - long upstream timeouts,
+a small upstream pool, a tolerant admission wait. `public` states that the
+instance fronts datacenter providers and is sized for sustained volume.
+
+A declared `public` posture is checked at load and refused unless the facts it
+depends on are declared:
+
+- a physical upstream fan-in of at least 64 live connections reachable
+  through one enabled provider: its enabled accounts that resolve no proxy
+  share one `providers.<id>.max_connections` pool, and each enabled account
+  whose proxy resolves gets a separate pool of that size;
+- an admission wait of at most 10 seconds on every enabled provider
+  (`providers.<id>.pool_timeout_s`);
+- at least one declared admission rate
+  (`[admission_fairness].requests_per_minute_per_principal` or
+  `[admission_fairness].global_requests_per_minute`).
+
+A missing one is refused naming the configuration key rather than starting a
+half-configured instance. The refusal never names an account, a credential,
+or an upstream URL.
+
+`eggpool check-config` prints the resolved posture and whether it was
+declared:
+
+```
+Capacity posture: public (declared)
+```
+
+An operator-public instance whose posture is still inherited prints one
+startup notice naming the key that declares it. The posture is restart-required:
+`eggpool rehash` classifies `deployment.capacity` as a restart, because an
+in-flight request must not observe two postures.
+
+**A posture is intent, not an envelope.** Declaring `public` says the instance
+is sized for public traffic. It is not a measured capacity claim and it is not
+a service-level agreement; measuring what a posture actually carried is a
+separate milestone that needs representative hardware.
+
+#### The declared-public scenario diagnostic
+
+A declared `public` posture prints one informational line in `eggpool
+check-config` and in the serving process's startup output:
+
+```
+  Declared-public scenario (not a measurement): effective global admission rate = 180000 requests/minute; scenario duration assumption = 1 second (illustrative); scenario concurrency = 3000 requests.
+```
+
+The same text appears at startup, carrying the same two-space indent `check-config` prints.
+
+The arithmetic is two steps:
+
+```
+requests per second   = ceil(effective global requests per minute / 60)
+scenario concurrency  = requests per second x scenario duration
+```
+
+The scenario duration is a code-owned illustrative assumption of one second. It
+is not an observed mean request duration and not a benchmark result. The line
+is a scenario calculation: it is not observed concurrency, not available
+capacity, not a throughput prediction, not a service-level agreement, and not a
+guarantee. `local` and `inherit` print no such line, and the line never
+changes an exit status, a validation outcome, or a refusal.
+
+The effective rate is the one the admission limiter actually uses, so a rate
+you configured wins and the code-owned public default fills the rate you left
+unset. A per-principal rate is a separate bucket and never becomes the global
+rate. The per-second conversion rounds up, so the projection never understates
+the admitted rate.
+
+**Three independent limits, and no combined bound.** The scenario is not one
+of them, and they are not the same limit:
+
+1. **The downstream transport ceilings.** EggServe accepts at most 1,024
+   connections and at most 1,024 in-flight requests. These bound the
+   instance's own HTTP front door.
+2. **Each provider client's pool limit.** Every provider has its own
+   `providers.<id>.max_connections`. An account that resolves a proxy gets
+   its own client; an account without one shares the provider's single direct
+   client. The number of accounts is therefore not the number of physical
+   connection pools.
+3. **The retained ingress-byte budget.** The process bounds the raw request
+   bytes it holds at once; see "The retained raw-body budget" below. It is a
+   byte reservation, not a count of open streams.
+
+The `public` prerequisite - a physical upstream fan-in of at least 64 on one
+enabled provider, computed as the provider's shared direct pool (when any
+enabled account resolves no proxy) plus one pool per enabled account whose
+proxy resolves, times its configured `max_connections` - is **validation
+arithmetic**. It is the configuration check that a declared public posture
+passes. It is not a count of reachable physical connections, not an available
+pool, and not a throughput figure.
+
+Increasing the prerequisite is done inside one provider: raise
+`providers.<id>.max_connections` (within its validation range), give enabled
+accounts their own proxied pools, or stop declaring `public`. An instance that
+declared `public` while several unproxied accounts shared one pool and passed
+the old `enabled accounts x max_connections` arithmetic now refuses at the next
+restart with the same missing-prerequisite refusal until one of those changes
+is made. There is no grandfathering or warning-only mode.
+
+There is deliberately no combined formula here. An open-stream limit cannot
+be derived from the facts above, so none is published.
+
+#### The code-owned admission defaults
+
+A declared `public` posture supplies the short-window admission rate you left
+unset. Two code-owned defaults exist:
+
+| Default | Value | Scope |
+|---|---|---|
+| `requests_per_minute_per_principal` | 120 | one caller's share of the instance |
+| `global_requests_per_minute` | 180000 | the instance-wide backstop (3,000 requests a second) |
+
+The precedence is fixed and never inverts:
+
+1. your configured rate wins. It is never replaced, rounded, or lowered.
+2. the member's own rate tier narrows the per-principal rate, and the default
+   never raises it.
+3. the code-owned default fills the rate you left unset, and only for a
+   declared `public` posture.
+
+A declared posture therefore fills exactly the half you did not configure,
+which is what the prerequisite above asks for: one declared admission rate,
+not two. `local` and `inherit` are unchanged - no rate, no ceiling, and no
+refusal moves on an instance that did not declare a public posture.
+
+The refusal is the instance's existing short-window admission refusal: the
+same `429`, the same `X-EggPool-Admission-Scope` header, and the same
+`Retry-After` value a configured rate produces. The default chooses which
+rate applies; it never widens authentication, authorization, model policy,
+budget enforcement, or exposure.
+
+**Sizing a bucket for a target request rate.** Each rate is a 60-second token
+bucket, so its capacity is the per-minute allowance and the sustained rate is
+the capacity divided by 60. A caller you want to sustain at 10 requests a
+second needs `requests_per_minute_per_principal = 600`. An instance you want
+to sustain at 3,000 requests a second needs `global_requests_per_minute =
+180000`. The bucket starts full, so a burst of that size is admitted
+immediately and the sustained rate is what refills it. The per-principal rate
+is bounded to 60,000 a minute and the global rate to 600,000, so both
+code-owned defaults are themselves expressible by an operator.
+
+The effective ceiling is never a number only the code knows: the console
+states both effective values and their source on the profiles page
+(`/profiles`), and a declared public posture prints one startup notice
+naming them.
+
+### The retained raw-body budget
+
+Two different limits bound an inference request, and they are independent.
+
+`server.max_request_body_bytes` is the **live per-request maximum**: the
+largest body one caller may send. It is live-reloadable, and a request above
+the limit its generation holds is refused with `413` before the body is
+collected.
+
+The **retained raw-byte budget** is the resource bound on what the process
+holds at once. It is not a configuration leaf, and it is not a promise that a
+request inside the per-request maximum is admitted.
+
+| Posture | Aggregate retained raw bytes | Per-user share |
+|---|---|---|
+| `local` and `inherit` | `min(max(64 MiB, server.max_request_body_bytes), 256 MiB)` | none |
+| `public`, explicitly declared | 512 MiB | 64 MiB |
+
+The `public` row applies only to an instance that explicitly declares
+`[deployment].capacity = "public"`. An inherited public deployment profile
+keeps the `local`/`inherit` row, exactly as it keeps every other local
+default.
+
+Under a declared public posture a user's retained bytes are charged to that
+user, so one user cannot take the whole instance's budget. The aggregate
+ceiling stays authoritative: when it is exhausted, every user is refused until
+reservations are released. The per-user share bounds one user; it never
+reserves capacity for another.
+
+Selector re-serialization is charged to the authenticated user of the original
+request - not to a shared selector identity and not to a separate budget - and
+counts toward both that user's 64 MiB share and the process-wide 512 MiB
+ceiling.
+
+These two values are code-owned design choices for a declared public posture.
+They are not derived from a representative-memory measurement, and they are
+not an exact process-RSS bound.
+
+A byte-budget refusal is the instance's existing backpressure refusal: the
+same `429`, the same `Retry-After`, and a bounded detail that names only the
+scope that was exhausted. The `X-EggPool-Admission-Scope` header tells the
+scopes apart:
+
+| Scope | Meaning |
+|---|---|
+| `body_global` | the process-wide retained-byte ceiling is exhausted |
+| `body_principal` | this user's own share is exhausted |
+| `body_principal_state_capacity` | the tracked-principal limit is reached, so a new user cannot be tracked |
+
+The existing rate scopes are unchanged, so a rate refusal and a byte refusal
+stay distinguishable without publishing any count or identity.
+
+The reservation follows the retained request bytes, not the response. A
+streamed answer may still be open after its request body has been released.
+
+### Retention pacing
+
+The retention tick runs on `[metrics].cleanup_interval_s` (default: once a
+day) and retires history under two controls:
+
+- `[metrics].cleanup_max_rows_per_pass` (default: 5,000) is the row target
+  one tick retires. The tick deletes eligible rows until it reaches the
+  target, until the eligible set is empty, or until the maintenance time
+  budget elapses.
+- `[maintenance].max_rows_per_batch` and `[maintenance].max_batches_per_tick`
+  keep one batch small and one tick bounded; the target raises the batch
+  count when the operator asks for more rows than one pass retires.
+
+Size the target against the volume the instance writes, not against the
+volume it stores:
+
+```
+rows retired per day = cleanup_max_rows_per_pass x (86400 / cleanup_interval_s)
+rows written per day  = requests per day x rows each request writes
+```
+
+Each inference request writes a request row, an attempt row, a reservation
+row, and a routing-decision row, so four rows per request is the figure to
+multiply by. An instance that writes 2,000 requests a minute writes about
+11.5 million rows a day; at the default target and a daily tick, that
+instance needs a target of roughly 12 million rows and a shorter interval,
+not a larger database.
+
+A tick never selects a pending request, a request that still holds an active
+reservation, or a consumed registration row: the consumed row is the durable
+address-to-member link password recovery follows. The same tick also retires
+model-info observations older than `[model_info].known_ttl_s` (seconds,
+default 86,400) and browser sessions that can no longer authenticate: a
+revoked session, an expired session, or a session unused for the shared
+12-hour idle window. A session that still authenticates is never selected.
+The console's runtime page states how many rows the last tick retired, how old
+the oldest retained request is, and whether the tick stopped on a bound (its
+row target or the time budget) rather than on an empty eligible set.
+
+## Public site
+
+Under an operator-public deployment profile, EggPool serves eight fixed stored public pages: the
+home page at `/site`, plus `/site/stats`, `/site/pricing`, `/site/about`, `/site/faq`,
+`/site/terms`, `/site/privacy`, and `/site/quickstart`, along with the sign-in entry point. It also
+serves code-owned documentation at `/site/docs`, `/site/docs/quickstart`, `/site/docs/api`,
+`/site/docs/clients`, `/site/docs/models`, `/site/docs/limits`, and
+`/site/docs/troubleshooting`. The index and six topics are compiled into the binary; they are not
+operator-editable or stored with the public pages. They add no configuration leaf, migration, or
+stored state: for these documentation routes, the deployment profile remains the only switch,
+with no new restart/reload-sensitive setting. A `local` profile mounts none of these public pages
+or documentation routes. The public pages are unauthenticated. Content pages set no cookie;
+registration pages set the sessionless double-submit CSRF cookie. The stats page publishes figures
+only when its console switch is enabled.
+
+A visitor can explore the published figures without an account and without a program. The week
+carries a metric control over requests, errors, input tokens, and output tokens, a per-bucket
+tooltip on pointer hover or keyboard focus, a table beside the chart that carries every figure
+as text, a share bar per model in the leaderboard, and a cross-highlight between the chart and
+the table. All of it is server-rendered markup and stylesheet rules: the public surface still
+loads no script and no third-party asset, and the control adds no query parameter, so an
+operator's visitors can explore the figures without the instance storing anything about them.
+
+The published week also says what each model carried. Every model carries its own tokens and
+their share of the window, its cache-read and cache-write counters, its cache read share, and
+its mean upstream latency, and each model carries the change in its token volume against the
+same seven-day window one period earlier. The figures come from the aggregates the instance
+already keeps, the comparison is a fixed window no visitor can move, and the page states what
+each published figure means.
+
+The public statistics page can also publish a country-granularity geographic breakdown of the
+window's traffic. The country is resolved at the write path, never on the public read path: the
+request's client address is mapped through a bundled, repository-owned address-to-country index
+(`rust/assets/geo/ip_country.deflate`, whose source, licence, and byte format are recorded in
+`rust/assets/geo/PROVENANCE.md`), and only the resulting two-letter country code is stored on
+the request row. No raw address is stored, and the public page makes no network call. The
+address is resolved under exactly the throttle's trust rule: a forwarded address is believed only
+when the socket peer is one of the literal addresses listed in `[security].trusted_proxies`;
+otherwise the socket address is used. A country with fewer than five requests in the window is
+aggregated into a single *Other countries* row, so a small country never becomes a public fact
+about a visitor. Country capture runs only under an operator-public deployment profile, so a
+closed instance stores no country at all.
+
+The mapping from model to author behind the public author share is operator knowledge, so it is
+configured rather than inferred. The leaf is a map from an exact model id to an author name:
+
+```toml
+[public_stats]
+model_authors = { "glm-5.3-flash" = "Zhipu AI", "kimi-k3" = "Moonshot AI" }
+```
+
+The map is applied in the projection and is never written into the model catalogue or another
+store, so correcting a mapping reshapes the published figures without a migration. A model
+without a mapping contributes to a single *Unmapped models* row; EggPool never assigns an author
+by inference from a model id, a provider, or catalogue metadata. The leaf is live-reloadable: it
+changes only the public projection and carries no authorization fact. A corrected mapping reaches
+the published author share on the next public statistics request: the mapping is part of the
+cached projection's identity, so a changed mapping is a cache miss rather than a stale answer,
+while an unchanged mapping keeps its cached projection and its sixty-second lifetime.
+
+Visitors reach the documentation through the landing-page hero buttons and its always-present
+Documentation and topic cards, and through the Documentation and Troubleshooting footer links on
+non-registration pages. The top navigation continues to list only enabled stored public pages.
+The code-owned topic titles never repeat a stored page title, so the stored `quickstart` page
+(*Quickstart*) and the code-owned quickstart topic (*Endpoint quickstart*) are two differently
+named destinations rather than one name for two pages.
+
+The front door is the instance root. Under an operator-public profile `GET /` answers with the
+public home page for a visitor who is not a signed-in operator, and with the dashboard overview
+for a signed-in operator session, so the console stays where an operator expects it and a public
+instance can be inspected without a sign-in. A closed profile keeps the dashboard at `/` and
+hands an anonymous browser to the sign-in page. The front door is profile-gated in the same two
+places as the rest of the site and sets no cookie.
+
+The configured `[public_site]` section supplies the branding baseline:
+
+```toml
+[public_site]
+assets_dir = "/var/lib/eggpool/site"
+brand_name = "Acme Gateway"
+tagline = "One gateway, many upstreams."
+intro = "A single endpoint in front of several upstream providers."
+pricing_copy = "Ask the operator for the plans and terms that apply to you."
+terms_url = "https://example.com/terms"
+privacy_url = "https://example.com/privacy"
+```
+
+There is deliberately no on/off switch in this section: the deployment profile is the switch. Under
+the default profile the section is inert, no public route is mounted, and no file in `assets_dir`
+is read.
+
+| Key | Bound |
+|---|---|
+| `assets_dir` | Optional directory of operator images. Never read under a closed profile. |
+| `brand_name` | At most 120 characters. Empty uses the embedded name. |
+| `tagline` | At most 200 characters. |
+| `intro` | At most 2000 characters. |
+| `pricing_copy` | At most 4000 characters. |
+| `primary_color`, `accent_color` | Empty or exactly `#rrggbb`. Empty inherits the active public theme's colour. |
+| `terms_url`, `privacy_url` | Empty or an absolute `http`/`https` URL. |
+
+Operators set the public theme and per-role colors in `/admin/site` (“Public site content”).
+The theme is one of three stored states: empty renders the code-owned public default, `console`
+follows `[dashboard].theme`, and a bundled theme name renders that theme; any other stored name
+normalises to the public default. `primary_color` and `accent_color` inherit their configured
+`[public_site]` baselines when those are set and the active public theme when they are not,
+which is what lets an instance with no configured brand colour render the designed palette;
+other roles inherit from the active public theme. A theme-projected neutral is capped at 12%
+saturation, and a stored colour is not.
+A stored color is a seed for the same readability derivation as theme colors: readable values
+are preserved and an unreadable value is adjusted rather than shipped. Appearance state is read
+per request, so a saved change takes effect on the next request without a restart. The public
+pages still use inline CSS, with no script or third-party asset.
+
+The console editor at `/admin/site` manages the stored branding overrides and the fixed page
+set. Stored values are bounded in characters and page bodies are plain text (not markup):
+
+| Stored field | Bound |
+|---|---|
+| Brand name | At most 120 characters. |
+| Tagline | At most 200 characters. |
+| Intro | At most 2000 characters. |
+| Pricing copy | At most 4000 characters. |
+| Currency label | At most 8 characters. |
+| Terms URL, privacy URL | At most 2048 characters each. |
+| Support contact | At most 2048 bytes; an email address or an absolute URL. |
+| Page title | At most 120 characters. |
+| Page subtitle | At most 300 characters. |
+| Page body | At most 4000 characters. |
+
+A stored value wins over the corresponding configured `[public_site]` leaf. If both are set,
+the console value is the one visitors see; when no stored override exists, the configured value
+is used before the embedded default. Existing configuration leaves remain restart-required because their branding belongs to the
+published runtime generation; the separate stored appearance overrides are read per request
+and are live.
+
+The stored support contact is the one destination the operator declares for
+members. It is edited in the same console editor, and it is the contact the
+member's support page names. An empty submission clears it, and the page
+then says that the instance declares no contact destination. The page also
+states the intake paths this instance actually serves and the instance's own
+condition — whether it is ready, whether it is serving, and when that was
+observed — and it publishes no provider, no upstream account, and no model
+count. The support page is served only under an operator-public deployment
+profile; a closed instance mounts no support route.
+
+### Operator-authored public pages
+
+An operator can publish their own pages on the public surface from the console at
+`/admin/site/pages` (“Public pages”). The list shows every page the operator owns, whether it
+is published or withdrawn, whether it is in the navigation, its position, and the path it is
+served at. One form creates a page and one form edits it; they share the same fields, and the
+editor offers a preview that opens the page as a visitor would see it, in a new tab, without any
+script.
+
+| Stored field | Bound |
+|---|---|
+| Slug | Lower-case kebab-case, at most 64 characters. It is the page's identity, so a rename is a different page. |
+| Title | At most 120 characters. |
+| Summary | At most 300 characters. |
+| Body | At most 20 000 characters of Markdown. |
+| Navigation position | 0 to 1000. A new page goes last, so it never displaces a page an operator already placed. |
+
+The body is a closed Markdown subset: headings, paragraphs, fenced code blocks, lists, block
+quotes, horizontal rules, and pipe tables, with bold, italic, inline code, links, and images.
+Raw HTML is escaped rather than rendered. A link destination must be an absolute `http`,
+`https`, or `mailto` address, a fragment, or a relative path, and a refused destination renders
+as its own text with no anchor at all. An image keeps a same-origin path only, because the
+public policy is `img-src 'self'`. The page title is the page's only first-level heading: a
+body heading written at the first level is rendered one level down, and a deeper heading is
+rendered as the author wrote it.
+
+A slug is reserved when the fixed vocabulary already owns it (`home`, `stats`, `pricing`,
+`about`, `faq`, `terms`, `privacy`, `quickstart`) or when the application route owns it
+(`docs`, `pages`, `register`, `verify`, `recover`, `reset`, `invite`, `static`,
+`robots.txt`, `sitemap.xml`), so an operator page never shadows a built-in page. The
+instance keeps at most 64 pages, and the navigation shows at most 8 of them.
+
+A published page is served at `/site/pages/{slug}` under the same deployment-profile gate as
+the rest of the public surface, appears in the footer, and is listed in
+`/site/sitemap.xml`. It never appears in the documentation index, which stays code-owned, and
+it never joins the eight fixed pages. A write and a withdrawal are audited as
+`public_site_markdown_page_update` and `public_site_markdown_page_delete`. The pages are
+stored in their own table, so the eight fixed pages and the `CHECK` constraint over their
+slugs are exactly as they were.
+
+Public stats publish one trailing period, chosen by the visitor through a native `<select>` in a
+plain GET form that submits `?period=<token>`, and use a short-lived process-local cache. Tokens
+are a decimal count of one to three digits followed by lowercase `h` or `d`; only the exact
+values `1h`, `6h`, `12h`, `24h`, `2d`, `7d`, `14d`, and `30d` are admitted. Without a `period`
+parameter, `7d` is the default. An empty, malformed, unknown, or unlisted token is refused with
+HTTP `400`, publishes no figure, and is never replaced by the default. The period is the only
+caller-controlled input; no other query parameter changes a window, granularity, series bound,
+threshold, or figure.
+
+- **At most 24 hours (`1h`, `6h`, `12h`, `24h`)** reads request rows from `requests` with an
+  hourly series: request and error counts, average latency, and exact p50/p99 time-to-first-token.
+  Geography follows the selected request-backed period only; countries with fewer than five
+  requests are grouped into one *Other countries* row.
+- **More than 24 hours (`2d`, `7d`, `14d`, `30d`)** reads `usage_rollups` and uses a daily
+  series: request and error counts, input, output, cache-read, and cache-write tokens, cache-read
+  share, output tokens per second, the distinct-model count, and at most 25 busiest-model rows,
+  each carrying its share of the selected period. An instance whose rollups are empty publishes
+  an empty aggregate-backed period; periodic flushes can leave recent minutes lagging. Provider
+  share follows the selected aggregate-backed period only; request-backed periods publish none.
+  Providers below one percent are grouped into one *Other providers* row.
+- **Last 30 days (`30d`)** publishes estimated p50 and p99 time-to-first-token
+  percentiles from its histogram. Its widest finite band is the stated resolution;
+  a figure from the open-ended band is a lower bound, and the resolution does not bound it.
+
+Neither traffic projection selects an account, cost column, cost per session, or request identity.
+The cache read share is cache-read tokens divided by canonical prompt tokens (uncached input tokens
+plus cache-read tokens); it is not called a hit rate. Rows written before the canonical convention
+already include cache reads in their input count, so a mixed window understates the share for those
+rows. The page adds a one-sentence summary, a freshness line naming when figures were
+generated, and an inline SVG chart titled “Traffic by hour” for request-backed periods or
+“Traffic by day” for aggregate-backed periods, stacked by model across the selected period's
+buckets with traffic.
+
+Public HTML uses its own content security policy: `default-src 'none'; style-src 'unsafe-inline';
+img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Public pages run no
+script and load no third-party asset; the console keeps its separate policy.
+
+Plans appear on the public pricing page only when the operator enables the plan's
+`listed_publicly` flag on the plans page; migration v79 defaults the flag to hidden. A plan is
+authored at `/admin/plans`, as a new plan or as an edit of an existing one, and the console and
+`eggpool users plan create|update` share one validation path and one audit record
+(`plan.create`, `plan.update`). The optional currency label names the unit displayed beside a
+plan price. If it is empty, EggPool shows no unit and invents no currency symbol. Plan prices
+remain display metadata, not amounts owed.
+
+A published plan shows its price and interval and, for each limit, the model scope, the window,
+and the request, token, concurrency, and spend caps. The spend cap is worded as a usage cap so
+that no visitor reads it as a charge, and the plan's policy profile and enforcement mode stay
+private. The page also publishes the active tariff's per-model input, output, cache-read, and
+cache-write prices from the highest `billing_tariff_revisions` revision. Provider names are
+omitted because routing is load-based; where providers disagree on a component, the highest
+value is published and the row is marked as an upper bound. Offers and prices are read per
+request, so an edit is live on the next request without a restart.
+
+Visitor-independent public HTML carries a fresh `ETag` and `Cache-Control: no-cache`: the
+landing page, documentation, model directory, model pages, comparison page, fixed
+informational pages, and operator pages. The validator is computed from the same fresh
+reads that render the page, so a matching `If-None-Match` returns `304` with the same
+security headers, and a site, appearance, offering, catalog, tariff, or generation change
+alters it on the next request. The validator also folds a code-owned presentation
+revision over the public stylesheet and the public and member renderers, so a code-only
+presentation change invalidates a visitor's old validator and answers a whole `200` on
+the next request. A proxy in front of the instance should pass these
+responses through or revalidate them with the origin's `ETag`; it must not serve a stale
+public page past an operator or tariff edit. The pricing page, statistics page,
+registration and sign-in surfaces, member and console pages, assets, robots, and sitemap
+carry no shared validator or shared cache header, and the public pricing projections are
+still read fresh on every request.
+
+**Operator assets.** `assets_dir` may contain a `logo` and a `favicon`, with an `svg`, `png`,
+`jpg`, `jpeg`, `webp`, or `ico` extension. The file name must be a bare name: a name with a
+path separator, a parent-directory sequence, or a leading dot is refused, as is a file larger than
+512 KiB. A refused asset does not fail the instance: that one slot falls back to the embedded
+default and the operator gets a diagnostic. An asset directory that is missing, is not a directory,
+or cannot be listed *is* an error, because the instance cannot honour what the operator declared.
+
+Assets are served from a digest-qualified URL, so a stale link never shows another generation's
+branding. The response is immutable, `nosniff`, and carries a `default-src 'none'` content
+security policy so a hostile SVG cannot act as a document.
+
+**The apex is yours.** EggPool serves the public pages under `/site`. Presenting them at the apex
+is an edge concern: terminate TLS and route the apex to `/site` in the proxy you already own.
+EggPool adds no ingress, no ACME client, and no abuse filtering - those stay operator-owned at
+the edge.
+
+### The declared public model offering
+
+Under an operator-public deployment profile, the operator declares which models this instance
+offers to everyone. The declaration is stored state, ordered, and bounded at one hundred models.
+It is edited in the console at `/admin/site/offering`, which adds, removes, and reorders declared
+models and offers one action that publishes every model the instance can currently serve, and it
+is read from the command line with `eggpool models offering`.
+
+The published set is the declaration intersected with the models the instance can serve, and
+nothing else. It is never derived from the catalogue, from discovery, or from traffic, so an
+instance that serves a hundred models publishes only the ones the operator named. A declared
+model the instance cannot currently serve is withheld from the public pages and named in a
+disagreement list rather than dropped. An empty declaration publishes nothing: the directory
+renders its empty state and the sitemap lists no model page. The declaration survives a restart,
+and an upgraded instance publishes nothing until the operator declares a model.
+
+Publication is not access. A published model is described on the public site; it is callable only
+by the users already entitled to call it, and a model the operator does not publish stays callable
+exactly as before. The declaration changes nothing about admission, authorization, routing,
+discovery, or `/v1/models`.
+
+### The published model directory and its pages
+
+`/site/models` lists every published model in the operator's order, with a compact fact line, and
+every listed model has a page of its own. A published model that carried no traffic still has a
+page: the page says so rather than publishing zeroes, and each window states that the model
+carried no traffic in it. An identifier the operator did not publish receives the same uniform
+not-found response as any other unknown path and is never reflected into the page.
+
+Every published fact states its class, so a reader can tell an operator declaration from an
+upstream catalogue fact, from a third-party claim, and from a measurement this instance took
+itself. A fact that is unknown stays unknown: it is never published as zero, and a missing fact is
+absent rather than empty. The limits follow one fixed precedence, the price and benchmark joins
+are fixed, and a model with no published price reads *Not priced* rather than a guessed figure.
+
+A model's fact sheet and its benchmark panel are published from one set of rows, so the sheet
+never denies a score the page shows. A model whose benchmark sources the operator hid publishes
+no score, and the panel says that the sources are hidden rather than showing a zero.
+
+### Comparing two published models
+
+`/site/models/compare` compares two published models. The page carries two bounded selects over
+the published vocabulary: the visitor chooses the pair, and the default pair is the first two
+published models in the operator's order. A pair naming a model the instance does not publish
+falls back to the default and is never reflected into the page. The comparison's only
+caller-controlled input is that bounded pair, and the canonical is the unfiltered path, so a
+selected pair never becomes a separately indexed address. Each compared benchmark row names the
+model it belongs to, because the two models may publish the same benchmark. The page runs no
+program.
+
+## Model information
+
+EggPool keeps a per-model information record: the facts about a model, where each fact came from,
+and the benchmark rows an operator has published for it. The record's producer is the operator
+path, not a fetcher: this build has no external model-info engine, so an enabled external source
+publishes nothing at all, and the configuration and the startup check say so instead of promising
+a source that stays empty.
+
+An operator supplies facts in the console on the model's detail page, and from the command line:
+
+```bash
+eggpool modelinfo fact set <model id> <key> <value>
+eggpool modelinfo benchmark set <model id> <name> <score> <source>
+eggpool modelinfo benchmark clear <model id>
+eggpool modelinfo hide-benchmarks <source>
+```
+
+Every write is audited and bounded: at most thirty-two benchmark rows per model, and a benchmark
+row is written only through the same validation the public reader applies, so a written row is a
+published row. Hiding a benchmark source removes that source's rows from the published pages
+without deleting them.
+
+A catalogue refresh updates the catalogue's own facts and merges rather than replaces, so an
+operator's facts and their provenance survive it. The refresh publishes the provider row's input
+modalities, licence, and listing time, and it never publishes a release date, an author, or a
+knowledge cutoff that no source states.
+
+## Email, self-registration, and invitations
+
+An operator-public instance has two member-intake arms, and it may offer either
+one or both. **Self-registration** lets a visitor create their own account at
+the public site. **Invitations** let an administrator issue a single-use link
+that creates exactly one member. Both are off by default and both are inert
+under the `local` profile: no route is mounted, no mail is attempted, and no
+file in this section is read.
+
+```toml
+[registration]
+enabled = true
+verification_required = true
+base_url = "https://pool.example.com"
+
+[email]
+enabled = true
+host = "smtp.example.com"
+port = 587
+tls = "starttls"
+username = "eggpool"
+password_env = "EGGPOOL_SMTP_PASSWORD"
+from_address = "no-reply@example.com"
+from_name = "Acme Gateway"
+timeout_s = 15
+```
+
+Registration is mounted only when the profile is operator-public **and**
+`[registration].enabled` is true. Invitations are mounted only when the
+profile is operator-public **and** `[registration].invitations_enabled` is
+true. Enabling either arm under `local` changes nothing; selecting an
+operator-public profile with neither arm is refused at start-up with a
+diagnostic naming the missing key, because a public site whose only action is a
+sign-in nobody can be issued is a half-configured instance.
+
+`base_url` is required and must be an absolute `http`/`https` URL. It is where
+verification and recovery links point; a link is never built from the request's
+`Host` header, which the client controls.
+
+The same leaf is the instance's one declared origin for the public surface, and setting it
+is the whole opt-in. With it, a public page carries a canonical link and the social tags
+that accompany it, `/site/sitemap.xml` is served, `/site/robots.txt` advertises it, and the
+documentation examples name your origin instead of a stand-in. Without it, a page states its
+meta description alone, the sitemap is absent rather than relative, and the examples keep a
+visible `{origin}` token. There is no second leaf to keep in step: a canonical and a
+verification link must name the same host, so `[registration].base_url` is the only place
+that host is written down. It applies whether or not `[registration].enabled` is set, and a
+value carrying whitespace or a control character is treated as undeclared rather than
+published.
+
+| Key | Bound |
+|---|---|
+| `registration.enabled` | Boolean. Off by default. One of the two member-intake arms. |
+| `registration.verification_required` | Boolean. The configured baseline; the operator's stored choice on the admin page wins. Defaults to `true`. |
+| `registration.base_url` | Required by every operator-public profile. Absolute `http`/`https` URL, no credentials, no query, no fragment, at most 2048 bytes. The instance's one declared public origin. |
+| `email.enabled` | Boolean. Off by default. |
+| `email.host` | Submission host or IP literal, at most 255 bytes. |
+| `email.port` | 1-65535. |
+| `email.tls` | `starttls`, `implicit`, or `none`. `none` is accepted only for a loopback host. |
+| `email.username` | Set together with `password` or `password_env`. |
+| `email.password`, `email.password_env` | The SMTP password. Prefer the environment variable: it keeps the secret out of the file. |
+| `email.from_address` | Required when enabled. One address with exactly one at-sign. |
+| `email.from_name` | Display name; empty falls back to the address. |
+| `email.timeout_s` | 1-60 seconds. |
+
+The section is plain SMTP submission. There is no provider integration and no
+vendor SDK, so any SMTP relay you already run is the transport.
+
+**Verification.** With `verification_required = true` a registration creates
+nothing usable: it stores a pending record and sends a link that expires in 24
+hours. Visiting the link creates the account. With verification off the account
+is created immediately and no mail is sent, which is why the profile gate
+refuses to start under `public-invited` with verification on and no usable mail
+section: every registration would otherwise be stuck unfinished. "Usable" means
+the section resolves to a mailer - a host, a sender, and a password when a
+username is set - not merely that `enabled`, `host`, and `from_address` are
+present. A service that cannot build a mailer refuses the registration outright
+instead of accepting one and dropping the link.
+
+The admin page at `/admin/registration` shows the effective and configured
+values, the pending count, and a one-line mail summary (host, port, transport,
+sender - never the credential). It can turn verification on or off and refuses
+to turn it on while no mailer is configured. The stored choice applies to the
+**next** registration: it is read from the instance settings on every request,
+so no restart is needed. The configured baseline
+(`[registration].verification_required`), the routes, and the mail settings are
+restart-required, because those belong to the published runtime generation.
+
+**Recovery.** `/site/recover` mails a 60-minute link that sets a new password,
+revokes the account's web sessions and personal tokens, and bumps its credential
+epoch. It is the member's own path back in; the admin reset still exists and is
+unchanged. Recovery reaches the members who registered themselves, because their
+address is held on the pending registration that created them: `users` has no
+email column. A member an administrator created at the console never had an
+address stored, so the console reset is their only way back in. Recovery needs
+the mail section: without a mailer both the form and
+the submission answer `503` instead of promising a link nothing can send. One
+mail goes out per member per minute regardless of the per-address budget, so a
+repeated submission cannot flood a member's inbox.
+
+**Resend.** `/site/register/resend` serves the form and takes an address; the
+pending page links to it, because a visitor whose link never arrived cannot use
+password recovery. A consumed registration is kept after retention, since it is
+the only durable address-to-member link recovery can follow; only an expired
+registration nobody completed is reclaimed.
+
+**Abuse handling.** Each route carries a sessionless double-submit CSRF cookie,
+and each action is bounded per client address: 5 registrations, 10 verifies, 5
+recoveries, and 10 resends per 15 minutes, then `429` with `Retry-After: 900`.
+Registration, resend, and recovery answer identically for a known and an unknown
+address, so the routes cannot be used to enumerate accounts. Throttles,
+rejections, and CSRF failures are recorded as security events carrying a count
+and a category - never an address, a username, or a token.
+
+**What you own.** Deliverability: SPF, DKIM, and DMARC for `from_address` are
+yours, and a relay that silently drops mail looks exactly like a person who did
+not click. That is why the pending count on the admin page matters. The token
+lifetime, the per-action limits, and the cooldown are fixed, not configurable.
+
+**Reverting.** Set `[registration].enabled = false` and restart: the routes
+unmount and existing accounts keep working. Nothing is deleted, and no
+migration is reversed.
+
+### Invitations
+
+Invitations are the second member-intake arm. An administrator issues one
+single-use link to one address; the recipient sets a password and becomes a
+member. Nothing is created until the link is accepted, so an unaccepted
+invitation costs nothing and grants nothing.
+
+```toml
+[registration]
+enabled = false
+invitations_enabled = true
+base_url = "https://pool.example.com"
+
+[email]
+enabled = true
+host = "smtp.example.com"
+port = 587
+tls = "starttls"
+username = "eggpool"
+password_env = "EGGPOOL_SMTP_PASSWORD"
+from_address = "no-reply@example.com"
+from_name = "Acme Gateway"
+timeout_s = 15
+```
+
+Enabling invitations requires a usable `[email]` section and the public base
+URL, exactly as registration does; the operator-public profile refuses to start
+without them, naming the missing key. Invitations and registration are
+independent: you may run both, and a visitor who registers never passes through
+an invitation.
+
+**The lifecycle.** An administrator issues an invitation on the **Invitations**
+page, which mails one link. The link carries the credential in its query
+string. It is accepted once, expires, or is revoked; a revoked or expired
+invitation refuses immediately, without a restart. The page lists every
+invitation as outstanding, accepted, expired, or revoked. There is no CLI
+invitation command: the console is the only issuance surface.
+
+**What acceptance does.** The invited address is bound to the invitation and is
+shown read-only on the acceptance form. Acceptance creates exactly one
+ordinary member — never an administrator — who holds the profile the
+invitation selected, or the instance's default member profile when the
+invitation named none. Acceptance is one transaction: the invitation is
+consumed, the member row is created, the address link is retained, and the
+audit rows are written together, or none of them are.
+
+**The credential.** The invitation exists in storage only as a selector and a
+digest of the credential. The raw token is never stored, never audited, and
+never rendered on the operator page. A second acceptance of the same link
+refuses with the same page as an unknown token and creates nothing.
+
+**Ingress logs.** The invitation link carries the credential in its query
+string. EggPool does not log request URIs today, so the application log holds
+no credential — but your ingress must be equally careful: if a reverse proxy
+records the full request URI, the invitation credential is in your proxy's
+access log. Suppress or redact query strings at the ingress.
+
+**Abuse handling.** Acceptance is bounded per client address: five invitations
+per peer per 15 minutes, then `429` with `Retry-After: 900`. The budget is
+process-local, so it resets on restart, consistent with the other per-address
+limiters.
+
+**Delivery is not atomic.** The invitation row and its audit row are written
+before the mail is sent, because a link that was never stored could not be
+revoked. A process that dies in that window leaves an outstanding invitation
+whose link was never delivered; it expires inert, and the remedy is to revoke
+it and issue another. A send that fails outright deletes the row, so a failed
+delivery leaves no usable link behind.
+
+## Billing settlement
+
+`public-paid` is the only profile that produces a charge. It starts when its
+declarations hold: an attested upstream account and a resolved `[billing]`
+endpoint with a resolved bearer credential. A missing item is refused at
+start-up with a diagnostic naming the configuration path, never the secret.
+
+```toml
+[deployment]
+profile = "public-paid"
+
+[billing]
+endpoint = "https://billing.example.com/ingest"
+token_env = "EGGPOOL_BILLING_TOKEN"
+timeout_s = 10
+batch_size = 32
+```
+
+`local` and `public-invited` write no settlement row, add no query to their
+request path, and build no client. That is not a switch you can forget: the
+profile is the switch.
+
+| Key | Bound |
+|---|---|
+| `endpoint` | Absolute URL. `https`, or `http` only for a loopback host. No userinfo, no query, no fragment. At most 2048 bytes. |
+| `token`, `token_env` | Exactly one. The bearer credential, held as a configuration secret. |
+| `timeout_s` | 1-60 seconds per attempt. |
+| `batch_size` | 1-128 records attempted per delivery pass. |
+
+Every key is restart-required: the client is built with the published runtime
+generation.
+
+**The tariff.** An operator prices upstream model paths; a path with no price is
+never treated as free. Under settlement recording it is unbillable and
+reported rather than charged at zero, and under ledger accounting it is
+refused before submission, as described below. `/admin/billing` shows the
+current table and its revision. Each edit writes a complete new revision, and a
+request settles at the revision captured when it was **admitted**, so an edit
+during a request never changes what that request costs. An explicit free marker
+is a different thing from a missing price: free is a stored zero, unbillable is
+a gap with no record.
+
+**Three tariff states.** The billing page and the machine-readable listing
+distinguish three states per provider/model path: **priced** (a complete
+non-zero row), **free** (a complete row whose four components are all zero),
+and **unpriced** (no complete row). Unpriced is never presented as free.
+
+**What free means for a member.** A free path is an explicit operator price of
+zero, so a member with no plan allowance and no prepaid balance is admitted to
+it: their balance is not consulted, and the request settles at zero without
+writing a posting. Free is not free for the operator — the request still
+counts toward the per-user and the instance budget, because the upstream is
+still paid.
+
+**What unpriced means for an operator.** With
+`[billing].allowance_accounting = true`, a request for a path with no complete
+tariff row is refused with `409` and the machine code `model_not_priced`,
+before any upstream submission. This is a configuration fault on your side,
+not a member problem: it carries no top-up hint, it does not enter account
+backoff, and it does not mark a provider unhealthy. Price the path or stop
+serving it. With accounting off the refusal does not fire: the request
+proceeds, and under settlement recording an unpriced path still settles
+nothing.
+
+**What a record is.** One completed logical request produces at most one
+immutable record: the opaque user id, the plan and its version when one applies,
+the admission tariff revision, the five token counts, the four applied prices,
+an integer USD microdollar amount, the free marker, and a UTC timestamp. No
+prompt, response, credential, or address is in it, so the export can leave the
+instance. A record is never amended, deleted, or replaced; contract 1 has no
+correction, refund, or proration record, and those stay your ledger's business.
+
+**What your receiver must do.** Accept a single-record `POST` with
+`Authorization: Bearer <credential>`, `Content-Type: application/json`,
+`Idempotency-Key: <settlement_id>`, and `EggPool-Contract: 1`, and answer with a
+JSON body carrying a non-empty `reference` of at most 128 characters. Treat two
+requests with the same key as one record: a retry re-sends a byte-identical body
+under the same key, so an idempotent receiver cannot double-charge, and a
+receiver that ignores the key will.
+
+A `2xx` **without** a reference is a contract violation and is recorded as a
+terminal failure - without the reference you cannot reconcile. A `409` is
+accepted as a duplicate and the record is marked delivered. A `408`, `425`,
+`429`, any `5xx`, a timeout, or an unreachable endpoint stays pending and is
+retried with capped backoff from 30 seconds to 24 hours, for at most 10 attempts
+or 7 days, after which it becomes failed. Any other `4xx` fails immediately,
+because repeating a request the receiver rejected as malformed or unauthorized
+only hides a misconfiguration. Those four numbers are fixed, not configuration.
+
+**It never touches a request.** Delivery runs outside every request, publication,
+and finalization transaction. An unreachable endpoint never delays or fails a
+request; the durable local row is the boundary of record and the network is a
+courier. The backlog survives a restart, and a failed record is visible on
+`/admin/billing` with a manual retry that reuses the original id and body and
+writes one audit row.
+
+**Reconciling.** `eggpool settlements export` writes the records and their
+delivery facts as JSON lines, and `/admin/billing` shows the pending, delivered,
+failed, and unbillable counts. `eggpool status` prints one secret-free billing
+line. Reconciliation is one-way by design: EggPool can state what it sent and
+what the receiver acknowledged, not what the receiver stored, and contract 1
+offers no query API that would pretend otherwise.
+
+**What you own.** The endpoint, its credential, its storage, its idempotent
+receiver, and every tax, invoice, refund, and proration duty. EggPool stores no
+payment instrument and no cardholder datum, and neither the contract nor the
+database has a field for one.
+
+**Reverting.** Select a different profile and restart. Records already written
+stay; nothing is deleted, no migration is reversed, and no request path changes.
+
+## Allowance Accounting and the Payment Boundary
+
+Ledger accounting is a different switch from settlement recording. Set
+`[billing].allowance_accounting = true` and admission debits a plan allowance
+and a prepaid balance instead of running free: a funded request proceeds, and a
+request the two buckets cannot fund is refused with `402` and the code
+`insufficient_balance` before any request row exists or any provider attempt is
+consumed. Accounting is profile-independent - it is not tied to `public-paid` -
+while the settlement record above stays `public-paid` only. Under a different
+profile with accounting on, the ledger posts and no settlement row is written.
+
+```toml
+[billing]
+allowance_accounting = true
+
+[payments]
+checkout_base_url = "https://billing.example.com/checkout"
+signing_key_env = "EGGPOOL_PAYMENTS_SIGNING_KEY"
+grant_token_env = "EGGPOOL_PAYMENTS_GRANT_TOKEN"
+topup_url = "https://billing.example.com/topup"
+default_amount_microdollars = 20000000
+max_amount_microdollars = 50000000
+auto_topup_threshold_microdollars = 5000000
+```
+
+`[payments]` is the operator payment boundary, and it is inert when absent.
+EggPool stores no payment instrument, no cardholder datum, and no processor
+credential, runs no processor SDK, and serves no card form: the browser leaves
+for your checkout URL, and money becomes balance only when your service
+confirms the credit on `POST /payments/credit`. A redirect is never evidence of
+payment. [The payment boundary](payment-boundary.md) is the contract your
+service implements; the summary is here.
+
+| Key | Bound |
+|---|---|
+| `checkout_base_url` | Absolute URL. `https`, or `http` only for a loopback host. No query, no fragment, no userinfo. At most 2048 bytes. Requires a signing key. |
+| `signing_key`, `signing_key_env` | Exactly one. The HMAC key for the signed checkout link and the top-up body, held as a configuration secret. |
+| `grant_token`, `grant_token_env` | Exactly one. The bearer credential your service presents on the credit route, compared in constant time. Absent means the route is not mounted at all. |
+| `topup_url` | Where an automatic top-up request is delivered. Same URL rules. Requires a signing key. |
+| `default_amount_microdollars` | Integer microdollars, whole dollars only. The default a member is offered. |
+| `max_amount_microdollars` | At least the default. Bounds a typed amount and rejects an inbound credit confirmation above it. |
+| `auto_topup_threshold_microdollars` | Between zero and the ceiling. The prepaid level at or below which an account with consent on file raises one top-up request. |
+
+Every leaf is restart-required, and a malformed value fails the configuration
+rather than being clamped: a non-whole-dollar amount, a ceiling below the
+default, a threshold above the ceiling, two secrets in one pair, or an `http`
+URL to a non-loopback host is refused with a diagnostic naming the leaf and
+never the value. `eggpool check-config` adds one `Accounting:` line and one
+`Payments:` line that report which interfaces resolved - checkout, grants,
+top-ups - and nothing else: no URL, no amount, no credential.
+
+**Member surface.** The billing panel on `/my-account` shows both balances and
+the period end, the overflow toggle, a plan purchase, a top-up, the auto top-up
+setting, the consent state for on-behalf-of charges, and the last 20 postings.
+The account is always the session's, never a form field, so a member cannot
+address another account's ledger. The forms post to `/account/billing/*` and
+are unmounted when accounting is off.
+
+**Operator surface.** `/admin/billing` adds both balances per account, a
+reconciliation view that reports drift and repairs nothing, the grant form, the
+adjustment form, the payment-boundary summary, and the pending and failed
+top-up rows. `POST /admin/billing/grant` opens a plan period, bounded to
+100,000 dollars of frozen quota; `POST /admin/billing/adjustment` posts one
+audited credit or debit bounded to 10,000 dollars and refuses a debit that
+would take a bucket below zero; `POST /admin/billing/topup/reenable` clears a
+top-up failure and requires current consent.
+
+**Automatic top-up.** A member with consent may ask for a top-up when the
+prepaid bucket falls to the threshold. One threshold crossing raises one
+request, delivered to `topup_url` under the same fixed retry policy as
+settlement delivery: capped backoff from 30 seconds to 24 hours, at most 10
+attempts, then failed. A terminal failure or an exhausted retry budget disables
+auto top-up for that account instead of asking again. Delivery is not a credit:
+the credit arrives only when your service confirms the payment.
+
+**Reverting.** Set `allowance_accounting = false`, remove `[payments]`, and
+restart. No balance is consulted, no `402` is reachable, the credit route
+unmounts, and the billing panels render nothing new. Postings, plan periods,
+consent rows, and top-up requests stay readable and are never deleted or
+rewritten.
+
+## Member rate tiers
+
+Migration v77 adds three nullable ceilings to `policy_profiles`: `max_concurrent`
+(1..=1000), `max_requests_per_minute` (1..=100000), and
+`max_tokens_per_second` (1..=10000000). `NULL` means inherit; a stored zero is
+invalid. No configuration key was added or removed.
+
+The tier belongs to a member's authorization profile. A plan assignment inherits
+the referenced profile's tier. If a member has no profile assignment,
+`policy_state.default_member_profile_id` supplies the tier only; model
+authorization is unchanged.
+
+Effective concurrency is the smallest of the profile ceiling, any matching
+`user_budget_rules.max_concurrent`, and the instance ceiling. Its active
+reservation count is per member across models and windows. The requests-per-minute
+profile ceiling caps the per-principal capacity of the existing process-local
+`[admission_fairness]` bucket: when both it and
+`requests_per_minute_per_principal` are configured, the smaller wins; a profile
+ceiling can enable that bucket when the configuration value is absent, but never
+widen a configured value. A configured global RPM limit is independent.
+Requested tokens per second uses an additional process-local, per-member bucket
+refilled per second and charged with the conservative worst-case token proof
+already used by budget holds; a declared ceiling without that proof is refused.
+
+All three ceiling refusals return HTTP 429. The minute and second buckets reset
+on process restart; concurrency uses durable reservations. These are admission
+decisions, not provider-capacity tiers: refusals do not mark a provider
+unhealthy. There is no per-model downstream tier; upstream provider capacity is
+separate and remains unimplemented (`routing-policy-capacity M003`).
+
+### Operator-public member default rate tier
+
+On `public-invited` and `public-paid`, a non-administrator member whose selected
+source-specific rate tier is wholly empty receives code-owned ceilings of
+`max_concurrent = 2`, `max_requests_per_minute = 30`, and
+`max_tokens_per_second = 20000`. The default fills only a wholly empty tier.
+If any ceiling is configured in the selected tier, that tier is used exactly as
+configured; for example, a concurrency-only tier leaves request-rate and
+token-rate ceilings unset. `local` instances and administrators are unchanged.
+
+To replace the default, assign the member a profile with the intended rate
+tier; set the designated default member profile to use it for future members. A
+partial profile intentionally leaves its other dimensions unset. The default
+creates no profile assignment, budget rule, or spend cap. The Profiles page
+shows whether a designated default member profile and an instance budget rule
+exist; these are readiness indicators, not startup prerequisites. User and
+instance spend budgets remain separately configured on Users and visible on
+Usage.
+
+### Funding-source rate tiers and member spend order
+
+On the dashboard's **Profiles** page, designate an existing profile as the
+**Prepaid rate tier**. This designation selects ceilings only; it does not
+change model authorization. If no prepaid tier is designated, the fallback is
+the member's own profile, then the default member profile. With allowance
+accounting enabled, plan-funded requests use the plan tier; prepaid-funded and
+zero-hold/free requests use the prepaid tier. Without allowance accounting, the
+existing assignment-based tier applies. No configuration leaf is added.
+
+The selected tier is an additional ceiling: it never widens a matching
+per-member rule or an instance ceiling; the tighter applicable limit still
+refuses the request. A member can choose `plan_only` on the billing page. If the
+plan allowance is exhausted, a request then returns `402 insufficient_balance`
+even while the prepaid balance is positive. That is the selected spend order,
+not a balance or provider failure.
+
+A pre-body rate-bucket source prediction can disagree with the funding split
+made at admission. A disagreement can mis-tier only that request's rate budget;
+it does not change the funding split or concurrency decision. The Reliability
+page shows a secret-free, process-local disagreement count (since process
+start).
+
 ## Personal Use (Recommended for LAN/Raspberry Pi)
 
 Runs under your current user with your existing config. Not intended
@@ -305,7 +1467,9 @@ The CLI is fail-closed and never implicitly restarts the service.
 The optional `[admission_fairness]` short-window rates and principal-state
 bound are live-reloadable. They take effect for requests using the newly
 published generation; in-memory buckets are shared across generations and
-clamped to the active policy. Restart clears the ephemeral limiter state.
+clamped to the active policy, and the same bound sizes the generation's policy
+snapshot cache and requested-token buckets. Restart clears the ephemeral
+limiter state.
 See [model limits](model-limits.md#short-window-admission-fairness) for the
 rate bounds and client response contract.
 
@@ -519,7 +1683,6 @@ dashboard responsiveness under request load.
 threads = 1
 
 [database]
-worker_threads = 1
 wal = true
 synchronous = "NORMAL"
 
@@ -541,9 +1704,6 @@ For extremely constrained devices or in-memory test databases.
 [server]
 threads = 1
 
-[database]
-worker_threads = 1
-
 [routing.trace]
 mode = "off"
 sample_rate = 0.0
@@ -558,9 +1718,6 @@ request access logging is required.
 
 ```toml
 [server]
-
-[database]
-worker_threads = 1
 
 [routing.trace]
 mode = "all"
@@ -599,7 +1756,7 @@ To temporarily enable traces for diagnostics, set `mode = "sampled"` or
 
 | Symptom | Likely cause | Knob to adjust |
 |---|---|---|
-| Dashboard loads slowly under request load | DB lock contention | Set `database.worker_threads = 2` explicitly |
+| Dashboard loads slowly under request load | DB lock contention on the single SQLite owner | Reduce request-path write pressure; the console's "Stats DB" card reports the single owner |
 | Dashboard still slow | Insufficient concurrency | Check dashboard telemetry; ensure connection pool and maintenance budgets are adequate for your workload |
 | High write volume / microSD wear | Routing trace writes | Set `routing.trace.mode = "off"` |
 | Background tasks cluster at minute boundaries | Task scheduling | Default is staggered (internal `TaskSpec::initial_delay_s` classes, not an operator config key) |
@@ -1062,10 +2219,10 @@ keeping up:
 2. Check that `busy_timeout_ms` is sufficient (default 5000ms; raise
    to 10000ms on Raspberry Pi).
 3. Run `PRAGMA wal_checkpoint(TRUNCATE)` manually to reclaim space.
-4. If WAL growth is persistent, consider increasing
-   `database.worker_threads` only when the configured database mode supports
-   the additional read capacity; `server.threads` does not control SQLite
-   contention.
+4. If WAL growth is persistent, confirm WAL mode is still active
+   (`wal_mode_live` in `eggpool runtime-status`); `server.threads` does not
+   control SQLite contention, and the runtime keeps one read/write connection
+   behind one serialized gate.
 
 ### Upstream read timeout
 

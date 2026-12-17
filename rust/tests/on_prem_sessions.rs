@@ -91,6 +91,158 @@ async fn session_and_csrf_values_are_digest_only_and_revocable() {
 }
 
 #[tokio::test]
+async fn a_stale_session_refreshes_only_after_a_valid_read() {
+    let (_directory, database) = database().await;
+    let (user_id, _) = create_admin(&database).await;
+    let issued = web_session::issue(&database, &user_id).await.unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE web_sessions SET last_used_at = datetime('now', '-16 minutes')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the session is made stale but remains within its idle window");
+    let before_timestamp = database
+        .call(|connection| {
+            connection.query_row("SELECT last_used_at FROM web_sessions", [], |row| {
+                row.get::<_, String>(0)
+            })
+        })
+        .await
+        .expect("the stale timestamp is readable");
+    let before = database.read_counts();
+
+    let principal = web_session::authenticate(&database, &issued.session_token)
+        .await
+        .unwrap()
+        .expect("a stale but otherwise valid session authenticates");
+
+    let after = database.read_counts();
+    let after_timestamp = database
+        .call(|connection| {
+            connection.query_row("SELECT last_used_at FROM web_sessions", [], |row| {
+                row.get::<_, String>(0)
+            })
+        })
+        .await
+        .expect("the refreshed timestamp is readable");
+    assert_eq!(principal.user_id, user_id);
+    assert_eq!(after.session_reads - before.session_reads, 1);
+    assert_ne!(
+        after_timestamp, before_timestamp,
+        "the due refresh advances last_used_at"
+    );
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_stale_authentications_apply_one_effective_refresh() {
+    let (_directory, database) = database().await;
+    let (user_id, _) = create_admin(&database).await;
+    let issued = web_session::issue(&database, &user_id).await.unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE web_sessions SET last_used_at = datetime('now', '-16 minutes')",
+                [],
+            )?;
+            connection.execute_batch(
+                "CREATE TABLE session_refresh_audit (updates INTEGER NOT NULL);
+                 INSERT INTO session_refresh_audit VALUES (0);
+                 CREATE TRIGGER count_session_refresh
+                 AFTER UPDATE OF last_used_at ON web_sessions
+                 WHEN OLD.last_used_at <> NEW.last_used_at
+                 BEGIN
+                   UPDATE session_refresh_audit SET updates = updates + 1;
+                 END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the stale session and update observer are installed");
+
+    let (first, second) = tokio::join!(
+        web_session::authenticate(&database, &issued.session_token),
+        web_session::authenticate(&database, &issued.session_token),
+    );
+    assert!(first.unwrap().is_some());
+    assert!(second.unwrap().is_some());
+    let updates = database
+        .call(|connection| {
+            connection.query_row("SELECT updates FROM session_refresh_audit", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .await
+        .expect("effective refresh count is read");
+    assert_eq!(updates, 1, "the conditional refresh updates the row once");
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_due_refresh_fails_session_authentication_closed() {
+    let (_directory, database) = database().await;
+    let (user_id, _) = create_admin(&database).await;
+    let issued = web_session::issue(&database, &user_id).await.unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE web_sessions SET last_used_at = datetime('now', '-16 minutes')",
+                [],
+            )?;
+            connection.execute_batch(
+                "CREATE TRIGGER refuse_session_refresh
+                 BEFORE UPDATE OF last_used_at ON web_sessions
+                 WHEN OLD.last_used_at < datetime('now', '-15 minutes')
+                 BEGIN
+                   SELECT RAISE(ABORT, 'forced refresh failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the stale session and failing trigger are installed");
+
+    let result = web_session::authenticate(&database, &issued.session_token).await;
+    assert!(
+        matches!(result, Err(web_session::WebSessionError::Database(_))),
+        "a refresh write failure remains a database authentication error: {result:?}"
+    );
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_twelve_hour_idle_session_is_rejected_without_refresh() {
+    let (_directory, database) = database().await;
+    let (user_id, _) = create_admin(&database).await;
+    let issued = web_session::issue(&database, &user_id).await.unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE web_sessions SET last_used_at = datetime('now', '-13 hours')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the session is beyond its sliding idle window");
+    let before = database.read_counts();
+
+    assert!(
+        web_session::authenticate(&database, &issued.session_token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let after = database.read_counts();
+    assert_eq!(after.session_reads - before.session_reads, 1);
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn password_reset_revokes_browser_sessions() {
     let (_directory, database) = database().await;
     let (user_id, _) = create_admin(&database).await;
@@ -385,7 +537,7 @@ fn assert_html_security_headers(response: &str) {
         .to_ascii_lowercase();
     for expected in [
         "x-content-type-options: nosniff",
-        "referrer-policy: no-referrer",
+        "referrer-policy: same-origin",
         "x-frame-options: deny",
         "content-security-policy: frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     ] {

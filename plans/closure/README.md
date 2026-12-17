@@ -11,6 +11,31 @@ closure/<subsystem>/NNN-status.md
 
 Same milestone number as the source implementation plan.
 
+## Milestone identifier form
+
+`NNN` is local to the subsystem, so this record's milestone is `M<NNN>`
+inside the record, inside its plan, and inside its roadmap row. A reference to
+another subsystem's milestone names that subsystem: `<subsystem> M<NNN>`, for
+example `request-admission-wire M011`. A bare number that belongs to another
+subsystem is ambiguous and is rejected by
+`tests/tooling/test_milestone_identifiers.py`.
+
+## Requirement claims
+
+A requirement row states what its own cited evidence shows. `pass` means the
+evidence supports the whole statement, not a part of it; `partial` means the
+evidence supports part of it and the note names the part it does not support;
+`fail` means the evidence contradicts it; `not run` means the check did not
+run. A row may not state that a change changed nothing when the same change
+altered it, and it may not state that a behavior is unchanged where the
+evidence shows the behavior changed.
+
+A record may not carry the `closed` disposition while it carries an unresolved
+`critical` or `high` finding, or while it names a corrective plan that is
+still open. A milestone closed through a later corrective milestone keeps the
+disposition it was written with and is recorded as closed in its roadmap's
+milestone table instead.
+
 ## Required closure-record template
 
 ```markdown

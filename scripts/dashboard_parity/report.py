@@ -40,6 +40,15 @@ def _git_sha() -> str:
     return result.stdout.strip() or "unknown"
 
 
+def _rust_identity() -> str:
+    """Render the candidate binary repository-relative.
+
+    The report is a tracked artifact, so the absolute path a run happens to
+    use on one machine must never be written into it.
+    """
+    return f"rust:{RUST_BINARY.relative_to(ROOT).as_posix()}"
+
+
 def write_report(report: dict[str, Any], json_path: Path, markdown_path: Path) -> None:
     json_path.parent.mkdir(parents=True, exist_ok=True)
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,4 +80,4 @@ def write_report(report: dict[str, Any], json_path: Path, markdown_path: Path) -
     markdown_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
-__all__ = ["_git_sha", "_mismatch_groups", "write_report"]
+__all__ = ["_git_sha", "_mismatch_groups", "_rust_identity", "write_report"]

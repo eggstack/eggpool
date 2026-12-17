@@ -967,6 +967,29 @@ impl ModelCatalogCache {
     ) -> (String, Option<String>) {
         parse_model_provider(model_id, known_providers)
     }
+
+    /// Whether the catalog knows this exact model id.
+    pub fn contains_model(&self, model_id: &str) -> bool {
+        self.models.contains_key(model_id)
+    }
+
+    /// Resolve a requested model reference against this catalog.
+    ///
+    /// An exact catalog id wins over the `model/provider` qualifier, so a model
+    /// whose own id ends in a configured provider id is never silently
+    /// reinterpreted as a different model on that provider. Otherwise the
+    /// final-slash qualifier rule applies unchanged.
+    pub fn resolve_model_reference(
+        &self,
+        model_id: &str,
+        known_providers: &BTreeSet<String>,
+    ) -> (String, Option<String>) {
+        let trimmed = model_id.trim();
+        if self.models.contains_key(trimmed) {
+            return (trimmed.to_owned(), None);
+        }
+        parse_model_provider(trimmed, known_providers)
+    }
     pub fn get_effective_limits(
         &self,
         model_id: &str,
@@ -1447,6 +1470,37 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn exact_model_id_wins_over_a_provider_qualifier() {
+        let mut cache = ModelCatalogCache::default();
+        cache.set_account_provider("account-a", "openai");
+        let mut qualified = ModelInput::new("acme/openai");
+        qualified.protocol = Some("openai".into());
+        qualified.protocol_source = Some("fixture".into());
+        let mut plain = ModelInput::new("gpt-x");
+        plain.protocol = Some("openai".into());
+        plain.protocol_source = Some("fixture".into());
+        cache
+            .update_from_account("account-a", "openai", &[qualified, plain], true, true)
+            .expect("fixture models");
+        let known: BTreeSet<String> = ["openai".to_owned()].into_iter().collect();
+        assert_eq!(
+            cache.resolve_model_reference("acme/openai", &known),
+            ("acme/openai".to_owned(), None),
+            "an exact catalog id must not be reinterpreted as a provider pin"
+        );
+        assert_eq!(
+            cache.resolve_model_reference("gpt-x/openai", &known),
+            ("gpt-x".to_owned(), Some("openai".to_owned())),
+            "the qualifier still pins a provider for an ordinary model id"
+        );
+        assert_eq!(
+            cache.resolve_model_reference("gpt-x/vendor", &known),
+            ("gpt-x/vendor".to_owned(), None),
+            "an unknown suffix stays part of the model id"
+        );
+    }
 
     #[test]
     fn large_projection_matches_snapshot_and_legacy_row_walk() {

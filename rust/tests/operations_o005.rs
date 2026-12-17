@@ -5,13 +5,95 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use eggpool::operations::integrations::{
     IntegrationContext, IntegrationModel, LifecycleAction, LifecycleOptions, ModelLimits,
     SnippetOptions, Target, aggregate_projections, apply_overrides, build_codex_catalog_json,
-    build_integration_context, build_integration_context_with_credential, build_remote_context,
-    codex_lifecycle, deliver, opencode_lifecycle, parse_remote_target, paste_hint,
-    project_context_models, project_model, remote_connection_token, render_remote_json,
-    render_target, resolve_advertised_base_url, resolve_model, validate_codex_catalog_json,
+    build_integration_context, build_integration_context_with_credential,
+    build_integration_profile, build_remote_context, codex_lifecycle, deliver, opencode_lifecycle,
+    parse_remote_target, paste_hint, project_context_models, project_model,
+    remote_connection_token, render_remote_json, render_target, resolve_advertised_base_url,
+    resolve_model, validate_codex_catalog_json,
 };
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
+
+/// The agent projection takes its id shape from the effective exposure mode,
+/// not from `models.collapse_models`; the legacy setting is only the fallback
+/// when no policy snapshot is available.
+#[tokio::test(flavor = "current_thread")]
+async fn projection_ids_follow_the_exposure_mode() {
+    use eggpool::Config;
+    use eggpool::config::{AccountConfig, ProviderConfig, ProviderStaticModelConfig};
+    use eggpool::db::routing_policy::ExposureMode;
+    use eggpool::db::{Database, DatabaseConfig, MigrationRunner};
+
+    let dir = tempdir().expect("temp dir");
+    let db_path = dir.path().join("eggpool.sqlite3");
+    let database = Database::open(DatabaseConfig {
+        path: db_path.to_string_lossy().into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations apply");
+
+    let mut config = Config::default();
+    config.database.path = db_path.to_string_lossy().into_owned();
+    let mut provider = ProviderConfig {
+        id: "provider-a".into(),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        protocols: vec!["openai".into()],
+        ..Default::default()
+    };
+    provider.accounts.push(AccountConfig {
+        name: "account-a".into(),
+        ..Default::default()
+    });
+    provider.static_models.push(ProviderStaticModelConfig {
+        id: "static-model".into(),
+        protocol: Some("openai".into()),
+        ..Default::default()
+    });
+    config.providers.insert("provider-a".into(), provider);
+
+    let base = "http://127.0.0.1:11300/v1";
+    let ids_for = |profile: eggpool_client_config::AgentIntegrationProfileV1| {
+        profile
+            .models
+            .into_iter()
+            .map(|model| model.public_id)
+            .collect::<Vec<_>>()
+    };
+
+    let consolidated =
+        build_integration_profile(&config, &database, base, Some(ExposureMode::Consolidated))
+            .await
+            .expect("consolidated profile");
+    assert_eq!(
+        ids_for(consolidated),
+        vec!["static-model".to_owned()],
+        "consolidated mode publishes canonical ids"
+    );
+
+    let separate =
+        build_integration_profile(&config, &database, base, Some(ExposureMode::Separate))
+            .await
+            .expect("separate profile");
+    assert_eq!(
+        ids_for(separate),
+        vec!["static-model/provider-a".to_owned()],
+        "separate mode qualifies every provider-model pair"
+    );
+
+    let legacy = build_integration_profile(&config, &database, base, None)
+        .await
+        .expect("fallback profile");
+    assert_eq!(
+        ids_for(legacy),
+        vec!["static-model/provider-a".to_owned()],
+        "no snapshot falls back to the legacy collapse_models=false shape"
+    );
+}
 
 fn context() -> IntegrationContext {
     IntegrationContext {
@@ -45,7 +127,7 @@ fn every_configsetup_target_has_a_real_renderer() {
     for target in Target::ALL {
         let model = resolve_model(target, None, &context, false)
             .unwrap_or_else(|_| panic!("{}", target.name()));
-        let rendered = render_target(target, &context, model.as_deref())
+        let rendered = render_target(target, &context.snippet_context(), model.as_deref())
             .unwrap_or_else(|_| panic!("{}", target.name()));
         assert!(!rendered.is_empty(), "{}", target.name());
     }
@@ -56,10 +138,20 @@ fn renderers_preserve_structured_and_shell_escaping() {
     let mut context = context();
     context.api_key = "ep_'secret\\tail".into();
     context.base_url = "https://example.invalid/\"v1".into();
-    let aider = render_target(Target::Aider, &context, Some("model with space")).expect("aider");
+    let aider = render_target(
+        Target::Aider,
+        &context.snippet_context(),
+        Some("model with space"),
+    )
+    .expect("aider");
     assert!(aider.contains("OPENAI_API_KEY="));
     assert!(aider.contains("secret"));
-    let codex = render_target(Target::Codex, &context, Some("model\"\\x")).expect("codex");
+    let codex = render_target(
+        Target::Codex,
+        &context.snippet_context(),
+        Some("model\"\\x"),
+    )
+    .expect("codex");
     assert!(codex.contains("env_key = \"EGGPOOL_API_KEY\""));
     assert!(codex.contains("model = \"model\\\"\\\\x\""));
 }
@@ -366,7 +458,7 @@ fn codex_catalog_parses_with_limits_reasoning_and_no_websocket_advertisement() {
             ..Default::default()
         },
     });
-    let catalog = build_codex_catalog_json(&ctx).expect("catalog");
+    let catalog = build_codex_catalog_json(&ctx.snippet_context()).expect("catalog");
     let count = validate_codex_catalog_json(&catalog, &ctx.api_key).expect("valid");
     assert_eq!(count, 2);
     let value: Value = serde_json::from_str(&catalog).expect("json");
@@ -399,7 +491,8 @@ fn codex_catalog_parses_with_limits_reasoning_and_no_websocket_advertisement() {
 
 #[test]
 fn opencode_provider_uses_responses_runtime_with_limits_and_env_key() {
-    let rendered = render_target(Target::Opencode, &context(), None).expect("opencode");
+    let rendered =
+        render_target(Target::Opencode, &context().snippet_context(), None).expect("opencode");
     assert!(rendered.contains("@ai-sdk/openai"));
     assert!(!rendered.contains("@ai-sdk/openai-compatible\""));
     assert!(rendered.contains("{env:EGGPOOL_API_KEY}"));

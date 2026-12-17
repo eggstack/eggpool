@@ -17,9 +17,9 @@ pub(in crate::server::dashboard) fn render_cache_page(
         .as_f64()
         .map(|v| format!("{:.1}%", v * 100.0))
         .unwrap_or_else(|| "—".to_owned());
-    let hit_rate = stats["cache_observability"]["cache_hit_ratio_known_only"]
+    let cache_read_share_pct = stats["cache_observability"]["cache_read_share_pct"]
         .as_f64()
-        .map(|v| format!("{:.1}%", v * 100.0))
+        .map(|v| format!("{v:.1}%"))
         .unwrap_or_else(|| "—".to_owned());
     let write_rate = stats["cache_observability"]["cache_write_rate"]
         .as_f64()
@@ -97,7 +97,7 @@ pub(in crate::server::dashboard) fn render_cache_page(
             "Cache write tokens",
             num(&["cache_observability", "cache_write_tokens_canonical"]),
         ),
-        ("Provider cache hit rate", "not collected".to_owned()),
+        ("Cache-read share", cache_read_share_pct.clone()),
         (
             "Cache write/warmup rate",
             stats["cache_observability"]["cache_write_rate"]
@@ -212,10 +212,10 @@ pub(in crate::server::dashboard) fn render_cache_page(
             "parse failure or unrecognized",
         ),
         runtime_metric_card(
-            "Provider cache hit rate",
-            &hit_rate,
+            "Cache-read share",
+            &cache_read_share_pct,
             &format!(
-                "read {} / eligible {} · write/warmup {} · {} reported",
+                "cache reads / (uncached input + cache reads) · read {} / prompt {} · write/warmup {} · {} reported",
                 num(&["cache_observability", "cache_read_tokens_canonical"]),
                 num(&["cache_observability", "cache_eligible_input_tokens"]),
                 write_rate,
@@ -233,14 +233,14 @@ pub(in crate::server::dashboard) fn render_cache_page(
     ]
     .concat();
     let reporting_table = format!(
-        "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Scrollable data table\">{DASHBOARD_TABLE_OPEN_COMPACT}<thead><tr><th data-priority=\"1\">Metric</th><th data-priority=\"2\">Value</th></tr></thead><tbody><tr><td>Total finalized requests</td><td class=\"num\">{}</td></tr><tr><td>Input tokens (all requests)</td><td class=\"num\">{}</td></tr><tr><td>Output tokens (all requests)</td><td class=\"num\">{}</td></tr><tr><td>Read tokens (canonical)</td><td class=\"num\">{}</td></tr><tr><td>Write tokens (canonical)</td><td class=\"num\">{}</td></tr><tr><td>Eligible input tokens (denominator)</td><td class=\"num\">{}</td></tr><tr><td>Provider cache hit rate</td><td class=\"num\">{}</td></tr><tr><td>Cache write/warmup rate</td><td class=\"num\">{}</td></tr><tr><td>Coverage (cache counters reported)</td><td class=\"num\">{}</td></tr><tr><td>Anthropic cache read</td><td class=\"num\">{}</td></tr><tr><td>Anthropic cache creation</td><td class=\"num\">{}</td></tr></tbody></table></div>",
+        "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Scrollable data table\">{DASHBOARD_TABLE_OPEN_COMPACT}<thead><tr><th data-priority=\"1\">Metric</th><th data-priority=\"2\">Value</th></tr></thead><tbody><tr><td>Total finalized requests</td><td class=\"num\">{}</td></tr><tr><td>Input tokens (all requests)</td><td class=\"num\">{}</td></tr><tr><td>Output tokens (all requests)</td><td class=\"num\">{}</td></tr><tr><td>Read tokens (canonical)</td><td class=\"num\">{}</td></tr><tr><td>Write tokens (canonical)</td><td class=\"num\">{}</td></tr><tr><td>Eligible input tokens (denominator)</td><td class=\"num\">{}</td></tr><tr><td>Cache-read share</td><td class=\"num\">{}</td></tr><tr><td>Cache write/warmup rate</td><td class=\"num\">{}</td></tr><tr><td>Coverage (cache counters reported)</td><td class=\"num\">{}</td></tr><tr><td>Anthropic cache read</td><td class=\"num\">{}</td></tr><tr><td>Anthropic cache creation</td><td class=\"num\">{}</td></tr></tbody></table></div>",
         num(&["cache_observability", "total_requests"]),
         num(&["cache_observability", "input_tokens_total"]),
         num(&["cache_observability", "output_tokens_total"]),
         num(&["cache_observability", "cache_read_tokens_canonical"]),
         num(&["cache_observability", "cache_write_tokens_canonical"]),
         num(&["cache_observability", "cache_eligible_input_tokens"]),
-        hit_rate,
+        cache_read_share_pct,
         write_rate,
         rate,
         num(&["cache_observability", "total_cache_read_input_tokens"]),

@@ -135,6 +135,13 @@ pub enum EndpointError {
         "Hard budget cannot be enforced: include a positive output cap supported by this API, and configure an operator tariff when a hard USD limit applies"
     )]
     BudgetNotEnforceable,
+    #[error("Insufficient prepaid balance or plan allowance")]
+    InsufficientFunds {
+        /// The account's default top-up amount, when one is configured.
+        topup_hint_microdollars: Option<i64>,
+    },
+    #[error("Model pricing is not configured")]
+    ModelNotPriced,
     #[error("Routing claim failed")]
     Claim,
     #[error("Provider attempt failed")]
@@ -204,6 +211,9 @@ impl EndpointError {
             Self::PrincipalChanged => StatusCode::UNAUTHORIZED,
             Self::ModelForbidden => StatusCode::FORBIDDEN,
             Self::BudgetExceeded | Self::BudgetNotEnforceable => StatusCode::TOO_MANY_REQUESTS,
+            // Funded accounting is a payment condition, not a rate limit: the
+            // client can resolve it by adding balance and retrying.
+            Self::InsufficientFunds { .. } => StatusCode::PAYMENT_REQUIRED,
             Self::NoEligibleRoute | Self::Attempt | Self::RoutingPolicyUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -217,7 +227,7 @@ impl EndpointError {
             Self::MissingProvider { .. } | Self::MissingWireProfile { .. } | Self::Internal => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
-            Self::PublicationConflict => StatusCode::CONFLICT,
+            Self::PublicationConflict | Self::ModelNotPriced => StatusCode::CONFLICT,
         }
     }
 }
@@ -247,6 +257,38 @@ pub fn endpoint_error_body(surface: ClientSurface, message: &str) -> Vec<u8> {
 /// Render stable machine-readable codes for budget and capability decisions
 /// while keeping the generic envelope used by other endpoint errors.
 pub fn endpoint_error_body_for(surface: ClientSurface, error: &EndpointError) -> Vec<u8> {
+    // The refusal carries one machine-readable fact the client acts on: how
+    // much the account would top up by default. It is a configuration amount,
+    // never an account balance, and it is omitted when nothing is configured.
+    if let EndpointError::InsufficientFunds {
+        topup_hint_microdollars,
+    } = error
+    {
+        let mut error_body = serde_json::Map::new();
+        error_body.insert(
+            "message".to_owned(),
+            json!("Insufficient prepaid balance or plan allowance"),
+        );
+        error_body.insert("code".to_owned(), json!("insufficient_balance"));
+        if let Some(hint) = topup_hint_microdollars {
+            error_body.insert("topup_hint_microdollars".to_owned(), json!(hint));
+        }
+        let value = if surface == ClientSurface::Messages {
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "Insufficient prepaid balance or plan allowance",
+                    "code": "insufficient_balance",
+                    "topup_hint_microdollars": topup_hint_microdollars,
+                }
+            })
+        } else {
+            json!({ "error": Value::Object(error_body) })
+        };
+        return serde_json::to_vec(&value)
+            .unwrap_or_else(|_| b"{\"error\":{\"type\":\"upstream_error\"}}".to_vec());
+    }
     let stable_code = match error {
         EndpointError::BudgetExceeded => Some(("budget_exceeded", "User budget limit reached")),
         EndpointError::BudgetNotEnforceable => Some((
@@ -267,6 +309,10 @@ pub fn endpoint_error_body_for(surface: ClientSurface, error: &EndpointError) ->
         EndpointError::InvalidEmbeddingRequest => Some((
             "invalid_embedding_request",
             "The embeddings request uses an unsupported encoding format",
+        )),
+        EndpointError::ModelNotPriced => Some((
+            "model_not_priced",
+            "This model is not priced by the operator",
         )),
         _ => None,
     };
@@ -628,6 +674,23 @@ impl InferenceState {
         )
     }
 
+    /// Distinct plain model ids with at least one enabled, known provider pair.
+    ///
+    /// This uses the same routing-policy and optional authorization snapshot as
+    /// the qualified discovery projection, without changing discovery itself.
+    pub fn servable_model_ids(
+        &self,
+        policy: &crate::routing_policy::RoutingPolicySnapshot,
+        authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+    ) -> Vec<String> {
+        servable_model_ids_from_pairs(
+            policy,
+            &self.known_providers,
+            &self.router.catalog_snapshot().provider_model_keys,
+            authorization,
+        )
+    }
+
     pub fn max_body_bytes(&self) -> usize {
         self.max_body_bytes
     }
@@ -646,6 +709,12 @@ impl InferenceState {
 
     pub fn model_policy_service(&self) -> Option<crate::model_policy::ModelPolicyService> {
         self.model_policy.clone()
+    }
+
+    /// The process-owned routing policy service, when the generation
+    /// attached one.
+    pub fn routing_policy_service(&self) -> Option<crate::routing_policy::RoutingPolicyService> {
+        self.routing_policy.clone()
     }
 }
 
@@ -670,6 +739,30 @@ pub struct ResolvedInference {
     pub virtual_resolution: Option<VirtualResolution>,
     pub selector_attempts: u32,
     pub selector_latency_ms: Option<f64>,
+    pub(crate) plan_rate_tier: crate::model_policy::ProfileRateTier,
+    pub(crate) prepaid_rate_tier: crate::model_policy::ProfileRateTier,
+}
+
+/// Admission policy facts resolved once, before the body is executed.
+#[derive(Clone, Default)]
+pub(crate) struct AdmissionContext {
+    pub(crate) policy: Option<std::sync::Arc<crate::model_policy::ModelPolicySnapshot>>,
+    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
+    /// The routing policy snapshot, when the fused admission read found
+    /// one that carries the revision it probed.
+    pub(crate) routing_policy: Option<std::sync::Arc<crate::routing_policy::RoutingPolicySnapshot>>,
+    /// Captured raw-body policy for selector-owned serialized request bodies.
+    pub(crate) raw_body_budget: Option<crate::request::resource_budget::RawBodyBudgetContext>,
+}
+
+/// The admission facts a coordinator forwards into durable publication.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdmissionBudget {
+    pub(crate) plan_rate_tier: crate::model_policy::ProfileRateTier,
+    pub(crate) prepaid_rate_tier: crate::model_policy::ProfileRateTier,
+    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
 }
 
 /// The one production endpoint decision made after bounded admission.
@@ -731,6 +824,12 @@ fn map_publication_error(error: super::PublicationError) -> EndpointError {
         super::PublicationError::PrincipalChanged => EndpointError::PrincipalChanged,
         super::PublicationError::BudgetExceeded => EndpointError::BudgetExceeded,
         super::PublicationError::BudgetNotEnforceable => EndpointError::BudgetNotEnforceable,
+        super::PublicationError::InsufficientFunds {
+            topup_hint_microdollars,
+        } => EndpointError::InsufficientFunds {
+            topup_hint_microdollars,
+        },
+        super::PublicationError::ModelNotPriced => EndpointError::ModelNotPriced,
         super::PublicationError::InvalidInput(_) => EndpointError::Admission,
         super::PublicationError::ClaimIdentity(_)
         | super::PublicationError::Claim(_)
@@ -832,30 +931,43 @@ async fn resolve_concrete(
     proxy_request_id: &str,
     attribution: Option<&crate::identity::RequestAttribution>,
     routing_policy: &Arc<crate::routing_policy::RoutingPolicySnapshot>,
+    raw_body_budget: Option<&crate::request::resource_budget::RawBodyBudgetContext>,
+    provided_policy: Option<&Arc<crate::model_policy::ModelPolicySnapshot>>,
 ) -> Result<ResolvedInference, EndpointError> {
     let model_value = model_field(parsed.object()?)?;
-    let policy = match attribution.and_then(|principal| principal.user_id.as_deref()) {
-        Some(user_id) => Some(
-            state
-                .model_policy
-                .as_ref()
-                .ok_or(EndpointError::Internal)?
-                .snapshot(user_id)
-                .await
-                .map_err(|error| match error {
-                    crate::model_policy::ModelPolicyError::UserUnavailable => {
-                        EndpointError::PrincipalChanged
-                    }
-                    crate::model_policy::ModelPolicyError::InvalidPolicyInput
-                    | crate::model_policy::ModelPolicyError::PreferredModelDenied
-                    | crate::model_policy::ModelPolicyError::DefaultProfileNotFound
-                    | crate::model_policy::ModelPolicyError::Database(_) => EndpointError::Internal,
-                })?,
-        ),
-        None => None,
+    // One snapshot per request: the middleware-resolved value wins so the
+    // rate buckets and the publication facts cannot observe two revisions.
+    let policy = match provided_policy {
+        Some(policy) => Some(Arc::clone(policy)),
+        None => match attribution.and_then(|principal| principal.user_id.as_deref()) {
+            Some(user_id) => Some(
+                state
+                    .model_policy
+                    .as_ref()
+                    .ok_or(EndpointError::Internal)?
+                    .snapshot(user_id)
+                    .await
+                    .map_err(|error| match error {
+                        crate::model_policy::ModelPolicyError::UserUnavailable => {
+                            EndpointError::PrincipalChanged
+                        }
+                        crate::model_policy::ModelPolicyError::InvalidPolicyInput
+                        | crate::model_policy::ModelPolicyError::PreferredModelDenied
+                        | crate::model_policy::ModelPolicyError::DefaultProfileNotFound
+                        | crate::model_policy::ModelPolicyError::Database(_) => {
+                            EndpointError::Internal
+                        }
+                    })?,
+            ),
+            None => None,
+        },
     };
-    let (requested_model, requested_provider) =
-        parse_provider_qualified_model(&model_value, &state.known_providers);
+    // An exact catalog id wins over the `model/provider` qualifier, so a model
+    // whose own id ends in a configured provider id is not silently
+    // reinterpreted as a different model on that provider.
+    let (requested_model, requested_provider) = state
+        .router
+        .resolve_model_reference(&model_value, &state.known_providers);
     ensure_model_allowed(
         policy.as_deref(),
         &requested_model,
@@ -889,9 +1001,17 @@ async fn resolve_concrete(
             virtual_resolution: None,
             selector_attempts: 0,
             selector_latency_ms: None,
+            plan_rate_tier: policy
+                .as_ref()
+                .map(|policy| policy.rate_tier())
+                .unwrap_or_default(),
+            prepaid_rate_tier: policy
+                .as_ref()
+                .map(|policy| policy.prepaid_rate_tier())
+                .unwrap_or_default(),
         });
     };
-    resolve_virtual(
+    let mut resolved = resolve_virtual(
         state,
         surface,
         parsed,
@@ -901,8 +1021,18 @@ async fn resolve_concrete(
         attribution,
         policy.as_deref(),
         routing_policy,
+        raw_body_budget,
     )
-    .await
+    .await?;
+    resolved.plan_rate_tier = policy
+        .as_ref()
+        .map(|policy| policy.rate_tier())
+        .unwrap_or_default();
+    resolved.prepaid_rate_tier = policy
+        .as_ref()
+        .map(|policy| policy.prepaid_rate_tier())
+        .unwrap_or_default();
+    Ok(resolved)
 }
 
 fn ensure_model_allowed(
@@ -945,6 +1075,7 @@ async fn resolve_virtual(
     attribution: Option<&crate::identity::RequestAttribution>,
     policy: Option<&crate::model_policy::ModelPolicySnapshot>,
     routing_policy: &Arc<crate::routing_policy::RoutingPolicySnapshot>,
+    raw_body_budget: Option<&crate::request::resource_budget::RawBodyBudgetContext>,
 ) -> Result<ResolvedInference, EndpointError> {
     // Build the early canonical view for the semantic prompt and affinity
     // identity. Admission here is bounded by the same body ceiling.
@@ -961,6 +1092,9 @@ async fn resolve_virtual(
     let selector = SemanticSelector::new(state.finite.clone(), known)
         .with_virtual_check(move |model| registry_virtual.is_virtual(model))
         .with_attribution(attribution.map(|principal| principal.selector_child(proxy_request_id)))
+        .with_raw_body_budget_context(raw_body_budget.map(|context| {
+            context.for_user_id(attribution.and_then(|principal| principal.user_id.as_deref()))
+        }))
         .with_routing_policy(Arc::clone(routing_policy));
     ensure_concrete_model_allowed(policy, &router.selector_model, &state.known_providers)?;
     if router.sticky
@@ -1085,6 +1219,8 @@ fn finish_virtual_resolution(
         }),
         selector_attempts,
         selector_latency_ms: None,
+        plan_rate_tier: Default::default(),
+        prepaid_rate_tier: Default::default(),
     })
 }
 
@@ -1114,14 +1250,13 @@ pub async fn execute_finite(
     }
 }
 
-/// Parse, classify, resolve, admit, and execute one inference request.  This
-/// is the only production entry point that decides finite versus streaming.
-pub(crate) async fn execute_embeddings_attributed(
+pub(crate) async fn execute_embeddings_attributed_with_context(
     state: &InferenceState,
     raw_body: Bytes,
     incoming_headers: HeaderMap,
     proxy_request_id: String,
     attribution: Option<crate::identity::RequestAttribution>,
+    context: AdmissionContext,
 ) -> Result<FiniteExecution, EndpointError> {
     use crate::request::embeddings::{
         EmbeddingRequest, EmbeddingRequestError, MAX_EMBEDDING_BODY_BYTES,
@@ -1161,6 +1296,8 @@ pub(crate) async fn execute_embeddings_attributed(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.raw_body_budget.as_ref(),
+        context.policy.as_ref(),
     )
     .await?;
     if resolved.virtual_resolution.is_some() {
@@ -1171,6 +1308,9 @@ pub(crate) async fn execute_embeddings_attributed(
     let mut routing_facts =
         RoutingRequestFacts::from_model_id(&embedding.model, &state.known_providers);
     routing_facts.provider_id = resolved.provider_id;
+    // Route exactly the model the resolver chose: an exact catalog id keeps
+    // its full spelling even when its final segment names a provider.
+    routing_facts.canonical_model_id = embedding.model.clone();
     routing_facts.requested_protocol = Some("openai".into());
     routing_facts.client_protocol = Some("openai_embeddings".into());
     // Routing still selects an OpenAI-compatible account. The operation label
@@ -1189,6 +1329,12 @@ pub(crate) async fn execute_embeddings_attributed(
     routing_facts.budget_input_worst_case_tokens = input_bytes;
     routing_facts.budget_requested_output_tokens = Some(1);
     routing_facts.routing_policy = Some(routing_policy);
+    let budget = AdmissionBudget {
+        plan_rate_tier: resolved.plan_rate_tier,
+        prepaid_rate_tier: resolved.prepaid_rate_tier,
+        token_rate: context.token_rate.clone(),
+        predicted_source: context.predicted_source,
+    };
     state
         .finite
         .execute_embedding_admitted(
@@ -1198,6 +1344,7 @@ pub(crate) async fn execute_embeddings_attributed(
             embedding,
             routing_facts,
             attribution,
+            budget,
         )
         .await
         .map_err(map_finite_error)
@@ -1234,6 +1381,33 @@ pub(crate) async fn execute_endpoint_attributed(
     proxy_request_id: String,
     attribution: Option<crate::identity::RequestAttribution>,
 ) -> Result<EndpointExecution, EndpointError> {
+    execute_endpoint_attributed_with_context(
+        state,
+        surface,
+        raw_body,
+        incoming_headers,
+        session_header,
+        proxy_request_id,
+        attribution,
+        AdmissionContext::default(),
+    )
+    .await
+}
+
+/// The attributed entry point that also carries the admission context resolved
+/// before the body was read. It forwards the unchanged adapter envelope, so the
+/// parameter count is inherent to the two seams it joins.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_endpoint_attributed_with_context(
+    state: &InferenceState,
+    surface: ClientSurface,
+    raw_body: Bytes,
+    incoming_headers: HeaderMap,
+    session_header: Option<String>,
+    proxy_request_id: String,
+    attribution: Option<crate::identity::RequestAttribution>,
+    context: AdmissionContext,
+) -> Result<EndpointExecution, EndpointError> {
     let parsed = parse_request_body_off_thread(raw_body, state.max_body_bytes)
         .await
         .map_err(|error| match error {
@@ -1244,8 +1418,13 @@ pub(crate) async fn execute_endpoint_attributed(
         })?;
     let stream = stream_flag(parsed.object()?)?;
     // One snapshot per request: resolved before the selector so the internal
-    // dispatch and the concrete facts share the same immutable Arc.
-    let routing_policy = state.routing_policy_snapshot().await?;
+    // dispatch and the concrete facts share the same immutable Arc. The
+    // admission read already probed the routing revision, so a cached
+    // snapshot that carries it is served without a second probe.
+    let routing_policy = match context.routing_policy.clone() {
+        Some(snapshot) => snapshot,
+        None => state.routing_policy_snapshot().await?,
+    };
     let resolved = resolve_concrete(
         state,
         surface,
@@ -1254,6 +1433,8 @@ pub(crate) async fn execute_endpoint_attributed(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.raw_body_budget.as_ref(),
+        context.policy.as_ref(),
     )
     .await?;
     let admitted = admit_resolved(
@@ -1266,8 +1447,18 @@ pub(crate) async fn execute_endpoint_attributed(
         return Err(EndpointError::Admission);
     }
     let mut routing_facts = admitted.routing_facts(state.routing_inputs(surface));
+    // Route exactly the model the resolver chose, with the provider pin it
+    // chose: re-parsing the concrete id could re-split an exact catalog id
+    // whose final segment names a provider.
+    routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
+    let budget = AdmissionBudget {
+        plan_rate_tier: resolved.plan_rate_tier,
+        prepaid_rate_tier: resolved.prepaid_rate_tier,
+        token_rate: context.token_rate.clone(),
+        predicted_source: context.predicted_source,
+    };
     if stream {
         let request = StreamRequest::from_admitted(
             proxy_request_id,
@@ -1284,10 +1475,10 @@ pub(crate) async fn execute_endpoint_attributed(
             Some(attribution) => {
                 state
                     .streaming
-                    .execute_attributed(request, attribution)
+                    .execute_attributed_with_budget(request, attribution, budget)
                     .await
             }
-            None => state.streaming.execute(request).await,
+            None => state.streaming.execute_with_budget(request, budget).await,
         }
         .map_err(map_stream_error)?;
         Ok(EndpointExecution::Stream(
@@ -1307,8 +1498,13 @@ pub(crate) async fn execute_endpoint_attributed(
         // mapper already classifies as `Admission`.
         .map_err(map_finite_error)?;
         let execution = match attribution {
-            Some(attribution) => state.finite.execute_attributed(request, attribution).await,
-            None => state.finite.execute(request).await,
+            Some(attribution) => {
+                state
+                    .finite
+                    .execute_attributed_with_budget(request, attribution, budget)
+                    .await
+            }
+            None => state.finite.execute_with_budget(request, budget).await,
         }
         .map_err(map_finite_error)?;
         Ok(EndpointExecution::Finite(
@@ -1356,6 +1552,27 @@ pub(crate) async fn execute_compact_finite_attributed(
     proxy_request_id: String,
     attribution: Option<crate::identity::RequestAttribution>,
 ) -> Result<(FiniteExecution, Option<VirtualResolution>), EndpointError> {
+    execute_compact_finite_attributed_with_context(
+        state,
+        raw_body,
+        incoming_headers,
+        session_header,
+        proxy_request_id,
+        attribution,
+        AdmissionContext::default(),
+    )
+    .await
+}
+
+pub(crate) async fn execute_compact_finite_attributed_with_context(
+    state: &InferenceState,
+    raw_body: Bytes,
+    incoming_headers: HeaderMap,
+    session_header: Option<String>,
+    proxy_request_id: String,
+    attribution: Option<crate::identity::RequestAttribution>,
+    context: AdmissionContext,
+) -> Result<(FiniteExecution, Option<VirtualResolution>), EndpointError> {
     const SURFACE: ClientSurface = ClientSurface::Responses;
     let parsed = parse_request_body_off_thread(raw_body, state.max_body_bytes)
         .await
@@ -1385,6 +1602,8 @@ pub(crate) async fn execute_compact_finite_attributed(
         &proxy_request_id,
         attribution.as_ref(),
         &routing_policy,
+        context.raw_body_budget.as_ref(),
+        context.policy.as_ref(),
     )
     .await?;
     let compact = admit_compact_parsed_request(
@@ -1403,8 +1622,16 @@ pub(crate) async fn execute_compact_finite_attributed(
         return Err(EndpointError::BodyTooLarge);
     }
     let mut routing_facts = compact.routing_facts(state.routing_inputs(SURFACE));
+    // Same rule as the ordinary path: the resolver's own model and pin.
+    routing_facts.canonical_model_id = resolved.concrete_model.clone();
     routing_facts.provider_id = resolved.provider_id.clone();
     routing_facts.routing_policy = Some(routing_policy);
+    let budget = AdmissionBudget {
+        plan_rate_tier: resolved.plan_rate_tier,
+        prepaid_rate_tier: resolved.prepaid_rate_tier,
+        token_rate: context.token_rate.clone(),
+        predicted_source: context.predicted_source,
+    };
     let execution = state
         .finite
         .execute_compact_admitted(
@@ -1414,6 +1641,7 @@ pub(crate) async fn execute_compact_finite_attributed(
             compact,
             routing_facts,
             attribution,
+            budget,
         )
         .await
         .map_err(map_finite_error)?;
@@ -1663,8 +1891,29 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     ));
     let wire = WireRuntime::embedded().map_err(|error| format!("wire runtime failed: {error}"))?;
     let attempts = AttemptBuilder::new(client_pool, wire.clone());
-    let publication = PublicationService::new(database.clone());
-    let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database.clone()));
+    let paid_profile =
+        config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
+    let accounting_enabled = config.billing.allowance_accounting;
+    // Settlement recording stays owned by the paid profile; accounting only
+    // widens the admission price snapshot (ADR-0015 decision 5).
+    let topup_defaults = config.payments.topup_configured().then_some((
+        config.payments.default_amount_microdollars,
+        config.payments.auto_topup_threshold_microdollars,
+    ));
+    let publication = PublicationService::new(database.clone())
+        .with_billing_enabled(paid_profile)
+        .with_accounting(
+            accounting_enabled,
+            config
+                .payments
+                .checkout_configured()
+                .then_some(config.payments.default_amount_microdollars),
+        );
+    let supervisor = FinalizationSupervisor::new(
+        DurableFinalizer::new(database.clone())
+            .with_settlement_enabled(paid_profile)
+            .with_accounting(accounting_enabled, topup_defaults),
+    );
     let mut providers: BTreeMap<String, ProviderConfig> = BTreeMap::new();
     for (provider_id, provider) in &config.providers {
         providers.insert(provider_id.clone(), provider.clone());
@@ -1711,8 +1960,9 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         config.server.max_request_body_bytes as usize,
         router,
         Some(catalog_service),
-        Some(crate::model_policy::ModelPolicyService::new(
+        Some(crate::model_policy::ModelPolicyService::for_generation(
             database.clone(),
+            config,
         )),
     )
     .with_routing_policy(crate::routing_policy::RoutingPolicyService::new(
@@ -1733,23 +1983,54 @@ fn qualified_model_ids(
 ) -> Vec<String> {
     let mut models = Vec::new();
     // The catalog producer emits `(model_id, provider_id)`; see
-    // `ModelCatalogCache::provider_model_key_pairs`. Do not swap this
-    // destructure: the pre-existing status aggregation reads the same order.
+    // `ModelCatalogCache::provider_model_key_pairs`. Keep this tuple order.
     for (model_id, provider_id) in pairs {
-        if !known_providers.contains(provider_id) {
-            continue;
+        if provider_model_pair_is_eligible(
+            model_id,
+            provider_id,
+            policy,
+            known_providers,
+            authorization,
+        ) {
+            models.push(format!("{model_id}/{provider_id}"));
         }
-        if !policy.model_enabled(provider_id, model_id) {
-            continue;
-        }
-        if let Some(authorization) = authorization
-            && !authorization.allows(model_id, Some(provider_id))
-        {
-            continue;
-        }
-        models.push(format!("{model_id}/{provider_id}"));
     }
     models
+}
+
+pub(crate) fn servable_model_ids_from_pairs(
+    policy: &crate::routing_policy::RoutingPolicySnapshot,
+    known_providers: &BTreeSet<String>,
+    pairs: &[(String, String)],
+    authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+) -> Vec<String> {
+    pairs
+        .iter()
+        .filter(|(model_id, provider_id)| {
+            provider_model_pair_is_eligible(
+                model_id,
+                provider_id,
+                policy,
+                known_providers,
+                authorization,
+            )
+        })
+        .map(|(model_id, _)| model_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn provider_model_pair_is_eligible(
+    model_id: &str,
+    provider_id: &str,
+    policy: &crate::routing_policy::RoutingPolicySnapshot,
+    known_providers: &BTreeSet<String>,
+    authorization: Option<&crate::model_policy::ModelPolicySnapshot>,
+) -> bool {
+    known_providers.contains(provider_id)
+        && policy.model_enabled(provider_id, model_id)
+        && authorization.is_none_or(|snapshot| snapshot.allows(model_id, Some(provider_id)))
 }
 
 /// Compile all immutable provider wire candidates before allocating the
@@ -1912,6 +2193,26 @@ mod routing_policy_projection_tests {
     }
 
     #[test]
+    fn servable_projection_returns_unique_plain_ids_from_enabled_known_pairs() {
+        let pairs = catalog_pairs(&[
+            ("account-a", "provider-a", "model-a"),
+            ("account-b", "provider-b", "model-a"),
+            ("account-c", "provider-a", "model-b"),
+            ("account-d", "provider-c", "model-c"),
+        ]);
+        let policy = crate::routing_policy::RoutingPolicySnapshot::from_rows(policy_rows(&[(
+            "provider-a",
+            "model-b",
+        )]));
+        let known = BTreeSet::from(["provider-a".to_owned(), "provider-b".to_owned()]);
+        assert_eq!(
+            servable_model_ids_from_pairs(&policy, &known, &pairs, None),
+            vec!["model-a".to_owned()],
+            "multiple enabled pairs deduplicate, disabled pairs and unknown providers drop"
+        );
+    }
+
+    #[test]
     fn separate_projection_formats_qualified_ids_and_drops_disabled_pairs() {
         let pairs = catalog_pairs(&[
             ("account-a", "provider-a", "model-a"),
@@ -1967,5 +2268,71 @@ mod routing_policy_projection_tests {
             vec!["model-a/provider-a".to_owned()],
             "the helper is projection-only; mode selection happens in the caller"
         );
+    }
+}
+
+#[cfg(test)]
+mod insufficient_funds_refusal_tests {
+    use super::{ClientSurface, EndpointError, endpoint_error_body_for, map_publication_error};
+    use axum::http::StatusCode;
+    use serde_json::Value;
+
+    fn body(surface: ClientSurface, error: &EndpointError) -> Value {
+        serde_json::from_slice(&endpoint_error_body_for(surface, error))
+            .expect("the refusal body is JSON")
+    }
+
+    /// An unfunded admission is a payment condition, not a rate limit and not a
+    /// provider failure: it answers `402`, names one stable code, and carries
+    /// the configured default top-up amount only when one exists.
+    #[test]
+    fn the_refusal_is_a_402_with_a_stable_code_and_an_optional_hint() {
+        let funded_error = EndpointError::InsufficientFunds {
+            topup_hint_microdollars: Some(20_000_000),
+        };
+        assert_eq!(funded_error.status(), StatusCode::PAYMENT_REQUIRED);
+        let chat = body(ClientSurface::ChatCompletions, &funded_error);
+        assert_eq!(chat["error"]["code"], "insufficient_balance");
+        assert_eq!(chat["error"]["topup_hint_microdollars"], 20_000_000);
+        assert_eq!(
+            chat["error"]["message"],
+            "Insufficient prepaid balance or plan allowance"
+        );
+
+        let bare = EndpointError::InsufficientFunds {
+            topup_hint_microdollars: None,
+        };
+        assert_eq!(bare.status(), StatusCode::PAYMENT_REQUIRED);
+        let bare_body = body(ClientSurface::ChatCompletions, &bare);
+        assert_eq!(bare_body["error"]["code"], "insufficient_balance");
+        assert!(
+            bare_body["error"].get("topup_hint_microdollars").is_none(),
+            "an unconfigured amount is omitted, never zero-filled: {bare_body}"
+        );
+
+        let messages = body(ClientSurface::Messages, &funded_error);
+        assert_eq!(messages["type"], "error");
+        assert_eq!(messages["error"]["code"], "insufficient_balance");
+        assert_eq!(messages["error"]["topup_hint_microdollars"], 20_000_000);
+    }
+
+    #[test]
+    fn an_unpriced_model_is_a_secret_free_conflict_with_a_stable_code() {
+        let error = map_publication_error(crate::coordinator::PublicationError::ModelNotPriced);
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        for surface in [ClientSurface::ChatCompletions, ClientSurface::Messages] {
+            let encoded = endpoint_error_body_for(surface, &error);
+            let text = String::from_utf8(encoded.clone()).expect("JSON is UTF-8");
+            let body: Value = serde_json::from_slice(&encoded).expect("JSON error body");
+            let envelope = &body["error"];
+            assert_eq!(envelope["code"], "model_not_priced");
+            assert_eq!(
+                envelope["message"],
+                "This model is not priced by the operator"
+            );
+            assert!(!text.contains("model-a"));
+            assert!(!text.contains("credential"));
+            assert!(!text.contains("microdollars"));
+        }
     }
 }

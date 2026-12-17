@@ -98,6 +98,7 @@ Request publication/finalization continue to own their current transactions. Det
 - M008 is closed rejected. M009 is a documentation-only corrective pass and has no runtime dependency.
 - M010 is closed rejected after the schema/index/consumer inventory, failure and backup/read-plane analysis, and isolated transaction-shape prototype. Any future split remains unready until the product contract explicitly resolves finite history retention and analytics-outage admission behavior; a separate architecture/ADR and implementation/physical-qualification plan would then be required.
 - M011 closed after reconciling the residual M008/M009/M010 roadmap lifecycle drift. It did not reopen persistence architecture or alter runtime behavior.
+- The storage read-isolation promise is resolved by `deployment-capacity` M005 under the accepted ADR-0038 Option A: `database.worker_threads` left the configuration surface, its reload row, and the operator documents, and the loader tolerates the retired key for the 0.9.0 release without acting on its value. Production remains one connection, one serialized gate, one worker; no storage topology changed.
 
 ## 7. Milestones
 
@@ -482,7 +483,7 @@ Exit conditions:
 
 ## 8. Cross-cutting requirements
 
-Storage and migration: this roadmap authorizes no schema change. WAL/NORMAL and the current schema (migration chain v1–v69) remain authoritative.
+Storage and migration: this roadmap authorizes no table or column change; the schema chain v1–v87 includes the additive index-only migration recorded by deployment-capacity M011. WAL/NORMAL and the current schema remain authoritative.
 
 Protocol and compatibility: no HTTP, wire, CLI, config, or public Rust API change.
 

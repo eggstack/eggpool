@@ -15,6 +15,11 @@ mod semantic;
 mod streaming;
 mod wire_resolver;
 
+// The routing owner exposes its servable projection so the operator
+// surfaces read the same set the public pages read, rather than a second
+// definition of what this instance can serve.
+pub(crate) use endpoints::servable_model_ids_from_pairs;
+
 pub use attempt::{
     AttemptBuilder, AttemptError, AttemptInput, AttemptPreparation, PreparedUpstreamAttempt,
     UpstreamResponseEvidence,
@@ -39,7 +44,7 @@ pub use finite::{
 pub use publication::{
     FinalizationIdentity, PostCommitInterruption, PublicationError, PublicationFaultInjector,
     PublicationInput, PublicationOutcome, PublicationService, PublicationStage, PublishedAttempt,
-    RuntimePublicationReceipt, budget_proof_for_claim,
+    RuntimePublicationReceipt, budget_proof_for_claim, spend_source_disagreements,
 };
 
 pub use reconciliation::{
@@ -58,17 +63,18 @@ pub use streaming::{
     StreamingCoordinator, StreamingCoordinatorError, StreamingExecution,
 };
 
+pub(crate) use endpoints::{
+    AdmissionContext, build_inference_state_with_shared,
+    build_inference_state_with_shared_and_accounts, compile_provider_profiles,
+    execute_compact_finite_attributed_with_context, execute_embeddings_attributed_with_context,
+    execute_endpoint_attributed_with_context,
+};
 pub use endpoints::{
     EndpointError, EndpointExecution, InferenceOperation, InferenceOutcome, InferenceState,
     ResolvedInference, VirtualResolution, build_stream_response_headers, endpoint_error_body,
     endpoint_error_body_for, execute_compact_finite, execute_endpoint, execute_finite,
     execute_stream, new_proxy_request_id, parse_provider_qualified_model,
     validate_responses_stateless,
-};
-pub(crate) use endpoints::{
-    build_inference_state_with_shared, build_inference_state_with_shared_and_accounts,
-    compile_provider_profiles, execute_compact_finite_attributed, execute_embeddings_attributed,
-    execute_endpoint_attributed,
 };
 pub(crate) use finalization::release_claim;
 pub use semantic::{

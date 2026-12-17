@@ -1,0 +1,5 @@
+Member audit1 created; the user must change the temporary password at first login.
+Issue a personal inference token with `eggpool users token audit1`.
+Managed access is active and the legacy shared key is rejected. For configuration hygiene, remove server.api_key/api_key_env and set dashboard.public = false.
+Password reset for audit1; existing API credentials were revoked.
+Model policy profile assigned to audit1.

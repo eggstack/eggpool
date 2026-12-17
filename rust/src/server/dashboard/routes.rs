@@ -4,6 +4,15 @@ pub(in crate::server) async fn overview(
     State(state): State<AppState>,
     Query(query): Query<PeriodQuery>,
 ) -> Response {
+    overview_page(state, query).await
+}
+
+/// The overview page without the query extractor.
+///
+/// The front door renders the console for a signed-in operator, so the page
+/// body must be reachable from a handler that has already decided which
+/// surface answers.
+pub(in crate::server) async fn overview_page(state: AppState, query: PeriodQuery) -> Response {
     let period = match normalize_period(query.period.as_deref()) {
         Ok(period) => period,
         Err(response) => return *response,
@@ -96,8 +105,10 @@ pub(in crate::server) async fn models_page(
 
 pub(in crate::server) async fn model_detail_page(
     State(state): State<AppState>,
+    session: Option<Extension<crate::web_session::Principal>>,
     AxumPath(model_id): AxumPath<String>,
     Query(query): Query<PeriodQuery>,
+    headers: HeaderMap,
 ) -> Response {
     let model_id = model_id.trim_start_matches('/');
     let period = match normalize_period(query.period.as_deref()) {
@@ -118,7 +129,25 @@ pub(in crate::server) async fn model_detail_page(
         crate::operations::operator::list_compact_model_observations(&state.database, model_id)
             .await
             .unwrap_or_default();
-    let body = render_model_detail(model_id, model_info.as_ref(), &observations);
+    // The operator's facts form is offered to an administrator only, and it
+    // carries the session's own request token. The page itself is part of the
+    // dashboard the public read-only mode serves, so it renders without a
+    // session rather than refusing: the session decides only whether the form
+    // is offered. Extracting it mandatorily made the page answer
+    // "missing request extension" on exactly the requests this mode allows.
+    let facts_form = session.as_ref().and_then(|Extension(session)| {
+        super::admin::admin_only(session).then(|| {
+            crate::web_session::csrf_cookie_value(&headers)
+                .filter(|token| crate::web_session::verify_csrf(session, token))
+                .unwrap_or_default()
+        })
+    });
+    let body = render_model_detail(
+        model_id,
+        model_info.as_ref(),
+        &observations,
+        facts_form.as_deref(),
+    );
     let title_model_id = model_info
         .as_ref()
         .and_then(|info| info["detail"]["display_name"].as_str())
@@ -460,6 +489,29 @@ pub(super) async fn dashboard_data_page_with_options(
     } else {
         Vec::new()
     };
+    // The redistribution attestation is a configuration fact, not a durable
+    // one, so it is read from the published generation's own configuration
+    // snapshot rather than from the database.
+    let attested_accounts = if active_nav == "accounts" {
+        state
+            .runtime
+            .acquire()
+            .await
+            .ok()
+            .map(|lease| {
+                lease
+                    .generation()
+                    .config()
+                    .all_accounts()
+                    .into_iter()
+                    .filter(|account| account.redistribution_approved)
+                    .map(|account| account.name.clone())
+                    .collect::<std::collections::BTreeSet<String>>()
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let provider_priorities = if active_nav == "models" {
         state
             .runtime
@@ -578,6 +630,7 @@ pub(super) async fn dashboard_data_page_with_options(
         show_disabled,
         &model_filters,
         &health_snapshots,
+        &attested_accounts,
         &provider_priorities,
         timeseries_projection.as_ref(),
         &routing_trace,

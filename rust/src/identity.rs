@@ -23,6 +23,9 @@ const MAX_PASSWORD_BYTES: usize = 1024;
 const MIN_PASSWORD_BYTES: usize = 12;
 const HASH_CONCURRENCY: usize = 2;
 
+/// Longest a caller waits for a hashing permit before the refusal is typed.
+const HASH_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 static HASH_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static FAILED_TOKEN_DIGESTS: OnceLock<Mutex<VecDeque<(String, Instant)>>> = OnceLock::new();
 static DUMMY_PASSWORD_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
@@ -114,48 +117,101 @@ impl std::fmt::Debug for SecurityEventAuditEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UserRequestSummary {
+    pub id: i64,
     pub proxy_request_id: Option<String>,
     pub model_id: String,
-    pub provider_id: String,
+    pub credential_label: Option<String>,
     pub status: String,
+    pub status_code: Option<i64>,
+    pub error_class: Option<String>,
     pub started_at: String,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cost_microdollars: i64,
+    pub upstream_latency_ms: Option<f64>,
+    pub first_byte_ms: Option<i64>,
+    pub streamed: bool,
+    pub retry_count: i64,
+    pub principal_kind: String,
 }
 
-/// Return a bounded, content-free request history for one user. Internal
-/// selector children are excluded so downstream callers see logical requests.
+/// Return one user's bounded logical request history, newest first.
+///
+/// The cursor is the last row's (started_at, id) pair from the preceding
+/// page. Internal selector children are excluded from this projection.
 pub async fn recent_user_requests(
     database: &Database,
     user_id: &str,
     limit: usize,
+    cursor: Option<(String, i64)>,
 ) -> Result<Vec<UserRequestSummary>, IdentityError> {
     let user_id = user_id.to_owned();
     let limit = limit.clamp(1, 500) as i64;
     database
         .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT proxy_request_id, model_id, provider_id, status, started_at, \
-                        COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
-                        COALESCE(cost_microdollars, 0) \
-                 FROM requests WHERE user_id = ?1 AND request_kind = 'logical' \
-                 ORDER BY started_at DESC, id DESC LIMIT ?2",
-            )?;
-            let rows = statement.query_map((user_id, limit), |row| {
+            let sql = if cursor.is_some() {
+                r#"SELECT r.id, r.proxy_request_id, r.model_id, user_credentials.label,
+                          r.status, r.status_code, r.error_class, r.started_at,
+                          COALESCE(r.input_tokens, 0), COALESCE(r.output_tokens, 0),
+                          COALESCE(r.cost_microdollars, 0), r.upstream_latency_ms,
+                          r.first_byte_ms, r.streamed, r.retry_count, r.principal_kind
+                   FROM requests AS r
+                   LEFT JOIN user_credentials
+                     ON user_credentials.id = r.credential_id
+                    AND user_credentials.user_id = r.user_id
+                   WHERE r.user_id = ?1 AND r.request_kind = 'logical'
+                     AND (r.started_at < ?2 OR (r.started_at = ?3 AND r.id < ?4))
+                   ORDER BY r.started_at DESC, r.id DESC LIMIT ?5"#
+            } else {
+                r#"SELECT r.id, r.proxy_request_id, r.model_id, user_credentials.label,
+                          r.status, r.status_code, r.error_class, r.started_at,
+                          COALESCE(r.input_tokens, 0), COALESCE(r.output_tokens, 0),
+                          COALESCE(r.cost_microdollars, 0), r.upstream_latency_ms,
+                          r.first_byte_ms, r.streamed, r.retry_count, r.principal_kind
+                   FROM requests AS r
+                   LEFT JOIN user_credentials
+                     ON user_credentials.id = r.credential_id
+                    AND user_credentials.user_id = r.user_id
+                   WHERE r.user_id = ?1 AND r.request_kind = 'logical'
+                   ORDER BY r.started_at DESC, r.id DESC LIMIT ?2"#
+            };
+            let mut statement = connection.prepare(sql)?;
+            let map_row = |row: &tokio_rusqlite::rusqlite::Row<'_>|
+                -> tokio_rusqlite::rusqlite::Result<UserRequestSummary> {
                 Ok(UserRequestSummary {
-                    proxy_request_id: row.get(0)?,
-                    model_id: row.get(1)?,
-                    provider_id: row.get(2)?,
-                    status: row.get(3)?,
-                    started_at: row.get(4)?,
-                    input_tokens: row.get(5)?,
-                    output_tokens: row.get(6)?,
-                    cost_microdollars: row.get(7)?,
+                    id: row.get(0)?,
+                    proxy_request_id: row.get(1)?,
+                    model_id: row.get(2)?,
+                    credential_label: row.get(3)?,
+                    status: row.get(4)?,
+                    status_code: row.get(5)?,
+                    error_class: row.get(6)?,
+                    started_at: row.get(7)?,
+                    input_tokens: row.get(8)?,
+                    output_tokens: row.get(9)?,
+                    cost_microdollars: row.get(10)?,
+                    upstream_latency_ms: row.get(11)?,
+                    first_byte_ms: row.get(12)?,
+                    streamed: row.get(13)?,
+                    retry_count: row.get(14)?,
+                    principal_kind: row.get(15)?,
                 })
-            })?;
+            };
+            let rows = match cursor {
+                Some((cursor_started_at, cursor_id)) => statement.query_map(
+                    (
+                        user_id,
+                        cursor_started_at.as_str(),
+                        cursor_started_at.as_str(),
+                        cursor_id,
+                        limit,
+                    ),
+                    map_row,
+                )?,
+                None => statement.query_map((user_id, limit), map_row)?,
+            };
             rows.collect::<Result<Vec<_>, _>>()
         })
         .await
@@ -1139,13 +1195,13 @@ enum AdminMutation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ManagedTransition {
+pub(crate) enum ManagedTransition {
     Changed,
     AlreadyManaged,
     Invalid,
 }
 
-fn transition_to_managed(
+pub(crate) fn transition_to_managed(
     connection: &tokio_rusqlite::rusqlite::Connection,
 ) -> Result<ManagedTransition, tokio_rusqlite::rusqlite::Error> {
     let changed = connection.execute(
@@ -1432,6 +1488,60 @@ pub async fn access_state(database: &Database) -> Result<String, IdentityError> 
                 [],
                 |row| row.get(0),
             )
+        })
+        .await
+        .map_err(IdentityError::Database)
+}
+
+/// The access state and, when the caller allows it, the personal credential,
+/// read in one gate acquisition.
+///
+/// The legacy shared key is a server-layer policy: the caller decides
+/// whether the access state it reads permits a personal credential, so this
+/// module never learns which access state means legacy and never widens a
+/// credential check on its own. A caller that must not verify a credential
+/// passes no token, and a caller whose access state refuses one has its
+/// token left unverified exactly as it was before.
+///
+/// The credential keeps its own throttle and failure bookkeeping: a token
+/// that does not resolve is remembered in the failure cache here, in the
+/// same place the standalone verification remembers it.
+/// Read access state and an optional personal credential using a connection
+/// owned by the request-path composer. The caller keeps the acquisition; this
+/// owner keeps the access and credential statements and failure bookkeeping.
+pub(crate) fn access_state_and_principal_with(
+    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    token: Option<&str>,
+    may_verify_credential: impl Fn(&str) -> bool,
+) -> Result<(String, Option<AuthenticatedPrincipal>), tokio_rusqlite::rusqlite::Error> {
+    let candidate = token.and_then(personal_token_candidate);
+    let access_state: String = connection.query_row(
+        "SELECT state FROM user_access_state WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let principal = match candidate {
+        Some((selector, expected)) if may_verify_credential(&access_state) => {
+            if failed_token_recently_seen(&expected) {
+                None
+            } else {
+                verify_api_token_principal_with(connection, &selector, &expected)?
+            }
+        }
+        _ => None,
+    };
+    Ok((access_state, principal))
+}
+
+pub async fn access_state_and_principal(
+    database: &Database,
+    token: Option<&str>,
+    may_verify_credential: impl Fn(&str) -> bool + Send + 'static,
+) -> Result<(String, Option<AuthenticatedPrincipal>), IdentityError> {
+    let token = token.map(str::to_owned);
+    database
+        .call_with_read_kind(crate::db::ReadKind::Credential, move |connection| {
+            access_state_and_principal_with(connection, token.as_deref(), may_verify_credential)
         })
         .await
         .map_err(IdentityError::Database)
@@ -1726,56 +1836,79 @@ pub async fn verify_api_token_principal(
     database: &Database,
     token: &str,
 ) -> Result<Option<AuthenticatedPrincipal>, IdentityError> {
-    let Some(rest) = token.strip_prefix("epk1_") else {
+    let Some((selector, expected)) = personal_token_candidate(token) else {
         return Ok(None);
     };
-    let Some((selector, _secret)) = rest.split_once('_') else {
+    if failed_token_recently_seen(&expected) {
         return Ok(None);
-    };
+    }
+    let selector_for_db = selector.clone();
+    database
+        .call(move |connection| {
+            verify_api_token_principal_with(connection, &selector_for_db, &expected)
+        })
+        .await
+        .map_err(IdentityError::Database)
+}
+
+/// The selector and digest a personal token resolves to.
+///
+/// The parse is pure: it consults no cache and writes none, so a caller may
+/// decide whether the credential is worth verifying before the token's
+/// failure history is read.
+fn personal_token_candidate(token: &str) -> Option<(String, String)> {
+    let rest = token.strip_prefix("epk1_")?;
+    let (selector, _secret) = rest.split_once('_')?;
     if selector.len() != 16
         || !selector.bytes().all(|byte| byte.is_ascii_hexdigit())
         || token.len() > 128
     {
-        return Ok(None);
+        return None;
     }
-    let failed_digest = digest(token);
-    if failed_token_recently_seen(&failed_digest) {
-        return Ok(None);
-    }
-    let selector = selector.to_owned();
-    let expected = failed_digest.clone();
-    database.call(move |connection| {
-        let stored: Option<(String, String, String, String, i64)> = connection.query_row(
+    Some((selector.to_owned(), digest(token)))
+}
+
+/// The credential verification itself, over a connection the caller holds.
+///
+/// The caller owns the acquisition, so this module keeps the statement and
+/// the failure bookkeeping but never opens a gate of its own.
+fn verify_api_token_principal_with(
+    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    selector: &str,
+    expected_digest: &str,
+) -> Result<Option<AuthenticatedPrincipal>, tokio_rusqlite::rusqlite::Error> {
+    let stored: Option<(String, String, String, String, i64)> = connection
+        .query_row(
             "SELECT c.digest, c.id, c.user_id, c.scopes, u.auth_epoch FROM user_credentials c JOIN users u ON u.id = c.user_id WHERE c.selector = ?1 AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > CURRENT_TIMESTAMP) AND u.state = 'active'",
-            [&selector],
+            [selector],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        ).optional()?;
-        let Some((stored, credential_id, user_id, scopes, auth_epoch)) = stored else {
-            remember_failed_token(&failed_digest);
-            return Ok(None);
-        };
-        let matches = constant_time_equal(stored.as_bytes(), expected.as_bytes());
-        if matches {
-            connection.execute("UPDATE user_credentials SET last_used_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-15 minutes'))", [&selector])?;
-            let scopes = scopes
-                .split(',')
-                .map(str::trim)
-                .filter(|scope| !scope.is_empty())
-                .map(str::to_owned)
-                .collect();
-            Ok(Some(AuthenticatedPrincipal {
-                user_id: Some(user_id),
-                credential_id: Some(credential_id),
-                role: Some("agent".to_owned()),
-                scopes,
-                auth_epoch: Some(auth_epoch),
-                kind: PrincipalKind::AgentToken,
-            }))
-        } else {
-            remember_failed_token(&failed_digest);
-            Ok(None)
-        }
-    }).await.map_err(IdentityError::Database)
+        )
+        .optional()?;
+    let Some((stored, credential_id, user_id, scopes, auth_epoch)) = stored else {
+        remember_failed_token(expected_digest);
+        return Ok(None);
+    };
+    let matches = constant_time_equal(stored.as_bytes(), expected_digest.as_bytes());
+    if matches {
+        connection.execute("UPDATE user_credentials SET last_used_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-15 minutes'))", [selector])?;
+        let scopes = scopes
+            .split(',')
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(Some(AuthenticatedPrincipal {
+            user_id: Some(user_id),
+            credential_id: Some(credential_id),
+            role: Some("agent".to_owned()),
+            scopes,
+            auth_epoch: Some(auth_epoch),
+            kind: PrincipalKind::AgentToken,
+        }))
+    } else {
+        remember_failed_token(expected_digest);
+        Ok(None)
+    }
 }
 
 fn failed_token_recently_seen(token_digest: &str) -> bool {
@@ -1815,7 +1948,7 @@ pub fn validate_username(username: &str) -> Result<String, IdentityError> {
     Ok(username.to_owned())
 }
 
-async fn hash_password(password: &str) -> Result<String, IdentityError> {
+pub(crate) async fn hash_password(password: &str) -> Result<String, IdentityError> {
     if !(MIN_PASSWORD_BYTES..=MAX_PASSWORD_BYTES).contains(&password.len()) {
         return Err(IdentityError::InvalidPassword);
     }
@@ -1844,9 +1977,11 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let permit = slots
-        .acquire_owned()
+    // A saturated pool must refuse within a bounded wait instead of parking an
+    // unauthenticated request indefinitely behind the two sign-in permits.
+    let permit = tokio::time::timeout(HASH_PERMIT_WAIT, slots.acquire_owned())
         .await
+        .map_err(|_| IdentityError::HashWorker)?
         .map_err(|_| IdentityError::HashWorker)?;
     tokio::task::spawn_blocking(move || {
         // The blocking worker can outlive its async caller. Keep its bounded

@@ -68,6 +68,24 @@
     "0066_personal_upstream.sql": "5f37ccad85c006e3e535322155d52a3bb75cc2fad649af54021c9905db742e4c",
     "0067_security_events.sql": "a7264a17790a2526655e23461cc075c3248e09e6d10d81d6ca30ba57dee4fe38",
     "0068_security_events_legacy_key_rejection.sql": "08f20493e5c9a5c77e2288f5dd0abfdabd442ec40a3bd98c32611717141b726e",
-    "0069_routing_policy.sql": "7f27c02069225b9fb3e1964e789e1ce0b403f26d015f0ce99076c23ad42747ae"
+    "0069_routing_policy.sql": "7f27c02069225b9fb3e1964e789e1ce0b403f26d015f0ce99076c23ad42747ae",
+    "0070_anchored_budget_windows.sql": "4fd2fd6b0d232cc59422958d2813973e1729a43a4a312dc186eea80b0db74f28",
+    "0071_commercial_plans.sql": "6b9bdbd06bbc35b2ee06b34a41929306c435689e83459b20438860eb81bb3fe7",
+    "0072_registration.sql": "b6a2604165a4999a5beb6190e2073bcbd643ce1ef749384d94dbec135841b7d5",
+    "0073_security_event_registration_codes.sql": "9daa1695d6971a89b24e9004280594a460d05b24300aa037e8d73726f4c54c8b",
+    "0074_billing_settlement.sql": "84aadc143845a12dafc5dac6ee61cb0c7b05447d716e3a914f881608a1880cab",
+    "0075_prepaid_ledger.sql": "715a335c422fbbbe2b6440638637b80f3785faec3120cc40f6a455bd0398a47d",
+    "0076_payment_boundary.sql": "f6c1580ab7abb884c34dee7d7002958f5dbf542cf15cb9d5ffed417fd1cc6a1e",
+    "0077_member_rate_tiers.sql": "ebd137aba8f8ed8c2ba067c40bb5c3e6922d073db513b24e08fdd46ea88cb9dd",
+    "0078_spend_order_and_funding_tiers.sql": "f7a41c418536fddf44d42948fa1c42a9c6b1350f548846e40e29995f94fe9f66",
+    "0079_public_site_content.sql": "567b9fc9fae2af3d5cd47d45726308089eb48705f55f1d138abd37ea7ce6a4f5",
+    "0080_public_site_appearance.sql": "2ce81df9b4106bab4a97eca81eb9c15a0d52c40c0ed9144f2e8210e5a9139079",
+    "0081_member_invitations.sql": "853261c4bfdd611880807d88135ba19442a0ba310a6eeae3eeadbbde0eed83fc",
+    "0082_public_site_markdown_pages.sql": "8e22da7e81251a083bcf0493cd77c0f00b2a0575d1a4c85951034fb90b92c729",
+    "0083_request_client_country.sql": "d931322fbd3862750aec500c879b9ca1e60b15407e2785935799940805f474ff",
+    "0084_usage_rollup_latency_histogram.sql": "63c26fb75bc7b88febf086cc4d3092d95c2c5c1fddee446fa37cd17d6a35e693",
+    "0085_public_model_offering.sql": "318591b48da508fa8dc25b23251f740d2aadcdbae8a8463270f192f9232dd27d",
+    "0086_public_site_support_contact.sql": "72fd67e48c389efc51464c81c6be1168c53ddd4ebe0fa4ac9548b2c7637dbc95",
+    "0087_retention_retirement_indexes.sql": "1a0dc90bf24d2930aa2f7d7eaeb7e560c9c730acc2d58258f8bd059e7fa3c893"
   }
 }

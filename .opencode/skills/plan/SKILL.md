@@ -65,6 +65,11 @@ template, and keep the status line in every header. Legacy flat headers
 - Numbering: canonical `000–003` fixed; ADRs `ADR-NNNN` global
   (monotonic, never reused); implementation/closure `NNN` local to the
   subsystem (closure reuses its plan's number).
+- Milestone identifiers: `NNN` is local to a subsystem, so a bare `M<NNN>`
+  is valid only inside the document that owns that milestone. A
+  cross-reference names the subsystem it points at — `<subsystem> M<NNN>`,
+  e.g. `request-admission-wire M011`. A quotation of an identifier is
+  evidence of what was written, not a reference the document makes.
 - Global flat `NNN-slug.md` numbering ended at 250 (the `146-*` duplicate
   is a known historical accident — do not replicate it).
 - One commit = one status change in `registry.md`. A commit message saying
@@ -125,7 +130,16 @@ requirement-to-evidence matrix, commands run + results (label local vs CI
 truthfully), invariant/security/migration/failure reviews, docs/ops
 evidence, severity-tagged unresolved findings, disposition (`closed` |
 `conditionally closed` | `corrective pass required` | `blocked`), registry
-updates. MUST NOT mark `closed` on compilation alone, unrun tests without
+updates.
+
+A requirement row states what its own cited evidence shows: `pass` requires
+the whole statement to be supported, `partial` names the part the evidence
+does not support, `fail` means the evidence contradicts it. A row may not
+state that a change changed nothing when the same change altered it. A
+`closed` record may not carry an unresolved `critical` or `high` finding,
+nor name a corrective plan that is still open; a milestone closed through a
+later corrective milestone keeps the disposition it was written with and is
+recorded as closed in its roadmap's milestone table. MUST NOT mark `closed` on compilation alone, unrun tests without
 justified substitute, infrastructure-only “capability”, unimplemented
 security/migration, broken `--no-default-features` parity, or remaining
 high-severity defects.

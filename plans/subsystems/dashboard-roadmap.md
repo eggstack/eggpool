@@ -1,6 +1,6 @@
 # Dashboard Parity Roadmap
 
-Status: closed
+Status: active
 
 Long-term references:
 
@@ -503,6 +503,128 @@ artifact are recorded against the subsystem rather than carried by a new
 milestone: both need hardware, and the recorded evidence must come from a real
 run. Neither reopens the subsystem.
 
+### Milestone 015 — One console cache-read share
+
+Class: invariant
+
+Objective:
+
+One cache-read share in the console. The overview card, the per-account
+table, the per-model table, and the cache page publish the canonical share,
+read from the canonical derivation, and the console stops calling a share a
+hit rate.
+
+Dependencies:
+
+- Hard: none. ADR-0037 is accepted and decides the convention and the
+  denominator. The audit at baseline `b407ea6c` is the evidence this
+  milestone is written against.
+- Soft: the request-admission-wire corrective milestone, which owns the
+  wire-kernel boundary cases. Neither is a precondition for this one.
+
+Deliverable boundary:
+
+- Every console surface reads the canonical share over the canonical prompt
+  size and derives no second ratio.
+- The card title, the card subtext, the tooltip, and the cache page's metric
+  label name the share rather than a hit rate.
+- The stale convention comment beside the public weekly model projection is
+  corrected.
+- No published field name, schema, configuration, dependency, or frontend
+  asset changes.
+
+User or operator value:
+
+An operator reads the same cache share on every console page, and it means
+the same thing there as it does on the published surface.
+
+Exit conditions:
+
+- The overview card, the per-account column, the per-model column, and the
+  cache page show the same share for the same stored rows.
+- The share's denominator is the canonical prompt size, read from the
+  canonical helper rather than re-derived.
+- No console string calls the share a hit rate, and each console figure's
+  tooltip states the rule that figure follows.
+- The stored-row boundary for pre-change rows is stated once on the console
+  surface.
+- The full workspace and tooling suites pass.
+
+Deferred work:
+
+- The published share and the public methodology are unchanged; the console
+  is brought into line with them, not the other way round.
+
+### Milestone 016 — Operator surface presentation and accessibility corrective
+
+Class: polish
+
+Objective: correct the operator console's presentation and accessibility
+defects the browser audit found — every ordinary console button rendering as
+a native 21px control, the default Cyber Red theme failing text contrast on
+several console roles, the scanline overlay and watermark adding noise, the
+overview's twenty tiles collapsing to one column on a phone, `/admin/site`
+rendering eight page editors open, `/admin/timeseries` running to 5,483px on
+a phone, `/admin/billing` rendering headers-only empty tables, four routes
+overflowing at 390px, the twenty-four-item top navigation wrapping to two
+rows at 1280px, and wide tables losing row context — without changing any
+published field, stored value, schema, configuration leaf, dependency, route,
+query, or a public surface byte.
+
+The milestone keeps `theme_variables` as the raw seed/pill table and adds one
+console-only text projection served by `/static/theme.css` so all console text
+roles reach 4.5:1 in every bundled theme while every bundled theme's public
+palette output remains byte-identical. It exposes `dashboard_standalone_page`
+narrowly to `crate::server` and publishes the shared `.form-field`,
+`.form-stack`, and `.field-help` console styles and generic themed button
+so on-prem-user-access M025 can style the operator `/account` page without
+a second console stylesheet.
+
+Dependencies: none hard. Dashboard M001–M015 are closed, the console theme
+system, standalone page builders, table constants, asset manifest, parity
+oracle corrections, and markup guards all exist, and the audit at
+`/tmp/eggpool-visual-audit/REPORT.md` supplies the evidence and affected
+routes. ADR-0020, ADR-0022, and ADR-0037 are accepted and unchanged. On-prem-user-access M025 is blocked on this milestone's closure.
+
+Deliverable boundary: generic themed buttons and focus ring, console-only
+text projection served by `/static/theme.css`, removal of `body::before`
+and `.egg-background`, two-column mobile cards with odd-last spanning,
+native disclosures for `/admin/site` and `/admin/timeseries`, textual empty
+states for all four `/admin/billing` tables, `.table-scroll` wrappers
+for plans and invitations and any other raw table, one-row scrollable top
+navigation, sticky first column using existing tokens, guard coverage for the
+five omitted render modules, the manifest hash update, and one distinct
+oracle-divergence reason per new divergence; narrow
+`dashboard_standalone_page` exposure and shared form-field styles. No
+public-site stylesheet, renderer, palette, member-surface change, new script,
+font, third-party asset, or published field change.
+
+Identifier: `plans/implementation/dashboard/016-operator-surface-presentation-and-accessibility-corrective.md`.
+
+User or operator value: an operator can read every console page in any
+bundled theme, sees buttons and form controls as themed controls at the touch
+floor, reaches each page's content without scrolling past open editors, sees
+a stated empty table rather than a bare header, and keeps their row context
+in a wide table; a phone user has zero page-level overflow.
+
+Exit conditions: every ordinary console button carries the themed control at
+44px minimum; every console text role reaches 4.5:1 in every bundled theme
+and the guard fails on a deliberate regression; the public palette digest and
+the 52-variable count are unchanged; no scanline or watermark remains; the
+overview has two columns on a phone with odd-last spanning; `/admin/site` and
+`/admin/timeseries` use native disclosures; all four `/admin/billing`
+tables render a textual empty row; the four named routes have zero page-level
+overflow at 390; the top navigation is one scrollable row at 1280 with 44px
+targets; wide tables expose a sticky first column; every emitted table uses
+the shared opening constant and `.table-scroll` wrapper and the extended
+guard covers all 16 render modules; the manifest matches the working-tree CSS
+bytes and each new oracle divergence has its reason; on-prem-user-access M025
+can import the narrow standalone page; full matrix passes.
+
+Deferred work: public-site and member-surface presentation (public-deployment M061/M062), operator `/account` rendering (on-prem-user-access M025),
+new chart behaviour or JavaScript features, and any console change outside the
+measured routes and bundled themes.
+
 ## 12. Milestone status
 
 | Milestone | Status | Implementation plan | Closure record | Blockers |
@@ -521,6 +643,8 @@ run. Neither reopens the subsystem.
 | 012 | closed | plans/implementation/dashboard/012-lifecycle-closure-and-documentation-polish.md | plans/closure/dashboard/012-status.md | M001-M011 closed; terminal planning/docs cleanup only; no production or oracle change. |
 | 013 | closed | plans/implementation/dashboard/013-observation-projection-derivation-reconciliation.md | plans/closure/dashboard/013-status.md | none |
 | 014 | closed | plans/implementation/dashboard/014-operator-surface-presentation-and-accessibility-corrective.md | plans/closure/dashboard/014-status.md | None. The intentional frontend change the asset-stability invariant requires; the oracle divergence record stays accurate with a reason per divergence. |
+| 015 | closed | plans/implementation/dashboard/015-console-cache-read-share-unification.md | plans/closure/dashboard/015-status.md | None. ADR-0037 is accepted and decides the convention and the denominator; the audit at baseline `b407ea6c` is the evidence the milestone is written against. Implemented and closed at baseline `3e8fea4a`. |
+| 016 | implemented | plans/implementation/dashboard/016-operator-surface-presentation-and-accessibility-corrective.md | — | Implemented on the working tree at baseline `595db2e4`; not closed (closure needs a commit and a closure record). None. No hard dependency; Dashboard M001–M015 are closed, ADR-0020, ADR-0022, and ADR-0037 are accepted, and the browser audit supplies the evidence. A polish milestone: themed buttons, one console-only text-contrast projection with every bundled public palette digest and the 52-variable count unchanged, removal of the scanline and watermark, two-column mobile cards, disclosures, textual empty states for all four `/admin/billing` tables, the four 390px overflow fixes, one-row scrollable top navigation, sticky first column, guard coverage for the five omitted render modules, the manifest hash with one distinct oracle-divergence reason per new difference, and narrow `dashboard_standalone_page` exposure for on-prem-user-access M025. |
 
 M001-M013 are closed. M008 corrected the post-merge strict-CI failure without
 reopening accepted dashboard parity dispositions.
@@ -561,6 +685,31 @@ enforced by a shared opening tag, the status pills are theme-derived and
 clear 4.5:1 in all fifty bundled themes where all fifty previously failed,
 the chart surface terminates, the accessibility surface is in place, and the
 retired frontend is gone with a guard that fails on reintroduction. The
-subsystem closes. The paired browser disposition and the stale on-prem
+subsystem closed there. The paired browser disposition and the stale on-prem
 browser reference artifact are recorded against the subsystem: both need
 hardware, and the recorded evidence must come from a real run.
+
+M015 reopens the subsystem on the audit evidence gathered at baseline
+`b407ea6c`. The console publishes a cache-read share that is not the
+canonical one: the cache page reads the shared projection, the per-account
+and per-model tables compute their own ratio in SQL with the cache write
+inside the denominator, and the overview card derives a third ratio in Rust
+and labels it a hit rate. The milestone is one share, one derivation, and no
+hit-rate label, and it leaves the published figure, the shipped assets, and
+the oracle divergence record unchanged.
+
+M016 reopens the subsystem on the browser audit at
+`/tmp/eggpool-visual-audit/REPORT.md`. The operator console's ordinary
+buttons render as native controls, the default theme fails text contrast on
+several console roles while every bundled theme's public palette output must
+stay byte-identical, the scanline and watermark add noise, the overview's
+twenty tiles collapse to one column on a phone, `/admin/site` opens eight
+page editors, `/admin/timeseries` runs long on a phone, all four
+`/admin/billing` tables render headers with no row message, four routes
+overflow at 390, the top navigation wraps to two rows at 1280, and wide
+tables lose row context. The milestone also extends the dashboard markup
+guards to the five render modules they omit, updates the manifest hash and
+oracle divergence reasons, and exposes `dashboard_standalone_page` narrowly
+to `crate::server` for on-prem-user-access M025, which is blocked on this
+closure. No published field, stored value, schema, configuration leaf,
+dependency, route, query, or public-surface byte changes.

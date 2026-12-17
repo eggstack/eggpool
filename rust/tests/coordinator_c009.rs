@@ -624,6 +624,34 @@ async fn drain_stream(
     }
 }
 
+async fn db_request_usage_row(
+    database: &Database,
+    proxy_request_id: &str,
+) -> (String, Option<i64>, Option<i64>, Option<i64>) {
+    // (status, input_tokens, input_tokens_reported, cache_read_tokens)
+    database
+        .call({
+            let proxy_request_id = proxy_request_id.to_owned();
+            move |connection| {
+                connection.query_row(
+                    "SELECT status, input_tokens, input_tokens_reported, cache_read_tokens
+                     FROM requests WHERE proxy_request_id = ?1",
+                    [proxy_request_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+            }
+        })
+        .await
+        .expect("request usage row reads")
+}
+
 // ---------------------------------------------------------------------------
 // Thin-handler contract: handlers invoke one coordinator API
 // ---------------------------------------------------------------------------
@@ -744,6 +772,66 @@ async fn thin_stream_path_covers_three_surfaces_without_buffering() {
         server.join().await;
         fixture.database.close().await.expect("database closes");
     }
+}
+
+#[tokio::test]
+async fn stream_persists_uncached_input_and_provider_reported_prompt_count_separately() {
+    let provider_body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let server = LocalProvider::start(vec![(
+        200,
+        vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        provider_body,
+    )]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        &[MODEL],
+        BTreeMap::new(),
+    )
+    .await;
+    let proxy_id = new_proxy_request_id();
+    let (mut execution, _) = execute_stream(
+        &fixture.state,
+        ClientSurface::ChatCompletions,
+        client_stream_body(ClientSurface::ChatCompletions, MODEL),
+        HeaderMap::new(),
+        None,
+        proxy_id.clone(),
+    )
+    .await
+    .expect("native chat stream executes");
+    assert_eq!(server.count(), 1);
+    let (chunks, clean) = drain_stream(&mut execution).await;
+    assert!(clean, "provider stream reaches clean EOF");
+    assert!(!chunks.is_empty(), "stream forwards response chunks");
+    execution.mark_started();
+    let completion = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("stream completion finalizes");
+    assert!(completion.progress.completed);
+
+    let (status, input_tokens, input_tokens_reported, cache_read_tokens) =
+        db_request_usage_row(&fixture.database, &proxy_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!(input_tokens, Some(7));
+    assert_eq!(input_tokens_reported, Some(10));
+    assert_eq!(cache_read_tokens, Some(3));
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
 }
 
 #[tokio::test]

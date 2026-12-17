@@ -2,24 +2,37 @@ use super::*;
 
 mod accounts;
 mod admin;
+mod billing;
 mod cache;
 mod diagnostics;
+mod invitations;
 mod layout;
 mod models;
+mod offering;
 mod overview;
 mod routing_policy;
 mod runtime;
+mod site;
 mod telemetry;
 
 pub(super) use accounts::*;
 pub(super) use admin::*;
+pub(super) use billing::*;
 pub(super) use cache::*;
 pub(super) use diagnostics::*;
-pub(super) use layout::*;
+pub(super) use invitations::*;
+pub(in crate::server) use layout::dashboard_standalone_page;
+pub(super) use layout::{
+    DASHBOARD_TABLE_OPEN, DASHBOARD_TABLE_OPEN_COMPACT, body_requires_chart_runtime,
+    dashboard_empty, dashboard_header, dashboard_page_with_body, dashboard_period_selector,
+    dashboard_query_inputs, member_standalone_page, render_dashboard_layout,
+};
 pub(super) use models::*;
+pub(super) use offering::*;
 pub(super) use overview::*;
 pub(super) use routing_policy::*;
 pub(super) use runtime::*;
+pub(super) use site::*;
 pub(super) use telemetry::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -37,6 +50,7 @@ pub(in crate::server::dashboard) fn render_dashboard_page_body(
     show_disabled: bool,
     model_filters: &ModelFilters,
     health_snapshots: &[crate::health::AccountHealthSnapshot],
+    attested_accounts: &std::collections::BTreeSet<String>,
     provider_priorities: &std::collections::BTreeMap<String, u32>,
     timeseries_projection: Option<&Value>,
     routing_trace: &RoutingTraceSnapshot,
@@ -67,6 +81,7 @@ pub(in crate::server::dashboard) fn render_dashboard_page_body(
             theme,
             show_disabled,
             health_snapshots,
+            attested_accounts,
         )),
         "models" => body.push_str(&render_models_page(
             data,

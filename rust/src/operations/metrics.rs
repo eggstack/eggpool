@@ -12,6 +12,7 @@ use std::{
 use thiserror::Error;
 
 use crate::db::{Database, DatabaseError};
+use crate::public_latency::{LATENCY_BUCKET_COUNT, latency_bucket_index};
 
 const SQLITE_MAX: i64 = i64::MAX;
 type MetricKey = (String, i64, String, String, i64, String, bool, String);
@@ -33,7 +34,7 @@ struct MetricFlushRow {
 
 /// The metrics UPSERT is prepared once per transaction and executed once per
 /// row with bound values.
-const METRICS_UPSERT_SQL: &str = "INSERT INTO usage_rollups (bucket_start,bucket_size_s,provider_id,model_id,account_id,protocol,streamed,status,request_count,error_count,retry_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,thinking_characters,cost_microdollars,bytes_received,bytes_emitted,latency_ms_sum,latency_ms_min,latency_ms_max,first_byte_ms_sum,first_byte_ms_count) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25) ON CONFLICT(bucket_start,bucket_size_s,provider_id,model_id,account_id,protocol,streamed,status) DO UPDATE SET request_count=request_count+excluded.request_count,error_count=error_count+excluded.error_count,retry_count=retry_count+excluded.retry_count,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,reasoning_tokens=reasoning_tokens+excluded.reasoning_tokens,thinking_characters=thinking_characters+excluded.thinking_characters,cost_microdollars=MIN(?,cost_microdollars+excluded.cost_microdollars),bytes_received=bytes_received+excluded.bytes_received,bytes_emitted=bytes_emitted+excluded.bytes_emitted,latency_ms_sum=latency_ms_sum+excluded.latency_ms_sum,latency_ms_min=CASE WHEN excluded.latency_ms_min IS NULL THEN latency_ms_min WHEN latency_ms_min IS NULL THEN excluded.latency_ms_min ELSE MIN(latency_ms_min,excluded.latency_ms_min) END,latency_ms_max=CASE WHEN excluded.latency_ms_max IS NULL THEN latency_ms_max WHEN latency_ms_max IS NULL THEN excluded.latency_ms_max ELSE MAX(latency_ms_max,excluded.latency_ms_max) END,first_byte_ms_sum=first_byte_ms_sum+excluded.first_byte_ms_sum,first_byte_ms_count=first_byte_ms_count+excluded.first_byte_ms_count,updated_at=CURRENT_TIMESTAMP";
+const METRICS_UPSERT_SQL: &str = "INSERT INTO usage_rollups (bucket_start,bucket_size_s,provider_id,model_id,account_id,protocol,streamed,status,request_count,error_count,retry_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,thinking_characters,cost_microdollars,bytes_received,bytes_emitted,latency_ms_sum,latency_ms_min,latency_ms_max,first_byte_ms_sum,first_byte_ms_count,first_byte_ms_bucket_0,first_byte_ms_bucket_1,first_byte_ms_bucket_2,first_byte_ms_bucket_3,first_byte_ms_bucket_4,first_byte_ms_bucket_5,first_byte_ms_bucket_6,first_byte_ms_bucket_7,first_byte_ms_bucket_8,first_byte_ms_bucket_9,first_byte_ms_bucket_10) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36) ON CONFLICT(bucket_start,bucket_size_s,provider_id,model_id,account_id,protocol,streamed,status) DO UPDATE SET request_count=request_count+excluded.request_count,error_count=error_count+excluded.error_count,retry_count=retry_count+excluded.retry_count,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,reasoning_tokens=reasoning_tokens+excluded.reasoning_tokens,thinking_characters=thinking_characters+excluded.thinking_characters,cost_microdollars=MIN(?37,cost_microdollars+excluded.cost_microdollars),bytes_received=bytes_received+excluded.bytes_received,bytes_emitted=bytes_emitted+excluded.bytes_emitted,latency_ms_sum=latency_ms_sum+excluded.latency_ms_sum,latency_ms_min=CASE WHEN excluded.latency_ms_min IS NULL THEN latency_ms_min WHEN latency_ms_min IS NULL THEN excluded.latency_ms_min ELSE MIN(latency_ms_min,excluded.latency_ms_min) END,latency_ms_max=CASE WHEN excluded.latency_ms_max IS NULL THEN latency_ms_max WHEN latency_ms_max IS NULL THEN excluded.latency_ms_max ELSE MAX(latency_ms_max,excluded.latency_ms_max) END,first_byte_ms_sum=first_byte_ms_sum+excluded.first_byte_ms_sum,first_byte_ms_count=first_byte_ms_count+excluded.first_byte_ms_count,first_byte_ms_bucket_0=first_byte_ms_bucket_0+excluded.first_byte_ms_bucket_0,first_byte_ms_bucket_1=first_byte_ms_bucket_1+excluded.first_byte_ms_bucket_1,first_byte_ms_bucket_2=first_byte_ms_bucket_2+excluded.first_byte_ms_bucket_2,first_byte_ms_bucket_3=first_byte_ms_bucket_3+excluded.first_byte_ms_bucket_3,first_byte_ms_bucket_4=first_byte_ms_bucket_4+excluded.first_byte_ms_bucket_4,first_byte_ms_bucket_5=first_byte_ms_bucket_5+excluded.first_byte_ms_bucket_5,first_byte_ms_bucket_6=first_byte_ms_bucket_6+excluded.first_byte_ms_bucket_6,first_byte_ms_bucket_7=first_byte_ms_bucket_7+excluded.first_byte_ms_bucket_7,first_byte_ms_bucket_8=first_byte_ms_bucket_8+excluded.first_byte_ms_bucket_8,first_byte_ms_bucket_9=first_byte_ms_bucket_9+excluded.first_byte_ms_bucket_9,first_byte_ms_bucket_10=first_byte_ms_bucket_10+excluded.first_byte_ms_bucket_10,updated_at=CURRENT_TIMESTAMP";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageMetricEvent {
@@ -56,6 +57,7 @@ pub struct UsageMetricEvent {
     pub bytes_emitted: i64,
     pub latency_ms: i64,
     pub first_byte_ms: Option<i64>,
+    pub first_byte_ms_buckets: [u64; LATENCY_BUCKET_COUNT],
     pub retry_count: i64,
 }
 
@@ -94,7 +96,16 @@ impl UsageMetricEvent {
             bytes_emitted: 0,
             latency_ms: 0,
             first_byte_ms: None,
+            first_byte_ms_buckets: [0; LATENCY_BUCKET_COUNT],
             retry_count: 0,
+        }
+    }
+
+    fn set_first_byte_ms_histogram(&mut self) {
+        self.first_byte_ms_buckets = [0; LATENCY_BUCKET_COUNT];
+        if let Some(first_byte_ms) = self.first_byte_ms {
+            let index = latency_bucket_index(first_byte_ms.max(0) as u64);
+            self.first_byte_ms_buckets[index] = 1;
         }
     }
 }
@@ -118,6 +129,7 @@ struct Aggregate {
     latency_ms_max: Option<i64>,
     first_byte_ms_sum: i64,
     first_byte_ms_count: i64,
+    first_byte_ms_buckets: [i64; LATENCY_BUCKET_COUNT],
 }
 
 impl Aggregate {
@@ -165,6 +177,13 @@ impl Aggregate {
             self.first_byte_ms_sum = add(self.first_byte_ms_sum, non_negative(first_byte_ms));
             self.first_byte_ms_count = add(self.first_byte_ms_count, 1);
         }
+        for (total, count) in self
+            .first_byte_ms_buckets
+            .iter_mut()
+            .zip(event.first_byte_ms_buckets.iter())
+        {
+            *total = add(*total, i64::try_from(*count).unwrap_or(i64::MAX));
+        }
     }
 
     fn merge(&mut self, other: Self) {
@@ -191,6 +210,13 @@ impl Aggregate {
         };
         self.first_byte_ms_sum = add(self.first_byte_ms_sum, other.first_byte_ms_sum);
         self.first_byte_ms_count = add(self.first_byte_ms_count, other.first_byte_ms_count);
+        for (total, count) in self
+            .first_byte_ms_buckets
+            .iter_mut()
+            .zip(other.first_byte_ms_buckets)
+        {
+            *total = add(*total, count);
+        }
     }
 }
 
@@ -303,6 +329,7 @@ impl MetricsWriteCoalescer {
             event.bucket_start = canonical;
             event.bucket_size_s = self.bucket_size_s;
         }
+        event.set_first_byte_ms_histogram();
         // Fold the event into one additive delta before moving its owned key
         // Strings, so the already-owned event is never deep-cloned.
         let mut delta = Aggregate::default();
@@ -449,6 +476,17 @@ impl MetricsWriteCoalescer {
                         row.aggregate.latency_ms_max,
                         row.aggregate.first_byte_ms_sum,
                         row.aggregate.first_byte_ms_count,
+                        row.aggregate.first_byte_ms_buckets[0],
+                        row.aggregate.first_byte_ms_buckets[1],
+                        row.aggregate.first_byte_ms_buckets[2],
+                        row.aggregate.first_byte_ms_buckets[3],
+                        row.aggregate.first_byte_ms_buckets[4],
+                        row.aggregate.first_byte_ms_buckets[5],
+                        row.aggregate.first_byte_ms_buckets[6],
+                        row.aggregate.first_byte_ms_buckets[7],
+                        row.aggregate.first_byte_ms_buckets[8],
+                        row.aggregate.first_byte_ms_buckets[9],
+                        row.aggregate.first_byte_ms_buckets[10],
                         SQLITE_MAX
                     ])?;
                 }
@@ -537,6 +575,196 @@ fn format_utc_timestamp(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct StoredRollup {
+        bucket_start: String,
+        bucket_size_s: i64,
+        provider_id: String,
+        model_id: String,
+        account_id: i64,
+        protocol: String,
+        streamed: i64,
+        status: String,
+        request_count: i64,
+        input_tokens: i64,
+        latency_ms_sum: i64,
+        latency_ms_min: Option<i64>,
+        latency_ms_max: Option<i64>,
+        first_byte_ms_sum: i64,
+        first_byte_ms_count: i64,
+        first_byte_ms_buckets: [i64; LATENCY_BUCKET_COUNT],
+    }
+
+    fn event(first_byte_ms: Option<i64>, input_tokens: i64, latency_ms: i64) -> UsageMetricEvent {
+        let mut event = UsageMetricEvent::now("provider", "model", 7, "openai", "success");
+        event.bucket_start = "2026-12-09T12:00:00Z".to_owned();
+        event.input_tokens = input_tokens;
+        event.latency_ms = latency_ms;
+        event.first_byte_ms = first_byte_ms;
+        event
+    }
+
+    async fn in_memory_metrics_database() -> Database {
+        let database = Database::open(crate::db::DatabaseConfig::default())
+            .await
+            .expect("in-memory database opens");
+        database
+            .with_transaction(|connection| {
+                connection.execute_batch(
+                    r#"
+                    CREATE TABLE usage_rollups (
+                        bucket_start TEXT NOT NULL,
+                        bucket_size_s INTEGER NOT NULL,
+                        provider_id TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        account_id INTEGER NOT NULL DEFAULT 0,
+                        protocol TEXT NOT NULL,
+                        streamed INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL,
+                        request_count INTEGER NOT NULL DEFAULT 0,
+                        error_count INTEGER NOT NULL DEFAULT 0,
+                        retry_count INTEGER NOT NULL DEFAULT 0,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                        thinking_characters INTEGER NOT NULL DEFAULT 0,
+                        cost_microdollars INTEGER NOT NULL DEFAULT 0,
+                        bytes_received INTEGER NOT NULL DEFAULT 0,
+                        bytes_emitted INTEGER NOT NULL DEFAULT 0,
+                        latency_ms_sum INTEGER NOT NULL DEFAULT 0,
+                        latency_ms_min INTEGER,
+                        latency_ms_max INTEGER,
+                        first_byte_ms_sum INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_count INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_0 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_1 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_2 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_3 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_4 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_5 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_6 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_7 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_8 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_9 INTEGER NOT NULL DEFAULT 0,
+                        first_byte_ms_bucket_10 INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (
+                            bucket_start,
+                            bucket_size_s,
+                            provider_id,
+                            model_id,
+                            account_id,
+                            protocol,
+                            streamed,
+                            status
+                        )
+                    );
+                    "#,
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("rollup schema is created");
+        database
+    }
+
+    #[test]
+    fn event_histogram_uses_reaching_upper_bound_and_omits_missing_measurements() {
+        let mut observed = event(Some(25), 0, 0);
+        observed.set_first_byte_ms_histogram();
+        assert_eq!(latency_bucket_index(25), 1);
+        assert_eq!(observed.first_byte_ms_buckets[1], 1);
+        assert_eq!(observed.first_byte_ms_buckets.iter().sum::<u64>(), 1);
+
+        let mut missing = event(None, 0, 0);
+        missing.set_first_byte_ms_histogram();
+        assert_eq!(missing.first_byte_ms_buckets, [0; LATENCY_BUCKET_COUNT]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn flush_merges_histogram_additively_under_existing_key_in_one_transaction() {
+        let database = in_memory_metrics_database().await;
+        let config = crate::config::MetricsConfig {
+            write_mode: "low_wear".to_owned(),
+            timeseries_bucket_s: 300,
+            ..crate::config::MetricsConfig::default()
+        };
+        let metrics = MetricsWriteCoalescer::new(&config, database.clone());
+
+        assert!(metrics.record_usage(event(Some(25), 4, 2)));
+        assert_eq!(metrics.flush().await.expect("initial flush"), 1);
+
+        let transactions_before = database.stats().transactions;
+        assert!(metrics.record_usage(event(Some(26), 5, 3)));
+        assert!(metrics.record_usage(event(None, 6, 7)));
+        assert_eq!(metrics.flush().await.expect("conflict flush"), 1);
+        assert_eq!(database.stats().transactions, transactions_before + 1);
+
+        let row = database
+            .call(|connection| {
+                connection.query_row(
+                    "SELECT bucket_start,bucket_size_s,provider_id,model_id,account_id,protocol,streamed,status,request_count,input_tokens,latency_ms_sum,latency_ms_min,latency_ms_max,first_byte_ms_sum,first_byte_ms_count,first_byte_ms_bucket_0,first_byte_ms_bucket_1,first_byte_ms_bucket_2,first_byte_ms_bucket_3,first_byte_ms_bucket_4,first_byte_ms_bucket_5,first_byte_ms_bucket_6,first_byte_ms_bucket_7,first_byte_ms_bucket_8,first_byte_ms_bucket_9,first_byte_ms_bucket_10 FROM usage_rollups",
+                    [],
+                    |row| {
+                        let mut first_byte_ms_buckets = [0; LATENCY_BUCKET_COUNT];
+                        for (index, bucket) in first_byte_ms_buckets.iter_mut().enumerate() {
+                            *bucket = row.get(15 + index)?;
+                        }
+                        Ok(StoredRollup {
+                            bucket_start: row.get(0)?,
+                            bucket_size_s: row.get(1)?,
+                            provider_id: row.get(2)?,
+                            model_id: row.get(3)?,
+                            account_id: row.get(4)?,
+                            protocol: row.get(5)?,
+                            streamed: row.get(6)?,
+                            status: row.get(7)?,
+                            request_count: row.get(8)?,
+                            input_tokens: row.get(9)?,
+                            latency_ms_sum: row.get(10)?,
+                            latency_ms_min: row.get(11)?,
+                            latency_ms_max: row.get(12)?,
+                            first_byte_ms_sum: row.get(13)?,
+                            first_byte_ms_count: row.get(14)?,
+                            first_byte_ms_buckets,
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("stored aggregate reads");
+
+        assert_eq!(row.bucket_start, "2026-12-09 12:00:00");
+        assert_eq!(row.bucket_size_s, 300);
+        assert_eq!(row.provider_id, "provider");
+        assert_eq!(row.model_id, "model");
+        assert_eq!(row.account_id, 7);
+        assert_eq!(row.protocol, "openai");
+        assert_eq!(row.streamed, 0);
+        assert_eq!(row.status, "success");
+        assert_eq!(row.request_count, 3);
+        assert_eq!(row.input_tokens, 15);
+        assert_eq!(row.latency_ms_sum, 12);
+        assert_eq!(row.latency_ms_min, Some(2));
+        assert_eq!(row.latency_ms_max, Some(7));
+        assert_eq!(row.first_byte_ms_sum, 51);
+        assert_eq!(row.first_byte_ms_count, 2);
+        assert_eq!(row.first_byte_ms_buckets, [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let row_count = database
+            .call(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM usage_rollups", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .expect("row count reads");
+        assert_eq!(row_count, 1);
+    }
 
     #[test]
     fn bucket_start_rejects_corrupt_timestamps_without_panicking() {

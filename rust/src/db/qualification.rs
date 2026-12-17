@@ -57,6 +57,16 @@ pub struct QualificationDbSnapshot {
     pub latest_record_seq: u64,
     pub records: Vec<QualificationTransactionRecord>,
     pub dropped_records: u64,
+    /// The fused admission acquisitions the instance made. A read has no
+    /// transaction envelope, so the count is reported here rather than as a
+    /// record kind the physical runner would have to learn.
+    pub admission_reads: u64,
+    /// The credential acquisitions the instance made.
+    pub credential_reads: u64,
+    /// Inference acquisitions that compose credential and admission facts.
+    pub credential_admission_reads: u64,
+    /// Read-only browser-session authentication acquisitions.
+    pub session_reads: u64,
     #[cfg(feature = "qualification-persist-journal")]
     pub worker_io_attribution: QualificationWorkerIoAttribution,
     pub checkpoint_maintenance: QualificationCheckpointMaintenance,
@@ -251,7 +261,10 @@ impl QualificationCollector {
             latest_record_seq: state.next_record_seq,
             records: state.records.iter().cloned().collect(),
             dropped_records: self.dropped_records.load(Ordering::Relaxed),
-            #[cfg(feature = "qualification-persist-journal")]
+            admission_reads: 0,
+            credential_reads: 0,
+            credential_admission_reads: 0,
+            session_reads: 0,
             #[cfg(feature = "qualification-persist-journal")]
             worker_io_attribution: QualificationWorkerIoAttribution {
                 failed: self.worker_io_failure.load(Ordering::Relaxed) > 0,

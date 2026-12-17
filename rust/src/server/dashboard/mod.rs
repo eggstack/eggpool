@@ -114,25 +114,38 @@ pub(super) struct OverviewPage<'a> {
 mod admin;
 mod api;
 mod assets;
+mod billing;
 mod format;
+mod invitations;
+mod model_facts;
+mod offering;
 mod render;
 mod response;
 mod routes;
+mod site;
 #[cfg(test)]
 mod tests;
-mod theme;
 
 use api::{
     escape_script_end_tags, grouped_timeseries_json, grouped_timeseries_projection,
     normalize_period, normalized_bucket, normalized_group_by,
 };
 use format::*;
+use render::OfferingModel;
+// The public-site renderer reuses the dashboard's escaping and HTML response
+// helpers instead of owning a second copy of either.
+use crate::theme::*;
+use crate::user_budget::USAGE_ROW_CAP;
+pub(in crate::server) use format::{format_microdollar_usd, html_escape};
+pub(in crate::server) use render::dashboard_standalone_page;
 use render::{
-    DASHBOARD_TABLE_OPEN, USAGE_ROW_CAP, UserAdminFacts, dashboard_page_with_body,
-    dashboard_query_inputs, dashboard_standalone_page, member_standalone_page,
-    render_dashboard_page_body, render_member_upstream, render_model_detail, render_my_usage,
-    render_overview, render_profiles_admin, render_routing_policy, render_usage_admin,
-    render_users_admin, summary_json,
+    AdmissionCeiling, DASHBOARD_TABLE_OPEN, MemberVocabulary, UserAdminFacts,
+    dashboard_page_with_body, dashboard_query_inputs, member_standalone_page,
+    render_dashboard_page_body, render_invitations_admin, render_member_upstream,
+    render_model_detail, render_my_usage, render_offering_admin, render_overview,
+    render_plans_admin, render_profiles_admin, render_routing_policy, render_site_admin,
+    render_site_page_editor, render_site_pages_admin, render_usage_admin, render_users_admin,
+    summary_json,
 };
 #[cfg(test)]
 use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
@@ -142,28 +155,45 @@ use render::{
     render_bandwidth_page, render_models_page, render_timeseries_page, render_token_heatmap,
     render_traces_page,
 };
-use response::{html_response, static_response};
-use theme::*;
+pub(in crate::server) use response::apply_public_html_security_headers;
+pub(in crate::server) use response::html_response;
+pub(in crate::server) use response::public_html_response;
+use response::static_response;
 
 pub(super) use admin::{
-    add_member_upstream, assign_user_profile, audit_export, audit_page, create_personal_token,
-    create_profile, create_user, delete_profile, issue_admin_token, my_account_page,
-    my_models_page, profiles_page, remove_instance_budget, remove_member_upstream,
-    remove_profile_rule, remove_routing_metadata, remove_routing_model_policy,
-    remove_upstream_account, remove_user_override, reset_user_password, revoke_personal_token,
-    revoke_user_tokens, routing_policy_page, set_default_member_profile, set_instance_budget,
-    set_profile_preference, set_profile_rule, set_routing_metadata, set_routing_mode,
-    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
-    set_user_override, set_user_state, update_profile, usage_page, users_page,
+    account_page_for_role, add_member_upstream, assign_user_plan, assign_user_profile,
+    audit_export, audit_page, create_personal_token, create_profile, create_user, delete_profile,
+    issue_admin_token, my_account_page, my_models_page, plans_page, profiles_page,
+    registration_page, remove_instance_budget, remove_member_upstream, remove_profile_rule,
+    remove_routing_metadata, remove_routing_model_policy, remove_upstream_account,
+    remove_user_override, reset_user_password, revoke_personal_token, revoke_user_tokens,
+    routing_policy_page, set_default_member_profile, set_instance_budget, set_prepaid_profile,
+    set_profile_preference, set_profile_rule, set_registration_settings, set_routing_metadata,
+    set_routing_mode, set_routing_model_policy, set_upstream_default, set_upstream_grant,
+    set_user_budget, set_user_override, set_user_state, unassign_user_plan, update_profile,
+    usage_page, users_page,
 };
 pub(super) use api::{
     grouped_timeseries_api, stats_cache_observability, stats_cache_stability,
     stats_request_segmentation, stats_request_shaping, stats_transcoding, summary, timeseries_api,
 };
 pub(super) use assets::{static_chart_js, static_css, static_favicon, static_js, theme_css};
+pub(super) use billing::{
+    adjust_account_balance, billing_page, grant_account_allowance, member_auto_topup,
+    member_consent_submit, member_plan_checkout, member_topup_checkout, reenable_account_topup,
+    retry_billing_settlement, set_billing_tariff, set_member_overflow, set_member_spend_preference,
+};
+pub(super) use invitations::{create_invitation, invitations_page, revoke_invitation};
+pub(super) use model_facts::set_model_facts;
+pub(super) use offering::{offering_page, set_offering};
 pub(super) use response::{apply_html_security_headers, degraded, json_response};
 pub(super) use routes::{
     accounts_page, bandwidth_page, cache_page, events_page, latency_page, model_detail_page,
-    models_page, overview, pings_page, reliability_page, routing_page, runtime_page, sync_accounts,
-    timeseries_page, traces_page,
+    models_page, overview, overview_page, pings_page, reliability_page, routing_page, runtime_page,
+    sync_accounts, timeseries_page, traces_page,
+};
+pub(super) use site::{
+    create_plan, preview_markdown_page, remove_markdown_page, save_markdown_page,
+    set_plan_public_listing, set_public_site_page, set_public_site_state, site_editor_page,
+    site_page_editor, site_pages_page, update_plan,
 };

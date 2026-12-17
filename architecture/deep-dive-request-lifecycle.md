@@ -32,6 +32,16 @@ adapts the response, and converges durable state.
   Throttles are 429 with `Retry-After` and
   `short_window_rate_limited`; successful admissions expose bounded remaining
   allowance headers.
+- The effective rates are resolved once, in
+  `request/admission_fairness.rs::resolve_effective_policy`: the operator's
+  configured rate wins, the member's own rate tier narrows the per-principal
+  rate, and a declared public capacity posture
+  (`deployment.rs::ResolvedCapacity::is_declared_public`) supplies the
+  code-owned default for the rate the operator left unset. The posture is
+  projected onto the generation
+  (`runtime_lifecycle/generation.rs::RuntimeGeneration::capacity`), so the
+  request path reads a resolved value and never re-resolves the posture, and a
+  `local` or inherited posture resolves exactly the rates it resolved before.
 - Declared `Content-Length` above the live limit is rejected before polling
   (413); malformed `Content-Length` is 400. A 32 KiB initial
   `RawBodyReservation` is taken against `effective_ceiling()` =
@@ -103,6 +113,28 @@ adapts the response, and converges durable state.
   `NativeFeatureSummary` counts only). `body.rs::encode_compact_json` is the
   single deterministic encoder; `limits.rs` owns overflow-safe token, media,
   and output-token estimates.
+- A managed inference request acquires the storage gate once before
+  publication: the authentication middleware pins the active generation, then
+  one `ReadKind::CredentialAdmission` acquisition composes the access-state
+  and optional personal-credential read (`identity.rs`) with the
+  admission-facts read (`request/admission_facts.rs`: member-policy revision,
+  routing-policy revision, and the funding-source facts the request already
+  needs). Each fact keeps its owner and its owner keeps its SQL; the composer
+  only sequences the owner-supplied connection-level reads inside one
+  acquisition. The request-local seed carries that lease and those facts into
+  `admit_inference_body`; when the active generation has moved, or the lease
+  could not be acquired at authentication, the body path re-acquires and
+  re-reads admission facts rather than reusing stale policy. Browser-session
+  authentication uses one read-only `ReadKind::Session` acquisition and a
+  separate refresh acquisition only when `last_used_at` is older than 15
+  minutes. Before the admission-facts statement runs, a conservative
+  non-consuming `AdmissionFairnessLimiter::certify_global_refusal` may
+  short-circuit a provable global refusal; it falls back to the normal
+  `admit_at` path whenever a principal bucket or table-capacity outcome could
+  differ, never consumes a token, and is recomputed at the response boundary.
+  The revision probes stay per request, a cached snapshot that does not carry
+  the probed revision is left to the owner's own rebuild path, and no fact
+  survives the request that read it.
 - `AttemptPreparation` borrows generation/request data only synchronously;
   `PreparedUpstreamAttempt` is fully owned before `submit_once` is awaited
   (`coordinator/attempt.rs::prepare_borrowed`). Credentials render only at
@@ -137,6 +169,17 @@ adapts the response, and converges durable state.
   legacy/unattributed history. The worker survives caller cancellation and
   compensates lost delivery.
 - `FinalizationSupervisor::register`/`wait` retains terminal ownership;
+  registration is lossless at the job capacity: when the job map is full an
+  accepted completion waits for a released slot and re-checks duplicate and
+  compatibility under the jobs lock, so a burst above capacity converges on
+  the live instance rather than being refused. The waiting command owns its
+  finalization inputs; a cancellation or shutdown before admission releases
+  the selection claim, states that the durable attempt remains for startup
+  reconciliation, and never logs the completion as lost. `SupervisorSnapshot`
+  carries the bounded secret-free counters (`active_jobs`,
+  `waiting_registrations`, `capacity_waits`, `abandoned_registrations`,
+  `refused_registrations`, `failed_jobs`), and a capacity wave emits one
+  structured warning with scalar fields only.
   `DurableFinalizer::finalize_request` vs `finalize_failed_attempt` separate
   terminal from retry-cleanup convergence. `CrashReconciler::reconcile_once`
   converges crash leftovers to interrupted/released without replay or
@@ -233,6 +276,32 @@ server/Axum
   (capacity 32), holding the lease in the body task; terminal usage flows
   through `usage_metric_event` without bodies or secrets.
 
+## 7. Response content coding
+
+- The inbound half is request-local. `server/inference.rs::filtered_incoming_headers`
+  drops `content-encoding` from the header set forwarded toward provider
+  selection, and `request/admission.rs::validate_content_encoding` refuses any
+  non-identity declaration before an attempt is prepared, through the existing
+  `AdmissionError::UnsupportedContent` shape. EggPool never asks a provider to
+  interpret bytes by a declaration EggPool did not produce.
+- The outbound half has one owner: `coordinator/finite.rs::filter_response_headers`,
+  which the finite path and the streaming path both call. A provider body is
+  forwardable only when its declared coding is absent or `identity`. A
+  non-identity claim is not forwardable without decoding, and EggPool ships no
+  response decoder, so the attempt fails in the existing typed vocabulary
+  instead of handing the client bytes that do not match the claim.
+- On the finite path the check runs before the client response is built: a
+  refused coding becomes a `FailureCategory::Fatal` attempt failure answered
+  with `502`, subject to the existing retry and failover policy, and no
+  provider body reaches the client. On the streaming path the same check runs
+  in the pre-handoff phase through `pre_handoff_content_coding_terminal`, so
+  the failure lands before the downstream-not-started boundary and no client
+  stream begins.
+- A body EggPool produced (transcoded or compacted) is identity, so the
+  provider's coding claim is removed on that path only. `content-encoding` is
+  not in `RESPONSE_INTERNAL_HEADERS`, so a native body's own absent or identity
+  claim is preserved rather than stripped by a blanket rule.
+
 ## Invariants
 
 - One bounded parse per request; virtual/provider-qualified mutation reuses
@@ -249,6 +318,9 @@ server/Axum
   exactly once and only when the EggPool-owned `model` field changes.
 - Compact production input is private and single-owner; public
   `FiniteRequest` shapes stay compatibility surfaces.
+- A content-coding claim is either true or refused: an inbound non-identity
+  claim never reaches a provider, and a non-identity provider claim never
+  reaches a client. The single owner is `filter_response_headers`.
 
 ## Verification
 
@@ -260,4 +332,6 @@ cargo test --manifest-path rust/Cargo.toml --test terminal_detail_redaction -- -
 cargo test --manifest-path rust/Cargo.toml --test coordinator_failure -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test wire_stream -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test codex_responses_compat -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test coordinator_c007 -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test server_transport -- --test-threads=1
 ```

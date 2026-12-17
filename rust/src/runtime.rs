@@ -94,10 +94,19 @@ pub async fn run(cli: Cli) -> Result<(), BootstrapError> {
         Some(Command::Models(crate::cli::ModelsCommand::Refresh)) => {
             models_refresh(&config_path).await?
         }
+        Some(Command::Models(crate::cli::ModelsCommand::Offering { json })) => {
+            models_offering(&config_path, json).await?
+        }
         Some(Command::Modelinfo(command)) => modelinfo(&config_path, command).await?,
         Some(Command::Stats(command)) => stats(&config_path, command).await?,
         Some(Command::Audit(crate::cli::AuditCommand::Export(args))) => {
             audit_export(&config_path, args).await?
+        }
+        Some(Command::Settlements(crate::cli::SettlementsCommand::Export(args))) => {
+            settlements_export(&config_path, args).await?
+        }
+        Some(Command::Tariff(crate::cli::TariffCommand::Export(args))) => {
+            tariff_export(&config_path, args).await?
         }
         Some(Command::Deploy(args)) => deploy(&config_path, args).await?,
         Some(Command::Uninstall(args)) => uninstall(&config_path, args).await?,
@@ -129,6 +138,48 @@ async fn audit_export(
     let _ = database.close().await;
     let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
     print!("{}", export.to_json_lines());
+    Ok(())
+}
+
+async fn settlements_export(
+    path: &Path,
+    args: crate::cli::SettlementsExportArgs,
+) -> Result<(), BootstrapError> {
+    let config = config::Config::from_toml(path)?;
+    let database = open_operational_database(&config, true).await?;
+    let export = crate::billing::delivery::export_jsonl_range(
+        &database,
+        args.limit.clamp(1, 2000),
+        args.since.as_deref(),
+        args.until.as_deref(),
+    )
+    .await;
+    let _ = database.close().await;
+    let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    if args.out == "-" {
+        print!("{export}");
+    } else {
+        fs::write(&args.out, export)
+            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn tariff_export(
+    path: &Path,
+    args: crate::cli::TariffExportArgs,
+) -> Result<(), BootstrapError> {
+    let config = config::Config::from_toml(path)?;
+    let database = open_operational_database(&config, true).await?;
+    let export = crate::billing::tariff::export_listing_jsonl(&database).await;
+    let _ = database.close().await;
+    let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    if args.out == "-" {
+        print!("{export}");
+    } else {
+        fs::write(&args.out, export)
+            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -855,7 +906,13 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                 Policy::Create(args) => {
                     let actor = policy_actor_id(&database, &args.actor).await?;
                     crate::model_policy::ModelPolicyService::new(database.clone())
-                        .create_profile(&args.id, &args.name, &args.default_effect, &actor)
+                        .create_profile(
+                            &args.id,
+                            &args.name,
+                            &args.default_effect,
+                            crate::model_policy::ProfileRateTier::default(),
+                            &actor,
+                        )
                         .await
                         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
                     println!("Model policy profile {} created.", args.id);
@@ -913,6 +970,16 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                             println!("default_member_profile: {} ({})", profile.id, profile.name);
                             println!("new members only: true");
                             println!("existing assignments changed: false");
+                            let rate = |value: Option<u32>| {
+                                value
+                                    .map_or_else(|| "inherit".to_owned(), |value| value.to_string())
+                            };
+                            println!(
+                                "rate ceilings: concurrent {}, requests/minute {}, tokens/second {} (source: profile)",
+                                rate(profile.rate_tier.max_concurrent),
+                                rate(profile.rate_tier.max_requests_per_minute),
+                                rate(profile.rate_tier.max_tokens_per_second),
+                            );
                         } else {
                             return Err(command_error(
                                 EXIT_VALIDATION,
@@ -1088,6 +1155,113 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                 }
             }
         }
+        crate::cli::UsersCommand::Plan(command) => {
+            use crate::cli::UsersPlanCommand as Plan;
+            let service = crate::commercial_plan::CommercialPlanService::new(database.clone());
+            match command {
+                Plan::Create(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let definition = plan_definition(&args)?;
+                    service
+                        .create(&actor, &definition)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} created.", args.plan_id);
+                }
+                Plan::Update(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let definition = plan_definition(&args)?;
+                    service
+                        .update(&actor, &args.plan_id, &definition)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} updated.", args.plan_id);
+                }
+                Plan::List => {
+                    let plans = service
+                        .list()
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    if plans.is_empty() {
+                        println!("No plans are defined.");
+                    }
+                    for plan in plans {
+                        println!(
+                            "{}  {}  price={} microdollars  interval={}  profile={}",
+                            plan.id,
+                            plan.name,
+                            plan.price_microdollars,
+                            plan.interval,
+                            plan.policy_profile_id.as_deref().unwrap_or("-"),
+                        );
+                    }
+                }
+                Plan::Show(args) => {
+                    let detail = service
+                        .show(&args.plan_id)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {}", detail.plan.id);
+                    println!("  name: {}", detail.plan.name);
+                    println!("  description: {}", detail.plan.description);
+                    println!(
+                        "  price: {} microdollars (display metadata, not an invoice)",
+                        detail.plan.price_microdollars
+                    );
+                    println!("  interval: {}", detail.plan.interval);
+                    println!(
+                        "  profile: {}",
+                        detail.plan.policy_profile_id.as_deref().unwrap_or("-")
+                    );
+                    for limit in &detail.limits {
+                        println!(
+                            "  limit: model={} window={} requests={} tokens={} microdollars={} concurrent={} enforcement={}",
+                            limit.model_id.as_deref().unwrap_or("(all models)"),
+                            limit.window.as_str(),
+                            limit
+                                .max_requests
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_tokens
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_microdollars
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit
+                                .max_concurrent
+                                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                            limit.enforcement.as_str(),
+                        );
+                    }
+                }
+                Plan::Assign(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let user = plan_user(&database, &args.username).await?;
+                    service
+                        .assign(&actor, &user, &args.plan_id, args.expected_version)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} assigned to {}.", args.plan_id, args.username);
+                }
+                Plan::Unassign(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    let user = plan_user(&database, &args.username).await?;
+                    service
+                        .unassign(&actor, &user)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan cleared for {}.", args.username);
+                }
+                Plan::Remove(args) => {
+                    let actor = policy_actor_id(&database, &args.actor).await?;
+                    service
+                        .remove(&actor, &args.plan_id)
+                        .await
+                        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+                    println!("Plan {} removed.", args.plan_id);
+                }
+            }
+        }
         crate::cli::UsersCommand::Budget(command) => {
             use crate::cli::UsersBudgetCommand as Budget;
             match command {
@@ -1100,11 +1274,8 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                         .iter()
                         .find(|user| user.username.eq_ignore_ascii_case(&args.username))
                         .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))?;
-                    let window = match args.window.as_str() {
-                        "day" => crate::user_budget::BudgetWindow::Day,
-                        "month" => crate::user_budget::BudgetWindow::Month,
-                        _ => return Err(command_error(EXIT_VALIDATION, "invalid budget window")),
-                    };
+                    let window = crate::user_budget::BudgetWindow::parse(&args.window)
+                        .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))?;
                     let enforcement = match args.enforcement.as_str() {
                         "hard" => crate::user_budget::BudgetEnforcement::Hard,
                         "estimated" => crate::user_budget::BudgetEnforcement::Estimated,
@@ -1146,11 +1317,8 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                         .iter()
                         .find(|user| user.username.eq_ignore_ascii_case(&args.username))
                         .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))?;
-                    let window = match args.window.as_str() {
-                        "day" => crate::user_budget::BudgetWindow::Day,
-                        "month" => crate::user_budget::BudgetWindow::Month,
-                        _ => return Err(command_error(EXIT_VALIDATION, "invalid budget window")),
-                    };
+                    let window = crate::user_budget::BudgetWindow::parse(&args.window)
+                        .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))?;
                     let removed = crate::user_budget::UserBudgetService::new(database.clone())
                         .remove_rule(&actor, &user.id, args.model_id.as_deref(), window)
                         .await
@@ -1165,10 +1333,9 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
         }
         crate::cli::UsersCommand::GlobalBudget(command) => {
             use crate::cli::UsersGlobalBudgetCommand as GlobalBudget;
-            let window_of = |window: &str| match window {
-                "day" => Ok(crate::user_budget::BudgetWindow::Day),
-                "month" => Ok(crate::user_budget::BudgetWindow::Month),
-                _ => Err(command_error(EXIT_VALIDATION, "invalid budget window")),
+            let window_of = |window: &str| {
+                crate::user_budget::BudgetWindow::parse(window)
+                    .ok_or_else(|| command_error(EXIT_VALIDATION, "invalid budget window"))
             };
             let enforcement_of = |enforcement: &str| match enforcement {
                 "hard" => Ok(crate::user_budget::BudgetEnforcement::Hard),
@@ -1436,6 +1603,102 @@ async fn models_refresh(path: &Path) -> Result<(), BootstrapError> {
     Ok(())
 }
 
+/// Read the declared public model offering and its published set.
+///
+/// The command is read-only: it names the declaration, the published set, and
+/// the declared models this instance cannot currently serve. The published
+/// set comes from the routing owner's own servable projection, read from the
+/// durable catalog and policy, so the command and the public pages agree.
+async fn models_offering(path: &Path, json: bool) -> Result<(), BootstrapError> {
+    let config = config::Config::from_toml(path)?;
+    let database = open_operational_database(&config, false).await?;
+    let result = offering_listing(&config, &database).await;
+    let close = database.close().await;
+    let listing = result.map_err(|error| command_error(EXIT_VALIDATION, error))?;
+    close.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&listing).unwrap_or_else(|_| "{}".to_owned())
+        );
+    } else {
+        print_offering_human(&listing);
+    }
+    Ok(())
+}
+
+/// The read-only offering listing, as one secret-free JSON object.
+async fn offering_listing(
+    config: &config::Config,
+    database: &crate::db::Database,
+) -> Result<Value, String> {
+    let known_providers: std::collections::BTreeSet<String> =
+        config.providers.keys().cloned().collect();
+    let policy = crate::routing_policy::RoutingPolicyService::new(database.clone())
+        .snapshot()
+        .await
+        .map_err(|error| error.to_string())?;
+    let pairs = crate::db::repositories::CatalogRepository::new(database)
+        .list_provider_models()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|row| (row.model_id, row.provider_id))
+        .collect::<Vec<_>>();
+    let servable =
+        crate::coordinator::servable_model_ids_from_pairs(&policy, &known_providers, &pairs, None);
+    let offering = crate::public_offering::read_published(database, &servable)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({
+        "declared": offering.declared_model_ids,
+        "published": offering.published_model_ids,
+        "disagreements": offering.disagreements,
+        "declared_count": offering.declared_model_ids.len(),
+        "published_count": offering.published_model_ids.len(),
+        "disagreement_count": offering.disagreements.len(),
+        "limit": crate::public_offering::PUBLIC_OFFERING_MODEL_LIMIT,
+    }))
+}
+
+/// The human-readable shape of the offering listing.
+fn print_offering_human(value: &Value) {
+    let declared = value["declared"].as_array().cloned().unwrap_or_default();
+    let published = value["published"].as_array().cloned().unwrap_or_default();
+    let disagreements = value["disagreements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if declared.is_empty() {
+        println!("No model is declared. The public site publishes no model.");
+        return;
+    }
+    println!("Declared models ({}):", declared.len());
+    for (index, model_id) in declared.iter().enumerate() {
+        let model_id = model_id.as_str().unwrap_or_default();
+        let state = if published.iter().any(|row| row.as_str() == Some(model_id)) {
+            "published"
+        } else {
+            "not currently served"
+        };
+        println!("  {:>3}. {}  ({state})", index + 1, model_id);
+    }
+    println!(
+        "\nPublished: {} of {} declared. Disagreements: {}.",
+        value["published_count"].as_u64().unwrap_or_default(),
+        value["declared_count"].as_u64().unwrap_or_default(),
+        value["disagreement_count"].as_u64().unwrap_or_default(),
+    );
+    for model_id in &disagreements {
+        println!(
+            "  declared but not served: {}",
+            model_id.as_str().unwrap_or_default()
+        );
+    }
+}
+
+const MODEL_INFO_CLI_ACTOR: &str = "local-cli";
+
 async fn modelinfo(
     path: &Path,
     command: crate::cli::ModelInfoCommand,
@@ -1448,6 +1711,17 @@ async fn modelinfo(
         crate::operations::operator::validate_model_info_status(status)
             .map_err(|error| command_error(EXIT_VALIDATION, error))?;
     }
+    let json_output = match &command {
+        crate::cli::ModelInfoCommand::Benchmark(args) => match &args.command {
+            crate::cli::ModelInfoBenchmarkCommand::Set { json, .. }
+            | crate::cli::ModelInfoBenchmarkCommand::Clear { json, .. } => *json,
+        },
+        crate::cli::ModelInfoCommand::Fact(args) => match &args.command {
+            crate::cli::ModelInfoFactCommand::Set { json, .. } => *json,
+        },
+        crate::cli::ModelInfoCommand::HideBenchmarks { json, .. } => *json,
+        _ => false,
+    };
     let database = open_operational_database(&config, false).await?;
     let result: Result<(&str, Value), String> = async {
         match command {
@@ -1495,6 +1769,102 @@ async fn modelinfo(
                 json!({"scanned": scanned, "upgraded": upgraded, "skipped": skipped, "errors": errors}),
             ))
         }
+        crate::cli::ModelInfoCommand::Benchmark(args) => match args.command {
+            crate::cli::ModelInfoBenchmarkCommand::Set {
+                model_id,
+                name,
+                score,
+                source,
+                observed_at,
+                ..
+            } => {
+                crate::operations::model_info_facts::set_benchmark(
+                    &database,
+                    MODEL_INFO_CLI_ACTOR,
+                    &model_id,
+                    crate::operations::model_info_facts::BenchmarkInput {
+                        name,
+                        score,
+                        source,
+                        observed_at,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok((
+                    "benchmark-set",
+                    modelinfo_benchmark_set_result(&model_id),
+                ))
+            }
+            crate::cli::ModelInfoBenchmarkCommand::Clear {
+                model_id,
+                name,
+                source,
+                ..
+            } => {
+                let removed = crate::operations::model_info_facts::clear_benchmarks(
+                    &database,
+                    MODEL_INFO_CLI_ACTOR,
+                    &model_id,
+                    name.as_deref(),
+                    source.as_deref(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok((
+                    "benchmark-clear",
+                    modelinfo_benchmark_clear_result(&model_id, removed),
+                ))
+            }
+        },
+        crate::cli::ModelInfoCommand::Fact(args) => match args.command {
+            crate::cli::ModelInfoFactCommand::Set {
+                model_id,
+                family,
+                license,
+                display_name,
+                operator_note,
+                ..
+            } => {
+                let mut fields = Vec::new();
+                if family.is_some() { fields.push("family"); }
+                if license.is_some() { fields.push("license"); }
+                if display_name.is_some() { fields.push("display_name"); }
+                if operator_note.is_some() { fields.push("operator_note"); }
+                crate::operations::model_info_facts::set_facts(
+                    &database,
+                    MODEL_INFO_CLI_ACTOR,
+                    &model_id,
+                    &crate::operations::model_info_facts::ModelFactsUpdate {
+                        family,
+                        license,
+                        display_name,
+                        operator_note,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok((
+                    "fact-set",
+                    modelinfo_fact_set_result(&model_id, &fields),
+                ))
+            }
+        },
+        crate::cli::ModelInfoCommand::HideBenchmarks { model_id, hidden, .. } => {
+            crate::operations::model_info_facts::set_hide_benchmark_sources(
+                &database,
+                MODEL_INFO_CLI_ACTOR,
+                &model_id,
+                hidden,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok((
+                "hide-benchmarks",
+                modelinfo_benchmarks_hidden_result(&model_id, hidden),
+            ))
+        }
         }
     }
     .await;
@@ -1502,10 +1872,15 @@ async fn modelinfo(
     let result = result;
     close.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
     let (kind, value) = result.map_err(|error| command_error(EXIT_VALIDATION, error))?;
-    if kind == "aliases" && value.as_array().is_some_and(Vec::is_empty) {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value)
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?
+        );
+    } else if kind == "aliases" && value.as_array().is_some_and(Vec::is_empty) {
         return Err(command_error(EXIT_VALIDATION, "no aliases found"));
-    }
-    if kind == "model_info" && value.as_array().is_some_and(Vec::is_empty) {
+    } else if kind == "model_info" && value.as_array().is_some_and(Vec::is_empty) {
         println!("No model-info rows found.");
     } else if kind == "model_info" && value.is_null() {
         return Err(command_error(EXIT_VALIDATION, "model-info row not found"));
@@ -1513,6 +1888,43 @@ async fn modelinfo(
         print_modelinfo_human(kind, &value);
     }
     Ok(())
+}
+
+fn modelinfo_benchmark_set_result(model_id: &str) -> Value {
+    json!({"ok":true,"action":"benchmark.set","model_id":model_id})
+}
+
+fn modelinfo_benchmark_clear_result(model_id: &str, removed: usize) -> Value {
+    json!({"ok":true,"action":"benchmark.clear","model_id":model_id,"removed":removed})
+}
+
+fn modelinfo_fact_set_result(model_id: &str, fields: &[&str]) -> Value {
+    json!({"ok":true,"action":"fact.set","model_id":model_id,"fields":fields})
+}
+
+fn modelinfo_benchmarks_hidden_result(model_id: &str, hidden: bool) -> Value {
+    json!({"ok":true,"action":"hide-benchmarks","model_id":model_id,"hidden":hidden})
+}
+
+fn modelinfo_mutation_human(kind: &str, value: &Value) -> String {
+    let model_id = value["model_id"].as_str().unwrap_or_default();
+    match kind {
+        "benchmark-set" => format!("Benchmark observation saved for model {model_id}."),
+        "benchmark-clear" => format!(
+            "Removed {} benchmark observation(s) from model {model_id}.",
+            value["removed"].as_u64().unwrap_or_default()
+        ),
+        "fact-set" => format!("Operator-supplied model facts updated for {model_id}."),
+        "hide-benchmarks" => {
+            let visibility = if value["hidden"].as_bool().unwrap_or(false) {
+                "hidden"
+            } else {
+                "visible"
+            };
+            format!("Benchmark sources are {visibility} for model {model_id}.")
+        }
+        _ => String::new(),
+    }
 }
 
 fn print_modelinfo_human(kind: &str, value: &Value) {
@@ -1588,6 +2000,9 @@ fn print_modelinfo_human(kind: &str, value: &Value) {
             println!("  Errors: {}", value["errors"]);
             println!("Done.");
         }
+        "benchmark-set" | "benchmark-clear" | "fact-set" | "hide-benchmarks" => {
+            println!("{}", modelinfo_mutation_human(kind, value));
+        }
         _ => println!("{value}"),
     }
 }
@@ -1647,7 +2062,7 @@ async fn stats(path: &Path, command: crate::cli::StatsCommand) -> Result<(), Boo
             args.apply,
         )
         .await
-        .map(|summary| ("recompute-costs", json!({"scanned": summary.scanned, "updated": summary.updated, "skipped": summary.skipped, "skipped_no_snapshot": summary.skipped_no_snapshot, "skipped_missing_tokens": summary.skipped_missing_tokens, "old_total": summary.old_total, "new_total": summary.new_total, "changes": summary.changes})))
+        .map(|summary| ("recompute-costs", json!({"scanned": summary.scanned, "updated": summary.updated, "skipped": summary.skipped, "skipped_no_snapshot": summary.skipped_no_snapshot, "skipped_missing_tokens": summary.skipped_missing_tokens, "old_total": summary.old_total, "new_total": summary.new_total, "pre_change_inclusive_rows": summary.pre_change_inclusive_rows, "canonical_uncached_input_rows": summary.canonical_uncached_input_rows, "input_convention_boundary": summary.input_convention_boundary, "changes": summary.changes})))
         .map_err(|error| error.to_string()),
         crate::cli::StatsCommand::RepairCosts(args) => crate::operations::operator::repair_costs(
             &database,
@@ -1726,6 +2141,21 @@ fn print_stats_human(kind: &str, value: &Value, apply: bool) {
                 value["scanned"].as_u64().unwrap_or_default(),
                 value["updated"].as_u64().unwrap_or_default(),
                 value["skipped"].as_u64().unwrap_or_default()
+            );
+            println!(
+                "input convention: {} row(s) priced under the earlier OpenAI-family or Gemini convention, {} row(s) priced under the canonical uncached-input convention",
+                value["pre_change_inclusive_rows"]
+                    .as_u64()
+                    .unwrap_or_default(),
+                value["canonical_uncached_input_rows"]
+                    .as_u64()
+                    .unwrap_or_default()
+            );
+            println!(
+                "boundary: {}",
+                value["input_convention_boundary"]
+                    .as_str()
+                    .unwrap_or_default()
             );
             print_cost_changes(value);
         }
@@ -2123,7 +2553,7 @@ async fn configsetup(
     }
 
     if target == Target::ClaudeCode {
-        let snippet = integrations::render_target(target, &context, None)
+        let snippet = integrations::render_target(target, &context.snippet_context(), None)
             .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
         let delivery = integrations::deliver(
             &snippet,
@@ -2168,8 +2598,9 @@ async fn configsetup(
             args.write || args.output.is_some(),
         )
         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
-        let snippet = integrations::render_target(target, &context, model.as_deref())
-            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+        let snippet =
+            integrations::render_target(target, &context.snippet_context(), model.as_deref())
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
         let delivery = integrations::deliver(
             &snippet,
             target,
@@ -2292,7 +2723,7 @@ async fn run_managed_configsetup(
     // Snippet mode preserves the existing clipboard/output workflow.
     let Some(action) = lifecycle_mode else {
         if target == crate::operations::integrations::Target::Opencode {
-            let snippet = integrations::render_target(target, &context, None)
+            let snippet = integrations::render_target(target, &context.snippet_context(), None)
                 .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
             let delivery = integrations::deliver(
                 &snippet,
@@ -2336,8 +2767,9 @@ async fn run_managed_configsetup(
             lifecycle_args.write || lifecycle_args.output.is_some(),
         )
         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
-        let snippet = integrations::render_target(target, &context, model.as_deref())
-            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+        let snippet =
+            integrations::render_target(target, &context.snippet_context(), model.as_deref())
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
         let delivery = integrations::deliver(
             &snippet,
             target,
@@ -2506,6 +2938,202 @@ fn lifecycle_error(error: lifecycle::LifecycleError) -> BootstrapError {
     command_error(EXIT_VALIDATION, error.to_string())
 }
 
+fn billing_config_line(config: &config::Config) -> String {
+    if !config.billing.is_deliverable() {
+        return "not configured".to_owned();
+    }
+    let Some((origin, _)) = config.billing.endpoint_parts() else {
+        return "not configured".to_owned();
+    };
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return "not configured".to_owned();
+    };
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or_default()
+    } else {
+        authority
+            .rsplit_once(':')
+            .filter(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or(authority, |(host, _)| host)
+    };
+    let transport = if scheme == "https" {
+        "TLS on"
+    } else {
+        "loopback http"
+    };
+    format!("configured (host={host}, {transport})")
+}
+
+/// Report the accounting switch.
+///
+/// It is a boolean with no derived state, so the line prints exactly which
+/// admission rule the published generation will use. Off is the default, and
+/// the wording says what off means rather than leaving it to the reader.
+fn accounting_config_line(config: &config::Config) -> &'static str {
+    if config.billing.allowance_accounting {
+        "enabled (plan allowance and prepaid balance fund admission)"
+    } else {
+        "disabled (no balance is read and no 402 is reachable)"
+    }
+}
+
+/// Report which payment-boundary interfaces resolve, and nothing else.
+///
+/// Presence only: no URL, no amount, and no credential is a diagnostic, which
+/// is the same rule the `[billing]` line follows. A section that is present but
+/// incomplete reports the surfaces that did resolve, so an operator can see
+/// which half of the contract is still missing.
+fn payments_config_line(config: &config::Config) -> String {
+    let payments = &config.payments;
+    if !payments.is_configured() {
+        return "not configured".to_owned();
+    }
+    let mut surfaces = Vec::new();
+    if payments.checkout_configured() {
+        surfaces.push("checkout");
+    }
+    if payments.grants_configured() {
+        surfaces.push("grants");
+    }
+    if payments.topup_configured() {
+        surfaces.push("auto top-up");
+    }
+    format!("configured ({})", surfaces.join(", "))
+}
+
+const PUBLIC_LISTENER_WARNING: &str = "Warning: inference credentials traverse this operator-public listener in clear text; terminate TLS in front of the instance and declare the proxy peer in [security].trusted_proxies.";
+
+/// Classify the configured listener without echoing a specific bind address.
+fn listener_bind_scope(host: &str) -> &'static str {
+    let normalized = host.trim().trim_matches(['[', ']']);
+    if config::is_loopback_host(normalized) {
+        "loopback"
+    } else if matches!(normalized, "0.0.0.0" | "::") {
+        "wildcard"
+    } else {
+        "specific host"
+    }
+}
+
+fn listener_summary(host: &str, trusted_proxy_declared: bool) -> String {
+    let proxy = if trusted_proxy_declared {
+        "declared"
+    } else {
+        "not declared"
+    };
+    format!("{} bind; trusted proxy: {proxy}", listener_bind_scope(host))
+}
+
+fn should_warn_public_listener(
+    profile: crate::deployment::DeploymentProfile,
+    bind_host: &str,
+    trusted_proxies: &[String],
+) -> bool {
+    profile.is_operator_public()
+        && listener_bind_scope(bind_host) != "loopback"
+        && trusted_proxies.is_empty()
+}
+
+fn warn_public_listener_posture(config: &config::Config) {
+    if should_warn_public_listener(
+        config.deployment_profile(),
+        &config.server.host,
+        &config.security.trusted_proxies,
+    ) {
+        eprintln!("{PUBLIC_LISTENER_WARNING}");
+    }
+}
+
+fn should_warn_inherited_capacity_posture(
+    profile: crate::deployment::DeploymentProfile,
+    declaration: crate::deployment::CapacityDeclaration,
+) -> bool {
+    profile.is_operator_public() && declaration == crate::deployment::CapacityDeclaration::Inherited
+}
+
+fn inherited_capacity_notice(config: &config::Config) -> Option<String> {
+    let capacity = config.capacity().ok()?;
+    should_warn_inherited_capacity_posture(config.deployment_profile(), capacity.declaration)
+        .then(|| {
+            format!(
+                "Warning: this operator-public instance inherits its capacity posture; set {} explicitly to declare it.",
+                crate::deployment::capacity_config_key()
+            )
+        })
+}
+
+fn warn_inherited_capacity_posture(config: &config::Config) {
+    if let Some(notice) = inherited_capacity_notice(config) {
+        eprintln!("{notice}");
+    }
+}
+
+fn declared_capacity_scenario_line(
+    config: &config::Config,
+    capacity: &crate::deployment::ResolvedCapacity,
+) -> Option<String> {
+    let scenario = crate::deployment::declared_capacity_scenario(config, capacity)?;
+    let second_suffix = if scenario.scenario_seconds == 1 {
+        ""
+    } else {
+        "s"
+    };
+    Some(format!(
+        "Declared-public scenario (not a measurement): effective global admission rate = {} requests/minute; scenario duration assumption = {} second{} (illustrative); scenario concurrency = {} requests.",
+        scenario.effective_global_requests_per_minute,
+        scenario.scenario_seconds,
+        second_suffix,
+        scenario.scenario_concurrency
+    ))
+}
+
+/// The notice for a retired configuration key that the loader still accepts.
+///
+/// The key is ignored, so the notice names the key and the release in which
+/// the key stops being accepted. It never echoes the configured value.
+fn retired_configuration_notice(config: &config::Config) -> Option<String> {
+    config.database.retired_worker_threads.is_some().then(|| {
+        format!(
+            "Warning: {} is retired and ignored; it stops being accepted in {}.",
+            config::RETIRED_WORKER_THREADS_KEY,
+            config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE,
+        )
+    })
+}
+
+fn warn_retired_configuration_keys(config: &config::Config) {
+    if let Some(notice) = retired_configuration_notice(config) {
+        eprintln!("{notice}");
+    }
+}
+
+/// The `check-config` line for the retired configuration keys a file carries.
+fn retired_configuration_check_line(config: &config::Config) -> String {
+    if config.database.retired_worker_threads.is_some() {
+        format!(
+            "{} (retired, ignored; no longer accepted after {})",
+            config::RETIRED_WORKER_THREADS_KEY,
+            config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE
+        )
+    } else {
+        "none".to_owned()
+    }
+}
+
+fn warn_inert_external_model_info_sources(config: &config::Config) {
+    if let Some(notice) = config.model_info.sources.external_source_notice() {
+        eprintln!("{notice}");
+    }
+}
+
+fn model_info_sources_check_line(config: &config::Config) -> String {
+    config
+        .model_info
+        .sources
+        .external_source_notice()
+        .unwrap_or_else(|| "No inert external model-info sources enabled.".to_owned())
+}
+
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
@@ -2522,19 +3150,116 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         }
     }
     let digest = config::content_digest(path)?;
+    let enabled_accounts = config
+        .all_accounts()
+        .into_iter()
+        .filter(|account| account.enabled)
+        .count();
+    // The attestation count is printed unconditionally so a `local` operator
+    // can see what would qualify before switching profiles. It is a count:
+    // no account name, key, or environment value is echoed.
+    let attested_accounts = crate::deployment::attested_account_count(&config);
+    let capacity = config.capacity()?;
+    let listener_mode = listener_summary(
+        &config.server.host,
+        !config.security.trusted_proxies.is_empty(),
+    );
+    // The public-site line reports the resolved mode. The deployment profile
+    // is the switch, so a closed profile reports no public surface even when
+    // the section is fully configured.
+    let public_site_mode = if config.deployment_profile().is_operator_public() {
+        match crate::public_site::resolve(&config, config.deployment_profile()) {
+            Ok(branding) if branding.logo.is_some() || branding.favicon.is_some() => {
+                "enabled (operator assets applied)".to_owned()
+            }
+            Ok(branding) if !branding.diagnostics.is_empty() => {
+                "enabled (operator assets not applied)".to_owned()
+            }
+            Ok(_) => "enabled (embedded defaults)".to_owned(),
+            Err(_) => "enabled (asset directory unavailable)".to_owned(),
+        }
+    } else {
+        "disabled".to_owned()
+    };
+    // Both lines describe resolution, not intent: a declared section that the
+    // profile does not mount says so, so an operator is never told a surface
+    // exists that the running process will not serve.
+    let registration_mode = if !config.registration.enabled {
+        "disabled".to_owned()
+    } else if !config.deployment_profile().is_operator_public() {
+        "declared, not mounted (the deployment profile is not operator-public)".to_owned()
+    } else if config.registration.verification_required {
+        "enabled (verification required)".to_owned()
+    } else {
+        "enabled (no verification)".to_owned()
+    };
+    // Endpoint, transport, and sender only. No credential is read to print it.
+    let email_mode = match crate::email::EmailSettings::from_config(&config.email) {
+        Ok(Some(settings)) => format!("configured ({})", settings.describe()),
+        Ok(None) => "not configured".to_owned(),
+        Err(_) => "configured but unusable".to_owned(),
+    };
+    let billing_mode = billing_config_line(&config);
+    let accounting_mode = accounting_config_line(&config);
+    let payments_mode = payments_config_line(&config);
+    let model_info_sources = model_info_sources_check_line(&config);
+    let retired_keys = retired_configuration_check_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Retired keys: {retired_keys}\n  Content digest: {}",
         path.display(),
+        config.deployment_profile().as_str(),
+        capacity.posture.as_str(),
+        capacity.declaration.as_str(),
         config.server.host,
         config.server.port,
         config.all_accounts().len(),
         config.database.path,
         digest
     );
+    if let Some(line) = declared_capacity_scenario_line(&config, &capacity) {
+        println!("  {line}");
+    }
     if local {
         println!("Outbound metadata and update sources are off.");
     }
     Ok(())
+}
+
+/// The plan definition an operator wrote on the command line.
+fn plan_definition(
+    args: &crate::cli::UserPlanCreateArgs,
+) -> Result<crate::commercial_plan::PlanDefinition, BootstrapError> {
+    let mut limits = Vec::new();
+    for spec in &args.limits {
+        limits.push(
+            crate::commercial_plan::parse_limit_spec(spec)
+                .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?,
+        );
+    }
+    Ok(crate::commercial_plan::PlanDefinition {
+        id: args.plan_id.clone(),
+        name: args.name.clone(),
+        description: args.description.clone(),
+        policy_profile_id: args.policy_profile_id.clone(),
+        price_microdollars: args.price_microdollars,
+        interval: args.interval.clone(),
+        limits,
+    })
+}
+
+/// The local user id behind a username.
+async fn plan_user(
+    database: &crate::db::Database,
+    username: &str,
+) -> Result<String, BootstrapError> {
+    let users = crate::identity::list_users(database)
+        .await
+        .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
+    users
+        .iter()
+        .find(|user| user.username.eq_ignore_ascii_case(username))
+        .map(|user| user.id.clone())
+        .ok_or_else(|| command_error(EXIT_VALIDATION, "user was not found"))
 }
 
 fn mutation_error(error: config_mutation::MutationError, code: u8) -> BootstrapError {
@@ -2984,8 +3709,21 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
     warn_without_accounts(&config);
+    // This notice is emitted by the foreground invocation before it detaches,
+    // so it reaches an operator on the ordinary, non-verbose serve path.
+    warn_inherited_capacity_posture(&config);
+    warn_retired_configuration_keys(&config);
     if args.verbose {
+        if let Ok(capacity) = config.capacity()
+            && let Some(line) = declared_capacity_scenario_line(&config, &capacity)
+        {
+            println!("  {line}");
+        }
         let digest = config::content_digest(path)?;
+        // Detached startup launches this same foreground server path with
+        // `--verbose`, so the warning is written once to the server log.
+        warn_public_listener_posture(&config);
+        warn_inert_external_model_info_sources(&config);
         crate::server::run_with_digest(config, digest, Some(path.to_path_buf()))
             .await
             .map_err(server_error)
@@ -3824,6 +4562,27 @@ fn print_status_human(snapshot: &Value, config: &config::Config) {
     println!(
         "EggPool {version}  {proxy_status}  {base_url}  uptime={uptime}  models={models}  accounts={routable}/{enabled}"
     );
+    let billing = snapshot.get("billing").unwrap_or(&Value::Null);
+    let configured = billing
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| config.billing.is_deliverable());
+    let count = |name| {
+        billing
+            .get(name)
+            .and_then(Value::as_i64)
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+    };
+    println!(
+        "Billing: {} pending={} failed={}",
+        if configured {
+            "configured"
+        } else {
+            "not configured"
+        },
+        count("pending"),
+        count("failed"),
+    );
     if let Some(providers) = snapshot.get("providers").and_then(Value::as_array) {
         for provider in providers {
             let id = provider
@@ -3902,6 +4661,14 @@ fn print_offline_status_human(snapshot: &Value, config: &config::Config) {
         config,
     );
     println!("EggPool {version}  unavailable  {base_url}");
+    println!(
+        "Billing: {} pending=unknown failed=unknown",
+        if config.billing.is_deliverable() {
+            "configured"
+        } else {
+            "not configured"
+        },
+    );
     if let Some(providers) = snapshot.get("providers").and_then(Value::as_array) {
         for provider in providers {
             let id = provider
@@ -4090,14 +4857,213 @@ fn format_bytes(value: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        EXIT_VALIDATION, OnboardingKeyAction, apply_onboarding_server_key, format_compact_duration,
-        format_duration, lifecycle_timeout, mutation_error, onboarding_credential_guidance,
-        should_generate_legacy_server_key, whole_seconds,
+        EXIT_VALIDATION, OnboardingKeyAction, PUBLIC_LISTENER_WARNING, apply_onboarding_server_key,
+        format_compact_duration, format_duration, inherited_capacity_notice, lifecycle_timeout,
+        listener_bind_scope, listener_summary, mutation_error, onboarding_credential_guidance,
+        retired_configuration_check_line, retired_configuration_notice,
+        should_generate_legacy_server_key, should_warn_public_listener, whole_seconds,
     };
-    use crate::operations::config_mutation::{self, MutationError};
+    use crate::{
+        deployment::{CapacityPosture, DeploymentProfile, capacity_inherit_value},
+        operations::config_mutation::{self, MutationError},
+    };
     use serde_json::json;
     use std::fs;
 
+    #[test]
+    fn modelinfo_mutation_presentation_is_secret_free_and_stable() {
+        assert_eq!(
+            super::modelinfo_benchmark_set_result("model-a"),
+            json!({"ok":true,"action":"benchmark.set","model_id":"model-a"})
+        );
+        assert_eq!(
+            super::modelinfo_benchmark_clear_result("model-a", 2),
+            json!({"ok":true,"action":"benchmark.clear","model_id":"model-a","removed":2})
+        );
+        assert_eq!(
+            super::modelinfo_fact_set_result("model-a", &["family", "license"]),
+            json!({"ok":true,"action":"fact.set","model_id":"model-a","fields":["family","license"]})
+        );
+        assert_eq!(
+            super::modelinfo_benchmarks_hidden_result("model-a", true),
+            json!({"ok":true,"action":"hide-benchmarks","model_id":"model-a","hidden":true})
+        );
+        let human = super::modelinfo_mutation_human(
+            "fact-set",
+            &json!({"model_id":"model-a","fields":["operator_note"],"note":"secret-sentinel"}),
+        );
+        assert_eq!(human, "Operator-supplied model facts updated for model-a.");
+        assert!(!human.contains("secret-sentinel"));
+        assert_eq!(
+            super::modelinfo_mutation_human(
+                "hide-benchmarks",
+                &json!({"model_id":"model-a","hidden":false}),
+            ),
+            "Benchmark sources are visible for model model-a."
+        );
+    }
+
+    #[test]
+    fn check_config_model_info_line_names_only_enabled_inert_sources() {
+        let mut config = crate::config::Config::default();
+        let enabled = super::model_info_sources_check_line(&config);
+        assert!(enabled.contains("openrouter"));
+        assert!(enabled.contains("no fetcher"));
+        config.model_info.sources.openrouter.api_key = Some("secret-sentinel".to_owned());
+        assert!(!super::model_info_sources_check_line(&config).contains("secret-sentinel"));
+        config.model_info.sources.openrouter.enabled = false;
+        assert_eq!(
+            super::model_info_sources_check_line(&config),
+            "No inert external model-info sources enabled."
+        );
+    }
+
+    #[test]
+    fn listener_posture_classifies_bind_scopes_and_warning_eligibility() {
+        let hosts = [
+            ("127.0.0.1", "loopback", true),
+            ("127.255.255.255", "loopback", true),
+            ("::1", "loopback", true),
+            ("::ffff:127.0.0.5", "loopback", true),
+            ("0.0.0.0", "wildcard", false),
+            ("::", "wildcard", false),
+            ("[::]", "wildcard", false),
+            ("192.0.2.25", "specific host", false),
+        ];
+        let profiles = [
+            DeploymentProfile::Local,
+            DeploymentProfile::PublicInvited,
+            DeploymentProfile::PublicPaid,
+        ];
+        let no_proxies: &[String] = &[];
+        let proxies = vec!["203.0.113.7".to_owned()];
+
+        for (host, expected_scope, loopback) in hosts {
+            assert_eq!(listener_bind_scope(host), expected_scope, "{host}");
+            for profile in profiles {
+                assert_eq!(
+                    should_warn_public_listener(profile, host, no_proxies),
+                    profile.is_operator_public() && !loopback,
+                    "profile={}, host={host}",
+                    profile.as_str()
+                );
+                assert!(
+                    !should_warn_public_listener(profile, host, &proxies),
+                    "a declared proxy suppresses the warning: profile={}, host={host}",
+                    profile.as_str()
+                );
+            }
+        }
+        assert_eq!(
+            listener_summary("0.0.0.0", true),
+            "wildcard bind; trusted proxy: declared"
+        );
+        assert!(!listener_summary("0.0.0.0", true).contains("203.0.113.7"));
+        assert_eq!(
+            PUBLIC_LISTENER_WARNING,
+            "Warning: inference credentials traverse this operator-public listener in clear text; terminate TLS in front of the instance and declare the proxy peer in [security].trusted_proxies."
+        );
+    }
+
+    #[test]
+    fn inherited_capacity_notice_is_limited_to_operator_public_profiles() {
+        let mut config = crate::config::Config::default();
+        assert_eq!(inherited_capacity_notice(&config), None);
+
+        for profile in [
+            DeploymentProfile::PublicInvited,
+            DeploymentProfile::PublicPaid,
+        ] {
+            config.deployment.profile = profile.as_str().to_owned();
+            let notice =
+                inherited_capacity_notice(&config).expect("inherited public posture warns");
+            assert!(notice.contains(crate::deployment::capacity_config_key()));
+            assert!(!notice.contains("account"));
+            assert!(!notice.contains("http"));
+
+            config.deployment.capacity = CapacityPosture::Local.as_str().to_owned();
+            assert_eq!(inherited_capacity_notice(&config), None);
+            config.deployment.capacity = capacity_inherit_value().to_owned();
+        }
+    }
+
+    #[test]
+    fn declared_capacity_scenario_line_is_limited_to_explicit_public_posture() {
+        let mut config = crate::config::Config::default();
+        config.admission_fairness.global_requests_per_minute = Some(1_200);
+        let declared_public = crate::deployment::ResolvedCapacity {
+            posture: CapacityPosture::Public,
+            declaration: crate::deployment::CapacityDeclaration::Declared,
+        };
+        assert_eq!(
+            super::declared_capacity_scenario_line(&config, &declared_public),
+            Some(
+                "Declared-public scenario (not a measurement): effective global admission rate = 1200 requests/minute; scenario duration assumption = 1 second (illustrative); scenario concurrency = 20 requests."
+                    .to_owned()
+            )
+        );
+
+        for capacity in [
+            crate::deployment::ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: crate::deployment::CapacityDeclaration::Declared,
+            },
+            crate::deployment::ResolvedCapacity {
+                posture: CapacityPosture::Local,
+                declaration: crate::deployment::CapacityDeclaration::Inherited,
+            },
+            crate::deployment::ResolvedCapacity {
+                posture: CapacityPosture::Public,
+                declaration: crate::deployment::CapacityDeclaration::Inherited,
+            },
+        ] {
+            assert_eq!(
+                super::declared_capacity_scenario_line(&config, &capacity),
+                None
+            );
+        }
+
+        config.deployment.profile = DeploymentProfile::PublicInvited.as_str().to_owned();
+        config.deployment.capacity = capacity_inherit_value().to_owned();
+        let inherited_public = config
+            .capacity()
+            .expect("inherited public posture resolves");
+        assert_eq!(
+            super::declared_capacity_scenario_line(&config, &inherited_public),
+            None
+        );
+        assert_eq!(
+            inherited_capacity_notice(&config).as_deref(),
+            Some(
+                "Warning: this operator-public instance inherits its capacity posture; set [deployment].capacity explicitly to declare it."
+            )
+        );
+    }
+
+    #[test]
+    fn the_retired_configuration_notice_names_the_key_and_the_release() {
+        let mut config = crate::config::Config::default();
+        assert_eq!(retired_configuration_notice(&config), None);
+
+        config.database.retired_worker_threads = Some(7);
+        let notice = retired_configuration_notice(&config).expect("the retired key is reported");
+        assert!(notice.contains(crate::config::RETIRED_WORKER_THREADS_KEY));
+        assert!(notice.contains(crate::config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE));
+        assert!(!notice.contains('7'));
+    }
+
+    #[test]
+    fn the_retired_configuration_check_line_reports_a_clean_file() {
+        let config = crate::config::Config::default();
+        assert_eq!(retired_configuration_check_line(&config), "none");
+
+        let mut carrying = crate::config::Config::default();
+        carrying.database.retired_worker_threads = Some(7);
+        let line = retired_configuration_check_line(&carrying);
+        assert!(line.contains(crate::config::RETIRED_WORKER_THREADS_KEY));
+        assert!(line.contains(crate::config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE));
+        assert!(!line.contains('7'));
+    }
     #[test]
     fn interruption_bypasses_validation_exit_code() {
         let error = mutation_error(MutationError::Interrupted, EXIT_VALIDATION);

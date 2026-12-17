@@ -304,6 +304,7 @@ struct FiniteExecutionInput {
     routing_facts: RoutingRequestFacts,
     operation: super::endpoints::InferenceOperation,
     admission: FiniteAdmission,
+    admission_budget: super::endpoints::AdmissionBudget,
     attribution: Option<crate::identity::RequestAttribution>,
 }
 
@@ -338,6 +339,7 @@ impl FiniteExecutionInput {
             routing_facts,
             operation,
             admission,
+            admission_budget: Default::default(),
             attribution: None,
         }
     }
@@ -359,6 +361,7 @@ impl FiniteExecutionInput {
             routing_facts,
             operation: super::endpoints::InferenceOperation::Compact,
             admission: FiniteAdmission::Compact(Some(compact)),
+            admission_budget: Default::default(),
             attribution: None,
         }
     }
@@ -380,6 +383,7 @@ impl FiniteExecutionInput {
             routing_facts,
             operation: super::endpoints::InferenceOperation::Embedding,
             admission: FiniteAdmission::Embedding(Some(embedding)),
+            admission_budget: Default::default(),
             attribution: None,
         }
     }
@@ -650,6 +654,29 @@ impl FiniteCoordinator {
         .await
     }
 
+    /// Execute with the rate ceilings resolved at admission. The budget is
+    /// immutable for the request and rides publication into the hold.
+    pub(crate) async fn execute_with_budget(
+        &self,
+        request: FiniteRequest,
+        budget: super::endpoints::AdmissionBudget,
+    ) -> Result<FiniteExecution, FiniteCoordinatorError> {
+        let mut input = FiniteExecutionInput::from_public(request);
+        input.admission_budget = budget;
+        self.execute_input(input, None).await
+    }
+
+    pub(crate) async fn execute_attributed_with_budget(
+        &self,
+        request: FiniteRequest,
+        attribution: crate::identity::RequestAttribution,
+        budget: super::endpoints::AdmissionBudget,
+    ) -> Result<FiniteExecution, FiniteCoordinatorError> {
+        let mut input = FiniteExecutionInput::from_public(request);
+        input.admission_budget = budget;
+        self.execute_input(input, Some(attribution)).await
+    }
+
     /// Execute a production compact request without constructing the public
     /// compatibility `FiniteRequest` view. The compact admission remains the
     /// sole owner of the preserved source-native JSON tree for this path.
@@ -661,6 +688,7 @@ impl FiniteCoordinator {
         compact: CompactAdmittedRequest,
         routing_facts: RoutingRequestFacts,
         attribution: Option<crate::identity::RequestAttribution>,
+        budget: super::endpoints::AdmissionBudget,
     ) -> Result<FiniteExecution, FiniteCoordinatorError> {
         let mut input = FiniteExecutionInput::compact(
             proxy_request_id,
@@ -670,6 +698,7 @@ impl FiniteCoordinator {
             routing_facts,
         );
         input.attribution = attribution;
+        input.admission_budget = budget;
         let attribution = input.attribution.clone();
         self.execute_input(input, attribution).await
     }
@@ -685,6 +714,7 @@ impl FiniteCoordinator {
         embedding: crate::request::embeddings::EmbeddingRequest,
         routing_facts: RoutingRequestFacts,
         attribution: Option<crate::identity::RequestAttribution>,
+        budget: super::endpoints::AdmissionBudget,
     ) -> Result<FiniteExecution, FiniteCoordinatorError> {
         let mut input = FiniteExecutionInput::embedding(
             proxy_request_id,
@@ -694,6 +724,7 @@ impl FiniteCoordinator {
             routing_facts,
         );
         input.attribution = attribution;
+        input.admission_budget = budget;
         let attribution = input.attribution.clone();
         self.execute_input(input, attribution).await
     }
@@ -812,6 +843,7 @@ impl FiniteCoordinator {
                         body.clone(),
                         &request.proxy_request_id,
                         attempt_number.saturating_sub(1).max(1),
+                        false,
                     );
                     let upstream_protocol = identity.upstream_protocol.clone();
                     let provider_bytes = body.len();
@@ -995,6 +1027,10 @@ impl FiniteCoordinator {
                     .max_microdollars_per_million_tokens
                     .and_then(|tariff| i64::try_from(tariff).ok()),
             ));
+            publication_input.plan_rate_tier = request.admission_budget.plan_rate_tier;
+            publication_input.prepaid_rate_tier = request.admission_budget.prepaid_rate_tier;
+            publication_input.predicted_source = request.admission_budget.predicted_source;
+            publication_input.token_rate = request.admission_budget.token_rate.clone();
             let published = match self
                 .publication
                 .publish_attributed(claim, publication_input, request.attribution.clone())
@@ -1335,6 +1371,66 @@ impl FiniteCoordinator {
                     ));
                 }
             };
+            if filter_response_headers(&upstream.headers, false).is_none() {
+                let failure_status = StatusCode::BAD_GATEWAY;
+                let observation = self.observation(
+                    &identity,
+                    &candidate.profile,
+                    attempt_number,
+                    FailureSource::ProviderResponse,
+                    Some(upstream.status),
+                    Some(FailureCategory::Fatal),
+                    None,
+                    alternate_wire_available,
+                    "response_decode",
+                );
+                let (effects, first) = self.decide(&observation)?;
+                if first {
+                    self.apply_effects(&published.claim, &effects).await;
+                }
+                if self.should_retry(&effects) {
+                    self.cleanup_failed_attempt(
+                        &published,
+                        self.retry_cleanup_data(
+                            &identity,
+                            upstream_protocol,
+                            &effects,
+                            Some(failure_status),
+                            upstream.upstream_request_id.clone(),
+                            upstream.headers_elapsed,
+                            request_bytes,
+                            0,
+                        ),
+                    )
+                    .await?;
+                    self.prepare_next(
+                        &mut attempt_number,
+                        &mut preferred_account,
+                        &mut excluded_accounts,
+                        &identity,
+                        &effects,
+                    );
+                    continue;
+                }
+                let response = self.error_response(
+                    request.client_surface,
+                    &request.proxy_request_id,
+                    attempt_number,
+                    failure_status,
+                    "upstream error",
+                );
+                let data = self.failure_data(
+                    &identity,
+                    upstream_protocol,
+                    &effects,
+                    Some(failure_status),
+                    upstream.upstream_request_id.clone(),
+                    upstream.headers_elapsed,
+                    request_bytes,
+                    0,
+                );
+                return Ok(self.pending_terminal(identity, Some(published.claim), response, data));
+            }
             let body = match upstream
                 .body
                 .read_to_bytes(self.max_provider_body_bytes)
@@ -1538,6 +1634,7 @@ impl FiniteCoordinator {
                             client_body,
                             &request.proxy_request_id,
                             attempt_number,
+                            true,
                         );
                         let data = self.success_data(
                             &identity,
@@ -1628,6 +1725,7 @@ impl FiniteCoordinator {
                             body.clone(),
                             &request.proxy_request_id,
                             attempt_number,
+                            false,
                         );
                         let upstream_fault =
                             matches!(upstream.status.as_u16(), 408 | 425 | 429 | 500..=599);
@@ -1760,6 +1858,7 @@ impl FiniteCoordinator {
                         body.clone(),
                         &request.proxy_request_id,
                         attempt_number,
+                        false,
                     );
                     let data = self.failure_data(
                         &identity,
@@ -1850,6 +1949,7 @@ impl FiniteCoordinator {
                     decoded.body.clone(),
                     &request.proxy_request_id,
                     attempt_number,
+                    false,
                 );
                 let data = self.success_data(
                     &identity,
@@ -1950,6 +2050,7 @@ impl FiniteCoordinator {
                         client_body,
                         &request.proxy_request_id,
                         attempt_number,
+                        identity.client_protocol != identity.upstream_protocol,
                     );
                     let data = self.success_data(
                         &identity,
@@ -2056,6 +2157,7 @@ impl FiniteCoordinator {
                         body.clone(),
                         &request.proxy_request_id,
                         attempt_number,
+                        false,
                     );
                     let upstream_fault =
                         matches!(upstream.status.as_u16(), 408 | 425 | 429 | 500..=599);
@@ -2270,7 +2372,8 @@ impl FiniteCoordinator {
                 identity: published.identity.clone(),
                 data,
                 claim: Some(published.claim.clone()),
-            })?;
+            })
+            .await?;
         Ok(handle.wait().await?)
     }
 
@@ -2331,9 +2434,14 @@ impl FiniteCoordinator {
                 .cache_write_input_tokens
                 .or(usage.cache_creation_input_tokens)
                 .map(|value| bounded_i64(Some(value))),
-            input_tokens_reported: usage.input_tokens.map(|value| bounded_i64(Some(value))),
+            input_tokens_reported: usage
+                .input_tokens_reported
+                .map(|value| bounded_i64(Some(value))),
             output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
-            total_tokens_reported: usage.total_tokens.map(|value| bounded_i64(Some(value))),
+            total_tokens_reported: usage
+                .accounting()
+                .total_tokens
+                .map(|value| bounded_i64(Some(value))),
             transcoded: identity.client_protocol != identity.upstream_protocol,
             upstream_protocol: Some(identity.upstream_protocol.clone()),
             latency_ms: duration_i64(total_elapsed),
@@ -2453,8 +2561,10 @@ impl FiniteCoordinator {
         body: Bytes,
         proxy_request_id: &str,
         attempt_number: u32,
+        body_is_eggpool_generated: bool,
     ) -> FiniteClientResponse {
-        let mut headers = filter_response_headers(headers);
+        let mut headers = filter_response_headers(headers, body_is_eggpool_generated)
+            .expect("provider coding was validated before client response construction");
         if !headers
             .iter()
             .any(|(name, _)| name == http::header::CONTENT_TYPE)
@@ -2504,6 +2614,7 @@ impl FiniteCoordinator {
             Bytes::from(body),
             proxy_request_id,
             attempt_number,
+            false,
         )
     }
 }
@@ -2573,7 +2684,7 @@ impl PendingFinalization {
             data: parts.data,
             claim: parts.claim,
         };
-        let handle = parts.supervisor.register(command)?;
+        let handle = parts.supervisor.register(command).await?;
         handle.wait().await
     }
 }
@@ -2592,7 +2703,8 @@ impl Drop for PendingFinalization {
             // ownership is not durable, so the claim is released here
             // instead of being dropped with the unreconciled command.
             tracing::error!(
-                "pending finalization dropped outside a runtime context;                  leaving the durable attempt for reconciliation"
+                "pending finalization could not register outside a runtime context; \
+                 the durable attempt remains for startup reconciliation"
             );
             if let Err(error) = release_claim(parts.claim.as_ref()) {
                 tracing::error!(
@@ -2611,11 +2723,22 @@ impl Drop for PendingFinalization {
             data,
             claim: parts.claim,
         };
-        let Ok(finalization) = supervisor.register(command) else {
-            return;
-        };
         handle.spawn(async move {
-            let _ = finalization.wait().await;
+            match supervisor.register(command).await {
+                Ok(finalization) => {
+                    let _ = finalization.wait().await;
+                }
+                Err(error) => {
+                    // The durable attempt is already retained, so the
+                    // startup reconciler converges it; the outcome is
+                    // stated and never described as lost.
+                    tracing::error!(
+                        class = error.class(),
+                        "dropped pending finalization did not register on the live \
+                         instance; the durable request remains for reconciliation"
+                    );
+                }
+            }
         });
     }
 }
@@ -2637,13 +2760,22 @@ const RESPONSE_INTERNAL_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "x-api-key",
-    "content-encoding",
     "content-length",
     "set-cookie",
     "cookie",
 ];
 
-pub fn filter_response_headers(headers: &HeaderMap) -> ClientResponseHeaders {
+/// Filter the provider header set for the client-facing body. A native body
+/// can retain an absent or identity coding claim, but a non-identity claim is
+/// not forwardable without decoding. EggPool-produced bodies are identity, so
+/// their provider coding claim is removed only on that path.
+pub fn filter_response_headers(
+    headers: &HeaderMap,
+    body_is_eggpool_generated: bool,
+) -> Option<ClientResponseHeaders> {
+    if !body_is_eggpool_generated && !content_encoding_is_identity(headers) {
+        return None;
+    }
     let connection_tokens = headers
         .get_all(http::header::CONNECTION)
         .iter()
@@ -2651,16 +2783,33 @@ pub fn filter_response_headers(headers: &HeaderMap) -> ClientResponseHeaders {
         .flat_map(|value| value.split(','))
         .map(|value| value.trim().to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
+    Some(
+        headers
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.as_str();
+                !HOP_BY_HOP_HEADERS.contains(&name)
+                    && !RESPONSE_INTERNAL_HEADERS.contains(&name)
+                    && !(body_is_eggpool_generated
+                        && name == http::header::CONTENT_ENCODING.as_str())
+                    && !connection_tokens.contains(name)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+fn content_encoding_is_identity(headers: &HeaderMap) -> bool {
     headers
+        .get_all(http::header::CONTENT_ENCODING)
         .iter()
-        .filter(|(name, _)| {
-            let name = name.as_str();
-            !HOP_BY_HOP_HEADERS.contains(&name)
-                && !RESPONSE_INTERNAL_HEADERS.contains(&name)
-                && !connection_tokens.contains(name)
+        .all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+            })
         })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
 }
 
 fn protocol_for_surface(surface: WireSurface) -> &'static str {

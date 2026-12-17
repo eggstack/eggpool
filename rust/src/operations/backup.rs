@@ -10,8 +10,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -46,7 +49,7 @@ pub enum BackupError {
     Archive(#[source] zip::result::ZipError),
     #[error("backup archive is invalid: {0}")]
     InvalidArchive(String),
-    #[error("backup snapshot exceeded its time budget")]
+    #[error("backup exceeded its time budget")]
     Timeout,
     #[error("restore failed and the original state was retained")]
     RestoreRollback,
@@ -122,59 +125,153 @@ impl BackupService {
         self
     }
 
-    /// Capture the database through SQLite's online backup API, then publish
-    /// the complete archive with a create-new collision-safe finalization.
+    /// Capture SQLite's online snapshot and publish a complete archive.
+    /// The 60-second create budget covers preflight, snapshot validation, and
+    /// archive assembly; backup_to retains its own existing 60-second bound.
     pub async fn create(&self, database: &Database) -> Result<BackupResult, BackupError> {
-        let started = std::time::Instant::now();
-        validate_source_file(&self.paths.config, MAX_CONFIG_BYTES, CONFIG_BASENAME)?;
-        validate_source_file(&self.paths.database, MAX_DATABASE_BYTES, DB_BASENAME)?;
-        if self.include_env
-            && let Some(env) = &self.paths.env
-            && env.exists()
-        {
-            validate_source_file(env, MAX_ENV_BYTES, ENV_BASENAME)?;
-        }
-        ensure_private_directory(&self.paths.output_dir)?;
-        let staging = private_staging_dir(&self.paths.output_dir, "backup")?;
-        let staged_db = staging.join(DB_BASENAME);
-        let result = async {
-            tokio::time::timeout(BACKUP_TIMEOUT, database.backup_to(staged_db.clone()))
+        let started = Instant::now();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancellation = CancellationGuard::new(Arc::clone(&cancelled));
+        let service = self.clone();
+        let database = database.clone();
+        let task_cancelled = Arc::clone(&cancelled);
+        let task = tokio::spawn(async move {
+            service
+                .create_inner(&database, task_cancelled, started)
                 .await
-                .map_err(|_| BackupError::Timeout)??;
-            validate_sqlite_snapshot(&staged_db).await?;
-            let config_bytes = stable_read(&self.paths.config, MAX_CONFIG_BYTES, CONFIG_BASENAME)?;
-            let env_bytes = if self.include_env {
-                self.paths
-                    .env
-                    .as_ref()
-                    .and_then(|path| {
-                        path.exists()
-                            .then(|| stable_read(path, MAX_ENV_BYTES, ENV_BASENAME))
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            let mut members = vec![CONFIG_BASENAME.to_owned(), DB_BASENAME.to_owned()];
-            if env_bytes.is_some() {
-                members.push(ENV_BASENAME.to_owned());
+        });
+
+        match tokio::time::timeout(BACKUP_TIMEOUT, task).await {
+            Ok(Ok(result)) => {
+                cancellation.disarm();
+                result
             }
-            let created = SystemTime::now();
-            let metadata = metadata_text(&self.paths, &members, &self.install_method, created);
-            let archive = write_archive(
-                &self.paths.output_dir,
-                &metadata,
-                &config_bytes,
-                env_bytes.as_deref(),
-                &staged_db,
-                created,
-            )?;
-            Ok::<_, BackupError>((archive, members))
+            Ok(Err(_)) => {
+                cancellation.cancel();
+                Err(blocking_task_error())
+            }
+            Err(_) => {
+                cancellation.cancel();
+                Err(BackupError::Timeout)
+            }
         }
-        .await;
-        let _ = fs::remove_dir_all(&staging);
-        let (archive, members) = result?;
-        let size_bytes = fs::metadata(&archive)?.len();
+    }
+
+    async fn create_inner(
+        &self,
+        database: &Database,
+        cancelled: Arc<AtomicBool>,
+        started: Instant,
+    ) -> Result<BackupResult, BackupError> {
+        let paths = self.paths.clone();
+        let include_env = self.include_env;
+        let prepare_cancelled = Arc::clone(&cancelled);
+        let staging = tokio::task::spawn_blocking(move || {
+            check_cancelled(&prepare_cancelled)?;
+            validate_source_file(&paths.config, MAX_CONFIG_BYTES, CONFIG_BASENAME)?;
+            validate_source_file(&paths.database, MAX_DATABASE_BYTES, DB_BASENAME)?;
+            if include_env
+                && let Some(env) = &paths.env
+                && env.exists()
+            {
+                validate_source_file(env, MAX_ENV_BYTES, ENV_BASENAME)?;
+            }
+            ensure_private_directory(&paths.output_dir)?;
+            let staging = private_staging_dir(&paths.output_dir, "backup")?;
+            let mut cleanup = BlockingStagingCleanup::new(staging.clone());
+            check_cancelled(&prepare_cancelled)?;
+            cleanup.disarm();
+            Ok::<_, BackupError>(staging)
+        })
+        .await
+        .map_err(|_| blocking_task_error())??;
+        let mut staging_cleanup = AsyncStagingCleanup::new(staging.clone());
+        let staged_db = staging.join(DB_BASENAME);
+        if is_cancelled(&cancelled) {
+            staging_cleanup.cleanup().await;
+            return Err(BackupError::Timeout);
+        }
+
+        match tokio::time::timeout(BACKUP_TIMEOUT, database.backup_to(staged_db.clone())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                staging_cleanup.cleanup().await;
+                return Err(error.into());
+            }
+            Err(_) => {
+                staging_cleanup.cleanup().await;
+                return Err(BackupError::Timeout);
+            }
+        }
+        if is_cancelled(&cancelled) {
+            staging_cleanup.cleanup().await;
+            return Err(BackupError::Timeout);
+        }
+        if let Err(error) = validate_sqlite_snapshot(&staged_db).await {
+            staging_cleanup.cleanup().await;
+            return Err(error);
+        }
+        if is_cancelled(&cancelled) {
+            staging_cleanup.cleanup().await;
+            return Err(BackupError::Timeout);
+        }
+
+        let Some(staging) = staging_cleanup.take() else {
+            return Err(BackupError::Source(
+                "backup staging directory is unavailable".to_owned(),
+            ));
+        };
+        let staged_db = staging.join(DB_BASENAME);
+        let paths = self.paths.clone();
+        let include_env = self.include_env;
+        let install_method = self.install_method.clone();
+        let archive_cancelled = Arc::clone(&cancelled);
+        let archive = tokio::task::spawn_blocking(move || {
+            let cleanup = BlockingStagingCleanup::new(staging);
+            let result = (|| {
+                check_cancelled(&archive_cancelled)?;
+                let config_bytes = stable_read(&paths.config, MAX_CONFIG_BYTES, CONFIG_BASENAME)?;
+                let env_bytes = if include_env {
+                    paths
+                        .env
+                        .as_ref()
+                        .and_then(|path| {
+                            path.exists()
+                                .then(|| stable_read(path, MAX_ENV_BYTES, ENV_BASENAME))
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
+                check_cancelled(&archive_cancelled)?;
+                let mut members = vec![CONFIG_BASENAME.to_owned(), DB_BASENAME.to_owned()];
+                if env_bytes.is_some() {
+                    members.push(ENV_BASENAME.to_owned());
+                }
+                let created = SystemTime::now();
+                let metadata = metadata_text(&paths, &members, &install_method, created);
+                let archive = write_archive(
+                    &paths.output_dir,
+                    &metadata,
+                    &config_bytes,
+                    env_bytes.as_deref(),
+                    &staged_db,
+                    created,
+                    &archive_cancelled,
+                )?;
+                Ok::<_, BackupError>((archive, members))
+            })();
+            drop(cleanup);
+            #[cfg(test)]
+            notify_archive_cleanup_complete();
+            let (archive, members) = result?;
+            let size_bytes = fs::metadata(&archive)?.len();
+            Ok::<_, BackupError>((archive, members, size_bytes))
+        })
+        .await
+        .map_err(|_| blocking_task_error())??;
+
+        let (archive, members, size_bytes) = archive;
         Ok(BackupResult {
             archive,
             members,
@@ -199,6 +296,14 @@ impl BackupService {
             }
         }
         Ok(removed)
+    }
+
+    /// Run retention pruning on a blocking worker for asynchronous callers.
+    pub async fn prune_async(&self, retain_count: u64) -> Result<Vec<PathBuf>, BackupError> {
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || service.prune(retain_count))
+            .await
+            .map_err(|_| blocking_task_error())?
     }
 
     pub fn recover(&self, archive: &Path) -> Result<RestoreResult, BackupError> {
@@ -330,6 +435,186 @@ pub fn list_backups(directory: &Path) -> Result<Vec<PathBuf>, BackupError> {
     Ok(paths)
 }
 
+struct CancellationGuard {
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancellationGuard {
+    fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            armed: true,
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.armed = false;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancellationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct BlockingStagingCleanup(Option<PathBuf>);
+
+struct TemporaryFileCleanup(PathBuf);
+
+impl Drop for TemporaryFileCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl BlockingStagingCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for BlockingStagingCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+struct AsyncStagingCleanup(Option<PathBuf>);
+
+impl AsyncStagingCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+
+    async fn cleanup(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(path)).await;
+        }
+    }
+}
+
+impl Drop for AsyncStagingCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(path);
+            }));
+        }
+    }
+}
+
+fn is_cancelled(cancelled: &AtomicBool) -> bool {
+    cancelled.load(Ordering::Acquire)
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), BackupError> {
+    if is_cancelled(cancelled) {
+        Err(BackupError::Timeout)
+    } else {
+        Ok(())
+    }
+}
+
+fn blocking_task_error() -> BackupError {
+    BackupError::Io(io::Error::other("backup blocking task failed"))
+}
+
+#[cfg(test)]
+struct ArchiveTestHook {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<(PathBuf, PathBuf)>>>,
+    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    finished: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[cfg(test)]
+static ARCHIVE_TEST_HOOK: std::sync::Mutex<Option<Arc<ArchiveTestHook>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn pause_archive_copy(database: &Path, temp: &Path) {
+    let hook = ARCHIVE_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        if let Some(staging) = database.parent()
+            && let Some(entered) = hook
+                .entered
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+        {
+            let _ = entered.send((staging.to_owned(), temp.to_owned()));
+        }
+        if let Some(release) = hook
+            .release
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = release.blocking_recv();
+        }
+    }
+}
+
+#[cfg(test)]
+fn notify_archive_cleanup_complete() {
+    let hook = ARCHIVE_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(hook) = hook
+        && let Some(finished) = hook
+            .finished
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    {
+        let _ = finished.send(());
+    }
+}
+
+const ARCHIVE_COPY_BUFFER_BYTES: usize = 256 * 1024;
+
+fn copy_cancelable<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cancelled: &AtomicBool,
+) -> Result<(), BackupError> {
+    let mut buffer = [0_u8; ARCHIVE_COPY_BUFFER_BYTES];
+    loop {
+        check_cancelled(cancelled)?;
+        let bytes_read = match reader.read(&mut buffer) {
+            Ok(bytes_read) => bytes_read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if bytes_read == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buffer[..bytes_read])?;
+    }
+}
+
 fn write_archive(
     directory: &Path,
     metadata: &str,
@@ -337,9 +622,11 @@ fn write_archive(
     env: Option<&[u8]>,
     database: &Path,
     created: SystemTime,
+    cancelled: &AtomicBool,
 ) -> Result<PathBuf, BackupError> {
     let stamp = backup_filename_at(created);
     for suffix in 0..10_000_u32 {
+        check_cancelled(cancelled)?;
         let name = if suffix == 0 {
             stamp.clone()
         } else {
@@ -351,6 +638,7 @@ fn write_archive(
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
+        let _temp_cleanup = TemporaryFileCleanup(temp.clone());
         let result: Result<PathBuf, BackupError> = (|| {
             let file = OpenOptions::new()
                 .write(true)
@@ -371,11 +659,18 @@ fn write_archive(
             }
             writer.start_file(DB_BASENAME, options)?;
             let mut db = File::open(database)?;
-            io::copy(&mut db, &mut writer)?;
+            #[cfg(test)]
+            pause_archive_copy(database, &temp);
+            copy_cancelable(&mut db, &mut writer, cancelled)?;
+            check_cancelled(cancelled)?;
             let file = writer.finish()?;
+            check_cancelled(cancelled)?;
             file.sync_all()?;
+            check_cancelled(cancelled)?;
             match fs::hard_link(&temp, &final_path) {
                 Ok(()) => {
+                    // If cancellation races after this hard link, the archive
+                    // is already complete and valid; never remove the publish.
                     fs::remove_file(&temp)?;
                     Ok(final_path)
                 }
@@ -1034,7 +1329,10 @@ fn private_staging_dir(parent: &Path, kind: &str) -> Result<PathBuf, BackupError
         ));
         match fs::create_dir(&path) {
             Ok(()) => {
-                set_private_dir(&path)?;
+                if let Err(error) = set_private_dir(&path) {
+                    let _ = fs::remove_dir_all(&path);
+                    return Err(error);
+                }
                 return Ok(path);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1162,6 +1460,57 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
+
+    async fn backup_fixture() -> (tempfile::TempDir, BackupService, Database) {
+        let directory = tempfile::tempdir().expect("temporary backup fixture");
+        let config = directory.path().join("config.toml");
+        let database_path = directory.path().join("usage.sqlite3");
+        let output_dir = directory.path().join("backups");
+        fs::write(&config, b"[server]\nhost = \"localhost\"\n").expect("config fixture");
+        let database = Database::open(crate::db::DatabaseConfig {
+            path: database_path.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fixture database opens");
+        let service = BackupService {
+            paths: BackupPaths {
+                config,
+                database: database_path,
+                env: None,
+                output_dir,
+            },
+            include_env: false,
+            install_method: "rust".to_owned(),
+        };
+        (directory, service, database)
+    }
+
+    fn install_archive_hook() -> (
+        oneshot::Receiver<(PathBuf, PathBuf)>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let hook = Arc::new(ArchiveTestHook {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(Some(release_rx)),
+            finished: std::sync::Mutex::new(Some(finished_tx)),
+        });
+        *ARCHIVE_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(hook);
+        (entered_rx, release_tx, finished_rx)
+    }
+
+    fn clear_archive_hook() {
+        *ARCHIVE_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
 
     #[test]
     fn backup_names_match_generated_stamps_and_reject_non_boundary_names() {
@@ -1176,5 +1525,121 @@ mod tests {
         )));
         assert!(!is_backup_name(Path::new("eggpool-backup-short.zip")));
         assert!(!is_backup_name(Path::new("other-20260812-000000.zip")));
+    }
+
+    #[test]
+    fn backup_timeout_message_covers_archive_work() {
+        assert_eq!(
+            BackupError::Timeout.to_string(),
+            "backup exceeded its time budget"
+        );
+    }
+
+    #[test]
+    fn archive_collision_uses_the_next_suffix_without_overwriting() {
+        let directory = tempfile::tempdir().expect("temporary archive directory");
+        let output = directory.path().join("backups");
+        fs::create_dir(&output).expect("backup output directory");
+        let staged_database = directory.path().join("staged.sqlite3");
+        fs::write(&staged_database, b"snapshot bytes").expect("snapshot fixture");
+        let cancelled = AtomicBool::new(false);
+        let created = UNIX_EPOCH + Duration::from_secs(1_786_771_200);
+
+        let first = write_archive(
+            &output,
+            "format_version = 1\n",
+            b"config",
+            None,
+            &staged_database,
+            created,
+            &cancelled,
+        )
+        .expect("first archive");
+        let second = write_archive(
+            &output,
+            "format_version = 1\n",
+            b"config",
+            None,
+            &staged_database,
+            created,
+            &cancelled,
+        )
+        .expect("collision archive");
+
+        let first_name = first.file_name().and_then(|name| name.to_str());
+        let second_name = second.file_name().and_then(|name| name.to_str());
+        let expected_first = backup_filename_at(created);
+        let expected_second = expected_first.replace(".zip", "-1.zip");
+        assert_eq!(first_name, Some(expected_first.as_str()));
+        assert_eq!(second_name, Some(expected_second.as_str()));
+        assert!(first.exists());
+        assert!(second.exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn archive_worker_does_not_block_the_current_thread_runtime() {
+        let (_directory, service, database) = backup_fixture().await;
+        let (entered, release, _finished) = install_archive_hook();
+        let output_dir = service.paths.output_dir.clone();
+        let create_service = service.clone();
+        let create_database = database.clone();
+        let creation = tokio::spawn(async move { create_service.create(&create_database).await });
+        let parked = tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("archive worker reached its test boundary")
+            .expect("archive worker sent its boundary");
+
+        let (progress_tx, progress_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = progress_tx.send(());
+        });
+        let progress = tokio::time::timeout(Duration::from_secs(2), progress_rx).await;
+        let _ = release.send(());
+        let result = tokio::time::timeout(Duration::from_secs(10), creation)
+            .await
+            .expect("backup completes after archive worker is released")
+            .expect("backup task joins");
+        clear_archive_hook();
+
+        assert!(
+            progress.is_ok(),
+            "a peer async task runs while archive work is parked"
+        );
+        let result = result.expect("backup is complete");
+        assert!(result.archive.exists());
+        assert!(!parked.0.exists());
+        assert!(!parked.1.exists());
+        assert_eq!(list_backups(&output_dir).expect("list backups").len(), 1);
+        database.close().await.expect("fixture database closes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_create_cancels_archive_and_cleans_temp_and_staging() {
+        let (_directory, service, database) = backup_fixture().await;
+        let output_dir = service.paths.output_dir.clone();
+        let (entered, release, finished) = install_archive_hook();
+        let create_service = service.clone();
+        let create_database = database.clone();
+        let creation = tokio::spawn(async move { create_service.create(&create_database).await });
+        let (staging, temp) = tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("archive worker reached its test boundary")
+            .expect("archive worker sent its boundary");
+        let temp_was_created = temp.exists();
+
+        creation.abort();
+        let _ = creation.await;
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(10), finished)
+            .await
+            .expect("archive worker cleans up after observing cancellation")
+            .expect("archive cleanup notification arrives");
+        clear_archive_hook();
+
+        assert!(temp_was_created);
+        assert!(!temp.exists(), "temporary archive is removed");
+        assert!(!staging.exists(), "staging directory is removed");
+        assert!(list_backups(&output_dir).expect("list backups").is_empty());
+        database.close().await.expect("fixture database closes");
     }
 }

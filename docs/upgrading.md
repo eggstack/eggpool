@@ -97,6 +97,22 @@ eggpool update
 eggpool update 0.8.3
 ```
 
+## Operator-public instances
+
+An instance running the `public-paid` deployment profile needs one declared
+public origin: `[registration].base_url`. The leaf's name is historical — it
+was introduced for verification links — and it is now the origin every public
+page, the sitemap, and the canonical link are built from. A `public-paid`
+instance that never set it refuses to start after the upgrade, naming
+`[registration].base_url` in the refusal. Set the leaf, then restart the
+service: the prerequisite is evaluated at config load and again when a
+generation is published, so it is a restart-required change and a reload cannot
+introduce it.
+
+A `public-invited` instance already declares the leaf. A `local` instance is
+unaffected, and an instance whose listener is not loopback without a declared
+proxy keeps running with a startup warning rather than being refused.
+
 ## Install-aware update authority
 
 | Installation | `eggpool update` authority |

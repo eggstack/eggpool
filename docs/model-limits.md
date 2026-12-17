@@ -122,7 +122,8 @@ request-cost labels used elsewhere in EggPool: `provider_reported`,
 Per-user request, token, microdollar, and concurrent request budgets are
 separate from these model context/output limits. Operators manage rules with
 `eggpool users budget set` (`--enforcement hard|estimated`, default
-`estimated`); daily and monthly periods use UTC calendar windows. A hold is
+`estimated`); a rule applies to one `day`, `five_hour`, `week`, or `month`
+period (see [Budget windows](#budget-windows)). A hold is
 reserved atomically before provider dispatch, and retries extend the same
 logical request hold. User usage distinguishes provider-reported cost, local
 estimates, and conservative reservation fallback.
@@ -168,8 +169,14 @@ max_tracked_principals = 4096
 
 Each principal's bucket is keyed by its authenticated user ID, so multiple
 agent credentials for one user share the same allowance. The global bucket,
-when configured, intersects the per-user rule. Rates are bounded to 1–60,000
-requests per minute; tracked principal state is bounded to 1–65,536 entries.
+when configured, intersects the per-user rule. The per-principal rate is
+bounded to 1–60,000 requests per minute and the instance-wide rate to
+1–600,000; tracked principal state is bounded to 1–65,536 entries. The same
+`max_tracked_principals` value bounds the short-window fairness table, the
+raw-body active-key table, the per-member policy snapshot cache
+(least-recently-used eviction), and the requested-tokens-per-second buckets
+(stale-first, then least-recently-seen eviction). A live reload applies the
+new bound to subsequent requests on the newly published generation.
 If the state table is full of recently active principals, a new principal is
 rejected with 429 until stale state can be reclaimed; EggPool does not evict a
 live bucket to grant extra traffic. Limiter state resets on restart, while
@@ -182,6 +189,14 @@ short-window allowance in `X-EggPool-Admission-Remaining`, plus the scope and
 60-second window. Malformed or oversized requests consume an admission token
 because the decision is made before body collection. No-rule installations
 take the existing admission path without allocating principal state.
+
+A declared public capacity posture supplies the rate you leave unset: 120
+requests per minute for one principal, and 180,000 a minute across the
+instance. A configured rate always wins, and a member's own rate tier
+narrows the per-principal rate. See
+[Capacity posture](deployment.md#the-code-owned-admission-defaults) for the
+precedence and for the arithmetic that sizes a bucket for a target request
+rate.
 
 ### Coding-agent compatibility
 
@@ -206,6 +221,39 @@ the bound. EggPool does not inject or infer a cap for any client.
 
 See the [API reference](api-reference.md#authentication) for the
 authenticated `/api/user-budget` view.
+
+### Budget windows
+
+`--window` accepts four values. Two are calendar windows read from SQLite's UTC
+clock; two are anchored periods whose start is stored durably:
+
+| Window | Period | Start |
+|---|---|---|
+| `day` | UTC calendar day | `date('now')` |
+| `month` | UTC calendar month | `strftime('%Y-%m-01', 'now')` |
+| `five_hour` | Five hours | The admission that opens a new session |
+| `week` | Seven days | A stable per-user instant, advanced in whole weeks |
+
+A five-hour period begins at the first admitted request inside it. Requests
+continue in that period until it ends, and the next admission after the end
+opens a new one, so the window models a provider session rather than a rolling
+average. A weekly period keeps its phase: a reset lands on the first start plus
+whole multiples of seven days, so it never drifts with the clock and always
+falls at the same time of day. Both starts are stored durably, so editing a
+user row cannot move a period.
+
+Only an admitted request creates a period. A denied request leaves none behind,
+and a retry reuses the periods of the request it retries instead of claiming new
+ones. A request keeps counting against the period it was admitted in even after
+that period has ended. `/api/user-budget` and the admin views show the period
+start for an anchored rule, and a rule that never admitted a request reports
+`(not started)` rather than a fabricated date.
+
+Period rows are keyed per user and window, and per window at the instance
+scope, deliberately not per rule scope. Usage rows are keyed by `(user_id,
+model_id, window, window_start)` and a global rule aggregates across models by
+filtering on `window_start`, so a model-scoped and a global rule on the same
+window must share one period or the global cap would under-count.
 
 ## Instance Budget Ceilings
 
@@ -247,3 +295,51 @@ token budgets use UTF-8 input bytes as a conservative pre-dispatch upper bound;
 embeddings generate no completion tokens. Hard USD budgets still require an
 operator tariff, following the ordinary hard-budget rule. Missing provider
 usage remains unreported rather than being estimated from returned vectors.
+
+## Commercial Plans
+
+A plan is a named bundle of model authorization and per-window limits. It lets
+an operator describe "the starter plan" once and assign it to many users
+instead of writing the same rule per user and window.
+
+A plan is created with `eggpool users plan create` or at `/admin/plans` in the administrator
+console, and carries:
+
+- an optional model-policy profile it grants,
+- one limit per model scope and window, drawn from the same four windows as
+  every other budget rule (`day`, `five_hour`, `week`, `month`),
+- display metadata: a price and a billing interval.
+
+Assigning a plan to a user materializes ordinary budget rules and a
+policy-profile assignment in one transaction. There is no second evaluator:
+admission keeps reading the same `user_budget_rules` table it always read,
+and a plan-sourced rule is simply a rule that carries a `source` of `plan`.
+
+**A plan can only tighten.** A plan-sourced cap and the operator's own
+ad-hoc cap for the same model and window both apply, and the tighter one
+decides, exactly as an instance ceiling intersects a user rule today. A plan
+therefore never loosens an operator's own rule. Clearing a plan removes only
+the rows the plan created and restores the profile assignment the plan
+overwrote.
+
+**The price is display metadata.** A plan's price and interval are what an
+operator would show a customer. Nothing in admission, settlement, or
+diagnostics treats them as money owed, and EggPool produces no invoice or
+charge from a plan. A plan's `listed_publicly` flag publishes it on
+`/site/pricing`, where the page shows the price, the interval, and one line per
+limit naming the window, the model scope, and the request, token, concurrency,
+and spend caps. The spend cap is worded as a usage cap, and the plan's policy
+profile and enforcement mode are never published.
+
+**Audit.** Creating, updating, assigning, and clearing a plan appends a row to
+the administrative audit trail. Re-assignment adds history and never edits it,
+and an assignment carries a version so a stale operator action fails closed
+instead of overwriting a newer assignment.
+
+**Operator surfaces.** The dashboard's Plans page (`/admin/plans`) authors and
+prices plans and runs the assignment controls, and
+`eggpool users plan create|update|list|show|assign|unassign` remains the CLI
+surface. Both authoring paths go through one service, so validation, the
+`plan.create`/`plan.update` audit rows, and the limit grammar are the same
+whichever surface wrote the plan. The dashboard shows every plan with its
+windows and limits, the current assignments, and the assignment controls.

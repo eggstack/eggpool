@@ -452,6 +452,158 @@ fn usage_normalization_distinguishes_omitted_unknown_and_zero() {
 }
 
 #[test]
+fn cached_usage_normalizes_and_streams_project_without_zero_filling() {
+    let examples = [
+        (
+            UsageProtocol::Openai,
+            json!({
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 3}
+            }),
+            10,
+        ),
+        (
+            UsageProtocol::Anthropic,
+            json!({"input_tokens": 7, "output_tokens": 2, "cache_read_input_tokens": 3}),
+            7,
+        ),
+        (
+            UsageProtocol::Gemini,
+            json!({
+                "promptTokenCount": 10, "candidatesTokenCount": 2,
+                "totalTokenCount": 12, "cachedContentTokenCount": 3
+            }),
+            10,
+        ),
+    ];
+    for (protocol, payload, reported_input) in examples {
+        let usage = normalize_usage(Some(&payload), protocol).expect("usage exists");
+        assert_eq!(usage.input_tokens, Some(7));
+        assert_eq!(usage.input_tokens_reported, Some(reported_input));
+        assert_eq!(usage.output_tokens, Some(2));
+        assert_eq!(usage.cache_read_input_tokens, Some(3));
+        assert_eq!(usage.accounting().prompt_tokens, Some(10));
+        assert_eq!(usage.accounting().total_tokens, Some(12));
+        assert_eq!(usage.accounting().quota_tokens, 12);
+        assert_eq!(usage.accounting().cache_read_share_pct, Some(30.0));
+        assert_eq!(
+            usage.cache_counter_status,
+            eggpool::wire::ir::CacheCounterStatus::Reported
+        );
+    }
+
+    let usage = normalize_usage(
+        Some(&json!({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12})),
+        UsageProtocol::Openai,
+    )
+    .expect("provider usage exists");
+    assert_eq!(usage.cache_read_input_tokens, None);
+    assert_eq!(
+        usage.cache_counter_status,
+        eggpool::wire::ir::CacheCounterStatus::NotReported
+    );
+    assert_eq!(usage.accounting().prompt_tokens, Some(10));
+    assert_eq!(usage.accounting().total_tokens, Some(12));
+    let mut no_cache_event = event(CanonicalEventType::Usage);
+    no_cache_event.usage = Some(usage);
+    let encoded_no_cache = encode_client_event(ClientSurface::ChatCompletions, &no_cache_event)
+        .expect("no-cache usage projects");
+    let no_cache_text = String::from_utf8(encoded_no_cache).expect("no-cache event UTF-8");
+    let no_cache_data = no_cache_text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("Chat usage frame has data");
+    let no_cache_payload: Value = serde_json::from_str(no_cache_data).unwrap();
+    assert_eq!(no_cache_payload["usage"]["total_tokens"], 12);
+    assert_eq!(
+        normalize_usage(
+            Some(&json!({"prompt_tokens": 2, "prompt_tokens_details": {"cached_tokens": 3}})),
+            UsageProtocol::Openai,
+        ),
+        None,
+        "stream normalization rejects impossible cached counts"
+    );
+
+    let mut usage_event = event(CanonicalEventType::Usage);
+    usage_event.usage = Some(
+        normalize_usage(
+            Some(&json!({
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 3}
+            })),
+            UsageProtocol::Openai,
+        )
+        .unwrap(),
+    );
+    let encoded_chat = encode_client_event(ClientSurface::ChatCompletions, &usage_event).unwrap();
+    let chat_encoded = String::from_utf8(encoded_chat).unwrap();
+    let chat_data = chat_encoded
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("Chat usage frame has data");
+    let chat: Value = serde_json::from_str(chat_data).unwrap();
+    assert_eq!(chat["usage"]["prompt_tokens"], 10);
+    assert_eq!(chat["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+    assert!(chat["usage"].get("cache_read_tokens").is_none());
+
+    usage_event.usage.as_mut().unwrap().input_tokens = Some(7);
+    let encoded_messages = encode_client_event(ClientSurface::Messages, &usage_event).unwrap();
+    let messages_encoded = String::from_utf8(encoded_messages).unwrap();
+    let messages_data = messages_encoded
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("Messages usage frame has data");
+    let messages: Value = serde_json::from_str(messages_data).unwrap();
+    assert_eq!(messages["usage"]["input_tokens"], 7);
+    assert_eq!(messages["usage"]["cache_read_input_tokens"], 3);
+}
+
+#[test]
+fn anthropic_stream_accepts_cache_read_larger_than_input_and_completes() {
+    let source = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-cache\",\"model\":\"m\",",
+        "\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"cache_read_input_tokens\":3}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut decoder = StreamEventDecoder::new(StreamAdapterKind::AnthropicMessagesSse);
+    let mut events = decoder
+        .push(source.as_bytes())
+        .expect("Anthropic usage is additive");
+    let (final_events, summary) = decoder.finish().expect("complete stream");
+    events.extend(final_events);
+
+    assert_eq!(summary.outcome, StreamTerminalOutcome::Success);
+    assert_eq!(
+        summary.evidence,
+        Some(TerminalEvidence::AnthropicMessageStop)
+    );
+    assert!(events.iter().any(|event| event.usage.is_some()));
+    let usage = summary.usage.expect("folded Anthropic usage");
+    assert_eq!(usage.input_tokens, Some(2));
+    assert_eq!(usage.input_tokens_reported, Some(2));
+    assert_eq!(usage.cache_read_input_tokens, Some(3));
+    assert_eq!(usage.output_tokens, Some(4));
+    assert_eq!(usage.accounting().prompt_tokens, Some(5));
+    assert_eq!(usage.total_tokens, Some(9));
+}
+
+#[test]
+fn openai_stream_still_rejects_cache_read_larger_than_prompt() {
+    let mut decoder = StreamEventDecoder::new(StreamAdapterKind::OpenaiChatSse);
+    let error = decoder
+        .push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n")
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        eggpool::wire::StreamError::MalformedEvent(_)
+    ));
+}
+
+#[test]
 fn client_event_encoding_preserves_surface_terminal_and_tool_grammar() {
     let mut text = eggpool::wire::ir::CanonicalEvent {
         event_type: CanonicalEventType::TextDelta,

@@ -150,6 +150,10 @@ set and is now closed. M008 had a hard dependency on the acceptance of
 milestone implements a public compatibility contract and the decision about
 what that contract is is the ADR. The ADR is accepted and M008 is now closed.
 
+M013 has no hard dependency. It consumes the closed M001 resource-admission
+primitive, the shipped per-principal admission limiter, and the resolved
+capacity posture, and it changes no wire, protocol, or generation ownership.
+
 ## 7. Milestones
 
 ### Milestone 001 — Inference body resource admission hardening
@@ -337,56 +341,186 @@ Deferred work:
 - Scrubbing durable history written before this milestone, which is a
   separate operator-facing decision.
 
-## 8. Cross-cutting requirements
+### Milestone 011 — Canonical usage cache accounting
 
-Storage/migration: none. No database or migration change.
+Class: invariant
 
-Protocol/compatibility: preserve existing success shapes and per-request 413 behavior. Resource exhaustion may use the existing generic 503 application-unavailable envelope; do not introduce a new public schema, bespoke status code, or leak resource counters. Unread rejected request bodies may cause the current EggServe connection-abandon/close behavior; the listener and subsequent connections must remain healthy.
+Objective:
 
-Security/auth: authentication remains outside/above body admission, so unauthenticated inference traffic cannot consume the application raw-body budget. Early size rejection and budget exhaustion must not echo lengths, configured limits, body fragments, credentials, or memory counters in logs/diagnostics.
+One token-accounting convention, stated once and derived once, so the quota
+window, settlement, the console's cache telemetry, and the published cache
+read share agree with each other for every protocol.
 
-Concurrency/cancellation/recovery: reservations must be drop-safe and cancellation-safe. Do not implement incremental acquire-as-chunks-arrive because two or more bodies could each retain partial budget and deadlock while waiting for the remainder. Reserve known lengths exactly; reserve the full live limit for unknown/chunked bodies before collection. Avoid spin loops and unbounded waiter queues.
+Dependencies:
 
-Live reload: `server.max_request_body_bytes` remains live. Admission uses the already-acquired generation lease as the semantic authority. A limit decrease never retroactively cancels admitted work; new requests use the new generation's smaller limit/effective budget. Existing reservations from older generations remain accounted process-wide until dropped.
+- Hard: an accepted ADR that decides the canonical convention, each
+  consumer's derivation, the projection onto each target protocol, and the
+  treatment of rows written before the change. No code dependency. The
+  repository currently carries four incompatible derivations, and choosing
+  between them changes charged amounts and published figures.
 
-Observability: tests may expose counters through test-only inspection, but production diagnostics should not gain body-content or per-request memory details. A bounded aggregate in-use gauge is not required for M001.
+Deliverable boundary:
 
-Performance/resources: ordinary known-length requests should reserve only their actual declared size, avoiding the conservative full-limit reservation used for chunked/unknown bodies. No additional body copy should be introduced. The existing `Bytes` one-parse/native-forwarding path remains intact.
+- `CanonicalUsage` states its convention and every codec writes it, including
+  Gemini's `cachedContentTokenCount` cache read.
+- One derivation serves quota, settlement, the public share, and console
+  telemetry; no consumer re-derives a cached or uncached count.
+- A transcoded response carries the target protocol's own usage convention; a
+  native response stays byte-identical.
+- The tariff, budget admission, public windows, and disclosure boundary are
+  unchanged.
 
-Docs/ops: distinguish four separate concepts: EggServe 1 GiB transport hard ceiling, generation-owned live per-request limit, process-local aggregate raw-body budget, and five-minute downstream upload deadline.
+User or operator value:
 
-## 9. Verification strategy
+A member is charged once for a cached prompt, whichever protocol answered, and
+the published cache read share means the same thing for every provider.
 
-Use `rust/tests/server_transport.rs` for real-socket behavior and listener recovery, request/admission/coordinator targets for semantic non-regression, and config/reload tests for generation authority.
+Exit conditions:
 
-Required contention cases include:
+- A per-protocol codec test asserts the canonical counters and status,
+  including a Gemini response that reports cached content.
+- One table across the protocols shows the four consumers agreeing.
+- An unreported counter stays absent and is never billed as zero.
+- Default and no-default workspace suites pass.
 
-- known `Content-Length` above live limit returns 413 without entering body collection;
-- multiple known-size bodies cannot exceed the aggregate raw-byte ceiling;
-- unknown/chunked requests reserve the full live limit and cannot deadlock through partial reservations;
-- budget exhaustion returns the chosen existing 503 envelope without consuming an attacker-controlled body; after a reservation drops, a healthy request succeeds;
-- dropping/cancelling a waiting or admitted request releases all reservation state;
-- a live body-limit increase and decrease affects only requests acquiring the corresponding active generation and does not leak capacity across retiring generations;
-- finite, streaming, and compact requests still cross the same generation-owned admission path;
-- the five-minute production body-read timeout is asserted directly; any behavioral timeout test uses a test-specific short duration rather than sleeping for production time.
+Deferred work:
 
-Rust tests run serial with `--test-threads=1`. Full workspace and `--no-default-features` parity remain closure gates.
+- Backfilling stored rows. The record decides whether a marker or a stated
+  boundary is used; nothing is rewritten in place.
+### Milestone 012 — Canonical usage boundary cases
 
-## 10. Risks and decision points
+Class: invariant
 
-- Holding a raw-body reservation only for collection would under-account because the ingress `Bytes` backing can remain alive through request preparation/execution. The reservation lifetime must cover the server/coordinator ownership window, at minimum through finite endpoint completion or streaming handoff.
-- Holding reservations through the entire downstream streaming response would be unnecessarily conservative; release once the request body/request execution no longer retains the ingress buffer.
-- The aggregate bound tracks raw request bytes, not the serde JSON tree. Do not claim a strict RSS ceiling.
-- A new public memory-budget knob would create config/reload/operations surface and is out of scope. If implementation cannot provide a safe internal bound without such a knob, stop and write an ADR/capability plan rather than silently adding one.
-- Do not lower the 1 GiB accepted configuration maximum to make memory accounting easier.
-- Do not move body-limit authority into EggServe or make EggServe's static 1 GiB ceiling the live application limit.
-- If early rejection conflicts with EggServe's abandoned-body/keep-alive semantics, preserve safety by closing that connection; do not drain arbitrarily large rejected bodies merely to keep it reusable.
+Objective:
+
+Two boundary cases of the canonical usage convention, corrected so that a
+valid Anthropic streaming response never fails a stream and that one
+total-token rule applies to every protocol.
+
+Dependencies:
+
+- Hard: none. ADR-0037 is accepted and decides both points. This milestone
+  corrects the code to that decision; it does not reopen the record.
+- Soft: the dashboard corrective milestone, which owns the console share, and
+  the operations-cli corrective milestone, which owns the operator re-pricing
+  boundary. Neither is a precondition for this one.
+
+Deliverable boundary:
+
+- The Anthropic branch of the streaming usage validation applies the
+  Anthropic rule, in which the reported input count already excludes the
+  cache read; the OpenAI-family and Gemini containment checks are unchanged.
+- One total-token rule is stated on the canonical type and read by the finite
+  decoder, the streaming decoder, and the outbound projection.
+- The observation fixture records the pre-correction value of every case
+  whose value changes, and the Anthropic cache-creation case is asserted.
+
+User or operator value:
+
+A cached Anthropic stream completes instead of failing, and a provider that
+reports no cache counter still returns a total.
+
+Exit conditions:
+
+- A streaming Anthropic frame whose cache read exceeds its input count
+  decodes and completes the stream.
+- An OpenAI-family or Gemini frame whose cache read exceeds its reported
+  prompt count still fails closed.
+- The finite and streaming paths publish the same canonical total for the
+  same provider usage object.
+- The observation fixture covers every changed value, and the Anthropic
+  creation counter is asserted.
+- Default and no-default workspace suites pass.
+
+Deferred work:
+
+- Nothing from M011 is reopened by this milestone. The console share and the
+  operator re-pricing boundary belong to their own corrective milestones.
+
+### Milestone 013 — Principal-scoped raw-body admission
+
+Class: invariant
+
+Objective: bound each attributed principal’s retained admission bytes under a
+declared public posture, while retaining a separate finite process-wide bound.
+Global exhaustion can still refuse any principal; unattributed traffic shares
+a bounded fallback identity.
+
+Dependencies: M001 and `deployment-capacity` M001 (hard, closed).
+`deployment-capacity` M008 is independent and owns its own sizing diagnostic.
+
+Deliverable boundary: a code-owned public aggregate ceiling and bounded
+principal accounting including internal selector reservations, with defined
+refusals and exact release; no new configuration leaf. Declared public uses
+a 512 MiB aggregate ceiling and a 64 MiB per-user ceiling; the independent
+live per-request maximum does not guarantee admission.
+`local` and `inherit` retain existing behavior and transport ceilings.
+
+User or operator value: one attributed member is bounded by its share instead
+of monopolizing all public admission bytes, subject to global contention.
+
+Exit conditions: separate principal and global exhaustion are tested, including
+resource refusals below the configured request maximum; accounting remains
+bounded and releases on all termination paths; selector requests and reload
+are covered; local and inherited behavior remain unchanged.
+
+Deferred work: runtime and downstream transport concurrency belongs to
+`deployment-capacity` M009 and ADR-0039; queueing and overflow belong to
+`routing-policy-capacity` M003.
+
+### Milestone 014 — M013 closure citation correction
+
+Class: infrastructure
+
+Objective: the M013 closure record's three source citations name the code they
+describe, and the record is held to the closure-citation guard.
+
+Dependencies: M013 (hard, closed). No other milestone declares it.
+
+Deliverable boundary: the three citations and the identifiers beside them, the
+record's entry in the closure-citation guard, three append-only symbol anchors,
+row 14, and the registry rows. No budget, refusal, gate, release, or protocol
+behavior changes.
+
+User or operator value: a reviewer who follows a citation reaches the code the
+record describes instead of a neighboring block.
+
+Exit conditions: each cited line contains the symbol the record names; the
+guard fails when a cited line stops containing it and passes on the corrected
+record; the record keeps its `closed` disposition and sections 1 through 12.
+
+Deferred work: none.
 
 ## 11. Completion definition
 
 M001 is closed on its recorded body-admission evidence. M002–M005 are closed on the extraction, fidelity/provenance, and cleanup evidence recorded in their closure files. Explicit user direction reopened the roadmap for M006, the bounded external semantic-producer consumer contract. M006 now preserves EggPool behavior while exposing a source-neutral canonical origin, consumer-oriented encode/options seam, bounded completed-tool-call accumulation, source-isolated consumer evidence, and immutable downstream pin `f05b18b7358d9a4125d1e20c491151eec265e403`; the roadmap is closed again.
 
 The roadmap reopened again on repository evidence gathered at baseline `e6822d8f78`. The terminal detail sanitizer bounds length and character set but does not remove secret-shaped material before the value is persisted; the retry-after HTTP-date parser validates its clock fields with an upper bound only, so a negative value is accepted; and the authorization scheme token is matched case-sensitively. Separately, the public remote compaction endpoint is fully implemented, tested, and documented, but no provider surface advertises the capability, so a real request cannot reach a capable upstream and fails indistinguishably from an ordinary selection failure. M007 and M008 address these. M008 is now closed: ADR-0003 is accepted, and a compact request against an installation with no eligible provider surface returns a typed capability outcome that consumes no provider attempt, while the ordinary selection failure stays distinguishable. The historical M001–M006 records remain closed and immutable.
+
+An audit at baseline `5628614a` then found that the canonical usage type states
+no convention, so quota, settlement, the console telemetry, and the published
+cache read share each derive a different one, and that the response path
+removes a provider's content-coding claim from a body the pinned transport
+cannot decode. M011 is implemented and closed through
+`plans/closure/request-admission-wire/011-status.md` against ADR-0037, which
+fixes the canonical convention, each consumer's
+derivation, and the treatment of rows written before the change. The
+content-coding finding moved to the coordinator-lifecycle roadmap, whose M001
+owns the client-facing response contract; the request-side counterpart of
+that rule is consumed by this subsystem's admission path and ingress filter.
+
+A second audit at baseline `b407ea6c` then found four boundary cases of that
+correction: a valid cached Anthropic streaming response fails its usage frame
+as a malformed provider event, a provider that reports no cache counter
+yields no client-facing total, the console publishes a second cache-read
+share under a hit-rate label, and the operator re-pricing path prices a row
+written under the earlier convention as though it carried the current one. The
+two wire-kernel cases are M012. The console share belongs to the dashboard
+roadmap's M015, the operator boundary to the operations-cli roadmap's M004,
+and the milestone-identifier and closure-claim defects to the
+planning-governance roadmap's M003. M011 is therefore no longer closed: its
+closure record reads corrective pass required and its milestone row reads
+closing.
 
 ## 12. Milestone status
 
@@ -401,6 +535,11 @@ The roadmap reopened again on repository evidence gathered at baseline `e6822d8f
 | 007 — terminal detail scrubbing and transport robustness corrections | closed | `plans/implementation/request-admission-wire/007-terminal-detail-scrubbing-and-transport-robustness.md` | `plans/closure/request-admission-wire/007-status.md` | none; closed through M009 |
 | 008 — remote compaction capability contract | closed | `plans/implementation/request-admission-wire/008-remote-compaction-capability-contract.md` | `plans/closure/request-admission-wire/008-status.md` | none; ADR-0003 accepted |
 | 009 — terminal detail redaction coverage correction | closed | `plans/implementation/request-admission-wire/009-terminal-detail-redaction-coverage-correction.md` | `plans/closure/request-admission-wire/009-status.md` | none |
+| 010 — provider family identity and surface vocabulary disposition | closed | `plans/implementation/request-admission-wire/010-provider-family-identity-and-surface-vocabulary-disposition.md` | `plans/closure/request-admission-wire/010-status.md` | none; closed. The Gemini rejection work package was refuted at implementation time and the plan records the revised disposition. |
+| 011 — canonical usage cache accounting | closing | `plans/implementation/request-admission-wire/011-canonical-usage-cache-accounting.md` | `plans/closure/request-admission-wire/011-status.md` | none; ADR-0037 accepted. Implemented at baseline `ef9e8975`; the audit at baseline `b407ea6c` found four boundary cases, so the milestone is not closed and the record reads corrective pass required. |
+| 012 — canonical usage boundary cases | closed | `plans/implementation/request-admission-wire/012-canonical-usage-boundary-cases.md` | `plans/closure/request-admission-wire/012-status.md` | none; ADR-0037 is accepted and decides both boundary cases. Implemented and closed at baseline `2eced181`. |
+| 013 — principal-scoped raw-body admission | closed | `plans/implementation/request-admission-wire/013-principal-scoped-body-admission.md` | `plans/closure/request-admission-wire/013-status.md` | None; resource admission and capacity posture prerequisites are closed. |
+| 014 — M013 closure citation correction | ready | `plans/implementation/request-admission-wire/014-m013-closure-citation-correction.md` | — | None; M013 is closed. Corrective from the 2026-12-13 review: the record's three citations resolve 49 and 14 lines before the code they name. |
 
 
 ## 13. Wire-kernel extraction extension

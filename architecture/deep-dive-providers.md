@@ -185,6 +185,19 @@ feature profile.
 This solves the dependency/transport obstacle, not the separate account
 credential lifecycle and subscription-seat policy questions.
 
+Upstream confirms `native-http1` + `tls-rustls` as a supported embedding
+profile, but the custom `Dialer` path has not yet been executed upstream at
+that exact profile. EggPool transport qualification remains its acceptance
+evidence. `providers.<id>.kind` is reserved and has no behavioral effect.
+
+The configuration-facing surface vocabulary keeps all five kernel surfaces,
+including `gemini_interactions` and `gemini_generate_content`: the bundled
+`gemini-native` profile declares both with real path templates, so rejecting
+them would break the shipped template and the profile-parity contract. A
+declared Gemini surface is an advisory wire candidate; no test yet proves that
+a request through one completes, so that reachability question stays open
+rather than settled.
+
 Eggfetch 0.4.0 exposes URL-free `Client::get_uri`, `Client::post_uri`, and
 `Client::request_uri` builders in every profile. EggPool continues to use
 `Client::execute_http_body`; its provider path builds parsed `http::Uri`

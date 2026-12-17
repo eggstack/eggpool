@@ -1,0 +1,15 @@
+LABEL=cand-rt0-c4096-c1025-stab30-r1
+BINARY=/var/tmp/eg-m009/bin/eggpool-cand-rt0-c4096
+WORKERS=1025 REQUESTS=1025
+LOADAVG_BEFORE=0.26 0.28 0.19 1/170 139110
+VMSTAT_BEFORE= 0  0      0 15085600 125572 904588    0    0     0     0  102   50  0  0 100  0  0  0
+SERVER_PID=139147
+SERVER_EXE=/var/tmp/eg-m009/bin/eggpool-cand-rt0-c4096
+SERVER_CMD=/var/tmp/eg-m009/bin/eggpool-cand-rt0-c4096 --config /var/tmp/eg-m009/db/tmp/eggpool-q008-rx94evmc/config.toml serve --verbose
+  Serving capacity: runtime = single-threaded; max connections = 4096; max in-flight requests = 4096.
+FIRST_THREADS=2
+PEAK_THREADS=5
+DB_SNAPSHOT=present total_requests=2161 pending_requests=14 active_reservations=14
+LOADAVG_AFTER=0.26 0.28 0.20 1/171 143999
+VMSTAT_AFTER= 0  0      0 15087328 126904 917640    0    0     0     0   91   47  0  0 100  0  0  0
+CELL_RC=1

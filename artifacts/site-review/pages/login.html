@@ -1,0 +1,38 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in</title><link rel="stylesheet" href="/static/dashboard.css"><link rel="stylesheet" href="/static/theme.css"></head><body><main class="panel"><div class="panel-header"><h2>Sign in</h2></div><form method="post" action="/login"><label>Username <input name="username" autocomplete="username" required></label><label>Password <input type="password" name="password" autocomplete="current-password" required></label><button type="submit">Sign in</button></form></main>
+<script>
+window.addEventListener('load', function () {
+  var vw = window.innerWidth;
+  var doc = document.documentElement;
+  var offenders = [];
+  var scrollables = [];
+  var all = document.querySelectorAll('body *');
+  for (var i = 0; i < all.length; i++) {
+    var el = all[i];
+    var r = el.getBoundingClientRect();
+    if (r.width > 0 && r.right > vw + 1) {
+      offenders.push({tag: el.tagName.toLowerCase(), cls: (el.className || '').toString().slice(0,60), right: Math.round(r.right), w: Math.round(r.width)});
+    }
+    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+      scrollables.push({tag: el.tagName.toLowerCase(), cls: (el.className || '').toString().slice(0,60), sw: el.scrollWidth, cw: el.clientWidth});
+    }
+  }
+  var small = [];
+  var taps = document.querySelectorAll('a, button, input, select');
+  for (var j = 0; j < taps.length; j++) {
+    var t = taps[j];
+    var b = t.getBoundingClientRect();
+    if (b.width > 0 && b.height > 0 && b.height < 40) {
+      small.push({tag: t.tagName.toLowerCase(), text: (t.textContent || '').trim().slice(0,30), h: Math.round(b.height)});
+    }
+  }
+  var payload = {vw: vw, scrollWidth: doc.scrollWidth, clientWidth: doc.clientWidth,
+                 overflow: Math.max(0, doc.scrollWidth - doc.clientWidth),
+                 offenders: offenders.slice(0, 12), scrollables: scrollables.slice(0, 12),
+                 smallTargets: small.length, smallSamples: small.slice(0, 8)};
+  var pre = document.createElement('pre');
+  pre.id = 'audit-result';
+  pre.textContent = JSON.stringify(payload);
+  document.body.appendChild(pre);
+});
+</script>
+</body></html>

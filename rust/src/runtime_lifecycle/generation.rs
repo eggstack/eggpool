@@ -16,6 +16,7 @@ use crate::{
         build_inference_state_with_shared_and_accounts, compile_provider_profiles,
     },
     db::{Account, DatabaseError},
+    deployment::DeploymentProfile,
     providers::{ProviderClientPool, ProviderClientPoolCloseReport, ProviderClientPoolError},
     wire::WireSurface,
 };
@@ -38,6 +39,8 @@ pub enum GenerationBuildError {
     EmptyDigest,
     #[error("generation provider client pool construction failed: {0}")]
     ProviderPool(#[from] ProviderClientPoolError),
+    #[error("generation billing delivery client construction failed")]
+    BillingDeliveryClient,
     #[error("generation wire/model-router compilation failed: {detail}")]
     Compilation { detail: String },
     #[error("generation wire resolver policy construction failed: {0}")]
@@ -49,12 +52,28 @@ pub enum GenerationBuildError {
     },
     #[error("generation database precondition failed: {0}")]
     Database(#[from] DatabaseError),
+    #[error("generation public site branding resolution failed: {0}")]
+    PublicSite(#[from] crate::public_site::PublicSiteError),
     #[error("process update service construction failed: {0}")]
     Update(#[from] crate::operations::update::UpdateError),
 }
 pub struct RuntimeGeneration {
     generation_id: u64,
     config: Config,
+    /// Resolved once from the candidate configuration. Server adapters read
+    /// this instead of re-reading raw config, so request-time posture cannot
+    /// diverge from the published candidate.
+    deployment_profile: DeploymentProfile,
+    /// Resolved once from the candidate configuration, beside the deployment
+    /// profile. The request path reads this projection instead of re-resolving
+    /// the capacity posture per request, so a request cannot observe a
+    /// posture the published generation does not carry.
+    capacity: crate::deployment::ResolvedCapacity,
+    /// Resolved once from the candidate configuration. The public surface
+    /// renders from this snapshot, so a request never reads configuration or
+    /// the operator's filesystem.
+    public_site: Arc<crate::public_site::PublicSiteBranding>,
+    billing_delivery: Option<crate::billing::delivery::BillingDeliveryClient>,
     content_digest: String,
     inference: Arc<InferenceState>,
     resources: Arc<GenerationResources>,
@@ -75,6 +94,11 @@ impl std::fmt::Debug for RuntimeGeneration {
 }
 
 impl RuntimeGeneration {
+    // A generation is assembled from exactly these process-fixed parts, and
+    // each one is a distinct authority the constructor must not read from a
+    // global. Bundling them into a struct would only move the same list one
+    // call site away from the values it supplies.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         generation_id: u64,
         config: Config,
@@ -82,10 +106,18 @@ impl RuntimeGeneration {
         inference: InferenceState,
         provider_clients: ProviderClientPool,
         finalization: FinalizationSupervisor,
+        public_site: Arc<crate::public_site::PublicSiteBranding>,
+        billing_delivery: Option<crate::billing::delivery::BillingDeliveryClient>,
+        capacity: crate::deployment::ResolvedCapacity,
     ) -> Self {
+        let deployment_profile = config.deployment_profile();
         Self {
             generation_id,
             config,
+            deployment_profile,
+            capacity,
+            public_site,
+            billing_delivery,
             content_digest,
             inference: Arc::new(inference),
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
@@ -100,11 +132,32 @@ impl RuntimeGeneration {
         content_digest: String,
         inference: Arc<InferenceState>,
         provider_clients: ProviderClientPool,
+        public_site: Arc<crate::public_site::PublicSiteBranding>,
     ) -> Arc<Self> {
         let finalization = inference.finalization_supervisor();
+        let deployment_profile = config.deployment_profile();
+        // A compatibility constructor does not run the factory's fail-closed
+        // gate, so an unresolvable posture resolves to no declared posture
+        // here: the code-owned public defaults never apply to a generation
+        // whose posture was never checked.
+        let capacity = config
+            .capacity()
+            .unwrap_or(crate::deployment::ResolvedCapacity {
+                posture: crate::deployment::CapacityPosture::Local,
+                declaration: crate::deployment::CapacityDeclaration::Inherited,
+            });
+        let billing_delivery = if deployment_profile == DeploymentProfile::PublicPaid {
+            crate::billing::delivery::BillingDeliveryClient::new(&config.billing).ok()
+        } else {
+            None
+        };
         Arc::new(Self {
             generation_id,
             config,
+            deployment_profile,
+            capacity,
+            public_site,
+            billing_delivery,
             content_digest,
             inference,
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
@@ -117,6 +170,31 @@ impl RuntimeGeneration {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The profile this generation was published under.
+    pub fn deployment_profile(&self) -> DeploymentProfile {
+        self.deployment_profile
+    }
+
+    /// The capacity posture this generation was published under.
+    ///
+    /// The posture and its declaration are carried as two facts, so a
+    /// consumer can ask whether the posture is a declared public one without
+    /// re-deriving it from the configuration.
+    pub fn capacity(&self) -> crate::deployment::ResolvedCapacity {
+        self.capacity
+    }
+
+    /// The public-site branding this generation was published with.
+    pub fn public_site(&self) -> &Arc<crate::public_site::PublicSiteBranding> {
+        &self.public_site
+    }
+
+    pub fn billing_delivery_client(
+        &self,
+    ) -> Option<&crate::billing::delivery::BillingDeliveryClient> {
+        self.billing_delivery.as_ref()
     }
 
     pub fn content_digest(&self) -> &str {
@@ -608,6 +686,31 @@ impl RuntimeGenerationFactory {
         if digest.trim().is_empty() {
             return Err(GenerationBuildError::EmptyDigest);
         }
+        // Fail closed before any candidate resource exists. Load-time
+        // validation normally rejects an unsupported profile first; this gate
+        // covers direct Rust callers that hand the factory an unvalidated
+        // snapshot, so an operator-public profile can never become a
+        // publishable generation without its declared prerequisites.
+        let deployment_profile = config.deployment.resolve(&config)?;
+        // The capacity posture is resolved by the same authority that
+        // validates it, so a direct Rust caller cannot publish a generation
+        // whose declared posture was never checked.
+        let capacity = config.capacity()?;
+        let billing_delivery = if deployment_profile == DeploymentProfile::PublicPaid {
+            Some(
+                crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
+                    .map_err(|_| GenerationBuildError::BillingDeliveryClient)?,
+            )
+        } else {
+            None
+        };
+        // The branding snapshot is resolved before any candidate resource
+        // exists, so an operator declaration the instance cannot honour fails
+        // the candidate rather than a half-built generation.
+        let public_site = Arc::new(
+            crate::public_site::resolve(&config, deployment_profile)
+                .map_err(GenerationBuildError::PublicSite)?,
+        );
 
         // CLI/file startup already supplies a fully validated snapshot.  The
         // factory repeats the generation-specific structural checks below so
@@ -704,6 +807,9 @@ impl RuntimeGenerationFactory {
             inference,
             provider_clients,
             finalization,
+            public_site,
+            billing_delivery,
+            capacity,
         ));
         Ok(PreparedGeneration::new(
             generation,

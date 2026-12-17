@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 from scripts.dashboard_parity._shared import DEFAULT_JSON, DEFAULT_MARKDOWN
+from scripts.dashboard_parity.report import _rust_identity
 
 ROOT = Path(__file__).parents[2]
 ORACLE_REPORT = ROOT / "tests/fixtures/dashboard-python-oracle/current-gap-report.json"
@@ -65,6 +66,13 @@ def test_parity_recorded_baseline_is_unchanged() -> None:
     assert report["parity_status"] == "gaps"
     assert report["mismatch_count"] > 0
     assert sum(report["mismatch_groups"].values()) == report["mismatch_count"]
+
+
+def test_parity_rust_identity_is_repository_relative() -> None:
+    """The tracked report must never carry the path of the machine that ran it."""
+    identity = _rust_identity()
+    assert identity == "rust:rust/target/debug/eggpool"
+    assert ABSOLUTE_HOME.search(identity) is None
 
 
 def test_parity_default_report_carries_the_same_report_shape() -> None:

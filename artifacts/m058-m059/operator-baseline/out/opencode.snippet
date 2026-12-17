@@ -1,0 +1,27 @@
+2026-12-11T15:24:35.156035Z  WARN catalog unavailable while rendering integration config error=catalog read failed: SQLite operation failed during call: no such table: models
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "eggpool": {
+      "npm": "@ai-sdk/openai",
+      "name": "EggPool",
+      "options": {
+        "baseURL": "http://192.168.182.132:11981/v1",
+        "apiKey": "{env:EGGPOOL_API_KEY}"
+      },
+      "models": {
+        "capture-model/capture-upstream": {
+          "name": "capture-model",
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

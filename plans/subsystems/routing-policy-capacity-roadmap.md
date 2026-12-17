@@ -69,8 +69,9 @@ with it rather than extending it.
   panel; the policy survives restart.
 - M002: operators rank providers per model with ties, and restrict a provider or
   a provider's model to UTC active windows.
-- M003: operators cap per-account concurrency and queue depth, and set a wait
-  budget after which requests overflow to another provider or rank.
+- M003: operators cap concurrency and queue depth per provider, per provider
+  model, and per account, and set a wait budget after which requests overflow to
+  another provider or rank.
 
 ### Infrastructure
 
@@ -160,11 +161,12 @@ Repository evidence at baseline `4a819a6536b17ec2b51d8c2dcaebd72c8511d5b6`:
   `build_eligible_candidates` in a documented order after credentials and
   provider match. Rank replaces the provider-priority tier only when a row
   exists; one sort key, never two competing authorities.
-- **Capacity.** A process-owned registry keyed by provider and account holds an
-  active counter, a bounded FIFO of waiters, and per-key metrics. Capacity is
-  acquired synchronously with the claim or not at all; waiting happens in the
-  coordinator outside the lock and outside any claim, and expiry re-enters the
-  existing exclusion-and-reselect loop.
+- **Capacity.** A process-owned registry keyed by provider, by provider and
+  model, and by account holds an active counter, a bounded FIFO of waiters, and
+  per-key metrics. Every applicable key intersects, and the most specific key
+  never widens a broader one. Capacity is acquired synchronously with the claim
+  or not at all; waiting happens in the coordinator outside the lock and outside
+  any claim, and expiry re-enters the existing exclusion-and-reselect loop.
 - **Operator surface.** One policy page and admin POST routes, CSRF-protected,
   admin-scoped, and audited. The page renders upstream facts beside overrides so
   an operator can see what they are deviating from.
@@ -268,18 +270,22 @@ windows; window-aware prewarming or scheduling.
 
 Class: capability
 
-Objective: Enforce per-provider and per-account concurrency caps with a bounded
-queue, and overflow a request to another candidate after a configurable wait
-budget, preferring the same rank before descending.
+Objective: Enforce concurrency caps per provider, per provider model, and per
+account, with a bounded queue, and overflow a request to another candidate after
+a configurable wait budget, preferring the same rank before descending.
 
 Dependencies: hard on M001. Soft on M002. Interface on claim release semantics
 (`rust/src/routing/claim.rs`) and the coordinator exclusion set
 (`rust/src/coordinator/finite.rs`, `rust/src/coordinator/streaming/coordinator.rs`).
 Operational on loopback evidence of hot-path cost.
 
-Deliverable boundary: the capacity registry, bounded per-key queues, the wait
-budget and overflow behavior, cancellation on disconnect, queue metrics, and
-admin editing. No cross-process coordination and no adaptive cap learning.
+Deliverable boundary: the capacity registry over three key kinds (provider,
+provider and model, account) with the most specific applicable cap winning and
+every applicable cap intersecting; bounded per-key queues; the wait budget and
+overflow behavior; cancellation on disconnect; queue metrics; and admin editing.
+No cross-process coordination and no adaptive cap learning.
+
+Identifier: `plans/implementation/routing-policy-capacity/003-capacity-caps-and-overflow.md`.
 
 User or operator value: a provider that only tolerates a few concurrent
 requests is never overrun; excess requests wait briefly and then spill to backup
@@ -301,7 +307,9 @@ Exit conditions:
   hot-path overhead is recorded in the closure evidence.
 
 Deferred work: cross-process coordination, admission-level global queueing,
-adaptive or learned caps, per-principal queue priorities beyond round robin.
+adaptive or learned caps, per-principal queue priorities beyond round robin, and
+upstream request-rate and token-rate caps, which need a durable window and
+measured tokens rather than a count of live work.
 
 ### Milestone 4 — M001 policy enforcement and discovery projection correction
 
@@ -432,5 +440,6 @@ consequence; and no invariant listed in section 2 has regressed.
 |---|---|---|---|---|
 | 1 | closed | [001](../implementation/routing-policy-capacity/001-policy-store-and-exposure-modes.md) | [001](../closure/routing-policy-capacity/001-status.md) | None; closed through Milestone 4. |
 | 2 | blocked | — | — | Hard: no outstanding dependency — M001 is closed through Milestone 4; an implementation plan is not written yet, so the milestone is not dependency-ready. |
-| 3 | blocked | — | — | Hard: no outstanding dependency — M001 is closed through Milestone 4; an implementation plan is not written yet. Operational: loopback evidence that the capacity layer does not meaningfully regress the hot path. |
+| 3 | ready | [003](../implementation/routing-policy-capacity/003-capacity-caps-and-overflow.md) | — | Operational: loopback evidence that the capacity layer does not meaningfully regress the hot path. |
 | 4 | closed | [004](../implementation/routing-policy-capacity/004-policy-enforcement-and-projection-correction.md) | [004](../closure/routing-policy-capacity/004-status.md) | None. |
+| 5 | closed | [005](../implementation/routing-policy-capacity/005-exposure-model-identity-and-projection-vocabulary-correction.md) | [005](../closure/routing-policy-capacity/005-status.md) | None; closed. |

@@ -313,7 +313,7 @@ Automatic backup task (zip archives):
 - Database
 - Scheduled via `[backup]` config
 - Disabled in the copyable low-wear SBC profile unless explicitly enabled
-- Runtime snapshot/archive work uses bounded native task scheduling
+- Runtime snapshot, archive assembly, and retention pruning run on blocking workers (`spawn_blocking`), with chunked cancellation-aware copy and remove-on-timeout cleanup; the 60s budget covers the whole create
 
 ## Key Invariants
 

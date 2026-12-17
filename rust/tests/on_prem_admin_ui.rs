@@ -4,7 +4,8 @@ use eggpool::{
     Config,
     db::{Database, DatabaseConfig, MigrationRunner},
     identity,
-    model_policy::ModelPolicyService,
+    model_policy::{ModelPolicyService, ProfileRateTier},
+    public_site_content::{listed_plans, read_markdown_page, read_page, read_state},
     runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
     server::{ServerRuntime, ServerRuntimeHandle, ShutdownReason},
 };
@@ -147,7 +148,7 @@ fn assert_html_security_headers(response: &str) {
         .to_ascii_lowercase();
     for expected in [
         "x-content-type-options: nosniff",
-        "referrer-policy: no-referrer",
+        "referrer-policy: same-origin",
         "x-frame-options: deny",
         "content-security-policy: frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     ] {
@@ -165,7 +166,13 @@ async fn profile_edits_use_compare_and_swap_and_are_audited() {
             .unwrap();
     let policy = ModelPolicyService::new(database.clone());
     policy
-        .create_profile("restricted", "Restricted", "deny", &admin.id)
+        .create_profile(
+            "restricted",
+            "Restricted",
+            "deny",
+            ProfileRateTier::default(),
+            &admin.id,
+        )
         .await
         .unwrap();
     let profile = policy.list_profiles().await.unwrap().remove(0);
@@ -176,6 +183,7 @@ async fn profile_edits_use_compare_and_swap_and_are_audited() {
                 "restricted",
                 "Restricted v2",
                 "deny",
+                ProfileRateTier::default(),
                 profile.version,
                 &admin.id,
             )
@@ -188,6 +196,7 @@ async fn profile_edits_use_compare_and_swap_and_are_audited() {
                 "restricted",
                 "Stale edit",
                 "allow",
+                ProfileRateTier::default(),
                 profile.version,
                 &admin.id,
             )
@@ -279,6 +288,25 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
         personal_admin_token_to_users.starts_with("HTTP/1.1 401"),
         "{personal_admin_token_to_users}"
     );
+    let admin_only_users = http_request(
+        address,
+        "GET",
+        "/users",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        admin_only_users.starts_with("HTTP/1.1 200"),
+        "{admin_only_users}"
+    );
+    assert!(
+        admin_only_users.contains("<h3>Member spend preference</h3><p>Not applicable.</p>"),
+        "an administrator-only roster loads without a member spend-order claim: {admin_only_users}"
+    );
+    assert!(!admin_only_users.contains("Preference: auto;"));
 
     let profile_form = format!("profile_id=team&name=Team&default_effect=deny&csrf={csrf}");
     let profile_created = http_request(
@@ -319,12 +347,79 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
     )
     .await;
     assert!(
-        profiles_page.contains("Default for newly created members"),
+        profiles_page.contains("Default member profile"),
         "{profiles_page}"
     );
     assert!(
-        profiles_page.contains("Clear default for future members"),
-        "{profiles_page}"
+        profiles_page.contains("<option value=\"team\" selected>Team</option>"),
+        "the saved default must be reflected in the profile controls: {profiles_page}"
+    );
+    assert!(
+        profiles_page.contains("No default profile"),
+        "the operator must retain a way to clear the default: {profiles_page}"
+    );
+    assert!(
+        profiles_page.contains("Prepaid rate tier"),
+        "the prepaid funding tier is an operator designation: {profiles_page}"
+    );
+
+    let prepaid_saved = http_request(
+        address,
+        "POST",
+        "/admin/profiles/prepaid",
+        &format!("profile_id=team&csrf={csrf}"),
+        Some(&admin_cookies),
+        Some(&origin),
+        None,
+    )
+    .await;
+    assert!(
+        prepaid_saved.starts_with("HTTP/1.1 303"),
+        "administrator can save the prepaid tier"
+    );
+    assert_eq!(
+        ModelPolicyService::new(database.clone())
+            .prepaid_profile()
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("team")
+    );
+    let prepaid_cleared = http_request(
+        address,
+        "POST",
+        "/admin/profiles/prepaid",
+        &format!("profile_id=&csrf={csrf}"),
+        Some(&admin_cookies),
+        Some(&origin),
+        None,
+    )
+    .await;
+    assert!(
+        prepaid_cleared.starts_with("HTTP/1.1 303"),
+        "administrator can clear the prepaid tier"
+    );
+    assert_eq!(
+        ModelPolicyService::new(database.clone())
+            .prepaid_profile()
+            .await
+            .unwrap(),
+        None
+    );
+    let prepaid_audit = identity::admin_audit(&database, 100).await.unwrap();
+    assert_eq!(
+        prepaid_audit
+            .iter()
+            .filter(|entry| entry.action == "set_prepaid_profile")
+            .count(),
+        1
+    );
+    assert_eq!(
+        prepaid_audit
+            .iter()
+            .filter(|entry| entry.action == "clear_prepaid_profile")
+            .count(),
+        1
     );
 
     let create_form =
@@ -385,6 +480,28 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
         !explicitly_unassigned,
         "explicit no-profile choice bypasses default"
     );
+    let preference_member = identity::list_users(&database)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|user| user.username == "member")
+        .expect("member exists for the preference fixture");
+    let preference_state = eggpool::billing::ledger::BillingService::new(database.clone())
+        .set_spend_preference(
+            &preference_member.id,
+            &preference_member.id,
+            eggpool::billing::ledger::SpendPreference::PrepaidFirst,
+            Some(15),
+            true,
+        )
+        .await
+        .expect("member preference is stored");
+    let preference_expiry = preference_state
+        .until
+        .expect("prepaid-first preference has an expiry");
+    let preference_acknowledged_at = preference_state
+        .acknowledged_at
+        .expect("prepaid-first preference has an acknowledgement");
     let user_page = http_request(
         address,
         "GET",
@@ -397,6 +514,44 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
     .await;
     assert!(user_page.starts_with("HTTP/1.1 200"), "{user_page}");
     assert!(user_page.contains("member"), "{user_page}");
+    assert!(
+        user_page.contains("Preference: prepaid_first; effective order: prepaid_first;"),
+        "the administrator sees the member's effective spend order: {user_page}"
+    );
+    assert!(
+        user_page.contains(&format!("expiry: {preference_expiry};")),
+        "the administrator sees the preference expiry: {user_page}"
+    );
+    assert!(
+        user_page.contains(&preference_acknowledged_at),
+        "the administrator sees the acknowledgement instant: {user_page}"
+    );
+    assert!(
+        user_page.contains(
+            "Preference: auto; effective order: plan_first; expiry: none; acknowledged: none."
+        ),
+        "a member with no stored preference sees the auto default: {user_page}"
+    );
+    assert!(
+        user_page.contains("<h3>Member spend preference</h3><p>Not applicable.</p>"),
+        "an administrator row has no member spend-order claim: {user_page}"
+    );
+    let preference_write_affordance = user_page.split("<form").skip(1).any(|form| {
+        let opening_tag = form.split('>').next().unwrap_or_default();
+        opening_tag.contains("method=\"post\"")
+            && [
+                "/admin/users/spend-preference",
+                "/admin/users/prepaid",
+                "/admin/users/spend-order",
+                "/account/billing/spend-order",
+            ]
+            .iter()
+            .any(|route| opening_tag.contains(route))
+    });
+    assert!(
+        !preference_write_affordance,
+        "the read-only member preference has no POST form: {user_page}"
+    );
     assert!(
         user_page.contains("<option value=\"team\" selected>Team</option>"),
         "{user_page}"
@@ -552,6 +707,47 @@ async fn two_user_browser_journey_fences_admin_data_and_personal_credentials() {
         "{member_login}"
     );
     let (_, member_csrf, member_cookies) = session_pair(&member_login);
+    let member_prepaid_post = http_request(
+        address,
+        "POST",
+        "/admin/profiles/prepaid",
+        &format!("profile_id=team&csrf={member_csrf}"),
+        Some(&member_cookies),
+        Some(&origin),
+        None,
+    )
+    .await;
+    assert!(
+        member_prepaid_post.starts_with("HTTP/1.1 403"),
+        "a non-administrator cannot designate the prepaid tier"
+    );
+    let member_profiles = http_request(
+        address,
+        "GET",
+        "/profiles",
+        "",
+        Some(&member_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        member_profiles.starts_with("HTTP/1.1 403"),
+        "a non-administrator cannot view the profile administration page"
+    );
+    assert!(
+        !member_profiles.contains("/admin/profiles/prepaid")
+            && !member_profiles.contains("Prepaid rate tier"),
+        "the refused response does not expose the administrator-only prepaid designation"
+    );
+    assert_eq!(
+        ModelPolicyService::new(database.clone())
+            .prepaid_profile()
+            .await
+            .unwrap(),
+        None,
+        "a denied non-administrator POST leaves the prepaid designation unchanged"
+    );
     let forbidden_users = http_request(
         address,
         "GET",
@@ -2007,6 +2203,1025 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
         .await
         .unwrap();
     assert_eq!(mode, "consolidated");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_accounts_page_shows_the_redistribution_attestation_state() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", ADMIN_PASSWORD)
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id)
+                 VALUES (1, 'attested-account', 'UNUSED', 1, 'provider-a')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id)
+                 VALUES (2, 'plain-account', 'UNUSED', 1, 'provider-a')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    let mut config = Config::default();
+    config.server.host = "127.0.0.1".to_owned();
+    config.server.api_key = None;
+    config.dashboard.enabled = true;
+    config.dashboard.public = true;
+    config.models.startup_refresh = false;
+    let mut provider = eggpool::config::ProviderConfig {
+        id: "provider-a".into(),
+        base_url: "https://provider-a.invalid/v1".into(),
+        protocols: vec!["openai".into()],
+        auth: eggpool::config::ProviderAuthConfig {
+            mode: "none".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider.accounts.push(eggpool::config::AccountConfig {
+        name: "attested-account".into(),
+        redistribution_approved: true,
+        ..Default::default()
+    });
+    provider.accounts.push(eggpool::config::AccountConfig {
+        name: "plain-account".into(),
+        ..Default::default()
+    });
+    config.providers.insert("provider-a".into(), provider);
+    let candidate =
+        RuntimeGenerationFactory::prepare(&process, config.clone(), "attestation-ui".into(), 1)
+            .await
+            .expect("runtime generation");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("generation transfer"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("tasks install");
+    let runtime = ServerRuntime::new(process, manager, config);
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = runtime.serve_listener(listener).await;
+    });
+    let origin = format!("http://{address}");
+
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        "username=admin&password=M024+strong+admin+password+passphrase",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (_session, _csrf, admin_cookies) = session_pair(&signed_in);
+
+    let page = http_request(
+        address,
+        "GET",
+        "/accounts",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains(">Attested</th>"), "{page}");
+    assert!(page.contains("attested-account"), "{page}");
+    assert!(page.contains("plain-account"), "{page}");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// M015: the console editor for the public site content and the plan listing.
+//
+// These assertions are about DATA and about the fence, not about wording. A
+// refused write must leave the store untouched, a valid write must be
+// audited, every switch must go both ways, and an operator must be able to
+// clear an override back to the configured baseline.
+// ---------------------------------------------------------------------------
+
+/// The administrator's session cookies and the CSRF token the editor renders.
+async fn administrator_session(address: std::net::SocketAddr) -> (String, String, String) {
+    let origin = format!("http://{address}");
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        "username=admin&password=M024+strong+admin+password+passphrase",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (session, csrf, cookies) = session_pair(&signed_in);
+    (session, csrf, cookies)
+}
+
+#[tokio::test]
+async fn the_public_site_editor_is_refused_without_a_session_and_to_a_member() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+
+    // No session at all: the middleware hands an anonymous browser to the
+    // sign-in page before the handler runs, exactly as for every other
+    // administrative path, so the editor form is never rendered.
+    let anonymous = http_request(address, "GET", "/admin/site", "", None, None, None).await;
+    assert!(anonymous.starts_with("HTTP/1.1 303"), "{anonymous}");
+    assert!(anonymous.contains("/login"), "{anonymous}");
+    assert!(!anonymous.contains("name=\"csrf\""), "{anonymous}");
+
+    // An anonymous write is refused outright, and it writes nothing.
+    let anonymous_write = browser_form_post(
+        address,
+        "/admin/site/state",
+        "brand_name=M015+forged&stats_enabled=1",
+        None,
+        &format!("http://{address}"),
+        &format!("http://{address}/admin/site"),
+    )
+    .await;
+    assert!(
+        anonymous_write.starts_with("HTTP/1.1 401"),
+        "{anonymous_write}"
+    );
+
+    // A member session: the administrative fence answers with the actionable
+    // refusal page rather than the editor.
+    let origin = format!("http://{address}");
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        "username=member&password=M024+member+password+passphrase",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (_session, _csrf, member_cookies) = session_pair(&signed_in);
+
+    let refused = http_request(
+        address,
+        "GET",
+        "/admin/site",
+        "",
+        Some(&member_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(
+        refused.contains("Administrator access required."),
+        "{refused}"
+    );
+    assert!(!refused.contains("name=\"csrf\""), "{refused}");
+
+    // A refused page writes nothing.
+    let state = read_state(&database).await.unwrap();
+    assert_eq!(state.brand_name, None);
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        !audit
+            .iter()
+            .any(|entry| entry.action == "public_site_state_update")
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_member_cannot_write_the_public_site_content_and_no_row_is_written() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    let origin = format!("http://{address}");
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        "username=member&password=M024+member+password+passphrase",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (_session, csrf, member_cookies) = session_pair(&signed_in);
+
+    for (path, body) in [
+        (
+            "/admin/site/state",
+            "brand_name=M015+forged&stats_enabled=1&csrf=".to_owned(),
+        ),
+        (
+            "/admin/site/page",
+            "slug=about&title=M015+forged&csrf=".to_owned(),
+        ),
+        (
+            "/admin/plans/listing",
+            "plan_id=m015-plan&listed=1&csrf=".to_owned(),
+        ),
+    ] {
+        let refused = browser_form_post(
+            address,
+            path,
+            &format!("{body}{csrf}"),
+            Some(&member_cookies),
+            &origin,
+            &format!("{origin}/admin/site"),
+        )
+        .await;
+        assert!(!refused.starts_with("HTTP/1.1 303"), "{path}: {refused}");
+    }
+
+    // The store is untouched and no audit row was written.
+    let state = read_state(&database).await.unwrap();
+    assert_eq!(state.brand_name, None, "a refused write stores nothing");
+    assert!(!state.stats_enabled, "a refused write flips no switch");
+    let about = read_page(&database, "about")
+        .await
+        .unwrap()
+        .expect("the page exists");
+    assert_eq!(about.title, "");
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    for action in [
+        "public_site_state_update",
+        "public_site_page_update",
+        "plan_public_listing",
+    ] {
+        assert!(
+            !audit.iter().any(|entry| entry.action == action),
+            "{action} was written by a refused request"
+        );
+    }
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_writes_and_clears_the_public_site_state_and_the_switch_goes_both_ways() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    let origin = format!("http://{address}");
+    let (_session, csrf, admin_cookies) = administrator_session(address).await;
+
+    // The editor renders the form and the session's CSRF token.
+    let editor = http_request(
+        address,
+        "GET",
+        "/admin/site",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(editor.starts_with("HTTP/1.1 200"), "{editor}");
+    let field = hidden_csrf(&editor);
+    assert_eq!(field, csrf);
+
+    // A write is audited and redirects back to the editor.
+    let written = browser_form_post(
+        address,
+        "/admin/site/state",
+        &format!("brand_name=M015+console+brand&stats_enabled=1&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site"),
+    )
+    .await;
+    assert!(written.starts_with("HTTP/1.1 303"), "{written}");
+    assert_eq!(
+        response_header(&written, "location").as_deref(),
+        Some("/admin/site"),
+        "{written}"
+    );
+
+    let state = read_state(&database).await.unwrap();
+    assert_eq!(state.brand_name.as_deref(), Some("M015 console brand"));
+    assert!(state.stats_enabled, "the stats switch stores on");
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "public_site_state_update"
+                && entry.target_id == "singleton")
+    );
+
+    // A present but empty field clears the override, so the page falls back
+    // to the configured baseline again.
+    let cleared = browser_form_post(
+        address,
+        "/admin/site/state",
+        &format!("brand_name=&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site"),
+    )
+    .await;
+    assert!(cleared.starts_with("HTTP/1.1 303"), "{cleared}");
+    let state = read_state(&database).await.unwrap();
+    assert_eq!(
+        state.brand_name, None,
+        "an emptied field clears the stored override"
+    );
+    assert!(
+        state.stats_enabled,
+        "a field the form did not mention is left as it was"
+    );
+
+    // The switch goes off again when the form says so.
+    let switched_off = browser_form_post(
+        address,
+        "/admin/site/state",
+        &format!("stats_enabled=0&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site"),
+    )
+    .await;
+    assert!(switched_off.starts_with("HTTP/1.1 303"), "{switched_off}");
+    let state = read_state(&database).await.unwrap();
+    assert!(
+        !state.stats_enabled,
+        "the stats switch stores off as well as on"
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_writes_a_public_site_page_and_the_slug_vocabulary_is_fixed() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    let origin = format!("http://{address}");
+    let (_session, _csrf, admin_cookies) = administrator_session(address).await;
+    let editor = http_request(
+        address,
+        "GET",
+        "/admin/site",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(editor.starts_with("HTTP/1.1 200"), "{editor}");
+    let field = hidden_csrf(&editor);
+
+    let written = browser_form_post(
+        address,
+        "/admin/site/page",
+        &format!("slug=about&title=M015+about+title&body=M015+about+body&enabled=1&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site"),
+    )
+    .await;
+    assert!(written.starts_with("HTTP/1.1 303"), "{written}");
+    assert_eq!(
+        response_header(&written, "location").as_deref(),
+        Some("/admin/site"),
+        "{written}"
+    );
+
+    let about = read_page(&database, "about")
+        .await
+        .unwrap()
+        .expect("the about page exists");
+    assert_eq!(about.title, "M015 about title");
+    assert_eq!(about.body, "M015 about body");
+    assert!(about.enabled);
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "public_site_page_update" && entry.target_id == "about")
+    );
+
+    // A slug outside the fixed vocabulary is refused and stores nothing.
+    let before = audit.len();
+    let refused = browser_form_post(
+        address,
+        "/admin/site/page",
+        &format!("slug=not-a-page&title=M015+forged&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site"),
+    )
+    .await;
+    assert!(!refused.starts_with("HTTP/1.1 303"), "{refused}");
+    assert!(
+        read_page(&database, "not-a-page").await.unwrap().is_none(),
+        "an unknown slug stores no page"
+    );
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert_eq!(audit.len(), before, "a refused write writes no audit row");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_public_page_editor_is_refused_without_a_session_and_to_a_member() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+
+    // No session at all: the middleware hands an anonymous browser to the
+    // sign-in page before the handler runs, so the editor form is never
+    // rendered and the page holds no request token.
+    let anonymous = http_request(address, "GET", "/admin/site/pages", "", None, None, None).await;
+    assert!(anonymous.starts_with("HTTP/1.1 303"), "{anonymous}");
+    assert!(anonymous.contains("/login"), "{anonymous}");
+    assert!(!anonymous.contains("name=\"csrf\""), "{anonymous}");
+
+    // An anonymous write is refused outright, and it writes nothing.
+    let origin = format!("http://{address}");
+    let anonymous_write = browser_form_post(
+        address,
+        "/admin/site/pages/save",
+        "slug=forged&title=Forged+page&csrf=",
+        None,
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(
+        anonymous_write.starts_with("HTTP/1.1 401"),
+        "{anonymous_write}"
+    );
+
+    // A member session: the administrative fence answers with the actionable
+    // refusal rather than the editor.
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        "username=member&password=M024+member+password+passphrase",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (_session, csrf, member_cookies) = session_pair(&signed_in);
+
+    let refused = http_request(
+        address,
+        "GET",
+        "/admin/site/pages",
+        "",
+        Some(&member_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(
+        refused.contains("Administrator access required."),
+        "{refused}"
+    );
+    assert!(!refused.contains("name=\"csrf\""), "{refused}");
+
+    // Every write path refuses a member too, and none of them stores a row.
+    for (path, body) in [
+        (
+            "/admin/site/pages/save",
+            "slug=forged&title=Forged+page&csrf=".to_owned(),
+        ),
+        ("/admin/site/pages/delete", "slug=forged&csrf=".to_owned()),
+        (
+            "/admin/site/pages/preview",
+            "slug=forged&title=Forged+page&body=Forged&csrf=".to_owned(),
+        ),
+    ] {
+        let refused = browser_form_post(
+            address,
+            path,
+            &format!("{body}{csrf}"),
+            Some(&member_cookies),
+            &origin,
+            &format!("{origin}/admin/site/pages"),
+        )
+        .await;
+        assert!(!refused.starts_with("HTTP/1.1 303"), "{path}: {refused}");
+        assert!(refused.starts_with("HTTP/1.1 403"), "{path}: {refused}");
+    }
+
+    // The store is untouched and no audit row was written.
+    assert!(
+        read_markdown_page(&database, "forged")
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused write stores no page"
+    );
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    for action in [
+        "public_site_markdown_page_update",
+        "public_site_markdown_page_delete",
+    ] {
+        assert!(
+            !audit.iter().any(|entry| entry.action == action),
+            "{action} was written by a refused request"
+        );
+    }
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_authors_a_public_page_and_the_preview_is_the_public_page() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    let origin = format!("http://{address}");
+    let (_session, _csrf, admin_cookies) = administrator_session(address).await;
+
+    // The list page carries the create form and the draft preview button.
+    let pages = http_request(
+        address,
+        "GET",
+        "/admin/site/pages",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(pages.starts_with("HTTP/1.1 200"), "{pages}");
+    assert!(pages.contains("/admin/site/pages/save"), "{pages}");
+    assert!(pages.contains("/admin/site/pages/preview"), "{pages}");
+    let field = hidden_csrf(&pages);
+    assert_eq!(field, _csrf);
+
+    // A write is an upsert by slug, and it is audited.
+    let body = "The+first+paragraph+of+the+guide.%0A%0A%23+Install%0A%0A1.+Add+the+base+URL.";
+    let written = browser_form_post(
+        address,
+        "/admin/site/pages/save",
+        &format!(
+            "slug=migration-guide&title=The+migration+guide&summary=How+to+move+across.&body={body}&enabled=1&in_nav=1&nav_position=20&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(written.starts_with("HTTP/1.1 303"), "{written}");
+    assert_eq!(
+        response_header(&written, "location").as_deref(),
+        Some("/admin/site/pages"),
+        "{written}"
+    );
+
+    let stored = read_markdown_page(&database, "migration-guide")
+        .await
+        .unwrap()
+        .expect("the page is stored");
+    assert_eq!(stored.title, "The migration guide");
+    assert_eq!(stored.summary, "How to move across.");
+    assert!(stored.enabled);
+    assert!(stored.in_nav);
+    assert_eq!(stored.nav_position, 20);
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "public_site_markdown_page_update"
+                && entry.target_id == "migration-guide")
+    );
+
+    // The preview is the public page itself: the public policy, the public
+    // stylesheet, and the body rendered from the Markdown.
+    let preview = browser_form_post(
+        address,
+        "/admin/site/pages/preview",
+        &format!(
+            "slug=migration-guide&title=The+migration+guide&summary=How+to+move+across.&body={body}&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(preview.starts_with("HTTP/1.1 200"), "{preview}");
+    assert!(
+        response_header(&preview, "content-security-policy")
+            .is_some_and(|value| value.contains("default-src 'none'")),
+        "the preview leaves under the public policy: {preview}"
+    );
+    assert!(
+        preview.contains("<h1>The migration guide</h1>"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("The first paragraph of the guide."),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("<h2 id=\"install\">Install</h2>"),
+        "{preview}"
+    );
+    assert!(preview.contains("<li>Add the base URL.</li>"), "{preview}");
+    // The preview is a draft, not a page anybody can open, so it publishes no
+    // canonical of its own.
+    assert!(!preview.contains("rel=\"canonical\""), "{preview}");
+
+    // The editor shows the stored page again.
+    let editor = http_request(
+        address,
+        "GET",
+        "/admin/site/pages/edit?slug=migration-guide",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(editor.starts_with("HTTP/1.1 200"), "{editor}");
+    assert!(editor.contains("The migration guide"), "{editor}");
+    assert!(editor.contains("/site/pages/migration-guide"), "{editor}");
+
+    // A slug the fixed vocabulary already owns is refused, and it stores
+    // nothing: an operator page never shadows a built-in page.
+    let refused = browser_form_post(
+        address,
+        "/admin/site/pages/save",
+        &format!("slug=about&title=Forged&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+
+    // The delete removes the page and audits it.
+    let deleted = browser_form_post(
+        address,
+        "/admin/site/pages/delete",
+        &format!("slug=migration-guide&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/site/pages"),
+    )
+    .await;
+    assert!(deleted.starts_with("HTTP/1.1 303"), "{deleted}");
+    assert!(
+        read_markdown_page(&database, "migration-guide")
+            .await
+            .unwrap()
+            .is_none(),
+        "the withdrawn page is gone"
+    );
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "public_site_markdown_page_delete"
+                && entry.target_id == "migration-guide")
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_plan_listing_toggle_publishes_a_plan_and_unpublishes_it_again() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(
+                    id, name, description, price_microdollars, interval, version)
+                 VALUES ('m015-plan', 'M015 plan', 'A plan the operator published',
+                    1500000, 'month', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // A plan the operator has not published is not on the public list.
+    assert!(listed_plans(&database).await.unwrap().is_empty());
+
+    let origin = format!("http://{address}");
+    let (_session, _csrf, admin_cookies) = administrator_session(address).await;
+    let plans = http_request(
+        address,
+        "GET",
+        "/admin/plans",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(plans.starts_with("HTTP/1.1 200"), "{plans}");
+    assert!(
+        plans.contains("/admin/plans/listing"),
+        "the plans page offers the listing toggle: {plans}"
+    );
+    let field = hidden_csrf(&plans);
+
+    let listed = browser_form_post(
+        address,
+        "/admin/plans/listing",
+        &format!("plan_id=m015-plan&listed=1&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(listed.starts_with("HTTP/1.1 303"), "{listed}");
+    assert_eq!(
+        response_header(&listed, "location").as_deref(),
+        Some("/admin/plans"),
+        "{listed}"
+    );
+    let published = listed_plans(&database).await.unwrap();
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0].id, "m015-plan");
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "plan_public_listing" && entry.target_id == "m015-plan")
+    );
+
+    // Unpublishing removes it from the public list again.
+    let hidden = browser_form_post(
+        address,
+        "/admin/plans/listing",
+        &format!("plan_id=m015-plan&listed=0&csrf={field}"),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(hidden.starts_with("HTTP/1.1 303"), "{hidden}");
+    assert!(
+        listed_plans(&database).await.unwrap().is_empty(),
+        "an unpublished plan leaves the public list"
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_authors_and_updates_a_plan_from_the_console() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    let (_session, _csrf, admin_cookies) = administrator_session(address).await;
+    let origin = format!("http://{address}");
+
+    let plans = http_request(
+        address,
+        "GET",
+        "/admin/plans",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(plans.starts_with("HTTP/1.1 200"), "{plans}");
+    assert!(
+        plans.contains("/admin/plans/create"),
+        "the plans page offers the create form: {plans}"
+    );
+    let field = hidden_csrf(&plans);
+
+    let created = browser_form_post(
+        address,
+        "/admin/plans/create",
+        &format!(
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+console+plan&price_microdollars=15000000&interval=month&limits=window%3Dday%2Cmax_requests%3D100&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(created.starts_with("HTTP/1.1 303"), "{created}");
+    assert_eq!(
+        response_header(&created, "location").as_deref(),
+        Some("/admin/plans"),
+        "{created}"
+    );
+
+    let service = eggpool::commercial_plan::CommercialPlanService::new(database.clone());
+    let stored = service.show("m021-plan").await.expect("the plan is stored");
+    assert_eq!(stored.plan.price_microdollars, 15_000_000);
+    assert_eq!(stored.plan.interval, "month");
+    assert_eq!(stored.limits.len(), 1);
+    assert_eq!(stored.limits[0].max_requests, Some(100));
+    assert_eq!(stored.limits[0].window.as_str(), "day");
+
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "plan.create" && entry.target_id == "m021-plan"),
+        "a console plan creation is audited"
+    );
+
+    let plans = http_request(
+        address,
+        "GET",
+        "/admin/plans",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    let field = hidden_csrf(&plans);
+    let updated = browser_form_post(
+        address,
+        "/admin/plans/update",
+        &format!(
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=25000000&interval=month&limits=window%3Dmonth%2Cmax_tokens%3D1000000&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(updated.starts_with("HTTP/1.1 303"), "{updated}");
+    let stored = service
+        .show("m021-plan")
+        .await
+        .expect("the plan is still stored");
+    assert_eq!(stored.plan.price_microdollars, 25_000_000);
+    assert_eq!(stored.limits.len(), 1);
+    assert_eq!(stored.limits[0].max_tokens, Some(1_000_000));
+    let audit = identity::admin_audit(&database, 20).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "plan.update" && entry.target_id == "m021-plan"),
+        "a console plan update is audited"
+    );
+
+    // A zero cap is refused before any write, and the stored plan is unchanged.
+    let refused = browser_form_post(
+        address,
+        "/admin/plans/update",
+        &format!(
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=99000000&interval=month&limits=window%3Dday%2Cmax_requests%3D0&csrf={field}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &format!("{origin}/admin/plans"),
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    let stored = service
+        .show("m021-plan")
+        .await
+        .expect("the plan is still stored");
+    assert_eq!(
+        stored.plan.price_microdollars, 25_000_000,
+        "a refused write changes nothing"
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// M004: the console states the admission ceiling a declared public capacity
+// posture puts in force.
+//
+// The render unit test proves the statement's wording. This proves that a
+// running instance under a declared public posture actually states it, on the
+// page an administrator reads, that the half the operator left unset is named
+// as the code-owned default, and that the half the operator configured is
+// named as the operator's own.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_profiles_page_states_the_declared_public_admission_ceiling() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", ADMIN_PASSWORD)
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    // The configured account and the stored account are the same account, so
+    // the generation reconciles them.
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id)
+                 VALUES (1, 'capacity-account', 'UNUSED', 1, 'provider-a')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    let mut config = Config::default();
+    config.server.host = "127.0.0.1".to_owned();
+    config.server.api_key = None;
+    config.dashboard.enabled = true;
+    config.dashboard.public = true;
+    config.models.startup_refresh = false;
+    // A declared public capacity posture asks the operator to declare at least
+    // one admission rate, so the instance-wide half is configured here and the
+    // per-principal half is the code-owned default the posture supplies.
+    config.deployment.capacity = "public".to_owned();
+    config.admission_fairness.global_requests_per_minute = Some(600_000);
+    let mut provider = eggpool::config::ProviderConfig {
+        id: "provider-a".into(),
+        base_url: "https://provider-a.invalid/v1".into(),
+        protocols: vec!["openai".into()],
+        auth: eggpool::config::ProviderAuthConfig {
+            mode: "none".into(),
+            ..Default::default()
+        },
+        // One enabled account at sixty-four connections reaches the fan-in a
+        // declared public posture requires, and the pool wait stays inside the
+        // posture's own bound, so the posture resolves.
+        max_connections: 64,
+        pool_timeout_s: 10.0,
+        ..Default::default()
+    };
+    provider.accounts.push(eggpool::config::AccountConfig {
+        name: "capacity-account".into(),
+        enabled: true,
+        ..Default::default()
+    });
+    config.providers.insert("provider-a".into(), provider);
+    let candidate =
+        RuntimeGenerationFactory::prepare(&process, config.clone(), "capacity-ui".into(), 1)
+            .await
+            .expect("runtime generation");
+    let manager = Arc::new(RuntimeManager::new(
+        candidate.transfer().expect("generation transfer"),
+    ));
+    process
+        .install_initial_tasks((*manager).clone(), &config)
+        .await
+        .expect("tasks install");
+    let runtime = ServerRuntime::new(process, manager, config);
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = runtime.serve_listener(listener).await;
+    });
+
+    let (_session, _csrf, admin_cookies) = administrator_session(address).await;
+    let page = http_request(
+        address,
+        "GET",
+        "/profiles",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(
+        page.contains("Declared public admission ceiling"),
+        "the console states the ceiling a declared public posture puts in force: {page}"
+    );
+    assert!(
+        page.contains(&format!(
+            "{} requests per minute per principal (code-owned default)",
+            eggpool::deployment::PUBLIC_REQUESTS_PER_MINUTE_PER_PRINCIPAL
+        )),
+        "the half the operator left unset is named as the code-owned default: {page}"
+    );
+    assert!(
+        page.contains("600000 requests per minute across the instance (operator-configured)"),
+        "the half the operator configured is named as the operator's own: {page}"
+    );
 
     shutdown(handle, task).await;
     database.close().await.unwrap();

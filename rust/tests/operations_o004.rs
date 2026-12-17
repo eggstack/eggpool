@@ -823,3 +823,49 @@ mod shared_profile_parity {
         );
     }
 }
+
+/// The bundled `gemini-native` profile declares both Gemini wire surfaces, so
+/// the configuration vocabulary must keep accepting them. This pins the
+/// disposition recorded by Request Admission and Wire Milestone 10: the
+/// surfaces are declarable and shipped, not rejected, and a future narrowing
+/// has to change this test deliberately.
+#[test]
+fn bundled_gemini_native_surfaces_stay_declarable() {
+    let document = r#"
+[server]
+host = "127.0.0.1"
+port = 11300
+
+[providers.gemini-native]
+id = "gemini-native"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+protocols = ["openai"]
+
+[providers.gemini-native.wire_surfaces.gemini_interactions]
+path_template = "/interactions"
+
+[providers.gemini-native.wire_surfaces.gemini_generate_content]
+path_template = "/models/{model}:generateContent"
+
+[providers.gemini-native.model_wire."gemini-3.5-flash"]
+preferred_surface = "gemini_generate_content"
+fixed = false
+"#;
+    let config =
+        eggpool::Config::from_toml_bytes(std::path::Path::new("config.toml"), document.as_bytes())
+            .expect("a declared Gemini surface stays loadable");
+    let provider = config
+        .providers
+        .get("gemini-native")
+        .expect("the bundled provider id is declared");
+    assert!(
+        provider.wire_surfaces.contains_key("gemini_interactions"),
+        "the Interactions surface stays declarable"
+    );
+    assert!(
+        provider
+            .wire_surfaces
+            .contains_key("gemini_generate_content"),
+        "the generateContent surface stays declarable"
+    );
+}

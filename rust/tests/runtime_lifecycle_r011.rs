@@ -473,7 +473,27 @@ async fn axum_live_authority_uses_reloaded_body_limit_before_buffering() {
 async fn task_inventory_is_real_or_explicitly_deferred_and_never_duplicates() {
     let fixture = fixture(true).await;
     let inventory = fixture.process.task_capability_inventory();
-    assert_eq!(inventory.len(), 7);
+    // Eight task capabilities exist: the seven R001 ones plus the
+    // generation-leased billing delivery pass M007 added.
+    assert_eq!(inventory.len(), 8);
+    let billing = inventory
+        .iter()
+        .find(|capability| capability.name == "billing_delivery")
+        .expect("billing delivery is inventoried");
+    // The callback kind is registered for every process so a paid-profile
+    // reload can schedule it without a restart, but the default profile
+    // resolves the spec disabled: the paid profile and a deliverable billing
+    // section are both required before it owns a loop.
+    assert!(billing.registered);
+    assert_eq!(billing.ownership.as_str(), "generation_leased");
+    assert!(
+        !fixture
+            .process
+            .task_supervisor()
+            .available_specs_for_config(&Config::default(), true)
+            .iter()
+            .any(|spec| spec.name == "billing_delivery" && spec.enabled)
+    );
     assert_eq!(
         inventory
             .iter()
@@ -486,6 +506,7 @@ async fn task_inventory_is_real_or_explicitly_deferred_and_never_duplicates() {
             "checkpoint",
             "security_events",
             "update_checker",
+            "billing_delivery",
         ]
     );
     for capability in inventory.iter().filter(|capability| !capability.registered) {

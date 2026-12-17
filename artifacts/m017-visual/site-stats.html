@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service statistics</title>
+
+<style>
+:root{
+--site-primary:#16202c;
+--site-accent:#2f7d5c;
+--site-page:#f6f8fb;
+--site-surface:#ffffff;
+--site-surface-2:#f1f5f9;
+--site-text:#111c26;
+--site-muted:#5a6875;
+--site-border:#e0e7ee;
+--site-border-strong:#c4d0db;
+--site-radius:14px;
+--site-radius-sm:10px;
+--site-radius-xs:8px;
+--site-max:68rem;
+--site-shadow:0 1px 2px rgba(17,28,38,.05),0 10px 28px rgba(17,28,38,.06);
+--site-font:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+--site-mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+--chart-1:#3b82f6;
+--chart-2:#8b5cf6;
+--chart-3:#10b981;
+--chart-4:#f59e0b;
+--chart-5:#ef4444;
+--chart-6:#94a3b8;
+}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;min-width:0}
+body{margin:0;font-family:var(--site-font);font-size:16px;line-height:1.6;color:var(--site-text);
+background:var(--site-page);overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
+a{color:var(--site-accent)}
+h1,h2,h3{line-height:1.25;letter-spacing:-.015em}
+.site-shell{width:100%;max-width:var(--site-max);margin:0 auto;padding:clamp(1rem,4vw,2.25rem) clamp(1rem,4vw,1.5rem) 3rem}
+.site-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1.25rem;min-width:0}
+.site-identity{display:flex;align-items:center;gap:.7rem;min-width:0}
+.site-logo{width:2.25rem;height:2.25rem;flex:0 0 auto;border-radius:var(--site-radius-xs);object-fit:contain}
+.site-brand-text{display:flex;flex-direction:column;min-width:0}
+.site-brand{font-size:1.15rem;font-weight:650;margin:0;color:var(--site-text);text-decoration:none;letter-spacing:-.01em}
+.site-tagline{margin:.1rem 0 0;color:var(--site-muted);font-size:.88rem}
+.site-main{display:block;min-width:0}
+.site-nav{display:flex;flex-wrap:wrap;align-items:center;gap:.2rem;min-width:0;margin:0 0 1.75rem;padding:.35rem;
+background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);box-shadow:var(--site-shadow)}
+.site-nav a{display:inline-block;padding:.42rem .75rem;border-radius:var(--site-radius-xs);color:var(--site-text);
+font-weight:550;font-size:.94rem;text-decoration:none;overflow-wrap:anywhere}
+.site-nav a:hover{background:var(--site-surface-2)}
+.site-nav.site-back{margin-bottom:1rem}
+.site-legal-link{color:var(--site-accent);font-weight:600}
+.site-hero{margin:0 0 1.5rem;padding:clamp(1.35rem,4.5vw,2.5rem);background:var(--site-surface);
+border:1px solid var(--site-border);border-radius:var(--site-radius);box-shadow:var(--site-shadow)}
+.site-hero h1{margin:0 0 .4rem;font-size:clamp(1.8rem,5vw,2.55rem);letter-spacing:-.025em}
+.site-hero-subtitle{margin:0 0 .9rem;font-size:clamp(1.02rem,2.5vw,1.2rem);color:var(--site-muted);font-weight:500}
+.site-hero-copy{margin:0;max-width:46rem;font-size:1.05rem}
+.site-hero-copy p{margin:0 0 .6rem}
+.site-hero-copy p:last-child{margin-bottom:0}
+.site-summary{margin:.2rem 0 0;max-width:46rem;font-size:1.04rem}
+.site-freshness{margin:.55rem 0 1.25rem;color:var(--site-muted);font-size:.85rem}
+.site-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:.9rem;margin:0 0 1.75rem}
+.site-card-link{display:block;padding:1.05rem 1.15rem;background:var(--site-surface);border:1px solid var(--site-border);
+border-radius:var(--site-radius);box-shadow:var(--site-shadow);text-decoration:none;color:inherit;overflow-wrap:anywhere}
+.site-card-link:hover{border-color:var(--site-border-strong)}
+.site-card-link h3{margin:0 0 .3rem;font-size:1rem;color:var(--site-text)}
+.site-card-link p{margin:0;color:var(--site-muted);font-size:.9rem}
+.site-card{min-width:0;background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);
+padding:clamp(1.05rem,3vw,1.6rem);margin-bottom:1.25rem;box-shadow:var(--site-shadow);overflow-wrap:anywhere}
+.site-card h1{margin:0 0 .4rem;font-size:clamp(1.55rem,4vw,2.05rem)}
+.site-card h2{margin:0 0 .8rem;font-size:1.12rem}
+.site-subtitle{margin:0 0 1rem;color:var(--site-muted);font-size:1.02rem}
+.site-intro{font-size:1.08rem;font-weight:500}
+.site-note{color:var(--site-muted)}
+.site-prose p{margin:0 0 1rem}
+.site-prose p:last-child{margin-bottom:0}
+.site-actions{display:flex;flex-wrap:wrap;gap:.6rem;margin:1.15rem 0 0}
+.site-header .site-actions{margin:0}
+.site-button{display:inline-block;max-width:100%;padding:.6rem 1.05rem;border:1px solid transparent;border-radius:var(--site-radius-xs);
+text-decoration:none;font:inherit;font-weight:600;font-size:.95rem;text-align:center;color:#fff;background:var(--site-primary);overflow-wrap:anywhere}
+.site-button.alt{background:var(--site-accent)}
+.site-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10.5rem),1fr));gap:.75rem;margin:0 0 1.25rem}
+.site-metric{min-width:0;padding:.8rem .9rem;background:var(--site-surface-2);border:1px solid var(--site-border);border-radius:var(--site-radius-sm)}
+.site-metric dt{color:var(--site-muted);font-size:.82rem}
+.site-metric dd{margin:.25rem 0 0;font-size:1.25rem;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.site-table-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;
+margin:.75rem 0 1rem;border:1px solid var(--site-border);border-radius:var(--site-radius-sm);background:var(--site-surface)}
+.site-table-wrap table{width:100%;min-width:38rem;border-collapse:collapse;background:transparent;font-variant-numeric:tabular-nums}
+.site-facts table{min-width:0}
+.site-facts th{text-transform:none;font-size:.88rem;color:var(--site-text);font-weight:600}
+.site-table-wrap th,.site-table-wrap td{padding:.6rem .75rem;border-bottom:1px solid var(--site-border);text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.site-table-wrap th{background:var(--site-surface-2);color:var(--site-muted);font-size:.8rem;font-weight:650;letter-spacing:.04em;text-transform:uppercase}
+.site-table-wrap tbody tr:last-child td{border-bottom:0}
+.site-card form p{margin:.9rem 0}
+.site-card label{font-weight:550}
+.site-card input{width:100%;max-width:30rem;padding:.6rem .7rem;border:1px solid var(--site-border);border-radius:var(--site-radius-xs);
+background:var(--site-surface);color:var(--site-text);font:inherit}
+.site-card button{padding:.6rem 1rem;border:0;border-radius:var(--site-radius-xs);background:var(--site-primary);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+.site-card .status{padding:.65rem .8rem;border-left:.25rem solid var(--site-accent);background:var(--site-surface-2);border-radius:var(--site-radius-xs)}
+.site-links{display:flex;gap:1rem;flex-wrap:wrap;margin-top:1.5rem;font-size:.9rem}
+.site-footer{margin-top:2.5rem;padding-top:1.15rem;border-top:1px solid var(--site-border);font-size:.85rem;color:var(--site-muted);
+display:flex;flex-wrap:wrap;gap:.4rem 1.25rem;align-items:center}
+.site-footer a{color:var(--site-muted)}
+.site-footer-brand{font-weight:650;color:var(--site-text)}
+.site-footer-links{display:flex;flex-wrap:wrap;gap:1rem}
+.site-docs{display:grid;grid-template-columns:minmax(0,15rem) minmax(0,1fr);gap:1.5rem;align-items:start}
+.site-docs-nav{padding:.9rem 1rem;background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);box-shadow:var(--site-shadow)}
+.site-docs-nav-title{margin:0 0 .55rem;color:var(--site-muted);font-size:.76rem;font-weight:650;letter-spacing:.06em;text-transform:uppercase}
+.site-docs-nav ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:.1rem}
+.site-docs-nav a{display:block;padding:.35rem .55rem;border-radius:var(--site-radius-xs);color:var(--site-text);font-size:.92rem;text-decoration:none}
+.site-docs-nav a:hover{background:var(--site-surface-2)}
+.site-docs-nav a[aria-current=page]{background:var(--site-surface-2);font-weight:650}
+.site-docs-body{min-width:0}
+.site-doc-section{margin:0 0 1.6rem}
+.site-doc-section h2{margin:0 0 .55rem;font-size:1.12rem}
+.site-doc-section p{margin:0 0 .8rem}
+.site-list{margin:0 0 .8rem;padding-left:1.15rem}
+.site-list li{margin:.2rem 0}
+.site-code{margin:0 0 .9rem;padding:.85rem 1rem;background:var(--site-surface-2);border:1px solid var(--site-border);
+border-radius:var(--site-radius-sm);overflow-x:auto;font-family:var(--site-mono);font-size:.84rem;line-height:1.55;white-space:pre}
+.site-code code{font:inherit}
+.site-chart{display:block;width:100%;height:auto;margin:0 0 .8rem;overflow:visible}
+.site-chart-grid line{stroke:var(--site-border);stroke-width:1}
+.site-chart-grid text,.site-chart-axis text{fill:var(--site-muted);font-family:var(--site-font);font-size:11px;font-variant-numeric:tabular-nums}
+.site-chart-axis text{text-anchor:middle}
+.site-chart-seg-0{fill:var(--chart-1)}
+.site-chart-seg-1{fill:var(--chart-2)}
+.site-chart-seg-2{fill:var(--chart-3)}
+.site-chart-seg-3{fill:var(--chart-4)}
+.site-chart-seg-4{fill:var(--chart-5)}
+.site-chart-other{fill:var(--chart-6)}
+.site-legend{display:flex;flex-wrap:wrap;gap:.3rem 1.1rem;margin:0;padding:0;list-style:none;font-size:.85rem;color:var(--site-muted)}
+.site-legend li{display:flex;align-items:center;gap:.4rem;min-width:0;overflow-wrap:anywhere}
+.site-swatch{width:.7rem;height:.7rem;border-radius:3px;flex:0 0 auto}
+.site-swatch-0{background:var(--chart-1)}
+.site-swatch-1{background:var(--chart-2)}
+.site-swatch-2{background:var(--chart-3)}
+.site-swatch-3{background:var(--chart-4)}
+.site-swatch-4{background:var(--chart-5)}
+.site-swatch-other{background:var(--chart-6)}
+@media(max-width:52rem){
+ .site-docs{grid-template-columns:1fr}
+ .site-docs-nav ul{flex-direction:row;flex-wrap:wrap}
+ .site-docs-nav a{padding:.3rem .5rem}
+}
+@media(max-width:26rem){
+ .site-metrics{grid-template-columns:1fr}
+ .site-actions{gap:.5rem}
+ .site-card{padding:.9rem}
+}
+@media(prefers-color-scheme:dark){
+ :root{color-scheme:dark;--site-page:#0b1117;--site-surface:#131c25;--site-surface-2:#1b2631;--site-text:#e7eef4;--site-muted:#9babb9;
+ --site-border:#25333f;--site-border-strong:#35485a;--site-shadow:0 1px 2px rgba(0,0,0,.45),0 12px 30px rgba(0,0,0,.35);
+ --chart-1:#60a5fa;--chart-2:#a78bfa;--chart-3:#34d399;--chart-4:#fbbf24;--chart-5:#f87171;--chart-6:#94a3b8}
+ .site-brand{color:var(--site-text)}
+ .site-nav a:hover,.site-docs-nav a:hover{background:var(--site-surface-2)}
+ .site-card input{color:var(--site-text);background:var(--site-page);border-color:var(--site-border)}
+}
+
+:root{--site-primary:#16202c;--site-accent:#2f7d5c}
+</style>
+</head>
+<body>
+<div class="site-shell">
+<header class="site-header">
+<div class="site-identity"><div class="site-brand-text"><a class="site-brand" href="/site">Acme Inference</a><p class="site-tagline">One gateway, many upstreams.</p></div></div>
+<div class="site-actions"><a class="site-button" href="/login">Sign in</a><a class="site-button alt" href="/site/register">Create an account</a></div>
+</header>
+<nav class="site-nav" aria-label="Public site"><a href="/site">One endpoint for every model you use</a><a href="/site/stats">Service statistics</a><a href="/site/pricing">Plans and pricing</a><a href="/site/about">About this service</a><a href="/site/faq">Frequently asked questions</a><a href="https://example.com/terms">Terms of use</a><a href="https://example.com/privacy">Privacy</a><a href="/site/quickstart">Quickstart</a></nav>
+<main class="site-main"><article class="site-card"><h1>Service statistics</h1><p class="site-subtitle">Totals and per-model latency for the last 24 hours.</p><p>These figures describe the whole instance. They name the models in use and how quickly they answer. They never name an upstream provider, an account, or a member.</p><p class="site-summary">Over the trailing 24 hours this instance served 72 requests across 8 models, with 2 errors.</p><p class="site-freshness">Figures generated at <time datetime="2026-12-03T21:03:12Z">2026-12-03 21:03:12</time> UTC, over the trailing 24 hours. The window is fixed and no visitor can change it.</p><h2>Traffic by hour</h2><svg class="site-chart" viewBox="0 0 960 300" role="img" aria-label="Requests per hour over the trailing window"><g class="site-chart-grid"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="50.0" y="258.0" text-anchor="end">0</text><line x1="58.0" y1="206.8" x2="944.0" y2="206.8"></line><text x="50.0" y="210.8" text-anchor="end">2</text><line x1="58.0" y1="136.0" x2="944.0" y2="136.0"></line><text x="50.0" y="140.0" text-anchor="end">5</text><line x1="58.0" y1="88.8" x2="944.0" y2="88.8"></line><text x="50.0" y="92.8" text-anchor="end">7</text><line x1="58.0" y1="18.0" x2="944.0" y2="18.0"></line><text x="50.0" y="22.0" text-anchor="end">10</text></g><g class="site-chart-axis"><line x1="58.0" y1="254.0" x2="944.0" y2="254.0"></line><text x="94.9" y="274.0">21:00</text><text x="390.2" y="274.0">05:00</text><text x="685.6" y="274.0">13:00</text><text x="907.1" y="274.0">19:00</text></g><g><rect class="site-chart-seg-1" x="69.8" y="230.4" width="50.2" height="23.6"></rect><rect class="site-chart-seg-1" x="143.6" y="183.2" width="50.2" height="70.8"></rect><rect class="site-chart-seg-2" x="143.6" y="159.6" width="50.2" height="23.6"></rect><rect class="site-chart-seg-1" x="217.5" y="206.8" width="50.2" height="47.2"></rect><rect class="site-chart-seg-2" x="217.5" y="159.6" width="50.2" height="47.2"></rect><rect class="site-chart-seg-0" x="291.3" y="230.4" width="50.2" height="23.6"></rect><rect class="site-chart-seg-1" x="291.3" y="206.8" width="50.2" height="23.6"></rect><rect class="site-chart-seg-2" x="291.3" y="136.0" width="50.2" height="70.8"></rect><rect class="site-chart-seg-0" x="365.1" y="183.2" width="50.2" height="70.8"></rect><rect class="site-chart-seg-2" x="365.1" y="136.0" width="50.2" height="47.2"></rect><rect class="site-chart-seg-0" x="439.0" y="159.6" width="50.2" height="94.4"></rect><rect class="site-chart-seg-2" x="439.0" y="136.0" width="50.2" height="23.6"></rect><rect class="site-chart-seg-3" x="439.0" y="112.4" width="50.2" height="23.6"></rect><rect class="site-chart-seg-0" x="512.8" y="206.8" width="50.2" height="47.2"></rect><rect class="site-chart-seg-1" x="512.8" y="159.6" width="50.2" height="47.2"></rect><rect class="site-chart-seg-2" x="512.8" y="112.4" width="50.2" height="47.2"></rect><rect class="site-chart-seg-3" x="512.8" y="88.8" width="50.2" height="23.6"></rect><rect class="site-chart-seg-4" x="512.8" y="65.2" width="50.2" height="23.6"></rect><rect class="site-chart-seg-0" x="586.6" y="230.4" width="50.2" height="23.6"></rect><rect class="site-chart-seg-1" x="586.6" y="159.6" width="50.2" height="70.8"></rect><rect class="site-chart-seg-2" x="586.6" y="136.0" width="50.2" height="23.6"></rect><rect class="site-chart-seg-3" x="586.6" y="112.4" width="50.2" height="23.6"></rect><rect class="site-chart-other" x="586.6" y="88.8" width="50.2" height="23.6"></rect><rect class="site-chart-seg-0" x="660.5" y="183.2" width="50.2" height="70.8"></rect><rect class="site-chart-seg-1" x="660.5" y="159.6" width="50.2" height="23.6"></rect><rect class="site-chart-seg-2" x="660.5" y="112.4" width="50.2" height="47.2"></rect><rect class="site-chart-seg-4" x="660.5" y="88.8" width="50.2" height="23.6"></rect><rect class="site-chart-other" x="660.5" y="65.2" width="50.2" height="23.6"></rect><rect class="site-chart-seg-0" x="734.3" y="206.8" width="50.2" height="47.2"></rect><rect class="site-chart-seg-1" x="734.3" y="159.6" width="50.2" height="47.2"></rect><rect class="site-chart-seg-2" x="734.3" y="112.4" width="50.2" height="47.2"></rect><rect class="site-chart-seg-3" x="734.3" y="88.8" width="50.2" height="23.6"></rect><rect class="site-chart-other" x="734.3" y="65.2" width="50.2" height="23.6"></rect><rect class="site-chart-seg-0" x="808.1" y="230.4" width="50.2" height="23.6"></rect><rect class="site-chart-seg-1" x="808.1" y="206.8" width="50.2" height="23.6"></rect><rect class="site-chart-seg-2" x="808.1" y="183.2" width="50.2" height="23.6"></rect><rect class="site-chart-seg-4" x="808.1" y="159.6" width="50.2" height="23.6"></rect><rect class="site-chart-other" x="808.1" y="112.4" width="50.2" height="47.2"></rect><rect class="site-chart-seg-0" x="882.0" y="206.8" width="50.2" height="47.2"></rect><rect class="site-chart-seg-1" x="882.0" y="159.6" width="50.2" height="47.2"></rect><rect class="site-chart-seg-2" x="882.0" y="136.0" width="50.2" height="23.6"></rect><rect class="site-chart-seg-3" x="882.0" y="112.4" width="50.2" height="23.6"></rect><rect class="site-chart-seg-4" x="882.0" y="88.8" width="50.2" height="23.6"></rect><rect class="site-chart-other" x="882.0" y="18.0" width="50.2" height="70.8"></rect></g></svg><ul class="site-legend"><li><span class="site-swatch site-swatch-0"></span>longcat-2.0</li><li><span class="site-swatch site-swatch-1"></span>glm-5.3-flash</li><li><span class="site-swatch site-swatch-2"></span>kimi-k3</li><li><span class="site-swatch site-swatch-3"></span>mistral-large-2</li><li><span class="site-swatch site-swatch-4"></span>qwen-3-max</li><li><span class="site-swatch site-swatch-other"></span>Other models</li></ul><section class="site-card"><h2>Last 24 hours</h2><dl class="site-metrics"><div class="site-metric"><dt>Requests</dt><dd>72</dd></div><div class="site-metric"><dt>Successes</dt><dd>70</dd></div><div class="site-metric"><dt>Errors</dt><dd>2</dd></div><div class="site-metric"><dt>Input tokens</dt><dd>68218</dd></div><div class="site-metric"><dt>Output tokens</dt><dd>22164</dd></div><div class="site-metric"><dt>Average latency (ms)</dt><dd>519</dd></div><div class="site-metric"><dt>p50 time to first token (ms)</dt><dd>139</dd></div><div class="site-metric"><dt>p99 time to first token (ms)</dt><dd>167</dd></div><div class="site-metric"><dt>Tokens per second</dt><dd>593.10</dd></div><div class="site-metric"><dt>Distinct models</dt><dd>8</dd></div></dl></section><section class="site-card"><h2>By model</h2><div class="site-table-wrap"><table><thead><tr><th>Model</th><th>Requests</th><th>Errors</th><th>Average latency (ms)</th><th>p50 TTFT (ms)</th><th>p99 TTFT (ms)</th></tr></thead><tbody><tr><td>longcat-2.0</td><td>19</td><td>1</td><td>553</td><td>136</td><td>167</td></tr><tr><td>glm-5.3-flash</td><td>18</td><td>0</td><td>466</td><td>136</td><td>167</td></tr><tr><td>kimi-k3</td><td>18</td><td>0</td><td>464</td><td>128</td><td>167</td></tr><tr><td>mistral-large-2</td><td>5</td><td>0</td><td>510</td><td>139</td><td>167</td></tr><tr><td>qwen-3-max</td><td>4</td><td>0</td><td>539</td><td>153</td><td>167</td></tr><tr><td>deepseek-v4.1-flash</td><td>3</td><td>1</td><td>867</td><td>153</td><td>167</td></tr><tr><td>gpt-oss-120b</td><td>3</td><td>0</td><td>562</td><td>160</td><td>167</td></tr><tr><td>phi-4-mini</td><td>2</td><td>0</td><td>570</td><td>160</td><td>167</td></tr></tbody></table></div></section></article></main>
+<footer class="site-footer"><span class="site-footer-brand">Acme Inference</span><span class="site-footer-tagline">One gateway, many upstreams.</span><span class="site-footer-links"><a href="/site/docs">Documentation</a><a href="/site/docs/troubleshooting">Troubleshooting</a></span></footer>
+</div>
+</body>
+</html>

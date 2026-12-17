@@ -747,9 +747,14 @@ fn success_terminal_data(
             .cache_write_input_tokens
             .or(usage.cache_creation_input_tokens)
             .map(|value| bounded_i64(Some(value))),
-        input_tokens_reported: usage.input_tokens.map(|value| bounded_i64(Some(value))),
+        input_tokens_reported: usage
+            .input_tokens_reported
+            .map(|value| bounded_i64(Some(value))),
         output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
-        total_tokens_reported: usage.total_tokens.map(|value| bounded_i64(Some(value))),
+        total_tokens_reported: usage
+            .accounting()
+            .total_tokens
+            .map(|value| bounded_i64(Some(value))),
         transcoded: facts.transcoded,
         upstream_protocol: Some(facts.upstream_protocol.clone()),
         latency_ms: duration_i64(parts.elapsed()),

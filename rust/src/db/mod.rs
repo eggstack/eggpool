@@ -12,8 +12,8 @@ pub mod repositories;
 pub mod routing_policy;
 
 pub use connection::{
-    Database, DatabaseConfig, DatabaseError, DatabaseStats, DatabaseTransaction,
-    RetentionCleanupPolicy, RetentionCleanupReport,
+    Database, DatabaseConfig, DatabaseError, DatabaseReadCounts, DatabaseStats,
+    DatabaseTransaction, ReadKind, RetentionCleanupPolicy, RetentionCleanupReport,
 };
 #[cfg(feature = "qualification-dedicated-checkpointer")]
 pub use qualification::QualificationDedicatedCheckpointer;

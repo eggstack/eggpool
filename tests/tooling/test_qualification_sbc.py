@@ -7,6 +7,8 @@ import json
 import platform
 import sqlite3
 import stat
+import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,8 @@ import pytest
 from scripts.qualification_sbc import (
     BENCHMARK_FIXTURE,
     BENCHMARK_MAX_SAMPLES,
+    CONCURRENCY_BATCH_SIZE,
+    CONCURRENCY_WORKERS,
     CONCURRENCY_WORKERS_MAX,
     DEFAULT_FIXTURE,
     DIAGNOSTIC_FIXTURE_PATH_SUFFIX,
@@ -23,12 +27,14 @@ from scripts.qualification_sbc import (
     MEASUREMENT_HTTP_TIMEOUT,
     NATIVE_FINITE_CASE,
     NATIVE_STREAMING_CASE,
+    PUBLIC_BENCHMARK_FIXTURE,
     PUBLICATION_PHASE_SAMPLES,
     PUBLICATION_STORAGE_MAX_SAMPLES,
     PUBLICATION_STORAGE_MIN_SAMPLES,
     SCHEMA_V1,
     SCHEMA_V2,
     SCHEMA_VERSION,
+    STABILIZATION_SECONDS,
     TRANSLATED_STREAMING_CASE,
     CommandResult,
     DiagnosticSample,
@@ -37,7 +43,10 @@ from scripts.qualification_sbc import (
     _benchmark_sample_count,
     _checkpoint_maintenance_deltas,
     _combine_diagnostic_sample,
+    _concurrent_finite_benchmark,
+    _concurrent_open_stream_benchmark,
     _correlate_transaction_phases,
+    _declared_capacity_posture,
     _dedicated_checkpointer_close_succeeded,
     _dedicated_checkpointer_deltas,
     _dedicated_checkpointer_server_environment,
@@ -45,6 +54,8 @@ from scripts.qualification_sbc import (
     _diagnostic_phase_summary,
     _direct_provider_control,
     _expected_short_window_throttle_counts,
+    _http,
+    _is_benchmark_fixture,
     _m007_candidate_gates_pass,
     _ns_to_ms,
     _percentile,
@@ -159,12 +170,242 @@ def test_ordinary_server_profile_records_host_and_durable_storage_facts() -> Non
     assert "root_storage_device_class" in report
 
 
-def test_ordinary_benchmark_supports_sixteen_clients_and_fixed_latency_profile() -> (
-    None
-):
-    assert CONCURRENCY_WORKERS_MAX == 16
+def test_m008_worker_ceiling_is_bounded_and_defaults_stay_unchanged() -> None:
+    from scripts.qualification_sbc import _parser
+
+    assert CONCURRENCY_WORKERS_MAX == 1025
+    assert CONCURRENCY_WORKERS == 4
+    assert CONCURRENCY_BATCH_SIZE == 32
+    parser = _parser()
+    args = parser.parse_args(["--binary", "/not/a/candidate"])
+    assert args.concurrency_workers == CONCURRENCY_WORKERS
+    assert args.concurrency_requests == CONCURRENCY_BATCH_SIZE
+    assert args.provider_latency_profile == "instant"
+    assert f"1..{CONCURRENCY_WORKERS_MAX}" in parser.format_help()
+
+    with pytest.raises(ValueError, match=f"1 and {CONCURRENCY_WORKERS_MAX}"):
+        _concurrent_finite_benchmark(
+            None,
+            0,
+            client_concurrency=CONCURRENCY_WORKERS_MAX + 1,
+            request_count=CONCURRENCY_WORKERS_MAX + 1,
+        )
+    with pytest.raises(ValueError, match=f"1 and {CONCURRENCY_WORKERS_MAX}"):
+        run_qualification(
+            binary=Path("/not/a/candidate"),
+            concurrency_workers=CONCURRENCY_WORKERS_MAX + 1,
+            concurrency_requests=CONCURRENCY_WORKERS_MAX + 1,
+        )
+
+
+def test_m010_stabilization_window_defaults_and_reaches_the_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from scripts.qualification_sbc import _parser
+
+    parser = _parser()
+    args = parser.parse_args(["--binary", "/not/a/candidate"])
+    assert STABILIZATION_SECONDS == 3.0
+    assert args.stabilization_seconds == STABILIZATION_SECONDS
+    assert "--stabilization-seconds" in parser.format_help()
+
+    recorded: dict[str, object] = {}
+
+    def record(**kwargs: object) -> dict[str, object]:
+        recorded.update(kwargs)
+        return {"status": "pass"}
+
+    monkeypatch.setattr("scripts.qualification_sbc.run_qualification", record)
+    output = tmp_path / "stamped.json"
+    assert (
+        main(
+            [
+                "--binary",
+                "/not/a/candidate",
+                "--stabilization-seconds",
+                "12.5",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert recorded["stabilization_seconds"] == 12.5
+    assert json.loads(output.read_text(encoding="utf-8")) == {"status": "pass"}
+
+    with pytest.raises(ValueError, match="greater than zero"):
+        run_qualification(binary=Path("/not/a/candidate"), stabilization_seconds=0.0)
+
+
+def test_m010_failed_cell_records_the_window_and_the_posture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def refuse(**_kwargs: object) -> dict[str, object]:
+        raise QualificationError("synthetic cell failure")
+
+    monkeypatch.setattr("scripts.qualification_sbc.run_qualification", refuse)
+    output = tmp_path / "failed.json"
+    assert (
+        main(
+            [
+                "--binary",
+                "/not/a/candidate",
+                "--config-fixture",
+                str(PUBLIC_BENCHMARK_FIXTURE),
+                "--stabilization-seconds",
+                "7.5",
+                "--output",
+                str(output),
+            ]
+        )
+        == 1
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["status"] == "fail"
+    assert report["reason"] == "synthetic cell failure"
+    assert report["environment"]["declared_capacity_posture"] == "public"
+    assert report["repeated_run_stability"]["stabilization_seconds"] == 7.5
+
+
+def test_mixed_provider_latency_buckets_remain_unchanged() -> None:
     provider = LoopbackProvider("mixed-0-10-50ms")
     assert [provider.record("/responses") for _ in range(6)] == [0, 0, 0, 10, 10, 50]
+
+
+def test_m008_paced_stream_has_no_length_and_exposes_bounded_integer_facts() -> None:
+    with LoopbackProvider("paced-stream") as provider:
+        request = urllib.request.Request(
+            f"{provider.base_url}/v1/responses",
+            data=json.dumps(
+                {"model": "q008-responses", "input": "ping", "stream": True}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        delta_times: list[int] = []
+        active_during_delta: list[int] = []
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert response.headers.get("Content-Length") is None
+            assert response.headers.get("Transfer-Encoding") is None
+            first_byte = response.read(1)
+            assert first_byte
+            lines: list[bytes] = []
+            while line := response.readline():
+                lines.append(line)
+                if b'"type":"response.output_text.delta"' in line:
+                    delta_times.append(time.monotonic_ns())
+                    active_during_delta.append(
+                        provider.paced_stream_snapshot()["active_count"]
+                    )
+        body = first_byte + b"".join(lines)
+        assert body.count(b"response.output_text.delta") == 6
+        assert b"response.completed" in body
+        assert len(delta_times) == 3
+        assert delta_times[-1] - delta_times[0] >= 15_000_000
+        assert any(active_count > 0 for active_count in active_during_delta)
+        assert provider.wait_for_paced_streams_settled(timeout=5)
+        facts = provider.paced_stream_facts()
+        assert len(facts) == 1
+        assert all(type(value) is int for value in facts[0])
+        _sequence, received_ns, first_byte_ns, terminal_ns = facts[0]
+        assert received_ns <= first_byte_ns <= terminal_ns
+        assert provider.paced_stream_snapshot()["completed_count"] == 1
+
+
+def test_m008_paced_stream_facts_evict_at_existing_diagnostic_capacity() -> None:
+    provider = LoopbackProvider("paced-stream")
+    provider.begin_paced_stream_batch()
+    for _ in range(DIAGNOSTIC_MAX_SAMPLES + 2):
+        sequence, received_ns = provider.paced_stream_begin()
+        provider.paced_stream_finish(
+            sequence, received_ns, received_ns + 1, received_ns + 2, True
+        )
+    facts = provider.paced_stream_facts()
+    assert len(facts) == DIAGNOSTIC_MAX_SAMPLES
+    assert facts[0][0] == 3
+    assert facts[-1][0] == DIAGNOSTIC_MAX_SAMPLES + 2
+    assert all(type(value) is int for fact in facts for value in fact)
+
+
+def test_m008_paced_profile_keeps_finite_responses_bytes_unchanged() -> None:
+    body = json.dumps(
+        {"model": "q008-responses", "input": "ping", "store": False}
+    ).encode()
+    replies: list[tuple[int, bytes]] = []
+    for profile in ("instant", "paced-stream"):
+        with LoopbackProvider(profile) as provider:
+            replies.append(
+                _http(
+                    f"{provider.base_url}/v1/responses",
+                    method="POST",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+            )
+    assert replies[0][0] == replies[1][0] == 200
+    assert replies[0][1] == replies[1][1]
+
+
+def test_m008_concurrent_open_stream_batch_counts_terminal_evidence() -> None:
+    with LoopbackProvider("paced-stream") as provider:
+        result = _concurrent_open_stream_benchmark(
+            provider,
+            provider.server.server_port,
+            client_concurrency=4,
+            request_count=4,
+        )
+    assert result["status"] == "measured"
+    assert result["client_concurrency"] == 4
+    assert result["started_count"] == result["finished_count"] == 4
+    assert result["completed_count"] == 4
+    assert result["timed_out_count"] == 0
+    assert result["observed_peak_open_streams"] >= 2
+    assert result["timings"]["sample_count"] == 4
+    assert result["timings"]["p50_ttft_ms"] is not None
+    assert result["fixture_request_counters"]["request_count"] == 4
+    assert result["fixture_request_counters"]["path_counts"]["/responses"] == 4
+    assert result["fixture_stream_counters"]["completed_count"] == 4
+
+
+def test_m008_open_stream_missing_terminal_marker_fails_cell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_terminal(*_args: object, **_kwargs: object) -> tuple[int, bytes, int, int]:
+        return 200, b"data: incomplete", 1, 1
+
+    monkeypatch.setattr("scripts.qualification_sbc._benchmark_request", no_terminal)
+    with LoopbackProvider("paced-stream") as provider:
+        result = _concurrent_open_stream_benchmark(
+            provider,
+            provider.server.server_port,
+            client_concurrency=2,
+            request_count=2,
+        )
+    assert result["status"] == "fail"
+    assert result["completed_count"] == 0
+    assert "lacked response.completed" in result["reason"]
+
+
+def test_m008_unreachable_open_stream_batch_is_not_measured_with_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreachable(
+        *_args: object, **_kwargs: object
+    ) -> tuple[int, bytes, int, int | None]:
+        raise ConnectionRefusedError("loopback fixture unavailable")
+
+    monkeypatch.setattr("scripts.qualification_sbc._benchmark_request", unreachable)
+    with LoopbackProvider("paced-stream") as provider:
+        result = _concurrent_open_stream_benchmark(
+            provider,
+            provider.server.server_port,
+            client_concurrency=2,
+            request_count=2,
+        )
+    assert result["status"] == "not-measured"
+    assert result["started_count"] == result["finished_count"] == 2
+    assert result["reason"]
+    assert result["fixture_stream_counters"]["started_count"] == 0
 
 
 def test_q008_missing_candidate_is_blocked_before_mutation_on_linux_sbc(
@@ -244,7 +485,6 @@ def test_q008_benchmark_fixture_uses_low_wear_steady_state_cadence() -> None:
     assert "access_log = false" in text
     assert "threads = 1" in text
     assert 'synchronous = "NORMAL"' in text
-    assert "worker_threads = 1" in text
     assert "aggregate_only = true" in text
     assert "max_buffered_events = 250" in text
     assert "event_loop_lag_enabled = false" in text
@@ -264,6 +504,61 @@ def test_q008_benchmark_fixture_is_loopback_safe_and_secret_free() -> None:
     assert 'api_key = "q008-server-key"' in text
     assert 'api_key = "q008-provider-key"' in text
     assert "https://" not in text
+
+
+def test_q008_public_benchmark_fixture_declares_the_public_capacity_posture() -> None:
+    """The public baseline fixture declares its posture rather than implying it."""
+    assert PUBLIC_BENCHMARK_FIXTURE.is_file()
+    text = PUBLIC_BENCHMARK_FIXTURE.read_text(encoding="utf-8")
+    assert "[deployment]" in text
+    assert 'capacity = "public"' in text
+    # The declared-public upstream fan-in prerequisite is 64.
+    assert "max_connections = 32" in text
+    assert text.count("[[providers.fixture.accounts]]") == 2
+    assert "enabled = true" in text
+    # The declared-public provider-wait ceiling is ten seconds.
+    assert "pool_timeout_s = 10.0" in text
+    # A declared rate is a public-capacity prerequisite in its own right.
+    assert "[admission_fairness]" in text
+    assert "requests_per_minute_per_principal = 60000" in text
+    assert "global_requests_per_minute = 600000" in text
+    # The fixture stays loopback-only and secret-free.
+    assert "__SBC_UPSTREAM__" in text
+    assert "https://" not in text
+
+
+def test_q008_declared_capacity_posture_is_read_from_the_rendered_config() -> None:
+    """The posture a report states comes from the fixture that produced it."""
+    public = PUBLIC_BENCHMARK_FIXTURE.read_text(encoding="utf-8")
+    assert _declared_capacity_posture(public) == "public"
+    local = BENCHMARK_FIXTURE.read_text(encoding="utf-8")
+    assert _declared_capacity_posture(local) is None
+    assert _declared_capacity_posture('[deployment]\ncapacity = "local"\n') == "local"
+
+
+def test_q008_benchmark_corpus_accepts_the_public_capacity_fixture() -> None:
+    """Both benchmark fixtures may carry the benchmark corpus."""
+    assert _is_benchmark_fixture(BENCHMARK_FIXTURE)
+    assert _is_benchmark_fixture(PUBLIC_BENCHMARK_FIXTURE)
+    assert not _is_benchmark_fixture(DEFAULT_FIXTURE)
+    accepted = run_qualification(
+        binary=Path("/not/a/candidate"),
+        benchmark_samples=30,
+        config_fixture=PUBLIC_BENCHMARK_FIXTURE,
+    )
+    assert accepted["schema_version"] == SCHEMA_V2
+
+
+def test_q008_benchmark_corpus_still_refuses_a_non_benchmark_fixture() -> None:
+    """A fixture that is not a benchmark fixture cannot carry the corpus."""
+    with pytest.raises(
+        ValueError, match="benchmark corpus requires the benchmark fixture"
+    ):
+        run_qualification(
+            binary=Path("/not/a/candidate"),
+            benchmark_samples=30,
+            config_fixture=DEFAULT_FIXTURE,
+        )
 
 
 def test_q008_translated_case_expects_client_terminal_and_messages_proof() -> None:

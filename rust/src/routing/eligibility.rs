@@ -151,6 +151,12 @@ pub struct EligibilityPolicy {
     pub fairness_epsilon: Option<f64>,
     pub fairness_scope: FairnessScope,
     pub capability_policy: BTreeMap<String, String>,
+    /// Whether a candidate must carry an operator redistribution
+    /// attestation. This is an authorization fact derived from the instance's
+    /// deployment posture, not a health signal and not a score term: an
+    /// account the operator may not redistribute is excluded before scoring,
+    /// never ranked lower.
+    pub require_redistribution_approval: bool,
 }
 
 impl Default for EligibilityPolicy {
@@ -162,6 +168,7 @@ impl Default for EligibilityPolicy {
             fairness_epsilon: None,
             fairness_scope: FairnessScope::ProviderModelProtocol,
             capability_policy: BTreeMap::new(),
+            require_redistribution_approval: false,
         }
     }
 }
@@ -236,6 +243,7 @@ impl EligibilityPolicy {
             fairness_epsilon: config.routing.fairness_epsilon,
             fairness_scope,
             capability_policy,
+            require_redistribution_approval: config.deployment_profile().is_operator_public(),
         }
     }
 }
@@ -260,6 +268,17 @@ pub fn build_eligible_candidates(
         &facts.capability_policy
     };
     for identity in registry.all() {
+        // Authorization first: the attestation is a fact about the operator's
+        // own configuration, so it is checked before the personal binding and
+        // before any candidate is built. Neither exclusion is a health
+        // signal; both are stable reason codes.
+        if policy.require_redistribution_approval && !identity.redistribution_approved {
+            exclusions.push(RoutingExclusion {
+                account_name: identity.account_name.clone(),
+                reason_code: "redistribution_unattested".into(),
+            });
+            continue;
+        }
         if personal_bindings.excludes(
             &identity.provider_id,
             &identity.account_name,

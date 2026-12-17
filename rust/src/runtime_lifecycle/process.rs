@@ -20,9 +20,9 @@ use crate::{
 
 use super::{
     ActiveGenerationDiagnostics, GenerationBuildError, PublicationDiagnostics,
-    ReloadDiagnosticRecord, ReloadDiagnostics, RuntimeDiagnosticsSnapshot, RuntimeManager,
-    RuntimeTaskCapability, RuntimeTaskSupervisor, ShutdownDiagnostics, StartupRecoveryError,
-    StartupRecoveryReport, TaskSpecError, TaskTransition,
+    ReloadDiagnosticRecord, ReloadDiagnostics, RetentionStatusStore, RuntimeDiagnosticsSnapshot,
+    RuntimeManager, RuntimeTaskCapability, RuntimeTaskSupervisor, ShutdownDiagnostics,
+    StartupRecoveryError, StartupRecoveryReport, TaskSpecError, TaskTransition,
 };
 use super::{
     RuntimeDiagnosticState, bounded_strings, bounded_text, digest_prefix, format_reload_category,
@@ -46,6 +46,7 @@ pub struct ProcessRuntime {
     reload_lock: Arc<AsyncMutex<()>>,
     next_reload_owner: Arc<AtomicU64>,
     startup_recovery_report: Arc<Mutex<Option<StartupRecoveryReport>>>,
+    retention_status: Arc<RetentionStatusStore>,
     diagnostics: Arc<Mutex<RuntimeDiagnosticState>>,
 }
 
@@ -64,6 +65,7 @@ impl Clone for ProcessRuntime {
             reload_lock: Arc::clone(&self.reload_lock),
             next_reload_owner: Arc::clone(&self.next_reload_owner),
             startup_recovery_report: Arc::clone(&self.startup_recovery_report),
+            retention_status: Arc::clone(&self.retention_status),
             diagnostics: Arc::clone(&self.diagnostics),
         }
     }
@@ -102,9 +104,11 @@ impl ProcessRuntime {
         ));
         let (security_event_sink, security_event_writer) =
             crate::security_events::pipeline(database.clone());
+        let retention_status = Arc::new(RetentionStatusStore::default());
         let mut callbacks =
             crate::task_supervisor::TaskCallbackRegistry::with_generation_maintenance(
                 checkpoint_database,
+                Arc::clone(&retention_status),
             );
         callbacks.register_security_events(Arc::clone(&security_event_writer));
         callbacks.register_update_checker(Arc::clone(&update_checker));
@@ -121,6 +125,7 @@ impl ProcessRuntime {
             reload_lock: Arc::new(AsyncMutex::new(())),
             next_reload_owner: Arc::new(AtomicU64::new(1)),
             startup_recovery_report: Arc::new(Mutex::new(None)),
+            retention_status,
             diagnostics: Arc::new(Mutex::new(RuntimeDiagnosticState::default())),
         })
     }
@@ -198,6 +203,15 @@ impl ProcessRuntime {
 
     pub fn task_supervisor(&self) -> RuntimeTaskSupervisor {
         self.task_supervisor.clone()
+    }
+
+    /// The process-owned retention projection store.
+    ///
+    /// The supervised tick writes it and the runtime diagnostics project it.
+    /// It is exposed so a caller that runs a tick directly can record its
+    /// result in the same place the supervised tick records it.
+    pub fn retention_status_store(&self) -> Arc<RetentionStatusStore> {
+        Arc::clone(&self.retention_status)
     }
 
     pub fn metrics_coalescer(&self) -> Arc<crate::operations::metrics::MetricsWriteCoalescer> {
@@ -413,6 +427,7 @@ impl ProcessRuntime {
             startup_recovery: self.startup_recovery_report(),
             shutdown: diagnostics.shutdown,
             counters: diagnostics.counters,
+            retention: self.retention_status.status(),
             metrics: self.metrics_coalescer.snapshot(),
         }
     }

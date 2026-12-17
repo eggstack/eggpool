@@ -42,6 +42,8 @@ hit and selector repair use the same request snapshot. A policy denial returns
 403 before the concrete provider attempt, while provider eligibility,
 health, quota, and fairness remain owned by this routing module.
 
+Profile rate ceilings are downstream admission controls, not inputs to RoutingRouter. Publication intersects the profile concurrency ceiling with the matching member rule and instance ceiling; the requests-per-minute bucket also intersects the configured per-principal rate, while the requested-tokens-per-second bucket charges the conservative worst-case proof. The rate buckets are process-local and reset on restart. Refusals do not change routing score, provider health, or account backoff.
+
 ## Operator routing policy
 
 An operator policy overlay sits beside configuration, not inside it.
@@ -74,8 +76,12 @@ after the credentials and provider gates, before health, quarantine, catalog,
 and freshness work, and reports `model_disabled_for_provider`. Discovery
 projects the same snapshot: consolidated mode lists canonical ids, separate
 mode lists one `model/provider` id per enabled provider-model pair and keeps
-virtual aliases unqualified. `models.expose_mode` remains parseable and
-classified live, but it has no runtime effect; the stored mode decides.
+virtual aliases unqualified. The compatibility key `models.expose_mode` accepts `union`,
+`intersection`, and `healthy_union` (default `union`) and is classified
+as live-reloadable, but it has no runtime consumer; it is inert since migration
+v69. The live database `ExposureMode` vocabulary is exactly `consolidated`
+and `separate`; only that stored mode controls exposure through the admin
+`/routing/policy` page.
 
 The admin surface is `/routing/policy` with admin-scoped, CSRF-protected
 `/admin/routing/*` mutations. Each committed mutation writes exactly one
@@ -100,6 +106,17 @@ someone other than the request principal (`personal_upstream`). A missing
 binding leaves the account shared. The legacy shared-key principal has no user
 id and cannot select a bound account.
 
+Under an operator-public deployment profile, `EligibilityPolicy::from_config`
+also sets `require_redistribution_approval` from
+`config.deployment_profile().is_operator_public()`. The attestation check runs
+before the personal binding and before any candidate is built: an account whose
+operator attestation is absent is excluded with `redistribution_unattested`.
+The flag is an authorization fact about the operator's own configuration, not a
+health signal and not a score term, so the account keeps its health, quota, and
+dashboard rows and is excluded rather than ranked lower. The attestation rides
+on `AccountIdentity` from the single registry constructor, so no request reads
+configuration to make the decision.
+
 Per account, `candidate_for_account` checks, in order: enabled, usable credentials,
 requested provider (`no_provider` when the account has no provider vs `wrong_provider`),
 request surface (`RequestSurface`), requested/transcodable protocol,
@@ -114,7 +131,7 @@ snapshot reports `quota_exhausted`, distinct from the `HardCap` estimator gate b
 `thinking_conflicting`, `thinking_toggle_unsupported`/`thinking_toggle_unknown`,
 `thinking_effort_unsupported`/`thinking_effort_unknown`,
 `thinking_budget_unsupported`/`thinking_budget_unknown`, `protocol_mismatch`,
-`malformed_score`). `probe_unavailable` is not an eligibility code:
+`redistribution_unattested`, `malformed_score`). `probe_unavailable` is not an eligibility code:
 `router.rs::select_and_claim_with_preference` adds it after eligibility when
 `try_acquire_request` loses the half-open probe race. Request-provided capability policy
 overrides configured policy only when non-empty; scoring collections stay `BTreeMap`-ordered.
@@ -237,6 +254,20 @@ This is independent from account quota scoring and does not change the
 load-based selection order. Token holds use a bounded request-size estimate;
 microdollar holds use the existing estimated cost projection, including its
 fallback. They are not exact output-token or invoice caps.
+
+Member profile rate ceilings are admission gates, not routing inputs. The
+profile concurrency ceiling is checked with matching user and instance
+concurrency ceilings in the existing `coordinator/publication.rs` transaction;
+a refusal rolls back before a request row or provider attempt is written and
+does not affect account health or backoff. The requests-per-minute ceiling
+narrows the existing process-local `admission_fairness` bucket before body
+collection, while requested tokens per second uses an additional process-local
+per-member bucket at publication, charged against the conservative token proof
+used by the budget hold. Both rate buckets reset on process restart. None of
+these member-level gates enters candidate scoring or changes account health or
+backoff. They provide no per-model downstream tier; upstream provider capacity
+is separate and remains an unimplemented milestone (`routing-policy-capacity
+M003`).
 
 ## Invariants
 

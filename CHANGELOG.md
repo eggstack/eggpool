@@ -9,6 +9,544 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A declared public capacity posture states its own admission-rate
+  scenario.** An instance that declared `[deployment].capacity = "public"`
+  now prints one informational line in `eggpool check-config` and in the
+  serving process's startup output: the effective global admission rate, a
+  labelled one-second illustrative scenario duration, and the concurrency
+  that rate implies over that duration. The duration is a code-owned
+  assumption, not an observed mean, so the line is a scenario calculation and
+  not observed concurrency, available capacity, a throughput prediction, a
+  service-level agreement, or a guarantee. `local` and `inherit` print no
+  such line, the line never changes an exit status or a refusal, and the
+  deployment guide now separates the downstream connection and in-flight
+  ceilings, each provider client's pool limit, and the retained
+  ingress-byte reservation instead of publishing a combined open-stream
+  bound. The enabled-account prerequisite is described as the validation
+  arithmetic it is, not as a count of physical connections.
+- **A declared public capacity posture bounds retained request bytes per
+  user.** The process-wide raw-body budget was a single counter, so one
+  caller could hold every retained request byte the instance allowed. Under
+  an explicitly declared public posture the budget is now bounded twice: a
+  512 MiB process-wide ceiling and a 64 MiB share per authenticated user,
+  with an internal selector serialization charged to the user whose request
+  caused it. Both values are code-owned; no configuration leaf was added. The
+  aggregate ceiling stays authoritative, so an exhausted instance still
+  refuses every caller until reservations are released, and the per-user
+  share never reserves capacity for another caller. A byte-budget refusal is
+  the instance's existing backpressure refusal - the same `429`, the same
+  `Retry-After` - and the `X-EggPool-Admission-Scope` header now separates
+  the exhausted global byte ceiling, the exhausted per-user share, and the
+  tracked-principal limit from each other and from short-window rate
+  limiting, without publishing a count or an identity. The configured
+  per-request maximum stays a maximum, not an admission promise, and
+  `local` and `inherit` keep the aggregate formula and the no-share
+  behaviour they had.
+- **A declared public capacity posture supplies the admission rate the operator
+  left unset.** The short-window admission limiter had two operator-facing
+  rate leaves and no default, so an instance that declared the public
+  capacity posture and configured one of them ran with the other rule
+  disabled and a single caller could take the whole instance. A declared
+  public posture now supplies 120 requests per minute for one principal and
+  180,000 a minute across the instance for the half the operator did not
+  configure. A configured rate always wins and is never replaced, rounded, or
+  lowered; a member's own rate tier narrows the per-principal rate and is
+  never raised by the default; `local` and inherited postures are unchanged.
+  The refusal is the instance's existing admission refusal - the same `429`,
+  the same `X-EggPool-Admission-Scope` header, and the same `Retry-After` -
+  and the console and a startup notice state both effective values, so the
+  ceiling is never a number only the code knows. The instance-wide rate's own
+  configurable ceiling moves from 60,000 to 600,000 requests per minute, so
+  the code-owned default is expressible by an operator.
+- **An instance states its intended capacity, and a declared public posture
+  that is not backed by the facts it needs refuses to start.** The deployment
+  profile says who an instance serves; it did not say what the instance is
+  sized for, so a public deployment inherited the generous local defaults. A
+  new three-valued `[deployment].capacity` leaf carries that intent:
+  `inherit` (the default) takes the posture from the deployment profile and
+  changes nothing, `local` states that the instance fronts a local or
+  on-prem model, and `public` states that it fronts datacenter providers.
+  Only an explicitly declared `public` posture is checked, and it is checked
+  against the facts it depends on — an upstream fan-in of at least 64
+  connections on one enabled provider, an admission wait of at most 10
+  seconds on every enabled provider, and at least one declared admission
+  rate — so a missing one is refused naming the configuration key instead of
+  starting a half-configured instance. `eggpool check-config` states the
+  resolved posture and whether it was declared. The posture is an intent, not
+  a measured envelope: no default, timeout, pool size, admission outcome, or
+  response status moved.
+- **A member's client configuration derives its base-URL root by one rule, and
+  the model chooser encodes the model it names.** The member's context used to
+  trim trailing slashes off the raw declared origin while the operator's four
+  sites derived the root as the base URL without its `/v1` suffix, so an
+  instance whose public origin carries a path prefix gave the two paths
+  different roots. Every context that carries a root now derives it through
+  one shared rule, and the member's context applies that rule to its own
+  normalised base URL. The per-target model chooser now carries the chosen
+  model as a percent-encoded query value instead of an HTML-escaped one, so
+  an identifier that holds a reserved character still resolves to the model
+  it names. The operator's own rendered command-line configurations are
+  unchanged, byte for byte, apart from the `opencode` renderer's own
+  timestamped warning line.
+- **A response carries one request identifier under two names, and the plan
+  that said otherwise now says what the code does.** The gateway already
+  wrote `X-Proxy-Request-Id` on the responses the coordinator built, and the
+  server layer added `X-EggPool-Request-Id` beside it, so a client received
+  two names for one identifier with only one of them documented. One place
+  now owns the response identifier and writes both names from one bounded
+  value, so the two cannot drift apart, and a refusal after admission carries
+  the same pair a success carries. The published documentation names both
+  headers, states that they carry the same value, and says which one the
+  member's own request log shows. Milestone 057's plan no longer claims that
+  no response-side request identifier header exists in the server layer.
+
+- **A member of a public instance gets a client configuration they can copy.**
+  The eleven supported coding harnesses are rendered for the member, from the
+  origin the instance declares for its public surface and from the models that
+  member is actually allowed to call. The rendered text names the environment
+  variable the member's key belongs in — never a resolved secret, because the
+  server does not have it — and it names the instance's declared origin, never
+  a LAN address or a listen socket, so a configuration copied on a laptop
+  still works from outside the operator's network. The operator's own
+  command-line path is unchanged: it keeps its resolved key, its LAN-derived
+  base URL, and its lifecycle actions, and the two paths share one renderer
+  through a narrow context that carries only what a member's context means.
+  An instance that declared no public origin renders no configuration at all
+  and says so.
+- **A member of a public instance can find the operator and see whether the
+  instance is serving.** The operator declares one contact destination — an
+  email address or an absolute URL — in the console, and the member's support
+  page states it, states the intake paths this instance actually serves, and
+  states the instance's own condition: whether it is ready, whether it is
+  serving, and when that was observed. The page publishes nothing about any
+  upstream: no provider, no account, and no model count reach it, because the
+  page reads an allowlist rather than the operator's own status struct. The
+  stored contact is one bounded column on the existing public-site state, and
+  an empty submission clears it.
+- **A member of a public instance can see their own requests.** Every
+  post-admission inference response now carries `x-eggpool-request-id`, the
+  instance's own identifier for the logical request, and the member's request
+  log shows the same identifier next to the model, the credential, the
+  outcome, the token counts, the cost, and the latencies of their own
+  requests, newest first. The log reads only the member's own logical
+  requests: no other member's row, no internal selector child, no provider,
+  no upstream account, no client address, and no raw error text. A
+  client-supplied copy of the header is ignored rather than forwarded.
+
+- **A member of a public instance is served the public product, not the operator's console.**
+  Under an operator-public deployment profile the sign-in page and every page a member owns — the
+  overview, the account, the models, the usage, the password, the one-time credential page, and the
+  administrative refusal — render in the public design language: the operator's brand, the projected
+  public palette, the public navigation, a member navigation that scrolls rather than wraps, a route
+  back to the public site, and a sign-out action that posts the session's request token. The surface
+  is server-rendered and carries no client program, so it is served under the public content security
+  policy. The sign-in page is the product's front door rather than a bare form: it names the brand
+  and offers the intake paths the instance actually serves. The member's overview states the
+  member's own models, credentials, usage, and remaining allowance, and a newly issued credential is
+  still shown once and never again. One gate decides all of this, and it takes the deployment profile
+  and the principal's role, so a closed instance and an administrator keep the console unchanged. The
+  console's own defects were repaired with it: an in-content link now takes the theme's link colour
+  instead of the browser's blue, and the console's member pages regain the navigation burger that
+  reveals their navigation on a phone. No route, query, figure, stored value, migration, or
+  configuration leaf changed, and no member feature changed its behaviour.
+- **An operator can declare which models this instance offers to everyone.** The public
+  model offering is stored, ordered operator state, bounded at one hundred models, edited in the
+  console at `/admin/site/offering` and read with `eggpool models offering`. The published set is
+  the declaration intersected with the models the instance can actually serve, and it is never
+  derived from the catalogue, from discovery, or from traffic. Publication is not access: a
+  published model is described on the public site, a model the operator does not publish stays
+  callable, and admission, authorization, routing, discovery, and `/v1/models` are unchanged. An
+  empty declaration publishes nothing, and a declared model the instance cannot currently serve is
+  named as withheld rather than dropped.
+- **Every published model carries a fact sheet that says what each fact is.** Each fact states
+  its class — a measurement this instance took, an operator declaration, an upstream catalogue
+  fact, an operator's author map, or a third-party claim — and a fact that is unknown stays
+  unknown: it is never published as zero, and a missing fact is absent rather than empty. The
+  limits follow one fixed precedence, the price join distinguishes *Not priced* from *Free*, and
+  the benchmark join is bounded to the page's own identifiers.
+- **The public site gains a model directory and a page for every published model.** `/site/models`
+  lists what the operator publishes in the operator's order, and each published model has a page
+  of its own. A published model that carried no traffic still has a page, and the page says that
+  the window carried no traffic rather than publishing zeroes. The directory and its pages are
+  derived from the offering projection, never from the trailing-week leaderboard, and an
+  unpublished identifier receives the uniform not-found response and is never reflected.
+- **A visitor chooses the pair on the comparison page.** `/site/models/compare` carries two
+  bounded selects over the published vocabulary, and the default pair is the first two published
+  models in the operator's order. A pair naming a model the instance does not publish falls back
+  to the default and is never reflected, the pair is the page's only caller-controlled input, and
+  the canonical stays the unfiltered path.
+- **An operator can supply the facts about a model, and the configuration stops promising a
+  fetcher.** Benchmark rows, per-model facts, and the hidden benchmark sources are written
+  through one audited service, from the console and from the command line, and a benchmark row is
+  validated by the public reader's own rules so a written row is a published row. The catalogue
+  refresh merges rather than replaces, so an operator's facts and their provenance survive it.
+  This build has no external model-info engine: an enabled external source publishes nothing, and
+  the configuration example and the startup check now say so instead of describing a fetcher that
+  does not exist.
+- **The public statistics page publishes a third window.** The trailing thirty days
+  joins the trailing week and the trailing day as a fixed, labelled window of its
+  own, read from the same aggregate store over a parameter-free span and grouped by
+  model alone. One native radio group chooses which of the three windows is on
+  screen — the stylesheet shows exactly the checked panel, and the page still runs
+  nothing. The week keeps the metric control over its four figures, the month
+  publishes its totals, its own daily chart with the aligned table beside it, and
+  its per-model rows, and the two published windows keep their figures, their
+  labels, and their sources. No migration, configuration leaf, stored state, route,
+  or query parameter is added.
+- **The public statistics page publishes what each model carried.** Every model
+  in the published week now carries its own token total and its share of the
+  window's tokens, its cache-read and cache-write counters, its cache read
+  share, and its mean upstream latency — figures the aggregate store already
+  recorded and the week projection already allowed. A ranked leaderboard puts
+  those figures above the complete rows, so a reader sees the shape of the
+  traffic before the table, and a methodology block states on the page how
+  every published figure is collected: which window it belongs to, where its
+  source is, and how each ratio is defined. A model's tokens are its input
+  plus its output tokens, and the cache counters are published beside that
+  figure rather than inside it, because providers disagree about whether an
+  input count already contains a cache read. The cache read share keeps its
+  definition — cache reads over input plus cache reads — and is never called a
+  hit rate. The two fixed windows, their labels, the metric control, the read
+  budget, the cache, and the disclosure boundary are unchanged, and the page
+  still loads nothing and runs nothing.
+
+- **A model can now be read as growing or shrinking.** Each model in the
+  published week carries the change in its token volume against the same
+  seven-day window one period earlier, read from the same aggregate store.
+  The comparison period is fixed: the seven days that end where the published
+  week begins, so no visitor can move it and no request can widen it. The sign
+  carries the direction, and a model with no traffic in the preceding period
+  shows no change at all rather than a percentage of zero. The aggregates are
+  flushed periodically, so the newest period is the less complete of the two
+  and the figure is a direction rather than an exact number. The two published
+  windows stay in force: no third window is published, and the metric
+  control, the read budget, the cache, and the disclosure boundary are
+  unchanged.
+
+- **The public statistics page is interactive, and it runs no program.** A visitor can
+  choose the metric on the trailing seven-day window - requests, errors, input tokens, or
+  output tokens - and the page draws that metric over the seven days with the busiest models
+  stacked. Each bucket reveals its own figures on a pointer hover or on a keyboard focus, a
+  table beside the chart carries every published figure as text with the chart's buckets as
+  rows and the chart's series as columns, the per-model leaderboard carries a share bar beside
+  each published percentage, and hovering a table column or a legend entry emphasises that
+  series in the chart. The control is a native radio group and the stylesheet shows exactly
+  the checked panel, so the page still loads nothing and runs nothing: no script, no
+  third-party asset, no web font, and no query parameter. The two fixed windows, their labels,
+  their sources, their bounds, and the disclosure boundary are unchanged.
+
+- **An operator can publish their own pages in Markdown.** The console at
+  `/admin/site/pages` creates and edits pages whose body is Markdown, previews a
+  draft as the public page it will become, and withdraws a page. A published page
+  is served at `/site/pages/{slug}`, appears in the footer, and is listed in
+  `/site/sitemap.xml`. The Markdown subset is closed and code-owned: raw HTML is
+  escaped, a link destination must be an absolute `http`, `https`, or `mailto`
+  address, a fragment, or a relative path, and an image keeps a same-origin path
+  only. An operator page never shadows a fixed page and never joins the
+  code-owned documentation index. A new table, `public_site_markdown_pages`, holds
+  the pages, so the eight fixed pages and their `CHECK` constraint are untouched.
+  A slug is the page's identity, so renaming a page is a different page.
+
+- **A precision public surface, rebuilt for developers and for phones.** The public
+  site now renders on quiet surfaces with hairline panels, rounded corners, and two
+  raised elements, replacing the marquee ticker, the scanline texture, the bevels,
+  the hard offset shadows, and the pixel-grid wallpaper. The brand mark is the only
+  pixel accent left. The capabilities row, the request/response panel, the
+  documentation layout, the pricing table, and the statistics chart were rebuilt to
+  match, and every bundled theme projects into the same geometry. At phone widths
+  the navigation, the hero, the tables, and the code blocks keep a 44px touch floor
+  and the prose measure stays readable. The public surface is still server-rendered
+  under `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'`: no script,
+  no third-party asset, no font request.
+
+- **Administrator-issued invitations are a second operator-public member-intake
+  option.** An operator can issue a single-use invitation to one address from the
+  console, and the recipient becomes a member with the selected or default
+  profile through the public acceptance page. Invitations require a usable
+  `[email]` section and the declared public origin, are single-use, expiring,
+  revocable, and bound to the invited address, and the credential is stored only
+  as a selector and a digest. `public-invited` now accepts registration,
+  invitations, or both, and the deployment guide documents the invitation
+  lifecycle, the two intake arms, and the ingress caveat: an invitation link
+  carries its credential in the query string, so an operator's ingress must not
+  record query strings. No CLI invitation path was added.
+
+- **A model priced at zero is usable, and a model with no price is refused.** A stored
+  tariff revision marked free now admits a member who holds no plan allowance and no
+  prepaid balance: the ledger hold is zero, the request settles at zero, and no posting
+  is written. The operator's per-user and instance budget holds still record the
+  projected cost, because the operator still pays the upstream. Free is an explicit
+  zero price for one provider and model, never the absence of a price: under allowance
+  accounting a model with no complete tariff row is refused with `409` and the stable
+  code `model_not_priced`, before any request or attempt row is written and without the
+  routing claim being consumed. That refusal is distinct from an insufficient balance —
+  a member cannot fix it, it carries no top-up hint, and it is not a provider failure.
+  The billing page now shows three states per provider and model — priced, free, and
+  unpriced — so an unpriced model is never presented as a free one. No migration and no
+  configuration leaf: the free marker already existed on the tariff revision.
+
+- **Public-site mobile legibility.** Documentation facts keep API paths intact inside a
+  bounded horizontal scroller, statistics chart labels retain their drawn size in a
+  scrollable inline SVG, and the one-row navigation signals continuation while keyboard
+  focus reveals clipped links. At phone widths the skip link, the brand wordmark, the
+  footer links, the documentation chips, and the sign-in inputs and button grow to the
+  44px touch floor the public surface already documents. Deployment documentation now
+  distinguishes cookie-free content pages from registration pages, which set the
+  sessionless double-submit CSRF cookie.
+
+- **Discovery metadata, two discovery documents, and one declared origin.** A public page now
+  states a meta description and, when the operator declared `[registration].base_url`, a
+  canonical link plus the Open Graph and Twitter tags that accompany it — never from the
+  request's `Host` header, which a proxy in front of the instance could poison.
+  `/site/robots.txt` allows the public prefix and disallows the rest without naming the
+  console, the API, or an asset route; `/site/sitemap.xml` lists each enabled stored page, the
+  documentation index, and the six code-owned topics as absolute URLs, and answers `404` when
+  no origin is declared rather than publishing a relative sitemap. Documentation and
+  landing-page examples substitute the declared origin for a `{origin}` token instead of
+  naming `https://gateway.example.com`, and a page whose operator supplied no favicon gets a
+  code-owned same-origin icon, because `img-src 'self'` would refuse an embedded one. No
+  migration and no new configuration leaf: the origin is the registration leaf that already
+  exists.
+
+- **A rollup-backed week beside a request-backed day on the public statistics page.**
+  `/site/stats` now publishes two labelled windows instead of one. *Last 7 days* is aggregated
+  from `usage_rollups` across every dimension except the model: request and error counts,
+  input, output, cache-read, and cache-write tokens, a cache read share, output tokens per
+  second, the distinct-model count, a daily series, and at most 25 per-model rows each carrying
+  its share of the week. *Last 24 hours* keeps the request-backed success and error counts,
+  average latency, and the median and 99th-percentile time to first token, because the aggregate
+  store keeps sums rather than a distribution. Neither window is caller-controlled, neither
+  projection selects a provider, an account, a cost, or a geography, and the cache share is
+  defined as cache reads over input plus cache reads rather than as a hit rate. No migration, no
+  configuration leaf, and no new route.
+
+- **Console plan authoring and a pricing page built from real prices.** Plans are created and
+  edited at `/admin/plans` through the same `CommercialPlanService`, validation, and audit rows
+  (`plan.create`, `plan.update`) the CLI uses, so the browser and `eggpool users plan
+  create|update` cannot drift, and the console's limit editor is the CLI's own limit grammar.
+  `/site/pricing` publishes each listed plan's price, interval, and per-limit model scope,
+  window, and request, token, concurrency, and spend caps — the spend cap worded as a usage cap,
+  and never the plan's policy profile or enforcement mode — beside the active tariff's
+  per-model input, output, cache-read, and cache-write prices. Rates omit the provider and
+  publish the highest component with an upper-bound marker when providers disagree, because
+  routing is load-based. Offers and prices are read per request, and there is no migration and
+  no new configuration leaf: every published field already existed.
+
+- **A code-owned public palette, type system, and reading rhythm.** The public site no longer
+  inherits a palette designed for a dense console. An empty stored theme now renders a designed
+  default (graphite canvas, one neutral ink, one rule, one accent), `console` is an explicit
+  choice that follows `[dashboard].theme`, and a bundled theme name still renders that theme;
+  a name that is none of those normalises to the default instead of to the console's. A
+  theme-projected neutral is capped at 12% saturation, and a stored colour is never capped, so
+  an operator's own palette is served as chosen. The stylesheet splits type by role — headlines
+  in the UI sans stack, monospace only for code, labels, metrics, and navigation — and adds a
+  band rhythm, a dedicated elevation tier capped at four raised elements per page, a visible
+  focus ring, a skip link, 44px targets, and a single scrolling navigation row. The landing page
+  is rebuilt around a raised hero and request example, a specification strip, the request-path
+  pipeline, and the transparency section. Still script-free, still no third-party asset, still
+  every animation inside `prefers-reduced-motion`.
+
+- **The public site now follows the console's theme.** `[dashboard].theme` selects the palette
+  for the console and the public site alike, and the public palette is derived from the theme's
+  own tokens so every public text colour clears WCAG AA in every bundled theme. An operator's
+  configured `primary_color` or `accent_color` still wins over the theme's, and the embedded
+  navy-and-green defaults are retired in favour of the theme's colours. The console's own form
+  controls are themed too, so the site editor no longer renders native white boxes on a dark
+  theme.
+
+- **Operator-stored public appearance and pixel design system.** Migration v80 adds nullable
+  theme and color-role overrides to the existing `public_site_state` singleton. Operators use
+  `/admin/site` to select a bundled public theme and edit the role colors; empty values inherit,
+  and unreadable color seeds are adjusted through the same derivation as theme colors. The public
+  pages read stored appearance per request, so changes need no restart. The landing page's
+  code-owned pixel geometry is palette-driven and includes server-drawn SVG sprites, a technical
+  request example, a request-path pipeline, and a transparency section. It runs no script, loads
+  no third-party asset, and keeps CSS animation rules behind `prefers-reduced-motion`. Public
+  statistics remain on `/site/stats` behind the existing read budget; the route set and `local`
+  profile behavior are unchanged.
+
+- **Public documentation and hourly traffic statistics.** Visitors on operator-public instances
+  can browse six documentation topics from the landing page and public-site footer. The statistics
+  page summarizes the fixed trailing 24 hours, says when its figures were generated, and charts
+  hourly traffic by model. The landing page, documentation, and statistics pages also receive a
+  visual refresh.
+
+- **A public front door for operator-public instances.** Under `public-invited` or
+  `public-paid`, `GET /` answers with the public home page for a visitor who is not a
+  signed-in operator, and with the dashboard overview for a signed-in operator session, so the
+  console stays where an operator expects it and a public instance can be inspected without a
+  sign-in. A `local` instance is unchanged.
+
+- **Console-editable public site and disclosure-safe public stats.** Migration v79
+  creates the bounded public content store, default-off stats switch, and default-hidden plan
+  listing flag. Administrators edit the fixed public pages and branding at `/admin/site`; the
+  cached 24-hour stats projection publishes aggregate totals and per-model names and latency only.
+- **Member-directed spend order and funding-source rate tiers.** Migration v78
+  adds `auto` (the plan-first default), `plan_only`, and acknowledged
+  `prepaid_first` to the member billing controls. Prepaid-first can expire after
+  a chosen duration, while each admitted request settles using its snapshotted
+  order. An exhausted plan under `plan_only` now returns `402` even when prepaid
+  balance remains. Operators can designate a prepaid profile on the dashboard's
+  Profiles page; the Reliability page shows a process-local counter when a rate
+  source prediction disagrees with the admission split. The member billing writes
+  themselves, including the new spend-order form, were previously refused to a
+  signed-in member by the browser-session authorization check; that refusal is
+  corrected.
+- **Member rate tiers on policy profiles.** Migration v77 adds optional
+  concurrency, requests-per-minute, and requested-tokens-per-second ceilings
+  to member authorization profiles.
+- **Prepaid balance and plan allowance as an append-only ledger.** Migration v75
+  adds `billing_ledger_postings`, `billing_balance_cache`,
+  `billing_account_settings`, `billing_plan_periods`,
+  `billing_reservation_splits`, and the absolute grant columns on
+  `commercial_plans`. A balance is the sum of immutable integer-microdollar
+  postings in a `plan_allowance` or `prepaid` bucket, idempotent on
+  `(source, bucket, kind)`; the cache is a read model maintained by a trigger in
+  the same transaction, carries a `>= 0` floor, and is checked rather than
+  repaired by reconciliation. With `[billing].allowance_accounting` on,
+  admission snapshots a split before the request row exists, spends the
+  allowance first and prepaid only with overflow enabled, and refuses an
+  unfunded request with `402 insufficient_balance` and a top-up hint without
+  consuming a provider attempt. Settlement debits exactly that snapshot and
+  records a cost above it as a durable shortfall instead of a negative bucket;
+  period expiry posts `-min(remaining, balance)` and never rolls over by
+  default. Accounting is profile-independent, so `local` posts ledger rows and
+  writes no settlement record.
+- **Operator payment boundary and automatic top-up.** Migration v76 adds
+  `billing_payment_consent`, `billing_topup_requests`, the auto-top-up columns,
+  and a unique rail reference on plan periods. EggPool still holds no payment
+  instrument, no cardholder datum, no processor credential, and no processor
+  SDK: `POST /payments/credit` is the only door money enters, it is mounted
+  only when `[payments]` carries a grant credential, it authorizes its own
+  constant-time comparison, it is capped at 4 KiB with unknown fields denied,
+  and it is idempotent on the operator's payment reference. A plan
+  confirmation credits the plan's frozen quota, a top-up credits prepaid, and a
+  signed 15-minute checkout link is a redirect that is never evidence of
+  payment. Automatic top-up needs recorded consent for the current terms
+  version, raises one request per threshold crossing keyed by the posting that
+  crossed it, delivers it over the existing leased settlement loop with the same
+  fixed retry ceiling, and disables itself on a terminal failure. Migration
+  surfaces are `/admin/billing/grant`, `/admin/billing/adjustment`, and
+  `/admin/billing/topup/reenable` for operators and a billing panel on
+  `/my-account` for members. `[payments]` is inert when absent and every leaf is
+  restart-required.
+- **Commercial plans as durable policy bundles.** Migration v71 adds
+  `commercial_plans`, `commercial_plan_limits`, and
+  `user_plan_assignments`, and gives `user_budget_rules` a `source` and a
+  `plan_id` so a plan-sourced rule and an ad-hoc rule may coexist for the
+  same model and window. Assigning a plan materializes ordinary budget rules
+  and a policy-profile assignment in one transaction, so admission keeps
+  exactly one evaluator: a plan can only tighten an existing rule, never
+  loosen it, and clearing a plan removes only the rows the plan created and
+  restores the profile the plan overwrote. Re-assignment is versioned and
+  audited, a stale operator action fails closed, and a plan that is still
+  assigned cannot be deleted. `eggpool users plan` and a dashboard Plans
+  page manage plans; the plan price and interval are display metadata and are
+  never an invoice.
+- **Public site surface and operator branding.** Under an operator-public deployment profile
+  EggPool serves a landing page, a pricing page, and a sign-in entry point under `/site`,
+  rendered from an immutable branding snapshot carried by the published runtime generation.
+  The new `[public_site]` section carries the brand name, tagline, intro, pricing copy, two
+  palette colors, two legal links, and an optional directory of operator images; it has no
+  on/off switch, because the deployment profile is the switch, so a closed profile mounts no
+  public route and reads no operator file. Operator assets are untrusted input: bare file names
+  only, an allowlisted media type, a 512 KiB cap, and an immutable `nosniff` response with a
+  `default-src 'none'` policy. A malformed optional asset falls back to the embedded default
+  with one diagnostic; an asset directory the instance cannot honour fails the generation build.
+  Every `public_site.*` key is restart-required.
+- **Self-service registration with optional verification.** Under an
+  operator-public deployment profile EggPool now serves five unauthenticated
+  routes - `/site/register`, `/site/register/resend`, `/site/verify`,
+  `/site/recover`, `/site/reset` - so a stranger can create an account without
+  an administrator. Migration v72 adds `pending_registrations` and
+  `email_tokens` with a stored verification override on `policy_state`, and v73
+  rebuilds `security_events` to add `registration_throttled`,
+  `verification_rejected`, and `recovery_throttled`. A verification link
+  creates one `member`/`active` user with the default profile; with
+  verification off the account is created immediately and no mail is attempted.
+  Only a token selector and a SHA-256 digest are stored, a token is single-use,
+  purpose-bound, and expiring, and recovery revokes sessions and personal
+  credentials and bumps `auth_epoch`. Every route carries a sessionless
+  double-submit CSRF cookie and a bounded per-address budget that answers
+  `429` with `Retry-After`, and registration, resend, and recovery answer
+  identically for known and unknown addresses. Mail goes out over plain SMTP
+  from a new `[email]` section whose password is a configuration secret held
+  only in memory; `[registration]` is inert under `local`, and
+  `public-invited` now starts when its declarations hold and otherwise refuses
+  with the named missing prerequisite. The admin page `/admin/registration`
+  toggles verification and refuses to enable it without a working mailer; the
+  stored choice applies to the next registration, while the configured baseline
+  stays restart-required. A consumed `pending_registrations` row survives
+  retention so recovery keeps resolving the member, an expired abandoned one is
+  reclaimed, and `/site/register/resend` serves the form the pending page links
+  to.
+- **Billing metering and the settlement boundary.** Under `public-paid` only,
+  every completed logical request with a tariff and reported usage now produces
+  exactly one immutable settlement record: the opaque user id, the plan and its
+  version when one applies, the tariff revision captured at admission, the five
+  token counts, the four applied prices, an integer USD microdollar amount, an
+  explicit free marker, and a UTC timestamp. Migration v74 adds
+  `billing_tariff_state`, `billing_tariff_revisions`, `billing_settlements`,
+  `billing_settlement_delivery`, and three nullable request columns. The insert
+  rides the existing finalization transaction, so a charge is durable before any
+  delivery is attempted, and `UNIQUE(request_id)` with
+  `ON CONFLICT DO NOTHING` makes a repeated finalization a no-op. A count that
+  is unknown for a component with a non-zero applied price makes the whole
+  request unbillable instead of undercharging, and no amount is ever derived
+  from `cost_microdollars`, a budget row, or a plan price. Delivery is an
+  asynchronous HTTPS POST with a bearer credential from a new `[billing]`
+  section, the settlement id as the idempotency key, capped exponential backoff
+  from 30 seconds to 24 hours for at most 10 attempts or 7 days, and terminal
+  failure on any other `4xx` or a `2xx` without a reference; a `409` is accepted
+  as a duplicate. A terminal record always keeps the numeric status
+  (`http_status_<status>`, `missing_reference_<status>`, or
+  `http_unexpected_<status>`), so a rejection is diagnosable from the row alone.
+  It runs as the eighth leased runtime task and never delays or fails a request.
+  `/admin/billing` shows the tariff, the bounded settlement list, and the
+  pending, delivered, failed, and unbillable counts; the unbillable count covers
+  only requests that captured a tariff revision, so it stays zero under `local`
+  and `public-invited`. The tariff page writes one revision with a
+  compare-and-swap and trims both path ids before storing them, a failed record
+  can be retried under its original id (`404` for an unknown id, `409` when the
+  record is not failed), and `eggpool settlements export` streams the records as
+  JSONL. `public-paid` now starts when its attestation and billing
+  declarations hold and otherwise refuses with the named prerequisite, which
+  retires `DeploymentProfileError::Unimplemented`; `local` and `public-invited`
+  write no row and add no query to their request path.
+- **Upstream redistribution attestation.** An operator-public deployment profile
+  now declares a prerequisite: at least one enabled upstream account the
+  operator has attested may be redistributed to people the operator did not
+  create offline. `redistribution_approved` is a per-account configuration fact
+  that is absent by default, so absence means not approved, and it is inert
+  under `local`. An unattested operator-public configuration is refused at
+  load and by `eggpool check-config` with a message that names the profile and
+  the exact configuration path but never an account, a key, or an environment
+  value. Under an operator-public policy an unattested account is never offered
+  as a routing candidate and is excluded with `redistribution_unattested`,
+  which is an authorization decision rather than a health signal. The
+  attestation is restart-required, `eggpool check-config` prints the attested
+  account count, and `/accounts` shows the per-account attestation state.
+- **Deployment profile selection.** An additive `[deployment]` section names
+  the deployment posture. `profile = "local"` is the default and the posture
+  every existing installation already runs; `public-invited` and `public-paid`
+  are recognised so a deployment can state its intent, and both are refused at
+  startup and by `eggpool check-config` as not implemented in this release
+  rather than silently running as `local`. An unrecognised value is rejected
+  with the accepted set. The profile is resolved at load and again when a
+  runtime generation is built, is restart-required, and is printed by
+  `eggpool check-config`.
+- **Anchored budget windows.** Migration v70 widens the window vocabulary to
+  `day`, `five_hour`, `week`, and `month` on the per-user and instance budget
+  rules, usage, and audit tables; adds `user_budget_periods` and
+  `instance_budget_periods`; and records nullable `five_hour_start` and
+  `week_start` on both reservation tables. A five-hour period starts at the
+  first admitted request and the next admission after it ends opens a new one,
+  while a weekly period keeps a stable phase advanced in whole weeks, so
+  neither window is a rolling average. `--window` and both admin forms accept
+  all four values, and `/api/user-budget` reports the period start, showing
+  `(not started)` until an anchored rule admits its first request. Periods are
+  keyed per user and window so a model-scoped and a global rule share one
+  period instead of splitting a window the global cap must sum across.
 - **Operator routing policy.** Migration v69 adds a durable policy overlay for
   the discovery exposure mode, per-provider-model enablement, and model
   metadata overrides, with a revision-triggered immutable request snapshot.
@@ -17,8 +555,281 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controls. Reverting an override deletes the row and restores the inherited
   value. An installation with no policy rows behaves exactly as before.
 
+- **The public statistics page accepts a bounded, caller-chosen period.** A
+  visitor selects one trailing window from the code-owned set `1h`, `6h`,
+  `12h`, `24h`, `2d`, `7d`, `14d`, or `30d` using a native select in a plain
+  GET form. With no `period` parameter the page uses `7d`; an empty, malformed,
+  unknown, or out-of-range value returns `400`, publishes no figure, and is
+  never coerced to the default. Periods through 24 hours use request rows and
+  an hourly series, while longer periods use flushed aggregates and a daily
+  series, chosen by span alone. The period is the only caller-controlled input
+  on this page. The cache is keyed by period, with its sixty-second lifetime
+  and single-flight refresh unchanged; the per-peer budget remains sixty
+  admissions per sixty seconds, the busiest-model bound remains 25, and the
+  page still runs no program or loads a script, third-party asset, or web font.
+
+- **The public statistics page publishes bounded disclosure panels.** The
+  unique-member count covers the trailing 24 hours, excludes shared-key
+  traffic without a member identity, and is withheld with a reason below five
+  distinct members. Weekly retention covers a trailing 30-day window whose
+  cohort is its first seven days; it states the cohort size and window and
+  counts cohort members who make a later request in that same window. It is
+  withheld below five cohort members. Provider share covers the selected
+  period only for `2d`, `7d`, `14d`, and `30d`; providers below one percent
+  of requests join *Other providers*, while exactly one percent may be named.
+  Geography covers selected request-backed periods only, at country
+  granularity, with countries below five requests joined as *Other countries*.
+  Author share uses mapped models for the selected period, with unmapped models
+  in one *Unmapped models* row. The provider identifier is selected by exactly
+  one query and member identity by exactly two. No cost-per-session figure is
+  published.
+
+- **Public author attribution is operator-configured, never inferred.** The
+  `[public_stats].model_authors` configuration mapping assigns a model to an
+  author and is applied when the page is rendered. A missing mapping stays in
+  *Unmapped models*; an author is never derived from a model identifier,
+  provider, or catalogue metadata. The mapping changes attribution only and
+  does not expand what traffic the public page publishes.
+
+- **The public statistics page distinguishes exact and estimated first-token
+  percentiles.** The request-backed trailing 24-hour window keeps exact p50 and
+  p99 time-to-first-token. The trailing 30-day window reports estimated p50 and
+  p99 from the flushed histogram and states its widest finite bucket (5,000 ms)
+  as the resolution. A figure read from a bounded band is that band's upper
+  bound, so the true value lies at or below it; a quantile whose observations
+  fall in the histogram's open-ended band has no upper bound, so its figure is
+  published as a lower bound and marked as one, and the resolution does not
+  bound it. The two windows have separate headings and are never blended; an
+  empty thirty-day histogram produces neither percentile and names the absence
+  as the reason. The aggregate distribution does not change the request-backed
+  exact result.
+
+- **Third-party benchmark scores have a separate public panel.** Each score
+  names its producing party and the age of its observation, and the page states
+  that a third party's evaluation is not a measurement of this instance's
+  traffic. Scores do not appear inside traffic figures, and a model whose
+  operator hid benchmark sources publishes none. The page's read budget and
+  script-free surface remain unchanged.
+
+- **The public site serves bounded model and comparison pages.**
+  `GET /site/models/{model_id}` is available only for a model in both the
+  published trailing-week leaderboard and the current catalogue; an unknown
+  identifier receives the uniform not-found response and is not reflected.
+  `GET /site/models/compare` compares the two busiest published trailing-week
+  models, with the pair chosen by the server and no query parameter to select
+  another pair. Both routes exist only under an operator-public deployment
+  profile and reuse the existing disclosure limits.
+
+### Changed
+
+- **`database.worker_threads` is retired, and the documents stop promising a
+  read-only stats connection the instance never had.** The leaf was parsed,
+  validated, classified as restart-required, and documented as "Read-only
+  stats DB connections", but no runtime code read it: the instance has one
+  connection, one serialized SQLite gate, and one worker, which the console's
+  runtime page already reports as the "Stats DB" card. The leaf, its default,
+  its reload row, its operator-template entries, and every operator passage that
+  described it are gone. The loader still accepts the key for the 0.9.0 release
+  so an existing operator file keeps loading, ignores the value, and reports the
+  key once at startup and on `eggpool check-config` together with the 0.9.1
+  release in which the key stops being accepted. The storage topology did not
+  move: one connection, one serialized gate, one worker.
+- **A retention tick retires the rows it was told to retire, and the console
+  says whether it kept up.** `[metrics].cleanup_max_rows_per_pass` was parsed,
+  validated, and classified as restart-required, and no runtime code read it:
+  the operator-facing size of a retention pass did nothing, and the
+  effective size came from the maintenance budget instead, so an instance
+  whose history grew faster than four bounded batches could retire grew
+  without bound. A tick now carries a row target and stops when it reaches
+  the target, when the eligible set is empty, or when the maintenance time
+  budget elapses; the target raises the batch count so one batch stays small
+  and the time budget stays the real bound. The request selection is ordered
+  by `started_at` rather than by the row identifier, so it rides the index
+  that already exists and retires the genuinely oldest history first. The
+  runtime page gains three cards — the rows the last tick retired, the
+  oldest request still retained, and whether the tick stopped on a bound
+  rather than on an empty eligible set — and the oldest retained request is
+  an indexed `LIMIT 1` lookup, never a count. What is retained and for how
+  long is unchanged: a pending request, a request that still holds an
+  active reservation, and a consumed registration row are still never
+  selected.
+- **A managed request reads its admission facts in two acquisitions instead of
+  four.** The access state, the member policy's revision, the routing policy's
+  revision, and the funding-source facts were four separate gate acquisitions,
+  serialized behind the single SQLite worker against every console, public-site,
+  statistics, and maintenance read on the instance. The access state now rides
+  with the personal credential, and the three policy and funding facts ride
+  together, because each fact's owner keeps its own statement and the
+  composition holds none. Nothing is cached across requests: the revision
+  probes stay, so a policy revision committed while the instance is serving is
+  observed by the next request, and a cached snapshot that carries the probed
+  revision is served while a moved revision falls back to the owner's own
+  rebuild. No denial, budget hold, scope refusal, epoch mismatch, or policy
+  outcome changed, the credential keeps its own throttle and failure
+  bookkeeping, and the single connection, the single gate, and the WAL mode
+  are untouched.
+- **The public model pages, the comparison, and the statistics page read like the
+  reference guide.** A model page now leads with the way back to the directory, the
+  model's name, and its author; a fact's value leads its row, its label stays a
+  label, and its class and definition stay quiet beside it; an unknown value is set
+  apart from a published one, while a model this instance does not price is not
+  published as an unknown model. The metric tiles read as one strip divided by
+  hairlines rather than four isolated boxes, the statistics page leads with a
+  display title and a dated freshness stamp, and its sections sit beside one
+  another instead of inside a card that nested them. The fact, benchmark, and
+  directory tables scroll inside their card on a phone rather than crushing a
+  column. A note reads at the reading measure rather than the card's width, and a
+  column label reads as one word: the table scrolls rather than breaking a label
+  in two. No published figure, window, section, route, query, palette role, font,
+  or program changed, and the surface stays script-free.
+- **The public statistics page and the model pages are drawn in the reference
+  guide's graphical language.** The statistics page's traffic chart now draws
+  dense columns whose bucket labels sit across the top of the plot, on a
+  vertical scale chosen so the columns fill it, with the series legend read
+  as a row of chips. The model page publishes the model's own daily traffic
+  as a smooth area over a raw daily strip on a dashed baseline, with the days
+  along the bottom and an aligned table of the same figures beside it; a model
+  whose published window holds no daily row states that instead of drawing an
+  empty chart. The statistics, model, directory, and comparison pages now
+  separate their sections with a hairline and head each one with a title and
+  one sentence over a dotted rule. No published figure, window, section,
+  route, query, palette role, font, or program changed, and the surface stays
+  script-free.
+- **The public statistics page's methodology says it in one sentence each.**
+  The methodology block still defines every published figure, but each definition
+  is now a single sentence: the windows say which stores they read and that no
+  request can move one, the token figure says where the cache counters sit
+  beside it, and the change against the preceding week says what a model with
+  no earlier traffic shows. A tooling guard keeps the rule, so a later definition
+  cannot grow back into an essay. The block publishes no figure of its own, and
+  the figures, the windows, the disclosure boundary, the read budget, the
+  cache, and the script-free surface are unchanged.
+- **An operator-public instance states its ingress truth at startup.** A `public-paid`
+  instance now refuses to start without a declared public origin and names the
+  configuration leaf that is missing; that origin is the registration base URL which
+  already exists, not a new server leaf, and the listen socket is unchanged. The
+  startup report states the operator-public listener posture without naming a proxy, a
+  credential, or a model. The canonical link, the social tags, the robots document, and
+  the sitemap continue to use the declared origin rather than the request's `Host`
+  header.
+- **A member on an operator-public instance is metered even when their tier is empty.**
+  A public non-administrator whose selected plan or prepaid rate tier is wholly empty
+  now receives the code-owned defaults of two concurrent requests, thirty requests per
+  minute, and twenty thousand tokens per second, resolved in the admission snapshot
+  before the body is read. An explicit tier, an administrator, and a local instance are
+  unchanged, and the funding-source selection a member's preference controls is
+  untouched.
+
+- **Agent model IDs follow the routing-policy exposure mode.** Consolidated
+  mode gives Codex and OpenCode canonical model IDs; separate mode gives one
+  `model/provider` ID per enabled pair. Existing client files may converge to
+  the matching shape on the next `--sync`.
+- **CLI self-description is provider-neutral.** The command's `--about` line now
+  describes EggPool as a self-hosted router that combines authorized LLM
+  provider accounts instead of naming one subscription product. The bundled
+  `opencode-go` provider identity, its profile asset, and its reviewed
+  model-wire hints are unchanged.
+
 ### Fixed
 
+- **A valid cached Anthropic stream failed as a malformed provider event, and a provider that reports no cache counter lost its token total.** The streaming usage validation required the reported prompt count to contain the cache read. That holds for the OpenAI-family and Gemini reports and does not hold for Anthropic, whose reported input count already excludes the cache read, so a cache-heavy Anthropic response failed the whole stream before any client byte was produced while the finite path accepted the same traffic. The canonical derivation also zipped the prompt size with the cache read, so an unreported cache counter erased the prompt size and the total with it and the client-facing payload lost a total the pre-correction code published. The Anthropic arm now applies the Anthropic rule, the OpenAI-family and Gemini arms keep their containment check, and one total-token rule is stated in the wire kernel and read by the finite decoder, the streaming decoder, the outbound projection, and the persisted reported total.
+- **The console published a second cache-read share under a hit-rate label.** The cache page read the shared canonical projection, but the per-account and per-model tables computed their own ratio in SQL with the cache write inside the denominator and the overview card derived a third ratio in Rust, so one installation showed a different figure on each surface, and the overview card named a share a hit rate that ADR-0037 forbids. Every console surface now reads one canonical share over the canonical prompt size, the uncached input plus the cache read; the cache write is not part of that denominator, no surface calls the share a hit rate and the cache-observability payload no longer carries the always-null `provider_cache_hit_rate` key, the pre-change-row boundary is stated in one sentence on both console surfaces that publish the share, and the published public figure is unchanged.
+- **The operator's cost re-pricing priced every stored row under the current token convention.** A row written before that convention has no uncached input at all: its stored input count is the provider's prompt count, which contains the tokens the provider served from cache. A re-pricing run therefore billed those cached tokens twice and wrote the wrong amount back to the ledger, and no operator surface said which convention the reported total covered. One pure per-row decision now prices each OpenAI-family or Gemini row under the convention its counters were written with, an Anthropic-shaped row is never reduced, missing or inconsistent facts default to the canonical uncached input, the re-pricing summary reports how many rows were priced under each convention, and the operator command states the boundary of the figure it reports.
+- **A milestone could be named by a number that belonged to another
+  subsystem, and a closure record could claim more than its evidence
+  supported.** One implementation commit was described by a range that named
+  three milestones across three subsystems, and the coordinator-lifecycle
+  milestone was called by a number that names a milestone in another
+  subsystem, so a reader could not tell which milestone a sentence was
+  about. Two closure records also claimed that a behaviour was unchanged
+  where the same commit had changed it, and that the console published one
+  shared projection where it published three different ratios. A milestone is
+  now identified by its subsystem and its local number: a bare `M<NNN>` is
+  valid only inside the document that owns that milestone, and a
+  cross-reference names the subsystem it points at. The four planning
+  templates and the plan skill state the form, the audited records state
+  what their evidence shows, and two guards keep both true — one resolves
+  every milestone reference against the subsystem it is used in, and one
+  rejects a closed closure record that carries an unresolved high or
+  critical finding or that names an open corrective plan. The historical
+  cross-subsystem references that predate the convention are carried in the
+  guard's own grandfathered list and are recorded as an open sweep item.
+- **A full claim book stopped routing, and a poisoned affinity state could
+  strand a flight.** A claim book that reached its 4,096-record cap pruned
+  nothing and refused every later selection, and it reported that refusal as
+  a poisoned mutex rather than as capacity. The pruner and the publish guard
+  now share one threshold, so a book at the cap reclaims what is releasable
+  before it refuses, and a book with nothing releasable reports a distinct
+  capacity exhaustion instead of the poison outcome. The flight guard now
+  releases the flight it owns under a poisoned affinity state, matching the
+  module's other lock sites. The cap, the retention policy, the claim
+  lifecycle vocabulary, and the pending-claim protocol are unchanged. The
+  exported `ClaimError` enum gains a `CapacityExhausted` variant, so an
+  external embedder that matches it exhaustively must add an arm; no
+  in-repo code matches it exhaustively and the HTTP surface does not expose
+  it.
+
+- **One token-accounting convention now feeds quota, settlement, the published
+  cache-read share, and the console telemetry.** The canonical usage type
+  stated no convention, so a provider's cached prompt was counted twice by
+  quota and billed at both the input price and the cache-read price, while
+  another provider's cache read was counted once as ordinary input and never
+  at the cache-read price. The convention is now stated once in the wire
+  kernel and derived once, and every consumer reads that one derivation. A
+  transcoded response carries the target protocol's own counters. Rows
+  written before the change keep the counters they were written with, so a
+  mixed historical window understates the published share for those rows. No
+  migration, configuration leaf, tariff, or price changed.
+
+- **A provider's content-coding claim could reach a client beside a body the
+  transport cannot decode.** The response path removed the claim from the
+  header while leaving the encoded body untouched, and the request path
+  accepted a body declaring a coding the pinned transport does not decode. A
+  request declaring a non-identity coding is now refused before any provider
+  attempt, and a provider response declaring one fails before its body is
+  read or before a stream is committed. Native responses stay byte-identical,
+  and the existing header filtering and the streaming commit point are
+  unchanged.
+
+- **The newest day of the published week could not be highlighted, and the
+  aligned table's total could not be reconciled with the window.** The
+  chart-to-table cross-highlight stopped at the seventh daily bucket, while a
+  seven-day week grouped by UTC date can carry eight, so the newest column —
+  the one a visitor reaches first — emphasised no row. The aligned table's
+  Total column sums the published series, whose model set is bounded, so
+  above that bound it could not agree with the week's own figures. The
+  cross-highlight now covers every bucket the week can produce, and the
+  table's caption states which models its rows and Total column cover. The
+  two fixed windows, their labels, their sources, the read budget, the cache,
+  and the disclosure boundary are unchanged.
+
+- **A live author-map correction now appears on the next public statistics request.**
+  The period projection cache carries the exact model-to-author mapping used to
+  compute each entry, so a changed mapping misses the prior projection even when
+  its refresh finishes after the change. Unchanged mappings still reuse their
+  cache entry; the 60-second lifetime, per-period single flight, and bounded
+  period slots are unchanged.
+
+- **A replayed plan grant could report success for a different amount.** The plan-grant
+  handler dropped the confirmation's amount before the idempotency lookup, so a replay
+  carrying the same payment reference with a different amount was answered as a replay
+  rather than refused. The replayed grant is now compared with the persisted plan-period
+  price, and a mismatch is refused as a conflict. A genuine replay of the same grant is
+  still reported as a replay.
+- **An empty day window made the public statistics page unreadable.** The totals query
+  read the day window's median and 99th-percentile time to first token through
+  non-nullable columns, so a 24-hour window with no request rows returned NULL instead
+  of a number and the page failed to render. An empty window now renders zeroed day
+  totals beside the rollup-backed week and is not presented as an unavailable
+  projection; a genuine database failure still renders the unavailable note.
+
+- **A weekly budget period could not advance.** The statement that computes the
+  next seven-day boundary built its SQLite modifier without parenthesizing the
+  offset, so the `||` concatenation bound tighter than the multiplication, the
+  `' seconds'` unit was folded into the product, and `datetime()` received a
+  bare number it rejects. It returned NULL, so the first admission after a
+  weekly period ended failed instead of starting the next period. The offset is
+  now parenthesized and the reset is covered by a boundary test.
 - **Routing policy now holds on every request path and in separate-mode
   discovery.** Separate mode advertised no real provider-model pairs because
   the discovery projection read the catalog's pair tuple in the wrong order;

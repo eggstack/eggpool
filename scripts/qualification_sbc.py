@@ -35,6 +35,14 @@ counts and sanitized mount classes. p99 is emitted only with at least 1000
 concurrent request observations. Competing writes have explicit rate and total
 volume caps and run only during the concurrent batch.
 
+`observed_peak_open_streams` is the loopback fixture's own paced-stream
+counter, not a server-side connection count: the fixture records how many paced
+streams it is serving at once, so the figure describes the workload the runner
+generated. The stabilization window each wait used is recorded as
+`repeated_run_stability.stabilization_seconds` on a report whose benchmark
+stability summary is written, and on a failure report; it defaults to
+`STABILIZATION_SECONDS` and is supplied by `--stabilization-seconds`.
+
 The command is intentionally refused unless Linux/aarch64 and a device-tree
 board model are visible. This prevents a hosted ARM VM from being reported as
 the mandatory physical SBC evidence.
@@ -71,6 +79,18 @@ from typing import Any, ClassVar, cast
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIXTURE = ROOT / "tests/tooling/fixtures/qualification/sbc.toml"
 BENCHMARK_FIXTURE = ROOT / "tests/tooling/fixtures/qualification/sbc-benchmark.toml"
+PUBLIC_BENCHMARK_FIXTURE = (
+    ROOT / "tests/tooling/fixtures/qualification/sbc-benchmark-public.toml"
+)
+BENCHMARK_FIXTURES = (BENCHMARK_FIXTURE, PUBLIC_BENCHMARK_FIXTURE)
+
+
+def _is_benchmark_fixture(path: Path) -> bool:
+    """Report whether a config fixture is one of the benchmark fixtures."""
+    resolved = path.resolve()
+    return any(resolved == fixture.resolve() for fixture in BENCHMARK_FIXTURES)
+
+
 DEFAULT_OUTPUT = ROOT / "artifacts/qualification/008-run.json"
 SCHEMA_V1 = "runtime-q008.v1"
 SCHEMA_V2 = "runtime-q008.v2"
@@ -87,9 +107,26 @@ BENCHMARK_MAX_SAMPLES = 100
 BENCHMARK_WARMUPS = 5
 CONCURRENCY_BATCH_SIZE = 32
 CONCURRENCY_WORKERS = 4
-CONCURRENCY_WORKERS_MAX = 16
+CONCURRENCY_WORKERS_MAX = 1025
 CONCURRENCY_REQUESTS_MAX = 4000
 P99_MIN_SAMPLES = 1000
+PACED_STREAM_FIRST_BYTE_DELAY_MS = 25
+PACED_STREAM_DELTA_INTERVAL_MS = 25
+PACED_STREAM_DELTA_EVENTS = (
+    b"event: response.output_text.delta\n"
+    b'data: {"type":"response.output_text.delta","delta":"a"}\n\n',
+    b"event: response.output_text.delta\n"
+    b'data: {"type":"response.output_text.delta","delta":"b"}\n\n',
+    b"event: response.output_text.delta\n"
+    b'data: {"type":"response.output_text.delta","delta":"c"}\n\n',
+)
+PACED_STREAM_TERMINAL_EVENT = (
+    b"event: response.completed\n"
+    b'data: {"type":"response.completed","response":'
+    b'{"id":"q008-stream","status":"completed","usage":'
+    b'{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n'
+)
+OPEN_STREAM_FIXTURE_SETTLE_TIMEOUT = 5.0
 COMPETING_IO_MAX_MIB_PER_SECOND = 4
 COMPETING_IO_MAX_MIB = 128
 ORDINARY_SERVER_MAX_INITIAL_IO_PRESSURE_PERCENT = 25.0
@@ -700,11 +737,14 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
                     b'"text":"ok","annotations":[]}]}],"usage":'
                     b'{"input_tokens":1,"output_tokens":1,"total_tokens":2}}'
                 )
-                self._respond(
-                    200,
-                    response,
-                    "text/event-stream" if streaming else "application/json",
-                )
+                if streaming and self.owner.latency_profile == "paced-stream":
+                    self._respond_paced_stream()
+                else:
+                    self._respond(
+                        200,
+                        response,
+                        "text/event-stream" if streaming else "application/json",
+                    )
                 return
             if self.path.endswith("/messages"):
                 response = (
@@ -741,6 +781,39 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
                     diagnostic[0], diagnostic[1], time.monotonic_ns()
                 )
 
+    def _respond_paced_stream(self) -> None:
+        sequence, received_ns = self.owner.paced_stream_begin()
+        first_byte_ns = 0
+        terminal_ns = 0
+        terminal_sent = False
+        try:
+            # With no content length or chunked encoding, EOF frames this body.
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("connection", "close")
+            self.end_headers()
+            time.sleep(PACED_STREAM_FIRST_BYTE_DELAY_MS / 1000)
+            for index, event in enumerate(PACED_STREAM_DELTA_EVENTS):
+                if index:
+                    time.sleep(PACED_STREAM_DELTA_INTERVAL_MS / 1000)
+                self.wfile.write(event)
+                self.wfile.flush()
+                if first_byte_ns == 0:
+                    first_byte_ns = time.monotonic_ns()
+            time.sleep(PACED_STREAM_DELTA_INTERVAL_MS / 1000)
+            self.wfile.write(PACED_STREAM_TERMINAL_EVENT)
+            self.wfile.flush()
+            terminal_ns = time.monotonic_ns()
+            terminal_sent = True
+        except OSError:
+            # A disconnected client is retained only as an integer failure fact.
+            pass
+        finally:
+            self.owner.paced_stream_finish(
+                sequence, received_ns, first_byte_ns, terminal_ns, terminal_sent
+            )
+
     def _respond(
         self, status: int, body: bytes, content_type: str = "application/json"
     ) -> None:
@@ -756,12 +829,21 @@ class LoopbackProvider:
     """Threaded loopback-only provider with fixed-bucket request counters."""
 
     def __init__(self, latency_profile: str = "instant") -> None:
-        if latency_profile not in {"instant", "mixed-0-10-50ms"}:
+        if latency_profile not in {"instant", "mixed-0-10-50ms", "paced-stream"}:
             raise ValueError("unknown loopback provider latency profile")
         self.latency_profile = latency_profile
         self.requests = 0
         self._lock = threading.Lock()
         self._diagnostic_condition = threading.Condition(self._lock)
+        self._paced_stream_sequence = 0
+        self._paced_stream_started = 0
+        self._paced_stream_finished = 0
+        self._paced_stream_completed = 0
+        self._paced_stream_failed = 0
+        self._paced_stream_active = 0
+        self._paced_stream_peak_active = 0
+        self._paced_stream_facts: list[tuple[int, int, int, int]] = []
+        self._paced_stream_capacity = DIAGNOSTIC_MAX_SAMPLES
         self._path_counts = {
             "/chat/completions": 0,
             "/responses": 0,
@@ -786,6 +868,74 @@ class LoopbackProvider:
             if self.latency_profile == "mixed-0-10-50ms":
                 return (0, 0, 0, 10, 10, 50)[(self.requests - 1) % 6]
             return 0
+
+    def begin_paced_stream_batch(self) -> None:
+        """Reset bounded per-request facts before one measured batch."""
+        with self._diagnostic_condition:
+            if self._paced_stream_active:
+                raise QualificationError("paced-stream fixture still has open streams")
+            self._paced_stream_sequence = 0
+            self._paced_stream_started = 0
+            self._paced_stream_finished = 0
+            self._paced_stream_completed = 0
+            self._paced_stream_failed = 0
+            self._paced_stream_peak_active = 0
+            self._paced_stream_facts = []
+
+    def paced_stream_begin(self) -> tuple[int, int]:
+        """Count one open stream and retain no request content."""
+        with self._diagnostic_condition:
+            self._paced_stream_sequence += 1
+            self._paced_stream_started += 1
+            self._paced_stream_active += 1
+            self._paced_stream_peak_active = max(
+                self._paced_stream_peak_active, self._paced_stream_active
+            )
+            return self._paced_stream_sequence, time.monotonic_ns()
+
+    def paced_stream_finish(
+        self,
+        sequence: int,
+        received_ns: int,
+        first_byte_ns: int,
+        terminal_ns: int,
+        terminal_sent: bool,
+    ) -> None:
+        """Retain bounded integer timing facts and publish a counted boundary."""
+        with self._diagnostic_condition:
+            self._paced_stream_finished += 1
+            self._paced_stream_completed += int(terminal_sent)
+            self._paced_stream_failed += int(not terminal_sent)
+            self._paced_stream_active = max(self._paced_stream_active - 1, 0)
+            self._paced_stream_facts.append(
+                (sequence, received_ns, first_byte_ns, terminal_ns)
+            )
+            while len(self._paced_stream_facts) > self._paced_stream_capacity:
+                self._paced_stream_facts.pop(0)
+            self._diagnostic_condition.notify_all()
+
+    def wait_for_paced_streams_settled(self, timeout: float) -> bool:
+        """Wait for the fixture's observable open-stream count to reach zero."""
+        with self._diagnostic_condition:
+            return self._diagnostic_condition.wait_for(
+                lambda: self._paced_stream_active == 0, timeout
+            )
+
+    def paced_stream_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "started_count": self._paced_stream_started,
+                "finished_count": self._paced_stream_finished,
+                "completed_count": self._paced_stream_completed,
+                "failed_count": self._paced_stream_failed,
+                "active_count": self._paced_stream_active,
+                "peak_active_streams": self._paced_stream_peak_active,
+                "retained_fact_count": len(self._paced_stream_facts),
+            }
+
+    def paced_stream_facts(self) -> list[tuple[int, int, int, int]]:
+        with self._lock:
+            return list(self._paced_stream_facts)
 
     def path_counts(self) -> dict[str, int]:
         with self._lock:
@@ -1418,9 +1568,6 @@ def benchmark_cadence_facts(content: str) -> dict[str, Any]:
         ),
         "database_wal": _cadence_scalar(content, "database", "wal"),
         "database_synchronous": _cadence_scalar(content, "database", "synchronous"),
-        "database_worker_threads": _cadence_scalar(
-            content, "database", "worker_threads"
-        ),
         "models_refresh_interval_s": _cadence_scalar(
             content, "models", "refresh_interval_s"
         ),
@@ -2629,7 +2776,10 @@ def _concurrent_finite_benchmark(
 ) -> dict[str, Any]:
     """Run a bounded finite batch with optional same-filesystem I/O load."""
     if not 1 <= client_concurrency <= CONCURRENCY_WORKERS_MAX:
-        raise ValueError("concurrent benchmark workers must be between 1 and 16")
+        raise ValueError(
+            "concurrent benchmark workers must be between 1 and "
+            f"{CONCURRENCY_WORKERS_MAX}"
+        )
     if not client_concurrency <= request_count <= CONCURRENCY_REQUESTS_MAX:
         raise ValueError(
             "concurrent benchmark requests must be between worker count and 4000"
@@ -2762,6 +2912,194 @@ def _concurrent_finite_benchmark(
             ),
         },
     }
+
+
+def _open_stream_not_measured(
+    reason: str, client_concurrency: int, request_count: int
+) -> dict[str, Any]:
+    """Return a scalar-only cell when an open-stream run did not start."""
+    return {
+        "status": "not-measured",
+        "reason": reason,
+        "client_concurrency": client_concurrency,
+        "request_count": request_count,
+        "started_count": 0,
+        "finished_count": 0,
+        "completed_count": 0,
+        "timed_out_count": 0,
+        "failed_count": 0,
+        "observed_peak_open_streams": 0,
+        "timings": _timing_summary([], []),
+        "transport_ceiling_status_counts": {},
+        "fixture_request_counters": {"request_count": 0, "path_counts": {}},
+        "fixture_stream_counters": {
+            "started_count": 0,
+            "finished_count": 0,
+            "completed_count": 0,
+            "failed_count": 0,
+            "active_count": 0,
+            "peak_active_streams": 0,
+            "retained_fact_count": 0,
+        },
+    }
+
+
+def _concurrent_open_stream_benchmark(
+    provider: LoopbackProvider,
+    port: int,
+    *,
+    client_concurrency: int = CONCURRENCY_WORKERS,
+    request_count: int = CONCURRENCY_BATCH_SIZE,
+    api_token: str = "q008-server-key",
+    api_tokens: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Measure concurrently held native Responses streams against the fixture."""
+    if provider.latency_profile != "paced-stream":
+        return _open_stream_not_measured(
+            "paced-stream profile is opt-in via "
+            "--provider-latency-profile paced-stream",
+            client_concurrency,
+            request_count,
+        )
+    if not 1 <= client_concurrency <= CONCURRENCY_WORKERS_MAX:
+        return _open_stream_not_measured(
+            "requested client concurrency is outside the bounded worker range "
+            f"1..{CONCURRENCY_WORKERS_MAX}",
+            client_concurrency,
+            request_count,
+        )
+    if not client_concurrency <= request_count <= CONCURRENCY_REQUESTS_MAX:
+        return _open_stream_not_measured(
+            "request count must be between client concurrency and "
+            f"{CONCURRENCY_REQUESTS_MAX}",
+            client_concurrency,
+            request_count,
+        )
+    try:
+        provider.begin_paced_stream_batch()
+    except QualificationError:
+        return _open_stream_not_measured(
+            "paced-stream fixture still has open streams",
+            client_concurrency,
+            request_count,
+        )
+
+    requests_before = provider.requests
+    paths_before = provider.path_counts()
+    active_tokens = tuple(api_tokens) or (api_token,)
+    started_lock = threading.Lock()
+    client_started = 0
+
+    def request_once(item: int) -> tuple[int, int, int | None, bool, bool]:
+        nonlocal client_started
+        with started_lock:
+            client_started += 1
+        started_at = time.monotonic()
+        try:
+            status, body, elapsed_ms, ttft_ms = _benchmark_request(
+                port,
+                NATIVE_STREAMING_CASE.model,
+                True,
+                NATIVE_STREAMING_CASE.client_surface,
+                active_tokens[item % len(active_tokens)],
+            )
+        except (OSError, urllib.error.URLError) as error:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            return (
+                0,
+                round((time.monotonic() - started_at) * 1000),
+                None,
+                isinstance(reason, TimeoutError),
+                False,
+            )
+        terminal_seen = (
+            status == 200
+            and NATIVE_STREAMING_CASE.terminal_marker is not None
+            and NATIVE_STREAMING_CASE.terminal_marker in body
+        )
+        return status, elapsed_ms, ttft_ms, False, terminal_seen
+
+    results: list[tuple[int, int, int | None, bool, bool]] = []
+    pool_error: str | None = None
+    try:
+        with ThreadPoolExecutor(max_workers=client_concurrency) as executor:
+            futures = [
+                executor.submit(request_once, item) for item in range(request_count)
+            ]
+            results = [future.result() for future in futures]
+    except (OSError, RuntimeError) as error:
+        pool_error = type(error).__name__
+
+    fixture_settled = provider.wait_for_paced_streams_settled(
+        OPEN_STREAM_FIXTURE_SETTLE_TIMEOUT
+    )
+    fixture_streams = provider.paced_stream_snapshot()
+    paths_after = provider.path_counts()
+    path_counts = {
+        path: paths_after[path] - paths_before[path] for path in paths_before
+    }
+    request_delta = provider.requests - requests_before
+    elapsed_ms = [result[1] for result in results]
+    ttft_ms = [result[2] for result in results if result[2] is not None]
+    status_counts: dict[str, int] = {}
+    for status, _, _, _, _ in results:
+        status_key = str(status)
+        status_counts[status_key] = status_counts.get(status_key, 0) + 1
+    completed = sum(1 for result in results if result[4])
+    timed_out = sum(1 for result in results if result[3])
+    missing_terminal = sum(
+        1 for status, _, _, _, terminal in results if status == 200 and not terminal
+    )
+    reason: str | None = None
+    if pool_error is not None or client_started != request_count:
+        status = "not-measured"
+        reason = (
+            "client worker pool could not start the configured batch "
+            f"({pool_error or 'incomplete worker start'})"
+        )
+    elif not fixture_settled:
+        status = "not-measured"
+        reason = "fixture streams did not reach the counted settled boundary"
+    elif missing_terminal:
+        status = "fail"
+        reason = (
+            "one or more HTTP 200 streams lacked response.completed terminal evidence"
+        )
+    elif timed_out:
+        status = "fail"
+        reason = "one or more open streams exceeded the request timeout"
+    elif any(result[0] == 0 for result in results):
+        status = "not-measured"
+        reason = (
+            "the host could not complete every client request to the loopback fixture"
+        )
+    else:
+        status = "measured"
+
+    result: dict[str, Any] = {
+        "status": status,
+        "client_concurrency": client_concurrency,
+        "request_count": request_count,
+        "started_count": client_started,
+        "finished_count": len(results),
+        "completed_count": completed,
+        "timed_out_count": timed_out,
+        "failed_count": request_count - completed,
+        # The fixture's own paced counter, not a server-side connection
+        # count: the loopback provider records how many paced streams it is
+        # serving at once, so this figure describes the generated workload.
+        "observed_peak_open_streams": fixture_streams["peak_active_streams"],
+        "timings": _timing_summary(elapsed_ms, ttft_ms),
+        "transport_ceiling_status_counts": status_counts,
+        "fixture_request_counters": {
+            "request_count": request_delta,
+            "path_counts": path_counts,
+        },
+        "fixture_stream_counters": fixture_streams,
+    }
+    if reason is not None:
+        result["reason"] = reason
+    return result
 
 
 def _expected_short_window_throttle_counts(
@@ -3044,6 +3382,43 @@ def _benchmark_sample_count(value: str) -> int:
     return count
 
 
+def _declared_capacity_posture(content: str) -> str | None:
+    """Return the capacity posture a rendered config declares, if any.
+
+    The value is read from the rendered fixture itself so a report states
+    which posture produced it rather than leaving a reader to infer one
+    from the deployment profile. Only the posture vocabulary is read; no
+    other configuration value leaves the runner this way.
+    """
+    section = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if section != "deployment":
+            continue
+        key, separator, value = stripped.partition("=")
+        if not separator:
+            continue
+        if key.strip() == "capacity":
+            return value.strip().strip('"').strip("'")
+    return None
+
+
+def _fixture_capacity_posture(fixture: Path) -> str | None:
+    """Return the posture a fixture declares, or `None` when it is unreadable.
+
+    A failed cell keeps the posture it ran under, so the stub is read from the
+    same fixture the run would have rendered. Failure is not an error here: a
+    report that cannot name the posture states `None` rather than guessing one.
+    """
+    try:
+        return _declared_capacity_posture(fixture.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return None
+
+
 def _render_fixture(
     fixture: Path,
     destination: Path,
@@ -3238,14 +3613,19 @@ def run_qualification(
     admission_fairness_rate_per_minute_per_principal: int | None = None,
     target_class: str = "sbc",
     provider_latency_profile: str = "instant",
+    stabilization_seconds: float = STABILIZATION_SECONDS,
 ) -> dict[str, Any]:
     """Run SBC qualification and return a bounded machine-readable report."""
     if benchmark_samples < 0 or benchmark_samples > BENCHMARK_MAX_SAMPLES:
         raise ValueError(
             f"benchmark sample count must be 0 or 1..{BENCHMARK_MAX_SAMPLES}"
         )
+    if not stabilization_seconds > 0:
+        raise ValueError("stabilization seconds must be greater than zero")
     if not 1 <= concurrency_workers <= CONCURRENCY_WORKERS_MAX:
-        raise ValueError("concurrency workers must be between 1 and 16")
+        raise ValueError(
+            f"concurrency workers must be between 1 and {CONCURRENCY_WORKERS_MAX}"
+        )
     if not concurrency_workers <= concurrency_requests <= CONCURRENCY_REQUESTS_MAX:
         raise ValueError("concurrency requests must be between workers and 4000")
     if (competing_io_mib_per_second == 0) != (competing_io_max_mib == 0):
@@ -3274,7 +3654,11 @@ def run_qualification(
         )
     if target_class not in {"sbc", "ordinary-server"}:
         raise ValueError("target class must be sbc or ordinary-server")
-    if provider_latency_profile not in {"instant", "mixed-0-10-50ms"}:
+    if provider_latency_profile not in {
+        "instant",
+        "mixed-0-10-50ms",
+        "paced-stream",
+    }:
         raise ValueError("invalid provider latency profile")
     if benchmark_samples == 0 and (
         concurrency_workers != CONCURRENCY_WORKERS
@@ -3314,10 +3698,7 @@ def run_qualification(
         )
     if diagnose_publication_phases and benchmark_samples > 0:
         raise ValueError("Plan 239 phase diagnostics do not run the benchmark corpus")
-    if (
-        diagnose_publication_phases
-        and config_fixture.resolve() != BENCHMARK_FIXTURE.resolve()
-    ):
+    if diagnose_publication_phases and not _is_benchmark_fixture(config_fixture):
         raise ValueError("Plan 239 phase diagnostics require the benchmark fixture")
     if (
         qualification_wal_autocheckpoint_pages is not None
@@ -3391,13 +3772,10 @@ def run_qualification(
         raise ValueError(
             "publication-storage diagnostic mode does not run the benchmark corpus"
         )
-    if (
-        benchmark_samples > 0
-        and config_fixture.resolve() != BENCHMARK_FIXTURE.resolve()
-    ):
+    if benchmark_samples > 0 and not _is_benchmark_fixture(config_fixture):
         raise ValueError("benchmark corpus requires the benchmark fixture")
     if diagnose_publication_storage is not None:
-        if config_fixture.resolve() != BENCHMARK_FIXTURE.resolve():
+        if not _is_benchmark_fixture(config_fixture):
             raise ValueError(
                 "publication-storage diagnostic mode requires the benchmark fixture"
             )
@@ -3572,6 +3950,9 @@ def run_qualification(
                 upstream=provider.base_url,
                 database=database,
                 backup_dir=backup_dir,
+            )
+            report["environment"]["declared_capacity_posture"] = (
+                _declared_capacity_posture(content)
             )
             for command_id, args in (
                 ("version", ("version",)),
@@ -4229,7 +4610,7 @@ def run_qualification(
                                 benchmark_process,
                                 database,
                                 diagnostic_runtime_url,
-                                duration=STABILIZATION_SECONDS,
+                                duration=stabilization_seconds,
                                 include_peak=True,
                             )
                             samples.append(stabilized)
@@ -4342,7 +4723,7 @@ def run_qualification(
                             benchmark_process,
                             database,
                             diagnostic_runtime_url,
-                            duration=STABILIZATION_SECONDS,
+                            duration=stabilization_seconds,
                             include_peak=True,
                         )
                         samples.append(stabilized)
@@ -4459,7 +4840,7 @@ def run_qualification(
                         database,
                         diagnostic_runtime_url,
                         session_cookie=diagnostic_session_cookie,
-                        duration=STABILIZATION_SECONDS,
+                        duration=stabilization_seconds,
                         include_peak=True,
                     )
                     samples.append(stabilized)
@@ -4563,7 +4944,7 @@ def run_qualification(
                         benchmark_process,
                         database,
                         diagnostic_runtime_url,
-                        duration=STABILIZATION_SECONDS,
+                        duration=stabilization_seconds,
                         include_peak=True,
                     )
                     samples.append(stabilized)
@@ -4666,6 +5047,27 @@ def run_qualification(
                     )
                     benchmark["principal_count"] = benchmark_principals
                     benchmark["budget_mode"] = benchmark_budget_mode
+                    open_streams = (
+                        _concurrent_open_stream_benchmark(
+                            provider,
+                            port,
+                            client_concurrency=concurrency_workers,
+                            request_count=concurrency_requests,
+                            api_tokens=principal_tokens,
+                        )
+                        if provider_latency_profile == "paced-stream"
+                        else _open_stream_not_measured(
+                            "paced-stream profile is opt-in via "
+                            "--provider-latency-profile paced-stream",
+                            concurrency_workers,
+                            concurrency_requests,
+                        )
+                    )
+                    benchmark["runs"]["concurrent_native_responses_streaming"] = (
+                        open_streams
+                    )
+                    if provider_latency_profile == "paced-stream":
+                        benchmark_sample("after-concurrent-open-streams")
                     expected_rate_limited_count = None
                     if admission_fairness_rate_per_minute_per_principal is not None:
                         # Keep setup and warm-up work outside the measured policy.
@@ -4735,7 +5137,7 @@ def run_qualification(
                         benchmark_sample("after-finite-tail-diagnostic")
                     benchmark_sample("after-concurrency-4")
                     benchmark_sample(
-                        "after-benchmark-stabilization", STABILIZATION_SECONDS
+                        "after-benchmark-stabilization", stabilization_seconds
                     )
                     stabilized = benchmark_snapshots[-1]
                     if stabilized["pending_requests"] not in {0, None} or stabilized[
@@ -4950,6 +5352,16 @@ def run_qualification(
                     )
                     if concurrent.get("status") != "measured":
                         report["status"] = "fail"
+                    streaming = cast(
+                        "Mapping[str, Any]",
+                        runs.get("concurrent_native_responses_streaming", {}),
+                    )
+                    if (
+                        benchmark_summary.get("provider_latency_profile")
+                        == "paced-stream"
+                        and streaming.get("status") != "measured"
+                    ):
+                        report["status"] = "fail"
                 report["python_reference"] = {
                     "status": "not-run",
                     "reason": "optional same-board comparison was not supplied",
@@ -4957,6 +5369,7 @@ def run_qualification(
                 report["repeated_run_stability"] = {
                     "status": "pass",
                     "samples": len(samples),
+                    "stabilization_seconds": stabilization_seconds,
                     "logical_leaks": False,
                     "rss_bytes": [sample["rss_bytes"] for sample in samples],
                     "fd_counts": [sample["open_fd_count"] for sample in samples],
@@ -5092,15 +5505,28 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=CONCURRENCY_WORKERS,
         metavar="N",
-        help="Concurrent finite-request workers, 1..16 (benchmark mode only).",
+        help=(
+            "Concurrent finite/open-stream workers, 1.."
+            f"{CONCURRENCY_WORKERS_MAX} (benchmark mode only)."
+        ),
     )
     parser.add_argument(
         "--provider-latency-profile",
-        choices=("instant", "mixed-0-10-50ms"),
+        choices=("instant", "mixed-0-10-50ms", "paced-stream"),
         default="instant",
         help=(
-            "Deterministic loopback upstream service distribution; mixed profile "
-            "cycles 0/0/0/10/10/50 ms."
+            "Loopback upstream service profile; mixed cycles 0/0/0/10/10/50 ms, "
+            "paced-stream delays first byte and paces native Responses deltas."
+        ),
+    )
+    parser.add_argument(
+        "--stabilization-seconds",
+        type=float,
+        default=STABILIZATION_SECONDS,
+        metavar="SECONDS",
+        help=(
+            "Stabilization wait before a settling sample, in seconds "
+            f"(default {STABILIZATION_SECONDS:g})."
         ),
     )
     parser.add_argument(
@@ -5109,7 +5535,8 @@ def _parser() -> argparse.ArgumentParser:
         default=CONCURRENCY_BATCH_SIZE,
         metavar="N",
         help=(
-            "Concurrent finite requests, workers..4000 (benchmark mode only). "
+            "Concurrent finite/open-stream requests, workers.."
+            f"{CONCURRENCY_REQUESTS_MAX} (benchmark mode only). "
             "p99 is reported only at 1000 or more completed observations."
         ),
     )
@@ -5311,6 +5738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             target_class=args.target_class,
             provider_latency_profile=args.provider_latency_profile,
+            stabilization_seconds=args.stabilization_seconds,
         )
     except (OSError, QualificationError, ValueError, sqlite3.Error) as error:
         requested_benchmark = (
@@ -5327,6 +5755,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             "manifest": MANIFEST_VERSION,
             "status": "fail",
             "reason": bounded(str(error)),
+            # A failed cell keeps the posture it ran under and the window the
+            # runner used, so a stub is readable without a second run.
+            "environment": {
+                "declared_capacity_posture": _fixture_capacity_posture(
+                    args.config_fixture
+                )
+            },
+            "repeated_run_stability": {
+                "stabilization_seconds": args.stabilization_seconds
+            },
         }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

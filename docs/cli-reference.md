@@ -35,6 +35,10 @@ Command list verified against `eggpool help` (0.8.3).
 | `eggpool modelinfo refresh` | Trigger model-info source refresh |
 | `eggpool modelinfo aliases` | Show model aliases |
 | `eggpool modelinfo repair` | Repair legacy canonical model-info detail blocks |
+| `eggpool modelinfo fact set <model id> <key> <value>` | Record one operator-supplied fact for a model, with its provenance; audited |
+| `eggpool modelinfo benchmark set <model id> <name> <score> <source>` | Record one operator-supplied benchmark row; validated with the public reader's own rules, at most 32 rows per model |
+| `eggpool modelinfo benchmark clear <model id>` | Remove every operator-supplied benchmark row for a model; audited |
+| `eggpool modelinfo hide-benchmarks <source>` | Hide one benchmark source from the published pages without deleting its rows; audited |
 
 ## Stats & insight
 
@@ -47,6 +51,8 @@ Command list verified against `eggpool help` (0.8.3).
 | `eggpool stats recompute-costs` | Recompute `cost_microdollars` on historical requests |
 | `eggpool stats explain-dashboard` | Show EXPLAIN QUERY PLAN for dashboard queries |
 
+An OpenAI-family or Gemini row with a positive cache read and a reported prompt count equal to stored input is treated as pre-change: stored input includes the cache read, so it is subtracted; missing or inconsistent facts default to canonical uncached input.
+
 ## Gateway audit
 
 | Command | Description |
@@ -55,6 +61,37 @@ Command list verified against `eggpool help` (0.8.3).
 
 The same fields are available to an administrator browser session at
 `GET /api/admin/audit/export`. See the [API reference](api-reference.md).
+
+## Billing settlements
+
+| Command | Description |
+|---------|-------------|
+| `eggpool settlements export` | Write immutable settlement records as JSON lines, one per record, each with the contract-1 body plus its delivery state, attempts, reference, and timestamps. `--since` and `--until` bound the window. `--out` writes to a path, or `-` for stdout (the default). `--limit` defaults to 500 and cannot exceed 2000 |
+
+The export is the authoritative statement of what EggPool charged: it carries
+opaque ids, token counts, applied prices, and integer USD microdollar amounts,
+and never a prompt, a response, a credential, or the bearer secret. Stdout is
+never mixed with diagnostics. See [Deployment](deployment.md) for the receiver
+contract and the retry rules.
+
+## Tariff listing
+
+| Command | Description |
+|---------|-------------|
+| `eggpool tariff export` | Write the current operator tariff listing as JSON lines, one per priced or catalogued model/provider pair. `--out` writes to a path, or `-` for stdout (the default) |
+
+Each line states the tariff `revision` the listing was read at, the
+`provider_id` and `model_id` of the pair, its `input_price`,
+`output_price`, `cache_read_price`, and `cache_write_price` in integer
+microdollars, and a `status` of `priced`, `free`, or `unpriced`. The three
+states stay distinct: a `priced` row carries its prices, a `free` row carries
+zero prices, and an `unpriced` row carries `null` prices because no tariff
+row exists for that catalogued pair.
+
+An `unpriced` pair is refused at admission with `409 model_not_priced`; a
+`free` pair is admitted and costs nothing. A stored tariff row stays visible
+even when its model is not currently served. The export carries no prompt, no
+response, no credential, and no member identity.
 
 ## Config & keys
 
@@ -90,6 +127,13 @@ The same fields are available to an administrator browser session at
 | `eggpool users budget remove USER --window day\|month` | Remove the matching user/model budget rule |
 | `eggpool users global-budget set --window day\|month` | Set an instance-wide ceiling intersected with every per-user rule (`--model-id` scopes an exact model; `--enforcement hard\|estimated`, default `estimated`) |
 | `eggpool users global-budget remove --window day\|month` | Remove the matching instance-wide ceiling |
+| `eggpool users plan create ID --name NAME [--description TEXT] [--policy-profile-id ID] [--price-microdollars N] [--interval none|day|week|month] [--limit KEY=VALUE,...]` | Create a commercial plan. A limit is a comma-separated list of `window`, `model_id`, `max_requests`, `max_tokens`, `max_microdollars`, `max_concurrent`, and `enforcement`; repeat `--limit` for several limits |
+| `eggpool users plan update ID --name NAME [--limit KEY=VALUE,...]` | Replace a plan's metadata and limits |
+| `eggpool users plan list` | List every plan with its price, interval, and profile |
+| `eggpool users plan show ID` | Show one plan and its per-window limits |
+| `eggpool users plan assign USER --plan-id ID [--expected-version N]` | Assign a plan to a user. The assignment materializes the plan's rules and profile in one transaction; `--expected-version` fails closed when the stored version no longer matches |
+| `eggpool users plan unassign USER` | Clear a user's plan and restore the profile the plan overwrote |
+| `eggpool users plan remove ID` | Delete a plan that is not assigned to any user |
 | `eggpool init-config` | Initialize config from template |
 | `eggpool dashboard public --on\|--off` | Toggle dashboard key requirement (default public) |
 

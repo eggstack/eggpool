@@ -11,7 +11,8 @@ owns their pure HTML projections. Its `mod.rs` is a
 thin facade that preserves the route entry points consumed by
 `rust/src/server/mod.rs`. `routes.rs` owns page request parsing and bounded
 data gathering; `api.rs` owns dashboard JSON request parsing and projections;
-`assets.rs` and `theme.rs` own static/theme delivery; `response.rs` owns
+`assets.rs` owns static delivery and the shared `crate::theme` module owns theme
+delivery; `response.rs` owns
 response/degraded helpers; and `format.rs` owns shared escaping and scalar
 formatting. Pure page renderers live under `render/`: `mod.rs` (per-page
 dispatch), `layout.rs`,
@@ -83,8 +84,8 @@ generation, reload, and metrics-write facts come from the process-owned
 `RuntimeDiagnosticsSnapshot`. Grouped request dimensions are capped at 100
 keys where grouped projections are available, and hash columns, opaque
 summaries, raw bodies, credentials, and cache keys are never read for these
-views. A provider cache-hit rate remains null
-because its eligible-input denominator is not persisted. Metrics not owned by
+views. The payload publishes no hit-rate figure: it carries the canonical
+cache-read share and nothing named after a hit rate. Metrics not owned by
 the current runtime (such as outbound pool build/request counts) are rendered
 as not collected rather than as zero.
 
@@ -132,6 +133,137 @@ the embedded `rust/assets/dashboard/themes/*.toml` set parsed into CSS
 variables. Static assets carry explicit cache headers; failures to read
 dashboard data never block inference.
 
+### Public site appearance editor
+
+The administrator's `/admin/site` (“Public site content”) form owns the public appearance
+controls alongside site copy. Its theme picker offers **Public default**, **Match the console
+theme**, and then `rust/src/theme.rs::THEME_NAMES`. The three stored states are deliberate: an
+empty value renders `theme.rs::PUBLIC_DEFAULT_PALETTE`, `console` renders
+`[dashboard].theme`, and a bundled name renders that theme; a name that is none of them
+normalises to the public default. The public default is code-owned because a theme tuned for a
+dense console is not a reading surface, and an instance that was never edited must still ship a
+composed public face. A theme-projected neutral is capped at 12% saturation before it seeds
+anything; an operator's own stored colour is never capped.
+The color fields are `primary_color`, `accent_color`, `page_color`, `surface_color`,
+`surface_alt_color`, `text_color`, `muted_color`, and `border_color`: they control the primary
+action, accent links/actions, page canvas, card and tinted surfaces, body and muted text, and
+surface borders. The primary and accent baselines are the configured `[public_site]` values when
+set and the active public theme when not, which is what lets an instance that configured no
+brand colour render the designed accent; the other roles inherit from the active public theme. Each “Inherited baseline” hint names the
+color actually rendered, after readability adjustment. Clearing a field removes its override.
+
+The public renderer reads the stored appearance per request, so a save is live without a
+restart. `rust/src/theme.rs` owns the public palette projection and readability derivation;
+stored colors enter that same derivation as seeds rather than bypassing it.
+
+### Discovery metadata and the declared origin
+
+Every public page carries a meta description built from its own stored subtitle, or the
+branding intro when the subtitle is blank, or its title when both are: one bounded line,
+whitespace collapsed, cut on a character boundary. `rust/src/server/public_site.rs`'s
+`render_shell` takes a `PageIdentity` — title, description, and the page's own route — and
+emits the canonical and the Open Graph and Twitter tags only inside the
+`page.path.zip(site.origin.as_deref())` match, so a page without an origin states its
+description alone rather than a guessed URL.
+
+The origin is `ServerState::public_origin`, a projection of `[registration].base_url` with the
+trailing slash removed, where a leaf carrying whitespace or a control character counts as
+undeclared. It lives on the state rather than a request because the `Host` header is
+caller-controlled, so a canonical built from it would be a cache-poisoning vector for any
+proxy in front of the instance. `local_page_path` owns the mounted route per slug and
+`page_route` layers the operator's external legal document on top for links only, so a
+canonical and a sitemap entry always name this instance.
+
+The two discovery documents read no row beyond the page-enabled flags, so neither can fail
+into a `500`. `/site/robots.txt` allows `/site` and disallows the root — naming neither the
+console nor the API — and appends `Sitemap:` only when an origin exists; `/site/sitemap.xml`
+answers `404` without one, because a sitemap of relative URLs is invalid. `sitemap_paths`
+reads `PAGE_SLUGS` and `topic_path`, so the document cannot drift from the routes the router
+mounts. A registration page passes `PageIdentity::without_canonical`, since its query carries
+a one-time token a canonical would either drop or publish, and the favicon fallback is a
+code-owned digest on the same route as an operator icon because `img-src 'self'` would refuse
+an embedded one.
+
+### Plan authoring in the console
+
+`/admin/plans` is the primary authoring surface for a plan. Its create and edit forms post to
+`/admin/plans/create` and `/admin/plans/update`, which pass the CSRF check and the administrator
+fence and then call `CommercialPlanService` under `with_browser_admin_session`. No handler
+writes the plan tables directly: validation, the `plan.create`/`plan.update` audit rows, and the
+version bump stay single-sourced with the CLI, and the console's limit editor is the CLI's own
+`parse_limit_spec` grammar, so the two surfaces cannot drift. Stored limits round-trip back
+through that grammar, so an edit starts from what is stored instead of from a default. A
+rejected submission renders the service's refusal and leaves stored state unchanged.
+
+The public projection lives in `rust/src/public_site_content.rs`. `listed_plans` reads the
+listed plans with one `LEFT JOIN commercial_plan_limits` and groups in Rust; it selects neither
+`policy_profile_id` nor `enforcement`, so the page publishes the offer without the policy.
+`public_rates` reads the highest `billing_tariff_revisions` revision and aggregates per
+`model_id` alone — the maximum per component, `upper_bound` when the tuples disagree, and
+`free` only when every row is free — and it omits `provider_id`, because routing is load-based
+and a visitor cannot pick a cheaper provider. Both reads run per request; neither is cached,
+and neither has a configuration leaf or a second store.
+
+### Public page reads, revalidation, and cache exclusion
+
+Visitor-independent public pages compose their stored reads into bounded gate
+acquisitions instead of one acquisition per stored piece. `site_content` reads the stored
+site state, the fixed page set, and the operator's markdown page summaries inside one
+`Database` acquisition, and each owner keeps its own statement and its own fallback.
+`published_models` reads the operator's declaration, the durable catalog rows, the active
+tariff's rates, and, for a page that renders them, its bounded benchmark rows inside one
+acquisition; catalog `capabilities` and `source_metadata` JSON is parsed only for the
+catalog rows the rendered page reads — every published row for the directory, one row for
+a model page, the resolved pair for a comparison, and none for the sitemap — never for the
+whole catalog or the whole published set. A page combining the
+shell and the published set — the directory, a model page, and the comparison page — takes
+at most two acquisitions: one for `site_content` and one for `published_models`, with the
+model or comparison page's benchmark rows read inside the published-set acquisition. The
+pricing page takes its shell plus its two fresh projections on every request; neither
+`listed_plans` nor `public_rates` is cached, precomputed, or reused across requests.
+
+Eligible public HTML carries a fresh strong `ETag` and `Cache-Control: no-cache`: the
+landing page, documentation index and topics, model directory, model pages, comparison
+page, fixed informational pages, and operator markdown pages. The validator is derived
+from the exact fresh inputs that determine the document (stored site content, appearance,
+generation configuration, published offering, catalog facts, rates, benchmark rows, and
+the page's own query input such as the comparison pair). A matching `If-None-Match`
+answers `304` before rendering and keeps the public security headers; any input change
+changes the validator on the next request, with no TTL hiding an edit. Responses carrying
+per-request or session state keep no validator and no shared cache header: the pricing
+page, statistics page, registration and sign-in surfaces, member and console pages,
+assets, robots, and sitemap remain unconditional (assets keep their digest-qualified
+immutable rule).
+
+The validator also folds a code-owned presentation revision,
+`rust/src/public_site.rs::PUBLIC_PRESENTATION_REVISION`, over the public
+stylesheet and the public and member renderers. A stored-input or query change
+already alters the tag on the next request; a code-only presentation change
+now invalidates a visitor's old validator too, so a matching `If-None-Match`
+turns into a whole `200`. The revision is folded into `PageValidator::new`
+before the conditional check, so a matching request still answers `304` before
+rendering. The revision never reaches the palette: `theme_variables` keeps its
+52 variables, `public_palette` keeps reading the raw table, and every bundled
+theme's public palette digest stays pinned.
+
+Public presentation rules:
+
+- **Metric strip.** `.site-metrics` is one strip divided by hairlines, not
+  isolated cards. A phone renders two columns and an odd last metric spans
+  both columns; at desktop widths an eleven-metric strip becomes a four-column
+  grid so it never leaves a single-metric row. Label and value bottom-align,
+  and a wrapped unit label stays with its own value.
+- **Sticky first column.** `.site-table-wrap` keeps its width floor and
+  horizontal scroll, and its first column sticks at the inline start with the
+  existing surface and table-header tokens and hover treatment.
+- **Block links.** The model breadcrumb links, the directory row model links,
+  and the registration sign-in prompt reach 44px; prose links stay inline,
+  and only the standalone prompt carries `.site-block-link`.
+- **Display names.** `published_model_label` returns a display name only for
+  an identifier in the current published offering and otherwise returns the
+  identifier. The directory, model page, comparison page, statistics
+  leaderboard, and pricing rates read it, and the published set never changes.
+
 Legacy auth posture: `[dashboard].public` defaults to `true`, so ordinary
 pages and non-sensitive stats data in `legacy_unmigrated` deployments render
 without an API key. After identity initialization, dashboard pages and every
@@ -152,8 +284,46 @@ page, not a fragment.
   `DEFAULT_THEME`, so the page always resolves a complete variable set and
   never renders an invalid `var()`. The on-prem shells (`/usage`,
   `/admin/audit`, `/my-account`, `/my-account/models`, and the one-shot
-  personal-token page) use `dashboard_standalone_page()`; the one-shot token
-  page keeps its bare shell but still resolves the theme.
+  personal-token page) use `dashboard_standalone_page()`, which is exposed as
+  `pub(in crate::server)` only; the one-shot token page keeps its bare shell
+  but still resolves the theme.
+- **Console text projection.** The console theme stylesheet is built from
+  `theme.rs::console_theme_variables`. Every non-text declaration stays as the
+  theme wrote it, except a nav-hover surface moved away from the bar when no
+  single text colour clears both; each of the 19 text roles in
+  `CONSOLE_TEXT_ROLE_BACKGROUNDS` is moved to the nearest colour that clears
+  4.5:1 against every surface the role sits on. `theme_variables` stays the
+  raw seed/pill table and the public palette's only input, so the 52-variable
+  set and every public palette digest are unchanged.
+- **Buttons and forms.** A zero-specificity `:where(button)` rule gives every
+  ordinary console button the theme's button background, border, and text, a
+  pointer cursor, a 44px minimum height, and a focus ring; component rules
+  (`.filter-form button`, `.topnav-refresh`, `.topnav-burger`,
+  `.number-stepper-btn`, `.show-disabled-toggle`) keep their own treatment,
+  and the topbar refresh keeps its dense 32px box. `.form-stack`,
+  `.form-field`, and `.field-help` place a label above its control with help
+  below; `/admin/site` and the `/routing/policy` exposure control use them.
+- **Cards.** `.cards` is a two-column phone grid whose odd last card spans
+  both columns; the desktop grid stays auto-fit.
+- **Disclosures and empty states.** `/admin/site` keeps its settings form
+  visible and wraps each of the eight page editors in a closed native
+  `<details>` whose summary names the page; `/admin/timeseries` wraps its
+  grouped detail table in one `<details>` while the controls, chart, and
+  aggregate table stay visible. `.empty-row` gives `/admin/billing`'s four
+  tables a textual empty state when the store holds no row, never a
+  header-only body.
+- **Navigation row.** From 761px up `.topnav-menu` is one horizontally
+  scrollable row with a sticky `.topnav-links::after` edge cue in the
+  `--topbar-bg` surface; the theme selector is a sibling after the link
+  scroller so it never scrolls out of reach. Every destination is a 44px
+  target at every width; the burger is hidden above 761px and reveals all 24
+  destinations below it.
+- **Sticky table column.** The first column of `.table-scroll` sticks at the
+  inline start using the existing surface and table-header tokens and hover
+  treatment.
+- **Quiet surface.** The `body::before` scanline overlay and the
+  `.egg-background` watermark and its shapes are removed from the stylesheet
+  and the layout; no decorative pseudo-element or watermark SVG remains.
 - **Navigation chrome.** Operator pages render `DASHBOARD_NAVIGATION`, so
   an administrator always has a route back to the overview. Member pages for
   `/my-account`, `/my-account/models`, and `/usage` render the member set:
@@ -169,7 +339,7 @@ page, not a fragment.
   `--color-success` / `--color-warning` / `--color-error` / `--color-info` /
   `--text-muted` tokens, moved to a lightness that clears WCAG AA (4.5:1)
   against `--card-bg`, and placed on a lightness ladder so two roles never
-  collapse onto one colour. The guard in `theme.rs` measures the values the
+  collapse onto one colour. The guard in `rust/src/theme.rs` measures the values the
   server serves, so a theme change cannot silently invalidate it, and it
   rejects a deliberately failing colour.
 - **Chart surface.** The chart loading path ends in a rendered chart or an
@@ -189,6 +359,24 @@ page, not a fragment.
 - **Usage cap.** The usage queries apply `USAGE_ROW_CAP` rows, and the page
   derives its truncation disclosure from that same cap, so a truncated table
   says so.
+
+### Public member surface
+
+The signed-in member's pages (`server/member_surface.rs`) render in the public
+design language with the public stylesheet and no console stylesheet, and carry
+no validator. Every member-visible count and token figure is grouped through
+`public_site::group_digits`, every USD amount goes through
+`dashboard::format_microdollar_usd`, and no member-visible label says
+"microdollar"; an absent value reads a dash. The request log renders
+`REQUEST_LOG_PAGE_SIZE` (25) rows per page with the same `Older requests`
+cursor link above and below the table, keeping the member scope, the
+logical-request predicate, and the fixed columns. The password form places its
+label above the control, states `Use at least 12 characters.` in a
+`.field-help` line tied to `new_password` by `aria-describedby`, and has no
+confirmation field. The client-configuration page carries an index of eleven
+links above eleven native `<details>` blocks; all eleven targets, snippets,
+the `EGGPOOL_API_KEY` name, the declared origin, and the standalone links
+remain, and toggling needs no script.
 
 The retired surface is guarded: the stylesheet selectors and the script
 exports that no renderer produces are listed in `rust/src/server/dashboard/tests.rs`
@@ -226,7 +414,9 @@ projection and uses the selected embedded theme palette.
 
 Some fields from the retired renderer have no corresponding current source.
 Request-shaping/compression policy, provider cache-hit denominators, account
-budget status, and a missing live account health snapshot remain unavailable.
+budget status, and a missing live account health snapshot remain unavailable;
+with no persisted eligible-input denominator, the payload publishes no
+hit-rate figure at all.
 Model routing priority comes from the active generation's provider
 configuration. Renderers preserve an explicit unknown value;
 they do not infer these facts from request counts, model ordering, or an
@@ -266,12 +456,12 @@ materialized copy of that predicate, so the derivation reads the protocol
 columns and the copy stays redundant rather than authoritative. The native
 count is the total minus the transcoded count.
 
-**Cache read ratio.** One denominator serves the overview page and the
-summary JSON: `cache_read / (input + cache_read + cache_write)`. The
-dashboard counts "input tokens" without the cache counters, so the total
-input tokens a provider was asked to read are the fresh input plus the
-tokens it served from cache plus the tokens it wrote to cache. The ratio is
-`None` when that denominator is zero.
+**Cache-read share.** The overview, summary JSON, account/model tables, and
+cache page use the shared projection: cache reads divided by uncached input
+plus cache reads. Cache writes are excluded. Rows predating the canonical
+input-token convention retain their earlier convention, so a mixed window
+can understate the share; a zero prompt-token denominator remains empty in
+the account/model tables.
 
 **Time to first token.** Both timeseries endpoints read the raw `requests`
 table and average the first-byte duration over the streamed rows that carry

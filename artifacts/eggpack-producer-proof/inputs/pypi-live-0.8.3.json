@@ -1,0 +1,25 @@
+{
+  "info": {
+    "version": "0.8.3"
+  },
+  "urls": [
+    {
+      "filename": "eggpool-0.8.3-py3-none-macosx_11_0_arm64.whl",
+      "digests": {
+        "sha256": "b136f2ce4bd97086ed29f3c52480b45cca182532bb7ee2c19c2f97e2e6b1e40a"
+      }
+    },
+    {
+      "filename": "eggpool-0.8.3-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+      "digests": {
+        "sha256": "d30a3b3265b302e7499843b8f8ceca66480060f0bcdadb51c5d36f95acdd993f"
+      }
+    },
+    {
+      "filename": "eggpool-0.8.3-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "digests": {
+        "sha256": "5680185034a6086da16ef2ae0830133d691eafc8b6a4c7371a625077d3788894"
+      }
+    }
+  ]
+}

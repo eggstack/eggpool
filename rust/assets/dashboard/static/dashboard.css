@@ -46,49 +46,27 @@ body {
   line-height: 1.45;
 }
 
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background: repeating-linear-gradient(
-    to bottom,
-    rgb(255 255 255 / 0.025),
-    rgb(255 255 255 / 0.025) 1px,
-    transparent 1px,
-    transparent 4px
-  );
-  mix-blend-mode: screen;
-  opacity: 0.35;
-  z-index: 2;
+/* The theme's own link colour, for every link the console renders.
+   The stylesheet had no default rule for an anchor: only `table.data td a`
+   and `.show-disabled-toggle` were styled, so every other in-content link
+   fell back to the browser's blue. That blue is about 2.1:1 against the dark
+   bundled themes and below the 4.5:1 text floor. The theme already publishes
+   `--link-color` and `--link-color-hover` for exactly this. */
+a {
+  color: var(--link-color);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
 }
 
-.egg-background {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 0;
-  opacity: 0.55;
+a:hover,
+a:focus-visible {
+  color: var(--link-color-hover);
 }
 
-.shape {
-  fill: color-mix(in srgb, var(--page-bg) 85%, var(--page-text) 15%);
-  stroke: color-mix(in srgb, var(--page-bg) 55%, var(--page-text) 45%);
-  stroke-width: 5;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-}
-
-.thin {
-  fill: none;
-  stroke: color-mix(in srgb, var(--page-bg) 55%, var(--page-text) 45%);
-  stroke-width: 3;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
+a:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 
 header.topbar {
@@ -102,11 +80,9 @@ header.topbar {
   border-bottom: 1px solid var(--topbar-border);
   box-shadow: 0 1px 0 var(--page-border);
   /* Sticky to the top of the viewport on desktop so the nav stays
-     reachable while scrolling long tables.  Positioned above the
-     `.egg-background` watermark (z-index 0), the `body::before`
-     scanline overlay (z-index 2), and any panel content.  On phones
-     the topbar wraps to multiple lines so we still anchor it to the
-     top — the height adapts naturally because sticky reserves the
+     reachable while scrolling long tables, above any panel content.  On
+     phones the topbar wraps to multiple lines so we still anchor it to
+     the top — the height adapts naturally because sticky reserves the
      element's full flow height. */
   position: sticky;
   top: 0;
@@ -145,7 +121,14 @@ nav.topnav {
   max-width: 100%;
 }
 
+/* Every destination is a 44px-tall target at every width, including the
+   compact desktop row: the row scrolls horizontally instead of growing a
+   second line, so the height costs no horizontal room. The label centres
+   vertically; the topbar's own controls keep their pointer metrics. */
 nav.topnav a {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
   color: var(--nav-text);
   text-decoration: none;
   padding: 0.35rem 0.7rem;
@@ -403,6 +386,25 @@ h3 {
   overflow-y: visible;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-inline: contain;
+}
+
+/* A wide table keeps its first cell in view while the rest scrolls, so a
+   row's identity — the model, account, or member it belongs to — is still
+   on screen when its last column is read. The sticky cell takes the panel
+   surface and, in the header, the table header fill, so cells scrolling
+   behind it never show through. A tooltip inside the scroller paints at
+   z-index 10, above this cell's z-index 1, so the column never covers one. */
+.table-scroll > table.data th:first-child,
+.table-scroll > table.data td:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--card-bg);
+  z-index: 1;
+}
+
+.table-scroll > table.data th:first-child {
+  background: var(--table-header-bg);
+  z-index: 2;
 }
 
 
@@ -745,6 +747,125 @@ td.operator-disabled {
   cursor: pointer;
 }
 
+/* Generic themed form controls.
+
+   The console stylesheet themes the controls that belong to a named
+   component — the period selector, the filter form, the number stepper —
+   but a form that renders a bare <input> or <textarea> fell through to the
+   browser's native control. On a dark theme that native control is a white
+   box: the public site editor, which is nothing but text entry, was a panel
+   of white rectangles. These rules give every plain control the theme's own
+   colours.
+
+   Checkboxes and radio buttons are excluded because the browser draws their
+   own widget, and hidden inputs are excluded because they are not rendered
+   at all.
+
+   The selector list is wrapped in :where() so this rule carries no
+   specificity. A bare `input:not([type="checkbox"])` would outrank
+   `.filter-form input` and `.number-stepper > input[type="number"]`,
+   because each :not() adds its attribute argument to the specificity, so
+   the generic rule would quietly restyle the controls that already have a
+   component treatment. A zero-specificity rule is outranked by every
+   component rule, so a control that has a treatment keeps it and a bare
+   control still gets the theme. */
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])),
+:where(textarea),
+:where(select) {
+  font: inherit;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--card-border);
+  border-radius: 2px;
+  background: var(--card-bg);
+  color: var(--page-text);
+}
+
+/* Generic themed buttons.
+
+   The stylesheet themed every control that belonged to a named component —
+   the period selector, the filter form, the stepper, the topbar controls —
+   but a bare <button> fell through to the browser's native control: a 21px
+   grey rectangle on every theme, measured on every operator route.
+
+   The selector is wrapped in :where() so this rule carries no
+   specificity. A component rule (.filter-form button, .topnav-refresh,
+   .topnav-burger, .number-stepper-btn, .show-disabled-toggle) outranks
+   it, so a control that has a treatment keeps it and a bare button still
+   gets the theme. The 44px minimum height is the fingertip target the rest
+   of the stylesheet already holds; the topbar's own controls keep their
+   denser pointer metrics through their own rules. */
+:where(button) {
+  font: inherit;
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--button-border);
+  border-radius: 2px;
+  background: var(--button-bg);
+  color: var(--page-text);
+  cursor: pointer;
+  min-height: 44px;
+}
+
+:where(button):hover {
+  background: var(--button-bg-hover);
+}
+
+:where(button):focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+/* Shared form-field layout.
+
+   A field is a label above its control with the help line below it, and a
+   stack is a column of fields. Every editor that used to place its label and
+   control inline — the public site settings, the page editors, the routing
+   policy exposure control — puts the pair in .form-field, so the label never
+   scrolls out of the control's column and the control can take the full
+   width of a narrow panel. The help line is .field-help: muted text under
+   the control it describes. */
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.form-field > label {
+  display: block;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.form-field > input,
+.form-field > select,
+.form-field > textarea,
+.form-field > label > input,
+.form-field > label > select,
+.form-field > label > textarea {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.field-help {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  resize: vertical;
+}
+
 /* Number stepper — themed -/+ boxes flanking the input on the traces
    page.  Visually replaces the browser's native spinner buttons
    (which sit stacked on the right and can't be themed to look like
@@ -840,6 +961,14 @@ label.trace-limit {
   color: var(--text-muted);
   font-style: italic;
   padding: 0.75rem 0;
+}
+
+/* An empty table row: the one cell that says the table has no row to show.
+   It reads as prose, not as a value, so it takes the muted colour and the
+   italic face the other empty placeholders already use. */
+.empty-row {
+  color: var(--text-muted);
+  font-style: italic;
 }
 
 /* `.num` marks a numeric cell. Tabular figures keep the digits aligned down a
@@ -1010,7 +1139,7 @@ table.data.compact td {
 .topnav-menu {
   display: none;
   flex-direction: row;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 0.5rem;
   width: auto;
   margin-top: 0;
@@ -1074,6 +1203,19 @@ table.data.compact td {
     grid-template-columns: 1fr;
   }
 
+  /* The cards lay out two per row on a phone. `auto-fit` with a 190px floor
+     put every tile in one 366px column once the panel was narrower than
+     about 395px, so the overview's twenty tiles became a 4,337px page. An odd
+     last card spans both columns so it cannot sit alone in a half row. */
+  .cards,
+  .cards.system-health {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cards > .card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
   .chart-container { height: 280px; }
   .timeseries-controls label { flex: 1 1 calc(50% - 0.5rem); }
 
@@ -1114,16 +1256,23 @@ table.data.compact td {
   .topnav-menu {
     display: none;
     flex-direction: column;
-    /* The base rule wraps because the desktop menu is a row that must break
-       onto a second line. Inherited into this column, `wrap` means the
-       opposite: once the menu is height-constrained, flex starts a *new
-       column beside* the last item that fit — which is how the theme picker
-       ended up beside the links and clipped. */
     flex-wrap: nowrap;
     align-items: stretch;
     gap: 0.25rem;
     width: 100%;
     margin-top: 0.5rem;
+  }
+
+  /* The links stack full-width inside the dropdown. They sit in their own
+     wrapper so the desktop row can scroll them while the theme picker stays
+     at its end, and so this column keeps the picker in its bottom slot. */
+  .topnav-links {
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 0.25rem;
+    width: 100%;
   }
 
   nav.topnav.topnav-open .topnav-menu {
@@ -1181,6 +1330,16 @@ table.data.compact td {
   /* The brand wordmark is the page's "go home" control; at the base 24px it
      clears the pointer minimum but not the touch one. */
   header.topbar h1 a {
+    min-height: 44px;
+  }
+
+  /* The sign-in form is a bare <form>: it carries none of the .filter-form
+     hooks, so the narrow-width target rules above never reached its inputs
+     or its submit button. At 320-430px a 36px input and a 21px button are
+     below the 44px a fingertip needs, so the sign-in surface grows its own
+     rule rather than widening every bare form in the console. */
+  .signin-form input,
+  .signin-form button {
     min-height: 44px;
   }
 
@@ -1292,19 +1451,53 @@ table.data.compact td {
   .topnav-menu {
     display: flex;
     flex-direction: row;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    align-items: center;
     gap: 0.5rem;
     width: auto;
     margin-top: 0;
     /* A zero flex-basis is required here, not `auto`. With `flex: 1 1 auto`
-       the menu's hypothetical main size is its full content width (16 links
-       plus the theme selector), which exceeds the topbar, so `flex-wrap`
-       broke the line *before* any shrinking happened — the menu took a line
-       by itself and the refresh button wrapped onto a row of its own. With
-       a 0% basis both items fit on the first line; the menu then grows into
-       the free space and wraps its own trailing items internally. */
+       the menu's hypothetical main size is its full content width (24 links
+       plus the theme selector), which exceeds the topbar, so the refresh
+       button wrapped onto a row of its own. With a 0% basis both items fit
+       on the first line; the menu then takes the free space and keeps the
+       links in one scrollable row. */
     flex: 1 1 0%;
     min-width: 0;
+  }
+
+  /* The destinations scroll in one row while the theme picker stays at the
+     end of it, so the picker never scrolls out of reach. Wrapping the
+     group put the topbar on two rows and pushed the document 212px past a
+     1280px viewport; one scrollable row keeps the topbar height fixed at
+     every width above the burger breakpoint and removes no destination. */
+  .topnav-links {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    gap: 0.5rem;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-inline: contain;
+  }
+
+  /* The continuation cue: a fade in the bar's own surface that sticks to
+     the right edge of the scrollport while links continue past it. It is
+     its own flex item after the last link, so at the end of the row it
+     covers nothing reachable and is invisible against the bar. */
+  .topnav-links::after {
+    content: "";
+    position: sticky;
+    right: 0;
+    flex: 0 0 1.5rem;
+    background: linear-gradient(
+      to right,
+      transparent,
+      var(--topbar-bg)
+    );
+    pointer-events: none;
   }
 
   /* The refresh button is a sibling of the menu, so it must never be the
@@ -1359,28 +1552,19 @@ table.data.compact td {
   }
 }
 
-/* ---- Wide: one line for links, theme picker, and reload button ----
+/* ---- Very wide: tighter navigation gap ----
 
-   `nowrap` is the last step, layered on the compact metrics above. It is not
-   the breakpoint where the bar becomes a single row — it is where forcing one
-   stops costing more height than wrapping does.
-
-   The tier used to start at 1280px because thirteen links plus the picker needed
-   ~1360px to fit one row, and between 1280 and 1359 the bar measured 88px with
-   `nowrap` against 129px with the wrap inherited from the 761px block. The
-   on-prem user-access navigation then added Users, Profiles, Usage, and My
-   Account, so the group is sixteen links and no longer fits at 1280px: measured
-   on a 1280x800 viewport the document scrolled 212px past the viewport with
-   `nowrap`, which is the common laptop width this tier was sized for. The tier
-   now starts at 1560px, above the 1520px the group actually needs, and the
-   1280-1559 range keeps the inherited wrap. */
+   The navigation is one horizontally scrollable row from the burger
+   breakpoint up (see the 761px block), so the topbar is a single row at
+   every width above 761px and the links scroll instead of wrapping. This
+   tier only tightens the gap between the links, so more of the row is
+   visible before it scrolls. */
 @media (min-width: 1560px) {
   nav.topnav {
     flex-wrap: nowrap;
   }
 
   .topnav-menu {
-    flex-wrap: nowrap;
     gap: 0.25rem;
   }
 }
@@ -1841,8 +2025,8 @@ nav.topnav [data-tooltip]::before {
 /* Print.
 
    The dashboard is read on screen, but an operator does print the usage and
-   account tables. The page chrome — the sticky topbar, the decorative
-   watermark and the themed surfaces — costs ink and pushes the tables onto a
+   account tables. The page chrome — the sticky topbar and the themed
+   surfaces — costs ink and pushes the tables onto a
    second sheet, so the print rules drop the chrome and force the content to
    black on white. The theme's own variables stay in the cascade, so a rule
    that hardcodes a colour is the only thing that can fight this. */
@@ -1853,9 +2037,7 @@ nav.topnav [data-tooltip]::before {
     color: #000000 !important;
   }
 
-  /* The decorative watermark and the overlay behind it. */
-  .egg-background,
-  body::before,
+  /* The overlay behind the page. */
   body::after {
     display: none !important;
   }

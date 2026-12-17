@@ -9,6 +9,9 @@ use axum::{
 use serde::Deserialize;
 use std::net::IpAddr;
 
+#[path = "../public_geo.rs"]
+pub(super) mod public_geo;
+
 /// The member landing page. A member who signs in lands here rather than on a
 /// bare password form, so the member surface is reachable without knowing a
 /// URL. The path is registered next to the other `/account` routes.
@@ -38,28 +41,42 @@ pub(super) async fn login_page(
     peer: Option<Extension<eggserve_server::interop::ConnectionInfoExt>>,
 ) -> Response {
     let connection = peer.as_ref().map(|extension| &extension.0.0);
-    let (status, html) = login_page_for_transport(connection, &headers, &state.server);
-    if status == StatusCode::FORBIDDEN {
+    if !web_auth_transport_allowed(connection, &headers, &state.server) {
         state.record_security_event(
             crate::security_events::SecurityEventCode::TransportRejected,
             crate::security_events::SecurityEventOutcome::Refused,
             crate::security_events::SecurityPrincipalKind::Anonymous,
             None,
         );
+        let html = if public_member_surface(&state.server) {
+            member_surface::sign_in_document(
+                &state,
+                "Secure sign-in required",
+                &member_surface::transport_refusal_body(),
+            )
+            .await
+        } else {
+            unsafe_login_transport_html()
+        };
+        return sign_in_response(&state.server, StatusCode::FORBIDDEN, html);
     }
-    sign_in_response(status, html)
+    let html = if public_member_surface(&state.server) {
+        member_surface::sign_in_document(&state, "Sign in", &member_surface::sign_in_body(None))
+            .await
+    } else {
+        login_html(None)
+    };
+    sign_in_response(&state.server, StatusCode::OK, html)
 }
 
-fn login_page_for_transport(
-    connection: Option<&eggserve_primitives::connection_info::ConnectionInfo>,
-    headers: &HeaderMap,
-    server: &ServerState,
-) -> (StatusCode, String) {
-    if web_auth_transport_allowed(connection, headers, server) {
-        (StatusCode::OK, login_html(None))
-    } else {
-        (StatusCode::FORBIDDEN, unsafe_login_transport_html())
-    }
+/// Whether this instance serves its member surface as part of the public
+/// product.
+///
+/// The deployment profile decides. An operator-public instance has a public
+/// surface, and a member's pages belong to it; a closed instance mounts no
+/// public surface at all, so its member pages keep the console shell.
+fn public_member_surface(server: &ServerState) -> bool {
+    server.deployment_profile.is_operator_public()
 }
 
 /// The refusal shown when the connection is neither local nor fronted by a
@@ -68,17 +85,18 @@ fn login_page_for_transport(
 /// It names the SSH port forward and the reverse-proxy path because that text
 /// is operator-facing documentation of the supported ways to reach the console,
 /// not a generic error, and it never asks for a credential.
-fn unsafe_login_transport_html() -> String {
-    session_document(
-        "Secure sign-in required",
-        &format!(
-            "<p class=\"status\" role=\"alert\">{}</p>\
-             <p>This connection is not local and is not protected by a trusted HTTPS proxy. EggPool did not request a username or password.</p>\
-             <p>For a solo headless device, use an SSH port forward such as <code>ssh -L 11300:127.0.0.1:11300 operator@device</code> and open <code>http://127.0.0.1:11300/login</code>.</p>\
-             <p>For a team server, use an operator-managed HTTPS reverse proxy or VPN.</p>",
-            html_escape("Browser sign-in requires HTTPS or loopback.")
-        ),
+fn unsafe_login_transport_body() -> String {
+    format!(
+        "<p class=\"status\" role=\"alert\">{}</p>\
+         <p>This connection is not local and is not protected by a trusted HTTPS proxy. EggPool did not request a username or password.</p>\
+         <p>For a solo headless device, use an SSH port forward such as <code>ssh -L 11300:127.0.0.1:11300 operator@device</code> and open <code>http://127.0.0.1:11300/login</code>.</p>\
+         <p>For a team server, use an operator-managed HTTPS reverse proxy or VPN.</p>",
+        html_escape("Browser sign-in requires HTTPS or loopback.")
     )
+}
+
+fn unsafe_login_transport_html() -> String {
+    session_document("Secure sign-in required", &unsafe_login_transport_body())
 }
 
 pub(super) async fn login_submit(
@@ -96,7 +114,17 @@ pub(super) async fn login_submit(
             crate::security_events::SecurityPrincipalKind::Anonymous,
             None,
         );
-        return sign_in_response(StatusCode::FORBIDDEN, unsafe_login_transport_html());
+        let html = if public_member_surface(&state.server) {
+            member_surface::sign_in_document(
+                &state,
+                "Secure sign-in required",
+                &member_surface::transport_refusal_body(),
+            )
+            .await
+        } else {
+            unsafe_login_transport_html()
+        };
+        return sign_in_response(&state.server, StatusCode::FORBIDDEN, html);
     }
     if !same_origin(&headers, secure) {
         state.record_security_event(
@@ -106,9 +134,11 @@ pub(super) async fn login_submit(
             None,
         );
         return sign_in_failure(
+            &state,
             StatusCode::FORBIDDEN,
             "Cross-origin sign-in is not allowed.",
-        );
+        )
+        .await;
     }
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
     // The account bucket is a hard refusal consulted before the credential
@@ -122,13 +152,15 @@ pub(super) async fn login_submit(
             None,
         );
         return sign_in_failure(
+            &state,
             StatusCode::TOO_MANY_REQUESTS,
             "Sign-in failed. Try again later.",
-        );
+        )
+        .await;
     }
     let access_state = match crate::identity::access_state(&state.database).await {
         Ok(access_state) => access_state,
-        Err(_) => return sign_in_unavailable(),
+        Err(_) => return sign_in_unavailable(&state).await,
     };
     if !matches!(access_state.as_str(), "admin_initialized" | "managed") {
         return no_store(
@@ -148,7 +180,12 @@ pub(super) async fn login_submit(
             crate::security_events::SecurityPrincipalKind::Anonymous,
             None,
         );
-        return sign_in_failure(StatusCode::UNAUTHORIZED, "Invalid username or password.");
+        return sign_in_failure(
+            &state,
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password.",
+        )
+        .await;
     };
     // A successful credential check clears the account's failure bucket, so a
     // run of failures that does not end in a successful sign-in is what
@@ -159,7 +196,7 @@ pub(super) async fn login_submit(
     crate::web_session::clear_login_failures(&form.username);
     let session = match crate::web_session::issue(&state.database, &user.id).await {
         Ok(session) => session,
-        Err(_) => return sign_in_unavailable(),
+        Err(_) => return sign_in_unavailable(&state).await,
     };
     state.record_security_event(
         crate::security_events::SecurityEventCode::SignInSucceeded,
@@ -193,9 +230,105 @@ pub(super) async fn login_submit(
 /// It links only the member destinations and exposes no administrative route
 /// and no administrative datum.
 pub(super) async fn member_landing_page(
+    State(state): State<AppState>,
     Extension(principal): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
 ) -> Response {
-    session_html_response(StatusCode::OK, member_landing_html(&principal.username))
+    if !member_surface::public_member_page(&state, &principal.role) {
+        return session_html_response(StatusCode::OK, member_landing_html(&principal.username));
+    }
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&principal, token))
+        .unwrap_or_default();
+    let models = member_model_count(&state, &principal.user_id).await;
+    let credentials =
+        match crate::identity::list_user_credentials(&state.database, &principal.user_id).await {
+            Ok(credentials) => credentials,
+            Err(_) => {
+                return member_error_response(
+                    &state,
+                    &principal,
+                    &csrf,
+                    "Account details unavailable.",
+                )
+                .await;
+            }
+        };
+    let budgets = crate::user_budget::UserBudgetService::new(state.database.clone());
+    let usage = match budgets
+        .usage(
+            &principal.user_id,
+            "0000-01-01",
+            crate::user_budget::USAGE_ROW_CAP as u16,
+        )
+        .await
+    {
+        Ok(usage) => usage,
+        Err(_) => {
+            return member_error_response(&state, &principal, &csrf, "Usage unavailable.").await;
+        }
+    };
+    let allowance = match budgets.current_allowance(&principal.user_id).await {
+        Ok(allowance) => allowance,
+        Err(_) => {
+            return member_error_response(&state, &principal, &csrf, "Usage unavailable.").await;
+        }
+    };
+    let body = member_surface::overview_body(
+        &principal.username,
+        models,
+        credentials.len(),
+        &usage,
+        &allowance,
+    );
+    let page = member_surface::MemberPage {
+        title: "Your account",
+        description: "Your own models, credentials, usage, and remaining allowance.",
+        body,
+        active: "overview",
+        csrf: &csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
+        StatusCode::OK,
+        member_surface::member_document(&state, &page).await,
+    )
+}
+
+/// How many models the member's own profile permits.
+///
+/// A member whose instance runs no model policy has no figure rather than a
+/// zero: the models page is where the instance's reason is stated.
+async fn member_model_count(state: &AppState, user_id: &str) -> Option<usize> {
+    let lease = state.runtime.acquire().await.ok()?;
+    let inference = lease.generation().inference();
+    let policy = inference.model_policy_service()?;
+    let snapshot = policy.snapshot(user_id).await.ok()?;
+    Some(inference.authorized_discovery_model_ids(&snapshot).len())
+}
+
+/// The member surface's error document.
+///
+/// A read that fails fails the page. It never renders a page that states a
+/// figure the instance could not read.
+async fn member_error_response(
+    state: &AppState,
+    principal: &crate::web_session::Principal,
+    csrf: &str,
+    message: &str,
+) -> Response {
+    let page = member_surface::MemberPage {
+        title: "Unavailable",
+        description: "This page could not be read.",
+        body: member_surface::member_error_body(message),
+        active: "",
+        csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        member_surface::member_document(state, &page).await,
+    )
 }
 
 pub(super) fn member_landing_html(username: &str) -> String {
@@ -229,29 +362,98 @@ pub(super) fn member_refusal_html() -> String {
     )
 }
 
+/// The refusal a non-administrator receives for an administrative path.
+///
+/// On an operator-public instance the refusal is part of the public product,
+/// so it carries the brand and a route back to the member's own surface.
+pub(super) async fn member_refusal_response(
+    state: &AppState,
+    principal: &crate::web_session::Principal,
+    headers: &HeaderMap,
+) -> Response {
+    if !member_surface::public_member_page(state, &principal.role) {
+        return session_html_response(StatusCode::FORBIDDEN, member_refusal_html());
+    }
+    let csrf = crate::web_session::csrf_cookie_value(headers)
+        .filter(|token| crate::web_session::verify_csrf(principal, token))
+        .unwrap_or_default();
+    let page = member_surface::MemberPage {
+        title: "Administrator access required",
+        description: "Your account does not have access to the administrator console.",
+        body: member_surface::admin_refusal_body(),
+        active: "",
+        csrf: &csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
+        StatusCode::FORBIDDEN,
+        member_surface::member_document(state, &page).await,
+    )
+}
+
 pub(super) async fn account_page(
+    State(state): State<AppState>,
     Extension(principal): Extension<crate::web_session::Principal>,
     headers: HeaderMap,
 ) -> Response {
     let csrf = crate::web_session::csrf_cookie_value(&headers)
         .filter(|token| crate::web_session::verify_csrf(&principal, token));
     let csrf = csrf.unwrap_or_default();
-    session_html_response(
+    if !member_surface::public_member_page(&state, &principal.role) {
+        return session_html_response(
+            StatusCode::OK,
+            account_document(
+                &state.server,
+                &principal.username,
+                principal.must_change_password,
+                &csrf,
+                principal.role == "admin",
+            ),
+        );
+    }
+    let body = member_surface::password_body(&csrf, principal.must_change_password);
+    let page = member_surface::MemberPage {
+        title: "Password",
+        description: "Change the password you use to sign in to this instance.",
+        body,
+        active: "password",
+        csrf: &csrf,
+        username: &principal.username,
+    };
+    public_session_html_response(
         StatusCode::OK,
-        account_html(
-            &principal.username,
-            principal.must_change_password,
-            &csrf,
-            principal.role == "admin",
-        ),
+        member_surface::member_document(&state, &page).await,
     )
 }
 
-/// The account page.
+/// The account document for the signed-in principal.
+///
+/// An administrator gets the console shell with the configured dashboard
+/// theme, so the account page carries the same topbar and navigation as the
+/// rest of the console. A non-administrator keeps the bare session document;
+/// the public member surface is a separate branch and never reaches here.
+fn account_document(
+    server: &ServerState,
+    username: &str,
+    forced: bool,
+    csrf: &str,
+    admin: bool,
+) -> String {
+    let body = account_html(username, forced, csrf, admin);
+    if admin {
+        super::dashboard::dashboard_standalone_page("Account", "", &server.dashboard_theme, &body)
+    } else {
+        session_document("Account", &body)
+    }
+}
+
+/// The account page body.
 ///
 /// An administrator is pointed back at the dashboard overview; a member is
 /// pointed at the member surface, so a signed-in member always has a way
-/// onward that does not require knowing a URL.
+/// onward that does not require knowing a URL. The password form states the
+/// existing 12-character minimum beside the new-password field, and the two
+/// forms share the console's form-field and form-stack layout.
 fn account_html(username: &str, forced: bool, csrf: &str, admin: bool) -> String {
     let username = html_escape(username);
     let notice = if forced {
@@ -264,19 +466,8 @@ fn account_html(username: &str, forced: bool, csrf: &str, admin: bool) -> String
     } else {
         "<p><a href=\"/my-account\">My account</a> &middot; <a href=\"/my-account/models\">My models</a> &middot; <a href=\"/usage\">Usage</a></p>"
     };
-    session_document(
-        "Account",
-        &format!(
-            "<p>Signed in as {username}.</p>{notice}{navigation}\
-             <form method=\"post\" action=\"/account/password\">\
-             <label>Current password <input type=\"password\" name=\"current_password\" autocomplete=\"current-password\" required></label>\
-             <label>New password <input type=\"password\" name=\"new_password\" autocomplete=\"new-password\" minlength=\"12\" maxlength=\"1024\" required></label>\
-             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <button type=\"submit\">Change password</button></form>\
-             <form method=\"post\" action=\"/logout\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <button type=\"submit\">Log out</button></form>"
-        ),
+    format!(
+        r#"<p>Signed in as {username}.</p>{notice}{navigation}<div class="form-stack"><form method="post" action="/account/password"><div class="form-field"><label for="current_password">Current password</label><input type="password" id="current_password" name="current_password" autocomplete="current-password" required></div><div class="form-field"><label for="new_password">New password</label><input type="password" id="new_password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required aria-describedby="new_password_help"><p class="field-help" id="new_password_help">Use at least 12 characters.</p></div><input type="hidden" name="csrf" value="{csrf}"><button type="submit">Change password</button></form><form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf}"><button type="submit">Log out</button></form></div>"#
     )
 }
 
@@ -426,6 +617,19 @@ pub(super) fn throttle_peer_ip(
     headers: &HeaderMap,
     server: &ServerState,
 ) -> Option<IpAddr> {
+    trusted_client_ip(connection, headers, server)
+}
+
+/// Resolve the client address using the throttle's trusted-proxy rule.
+///
+/// A forwarded address is considered only for a socket peer that is one of
+/// the configured literal trusted proxies. Ambiguous or invalid forwarding
+/// falls back to the peer, matching the existing throttle behavior.
+pub(super) fn trusted_client_ip(
+    connection: Option<&eggserve_primitives::connection_info::ConnectionInfo>,
+    headers: &HeaderMap,
+    server: &ServerState,
+) -> Option<IpAddr> {
     let peer = connection
         .and_then(|connection| connection.remote_addr)
         .map(|address| address.ip())?;
@@ -440,6 +644,14 @@ pub(super) fn throttle_peer_ip(
         return Some(peer);
     }
     Some(value.trim().parse().unwrap_or(peer))
+}
+
+pub(super) fn request_country(
+    connection: Option<&eggserve_primitives::connection_info::ConnectionInfo>,
+    headers: &HeaderMap,
+    server: &ServerState,
+) -> Option<&'static str> {
+    trusted_client_ip(connection, headers, server).and_then(public_geo::country_for)
 }
 
 fn trusted_proxy(peer: IpAddr, server: &ServerState) -> bool {
@@ -592,7 +804,7 @@ fn login_html(message: Option<&str>) -> String {
         "Sign in",
         &format!(
             "{message}\
-             <form method=\"post\" action=\"/login\">\
+             <form class=\"signin-form\" method=\"post\" action=\"/login\">\
              <label>Username <input name=\"username\" autocomplete=\"username\" required></label>\
              <label>Password <input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label>\
              <button type=\"submit\">Sign in</button></form>"
@@ -613,8 +825,18 @@ fn account_error_html(message: &str) -> String {
 }
 
 /// One presentation for every sign-in failure.
-fn sign_in_failure(status: StatusCode, message: &str) -> Response {
-    sign_in_response(status, sign_in_failure_html(message))
+async fn sign_in_failure(state: &AppState, status: StatusCode, message: &str) -> Response {
+    let html = if public_member_surface(&state.server) {
+        member_surface::sign_in_document(
+            state,
+            "Sign in",
+            &member_surface::sign_in_body(Some(message)),
+        )
+        .await
+    } else {
+        sign_in_failure_html(message)
+    };
+    sign_in_response(&state.server, status, html)
 }
 
 /// The document every sign-in failure renders: the shared document with a
@@ -627,13 +849,34 @@ fn sign_in_failure_html(message: &str) -> String {
 /// middleware returns before it applies the `no-store` header that every
 /// session-authenticated response carries. The sign-in surface must set the
 /// header itself.
-fn sign_in_response(status: StatusCode, html: String) -> Response {
+///
+/// The sign-in page is the public product's front door on an operator-public
+/// instance, and it is script-free, so it is served under the public content
+/// security policy there: the browser refuses to run a script on it even if
+/// one were introduced by mistake. A closed instance keeps the console's own
+/// policy, because the console's document loads the console's own stylesheet
+/// and script.
+fn sign_in_response(server: &ServerState, status: StatusCode, html: String) -> Response {
+    if public_member_surface(server) {
+        return public_session_html_response(status, html);
+    }
     session_html_response(status, html)
 }
 
 pub(super) fn session_html_response(status: StatusCode, html: String) -> Response {
     let mut response = (status, Html(html)).into_response();
     super::dashboard::apply_html_security_headers(&mut response);
+    no_store(response)
+}
+
+/// A session page of the public member surface.
+///
+/// The member surface carries no client program, so it is served under the
+/// public content security policy: the browser refuses to run a script on
+/// it even if one were introduced by mistake.
+pub(super) fn public_session_html_response(status: StatusCode, html: String) -> Response {
+    let mut response = (status, Html(html)).into_response();
+    super::dashboard::apply_public_html_security_headers(&mut response);
     no_store(response)
 }
 
@@ -645,11 +888,13 @@ pub(super) fn sign_in_handoff_response() -> Response {
     no_store(Redirect::to("/login").into_response())
 }
 
-fn sign_in_unavailable() -> Response {
+async fn sign_in_unavailable(state: &AppState) -> Response {
     sign_in_failure(
+        state,
         StatusCode::SERVICE_UNAVAILABLE,
         "Authentication service unavailable.",
     )
+    .await
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -682,8 +927,15 @@ mod tests {
     use super::*;
 
     fn test_server() -> ServerState {
+        test_server_with_profile(DeploymentProfile::Local)
+    }
+
+    fn test_server_with_profile(deployment_profile: DeploymentProfile) -> ServerState {
         ServerState {
             api_key: None,
+            deployment_profile,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -693,6 +945,10 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
         }
     }
 
@@ -809,6 +1065,68 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_account_page_adopts_the_console_shell() {
+        let server = test_server();
+        let admin = account_document(&server, "admin", false, "csrf", true);
+        assert!(admin.contains("<header class=\"topbar\">"), "{admin}");
+        assert!(admin.contains("<nav class=\"topnav\">"), "{admin}");
+        assert!(
+            admin.contains("<link rel=\"stylesheet\" href=\"/static/dashboard.css\">"),
+            "{admin}"
+        );
+        assert!(admin.contains("/static/theme.css?theme="), "{admin}");
+        assert!(admin.contains("<div class=\"form-field\">"), "{admin}");
+        assert!(admin.contains("<div class=\"form-stack\">"), "{admin}");
+        assert!(
+            admin.contains(
+                "<p class=\"field-help\" id=\"new_password_help\">Use at least 12 characters.</p>"
+            ),
+            "{admin}"
+        );
+        assert!(
+            admin.contains("aria-describedby=\"new_password_help\""),
+            "{admin}"
+        );
+        assert!(admin.contains("action=\"/account/password\""), "{admin}");
+        assert!(admin.contains("action=\"/logout\""), "{admin}");
+        assert!(
+            admin.contains("href=\"/\">Dashboard overview</a>"),
+            "{admin}"
+        );
+        assert!(!admin.contains("confirm_password"), "{admin}");
+        assert!(
+            !admin.contains("type=\"password\" name=\"confirm"),
+            "{admin}"
+        );
+        // The account body adds no script of its own; the one script is the
+        // console shell's deferred dashboard script, as on every console page.
+        let body = account_html("admin", false, "csrf", true);
+        assert!(!body.contains("<script"), "{body}");
+        assert_eq!(admin.matches("<script").count(), 1, "{admin}");
+        assert!(
+            admin.contains("<script defer src=\"/static/dashboard.js\"></script>"),
+            "{admin}"
+        );
+        // The configured theme travels into the theme stylesheet link.
+        let mut nord = test_server();
+        nord.dashboard_theme = "Nord".to_owned();
+        let themed = account_document(&nord, "admin", false, "csrf", true);
+        assert!(themed.contains("/static/theme.css?theme=Nord"), "{themed}");
+    }
+
+    #[test]
+    fn the_non_admin_account_page_keeps_its_document() {
+        let server = test_server();
+        let member = account_document(&server, "member", false, "csrf", false);
+        assert!(member.starts_with("<!doctype html>"), "{member}");
+        assert!(member.contains("<main class=\"panel\">"), "{member}");
+        assert!(!member.contains("class=\"topbar\""), "{member}");
+        assert!(!member.contains("class=\"topnav-menu\""), "{member}");
+        assert!(member.contains("href=\"/my-account\""), "{member}");
+        assert!(!member.contains("href=\"/\""), "{member}");
+    }
+
+    #[test]
     fn the_transport_refusal_names_the_supported_paths() {
         let html = unsafe_login_transport_html();
         assert!(
@@ -832,7 +1150,7 @@ mod tests {
             unsafe_login_transport_html(),
         ] {
             assert!(html.contains("role=\"alert\""), "{html}");
-            let response = sign_in_response(StatusCode::FORBIDDEN, html);
+            let response = sign_in_response(&test_server(), StatusCode::FORBIDDEN, html);
             assert_eq!(
                 response
                     .headers()
@@ -849,6 +1167,31 @@ mod tests {
             );
             assert_html_security_headers(&response);
         }
+    }
+
+    #[test]
+    fn the_public_sign_in_page_carries_the_public_content_security_policy() {
+        // The public sign-in page is script-free, so it is served under the
+        // public policy: the browser refuses to run a script on it even if
+        // one were introduced by mistake.
+        let server = test_server_with_profile(DeploymentProfile::PublicInvited);
+        let response = sign_in_response(&server, StatusCode::OK, "<html></html>".to_owned());
+        assert_eq!(
+            response
+                .headers()
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some(
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            )
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, max-age=0")
+        );
     }
 
     #[test]
@@ -874,7 +1217,7 @@ mod tests {
     fn assert_html_security_headers(response: &Response) {
         for (name, expected) in [
             ("x-content-type-options", "nosniff"),
-            ("referrer-policy", "no-referrer"),
+            ("referrer-policy", "same-origin"),
             ("x-frame-options", "DENY"),
             (
                 "content-security-policy",
@@ -929,19 +1272,26 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("trusted.example"));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        let (status, html) = login_page_for_transport(Some(&connection), &headers, &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
-        assert!(!html.contains("name=\"username\""));
-        assert!(html.contains("ssh -L 11300:127.0.0.1:11300"));
+        assert!(!web_auth_transport_allowed(
+            Some(&connection),
+            &headers,
+            &server
+        ));
+        let refusal = unsafe_login_transport_body();
+        assert!(!refusal.contains("type=\"password\""));
+        assert!(!refusal.contains("name=\"username\""));
+        assert!(refusal.contains("ssh -L 11300:127.0.0.1:11300"));
     }
 
     #[test]
     fn login_get_fails_closed_for_missing_peer_and_ambiguous_proxy_scheme() {
         let server = test_server();
-        let (status, html) = login_page_for_transport(None, &HeaderMap::new(), &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
+        assert!(!web_auth_transport_allowed(
+            None,
+            &HeaderMap::new(),
+            &server
+        ));
+        assert!(!unsafe_login_transport_body().contains("type=\"password\""));
 
         let proxy = eggserve_primitives::connection_info::ConnectionInfo::new(
             None,
@@ -952,18 +1302,16 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
         headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
-        let (status, html) = login_page_for_transport(Some(&proxy), &headers, &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
+        assert!(!web_auth_transport_allowed(Some(&proxy), &headers, &server));
+        assert!(!unsafe_login_transport_body().contains("type=\"password\""));
 
         headers.clear();
         headers.insert(
             "x-forwarded-proto",
             HeaderValue::from_bytes(b"https\xff").expect("opaque header value"),
         );
-        let (status, html) = login_page_for_transport(Some(&proxy), &headers, &server);
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!html.contains("type=\"password\""));
+        assert!(!web_auth_transport_allowed(Some(&proxy), &headers, &server));
+        assert!(!unsafe_login_transport_body().contains("type=\"password\""));
     }
 
     #[test]
@@ -978,16 +1326,18 @@ mod tests {
             )
         };
         let loopback = make_connection("127.0.0.1:3000");
-        let (status, html) = login_page_for_transport(Some(&loopback), &HeaderMap::new(), &server);
-        assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("type=\"password\""));
+        assert!(web_auth_transport_allowed(
+            Some(&loopback),
+            &HeaderMap::new(),
+            &server
+        ));
+        assert!(login_html(None).contains("type=\"password\""));
 
         let proxy = make_connection("192.0.2.10:443");
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        let (status, html) = login_page_for_transport(Some(&proxy), &headers, &server);
-        assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("type=\"password\""));
+        assert!(web_auth_transport_allowed(Some(&proxy), &headers, &server));
+        assert!(login_html(None).contains("type=\"password\""));
     }
 
     #[test]
@@ -1027,6 +1377,26 @@ mod tests {
             HeaderValue::from_static("http://127.0.0.1:11300/login?next=%2Fusers"),
         );
         assert!(same_origin(&headers, false));
+    }
+
+    #[test]
+    fn an_opaque_origin_is_refused_and_an_origin_without_a_referer_is_accepted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:11300"));
+        // A browser derives the `Origin` header of its own same-origin post
+        // from the referrer policy of the document that posted it, so a
+        // document served with `no-referrer` makes that post carry
+        // `Origin: null`. Such a request carries no provenance this
+        // instance can read, so it is refused rather than trusted; a document
+        // served with `same-origin` keeps its origin, and that request is
+        // accepted on the origin alone.
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:11300"),
+        );
+        assert!(same_origin(&headers, false));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin(&headers, false));
     }
 
     #[test]
@@ -1077,6 +1447,9 @@ mod tests {
     fn forwarded_https_is_accepted_only_from_the_configured_proxy_socket() {
         let mut server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1086,6 +1459,10 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -1120,6 +1497,9 @@ mod tests {
     fn login_throttle_uses_forwarded_client_ip_only_from_a_trusted_proxy() {
         let server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1129,6 +1509,10 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
         };
         let connection = |remote_addr| {
             eggserve_primitives::connection_info::ConnectionInfo::new(
@@ -1158,6 +1542,9 @@ mod tests {
     fn login_throttle_rejects_ambiguous_forwarded_client_ip() {
         let server = ServerState {
             api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
             dashboard_public: false,
             dashboard_theme: "default".to_owned(),
@@ -1167,6 +1554,10 @@ mod tests {
             trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
             allow_insecure_web_auth: false,
             started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
         };
         let trusted_peer = eggserve_primitives::connection_info::ConnectionInfo::new(
             None,
@@ -1191,5 +1582,16 @@ mod tests {
             throttle_peer_ip(Some(&trusted_peer), &headers, &server),
             Some("192.0.2.10".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn the_sign_in_form_carries_its_own_touch_target_hook() {
+        // The console stylesheet grows the sign-in inputs and button to the
+        // 44px touch floor at phone widths. The rule is scoped to this
+        // class, so the form has to carry it: a bare <form> reaches no
+        // narrow-width target rule and its controls stay under the floor.
+        let document = login_html(None);
+        assert!(document.contains("class=\"signin-form\""), "{document}");
+        assert!(document.contains("action=\"/login\""), "{document}");
     }
 }

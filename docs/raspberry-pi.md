@@ -91,9 +91,6 @@ recommended profile:
 [server]
 threads = 1          # supported single-loop default
 
-[database]
-worker_threads = 1   # lean default; use 2 for a separate stats connection
-
 [metrics]
 write_mode = "low_wear"
 flush_interval_s = 120
@@ -110,14 +107,15 @@ For minimum-footprint mode on very constrained devices:
 [server]
 threads = 1
 
-[database]
-worker_threads = 1
-
 [routing.trace]
 mode = "off"
 sample_rate = 0.0
 include_score_components = false
 ```
+
+The runtime keeps one read/write SQLite connection behind one serialized gate,
+with one worker. The console's runtime page reports that as the "Stats DB"
+card; there is no separate read-only stats connection to size.
 
 ## Process Model
 

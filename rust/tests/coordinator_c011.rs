@@ -2228,8 +2228,12 @@ async fn c011_finalization_duplicate_conflict_release_and_capacity() {
     };
     let first = supervisor
         .register(command.clone())
+        .await
         .expect("first registers");
-    let second = supervisor.register(command).expect("duplicate shares");
+    let second = supervisor
+        .register(command)
+        .await
+        .expect("duplicate shares");
     let (first_result, second_result) = tokio::join!(first.wait(), second.wait());
     assert!(first_result.is_ok());
     assert!(second_result.is_ok());

@@ -1,0 +1,7 @@
+[package]
+name = "probe-c"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+url = "2.5.8"

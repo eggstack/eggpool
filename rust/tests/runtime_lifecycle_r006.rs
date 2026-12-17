@@ -67,13 +67,14 @@ fn inventory_projection(spec: &RuntimeTaskSpec) -> Value {
 #[test]
 fn inventory_and_resolved_defaults_match_r001() {
     let oracle: Value = serde_json::from_str(ORACLE).expect("fixture JSON");
-    // The process-owned security_events task was added after R001 and has its
-    // own registration contract in runtime_lifecycle_r008. Keep this test's
-    // comparison against the frozen R001 inventory.
+    // Tasks added after R001 have their own registration contract in
+    // runtime_lifecycle_r008: the process-owned security_events writer and the
+    // generation-leased billing delivery pass. Keep this test's comparison
+    // against the frozen R001 inventory.
     let inventory = runtime_task_inventory();
     let r001_inventory: Vec<_> = inventory
         .iter()
-        .filter(|spec| spec.name != "security_events")
+        .filter(|spec| spec.name != "security_events" && spec.name != "billing_delivery")
         .collect();
     let expected = oracle["tasks"]["inventory"].as_array().expect("inventory");
     assert_eq!(r001_inventory.len(), expected.len());
@@ -84,7 +85,7 @@ fn inventory_and_resolved_defaults_match_r001() {
     let resolved = runtime_task_specs_for_config(&Config::default(), false);
     let r001_resolved: Vec<_> = resolved
         .iter()
-        .filter(|spec| spec.name != "security_events")
+        .filter(|spec| spec.name != "security_events" && spec.name != "billing_delivery")
         .collect();
     let expected_default = oracle["tasks"]["config_variants"]["default"]
         .as_array()

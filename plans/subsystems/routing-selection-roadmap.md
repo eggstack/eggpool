@@ -513,6 +513,53 @@ Deferred work:
   clearing that Milestone 005 identified as its prerequisite, and it is not
   this milestone's work.
 
+### Milestone 010 — Claim-book capacity and affinity flight-guard recovery
+
+Class: invariant
+
+Objective:
+
+Make selection-owned state fail closed for a bounded reason and never for a
+permanent one: a full claim book reclaims what is releasable before it
+refuses, capacity is reported as capacity, and a poisoned affinity state still
+releases the flight its guard owns.
+
+Dependencies:
+
+- None. Both defects are local to `rust/src/routing/claim.rs` and
+  `rust/src/model_router.rs` and need no provider, database, or network.
+
+Deliverable boundary:
+
+- The pruner and the publish guard share one threshold, so a book at exactly
+  the retention cap publishes after reclaiming what it can.
+- A book with nothing releasable still refuses, and that refusal is
+  distinguishable from a poisoned mutex.
+- `FlightGuard::drop` releases under a poisoned state mutex, matching the
+  module's other six lock sites.
+- The cap, the retention policy, the claim lifecycle vocabulary, and the
+  pending-claim protocol are unchanged.
+
+User or operator value:
+
+An instance whose traffic has served 4,096 requests keeps routing instead of
+refusing every selection until it is restarted, and an operator reading the
+logs is not told that a panic poisons a book that merely filled up.
+
+Exit conditions:
+
+- A publish from a book seeded at exactly the cap with releasable records
+  succeeds and the count stays within the cap.
+- A publish from a book seeded at the cap with nothing releasable still
+  refuses, and the outcome is not the poison outcome.
+- A poisoned affinity state mutex still releases its flight and wakes its
+  joiners.
+- Default and no-default workspace suites pass.
+
+Deferred work:
+
+- None.
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: none.
@@ -556,7 +603,11 @@ Run strict Clippy and the full serial default/no-default workspace before closur
 
 This roadmap closes when M001 and M003 are closed with semantic and performance
 evidence, and when M004–M009 are closed with correctness and durable-health
-evidence. No routing architecture or public compatibility surface may regress.
+evidence. Milestone 010 adds the selection-state resilience evidence: a full
+claim book reclaims before it refuses and reports capacity as capacity, and a
+poisoned affinity state still releases its flight. No routing architecture or
+public compatibility surface may regress. Milestone 010 is closed through
+`plans/closure/routing-selection/010-status.md`.
 
 ## 12. Milestone status
 
@@ -571,3 +622,4 @@ evidence. No routing architecture or public compatibility surface may regress.
 | 007 — durable backoff scope and reason correction | closed | plans/implementation/routing-selection/007-durable-backoff-scope-and-reason-correction.md | plans/closure/routing-selection/007-status.md | none |
 | 008 — durable health state repair and authentication-failure durability | closed | plans/implementation/routing-selection/008-durable-health-state-repair-and-authentication-failure-durability.md | plans/closure/routing-selection/008-status.md | none |
 | 009 — health effect ownership and terminal-withdrawal producer retirement | closed | plans/implementation/routing-selection/009-health-effect-ownership-and-terminal-withdrawal.md | plans/closure/routing-selection/009-status.md | none |
+| 010 — claim-book capacity and affinity flight-guard recovery | closed | plans/implementation/routing-selection/010-claim-book-capacity-and-affinity-guard-recovery.md | plans/closure/routing-selection/010-status.md | none. Implemented and closed at baseline `ef9e8975`. |

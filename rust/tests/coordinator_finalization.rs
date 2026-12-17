@@ -4,6 +4,7 @@ use std::{
         Arc, Barrier,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use eggpool::health::HealthManager;
@@ -13,9 +14,10 @@ use eggpool::{
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
     coordinator::{
         CoordinatorFaultInjector, CrashFaultPoint, DurableFinalizer, EffectLedger,
-        FailureObservation, FinalizationCommand, FinalizationData, FinalizationError,
-        FinalizationOutcome, FinalizationSupervisor, PublicationFaultInjector, PublicationInput,
-        PublicationOutcome, PublicationService, PublicationStage, RetryPolicy, classify,
+        FailureObservation, FinalizationCommand, FinalizationData, FinalizationDrainError,
+        FinalizationError, FinalizationOutcome, FinalizationSupervisor, PublicationFaultInjector,
+        PublicationInput, PublicationOutcome, PublicationService, PublicationStage, RetryPolicy,
+        classify,
     },
     db::{Account, Database, DatabaseConfig, MigrationRunner},
     quota::{AccountQuota, QuotaEstimator},
@@ -207,6 +209,34 @@ async fn published(fixture: &Fixture, request_id: &str) -> eggpool::coordinator:
     published_attempt(fixture, request_id, 1).await
 }
 
+async fn pending_request_count(fixture: &Fixture) -> i64 {
+    fixture
+        .database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM requests WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("pending request count")
+}
+
+async fn request_status(fixture: &Fixture, request_id: i64) -> String {
+    fixture
+        .database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT status FROM requests WHERE id = ?1",
+                [request_id],
+                |row| row.get::<_, String>(0),
+            )
+        })
+        .await
+        .expect("request status")
+}
+
 #[tokio::test]
 async fn request_finalization_converges_rows_and_runtime_once() {
     let fixture = fixture().await;
@@ -358,8 +388,14 @@ async fn retained_supervisor_shares_duplicate_job_and_is_bounded() {
         },
         claim: Some(published.claim),
     };
-    let first = supervisor.register(command.clone()).expect("register job");
-    let second = supervisor.register(command).expect("duplicate shares job");
+    let first = supervisor
+        .register(command.clone())
+        .await
+        .expect("register job");
+    let second = supervisor
+        .register(command)
+        .await
+        .expect("duplicate shares job");
     let (first, second) = tokio::join!(first.wait(), second.wait());
     assert!(first.is_ok());
     assert!(second.is_ok());
@@ -578,6 +614,7 @@ async fn finalization_rejects_missing_durable_identity_and_incompatible_jobs() {
             data: base_data.clone(),
             claim: Some(published_conflict.claim),
         })
+        .await
         .expect("first command");
     let incompatible = supervisor
         .register(FinalizationCommand::Request {
@@ -588,6 +625,7 @@ async fn finalization_rejects_missing_durable_identity_and_incompatible_jobs() {
             },
             claim: None,
         })
+        .await
         .expect_err("incompatible command must fail at registration");
     assert!(matches!(
         incompatible,
@@ -604,6 +642,7 @@ async fn finalization_rejects_missing_durable_identity_and_incompatible_jobs() {
             },
             claim: None,
         })
+        .await
         .expect_err("same key with different durable identity must not share");
     assert!(matches!(
         identity_incompatible,
@@ -631,36 +670,42 @@ async fn finalization_rejects_missing_durable_identity_and_incompatible_jobs() {
         incompatible_data(|data| data.upstream_request_id = Some("different".into())),
     ] {
         assert!(matches!(
-            supervisor.register(command),
+            supervisor.register(command).await,
             Err(FinalizationError::IncompatibleCommand)
         ));
     }
     let mut proxy_incompatible = published_conflict.identity.clone();
     proxy_incompatible.proxy_request_id = "different-request".into();
     assert!(matches!(
-        supervisor.register(FinalizationCommand::Request {
-            identity: proxy_incompatible,
-            data: base_data.clone(),
-            claim: None,
-        }),
+        supervisor
+            .register(FinalizationCommand::Request {
+                identity: proxy_incompatible,
+                data: base_data.clone(),
+                claim: None,
+            })
+            .await,
         Err(FinalizationError::IncompatibleCommand)
     ));
     let mut attempt_number_incompatible = published_conflict.identity.clone();
     attempt_number_incompatible.attempt_number = 2;
     assert!(matches!(
-        supervisor.register(FinalizationCommand::Request {
-            identity: attempt_number_incompatible,
-            data: base_data.clone(),
-            claim: None,
-        }),
+        supervisor
+            .register(FinalizationCommand::Request {
+                identity: attempt_number_incompatible,
+                data: base_data.clone(),
+                claim: None,
+            })
+            .await,
         Err(FinalizationError::IncompatibleCommand)
     ));
     assert!(matches!(
-        supervisor.register(FinalizationCommand::FailedAttempt {
-            identity: published_conflict.identity.clone(),
-            data: base_data,
-            claim: None,
-        }),
+        supervisor
+            .register(FinalizationCommand::FailedAttempt {
+                identity: published_conflict.identity.clone(),
+                data: base_data,
+                claim: None,
+            })
+            .await,
         Err(FinalizationError::IncompatibleCommand)
     ));
     first.wait().await.expect("first command completes");
@@ -915,14 +960,15 @@ async fn replacement_claim_cannot_bypass_a_blocked_prior_publication() {
     fixture.database.close().await.expect("database closes");
 }
 
-// The injected pause blocks its worker on a `std::sync::Barrier`, so the test
-// needs a second runtime thread to make progress while that worker waits.
+// The injected pause blocks its worker on a `std::sync::Barrier`, so these
+// tests need a second runtime thread to make progress while that worker waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refused_registration_releases_the_selection_claim() {
-    // `register` takes the command by value, so a refusal used to drop its
-    // claim. `SelectionClaim` has no `Drop` side effects, which leaked the
-    // account's active-request count for the life of the process and slowly
-    // starved routing of concurrency slots.
+async fn capacity_handoff_finalizes_the_waiting_completion() {
+    // The job map is a bookkeeping bound, not a completion budget: a
+    // completion above it waits for a slot and then finalizes. On the baseline
+    // path the second registration was refused with
+    // `FinalizationError::Capacity`, which left its request pending and its
+    // reservation active until restart.
     let fixture = fixture().await;
     // Hold the first worker before it completes so the single job slot stays
     // occupied; the injected pause is the observable boundary, never a sleep.
@@ -941,48 +987,353 @@ async fn refused_registration_releases_the_selection_claim() {
         ..FinalizationData::default()
     };
 
-    let held = published(&fixture, "c006-capacity-hold").await;
+    let held = published(&fixture, "c006-capacity-held").await;
     let held_handle = supervisor
         .register(FinalizationCommand::Request {
             identity: held.identity.clone(),
             data: completed_data(),
             claim: Some(held.claim),
         })
+        .await
         .expect("first job registers");
     while !entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }
-    assert_eq!(fixture.router.active_request_count("account-a"), 1);
+    assert_eq!(supervisor.snapshot().active_jobs, 1);
 
-    let refused = published(&fixture, "c006-capacity-refused").await;
-    let refused_claim = refused.claim.clone();
-    let refused_result = supervisor.register(FinalizationCommand::Request {
-        identity: refused.identity.clone(),
-        data: completed_data(),
-        claim: Some(refused.claim),
+    let waiting = published(&fixture, "c006-capacity-waiting").await;
+    let waiting_request = waiting.identity.db_request_id;
+    let waiting_claim = waiting.claim.clone();
+    let waiting_task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move {
+            let handle = supervisor
+                .register(FinalizationCommand::Request {
+                    identity: waiting.identity,
+                    data: completed_data(),
+                    claim: Some(waiting.claim),
+                })
+                .await?;
+            handle.wait().await
+        }
     });
-    // Only the held claim's slot may remain: the refusal consumed nothing.
-    let held_only = fixture.router.active_request_count("account-a");
+    // The waiting registration is the observable boundary: the second
+    // completion parks until the held worker releases its slot.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while supervisor.snapshot().waiting_registrations == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second completion waits for a job slot");
+    let waiting_snapshot = supervisor.snapshot();
+    assert_eq!(waiting_snapshot.active_jobs, 1);
+    assert_eq!(waiting_snapshot.waiting_registrations, 1);
+    assert_eq!(waiting_snapshot.capacity_waits, 1);
+    // A waiting registration owns its claim: the completion it carries is
+    // still accounted for while it waits.
+    assert_eq!(fixture.router.active_request_count("account-a"), 2);
+    // The durable request stays pending while its completion waits; it is
+    // neither deleted nor partially terminalized.
+    assert_eq!(request_status(&fixture, waiting_request).await, "pending");
 
-    // Nothing between the hold and this release may panic, or the blocked
-    // worker would never be released. Assert below, once it is parked no more.
     barrier.wait();
-    let held_result = held_handle.wait().await;
+    held_handle.wait().await.expect("held job completes");
+    waiting_task
+        .await
+        .expect("waiting registration completes")
+        .expect("waiting finalization converges");
     supervisor.drain().await;
 
-    let error = refused_result.expect_err("a supervisor at capacity refuses the second job");
-    assert!(matches!(error, FinalizationError::Capacity));
+    assert_eq!(request_status(&fixture, waiting_request).await, "completed");
+    let settled = supervisor.snapshot();
+    assert_eq!(settled.active_jobs, 0);
+    assert_eq!(settled.waiting_registrations, 0);
+    assert_eq!(settled.abandoned_registrations, 0);
+    assert_eq!(settled.failed_jobs, 0);
+    assert_eq!(fixture.router.active_request_count("account-a"), 0);
+    assert_eq!(
+        fixture.estimator.snapshot(&["account-a".into()])["account-a"].reserved_requests,
+        0
+    );
     assert!(
         matches!(
-            refused_claim.release_active_claim(),
+            waiting_claim.release_active_claim(),
             Ok(ClaimTransition::AlreadyTransitioned)
         ),
-        "the refused command released its claim instead of dropping it"
+        "the waiting command released its claim at convergence"
     );
-    assert_eq!(held_only, 1, "the refusal consumed a concurrency slot");
-    held_result.expect("held job completes");
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_waiting_registration_releases_its_claim_and_keeps_the_durable_attempt() {
+    // A caller that stops waiting cannot cancel the accepted completion's
+    // durable convergence, and the abandoned registration must release the
+    // account's active-request count instead of consuming it for the life of
+    // the process.
+    let fixture = fixture().await;
+    let barrier = Arc::new(Barrier::new(2));
+    let entered = Arc::new(AtomicBool::new(false));
+    let supervisor =
+        FinalizationSupervisor::with_capacity(DurableFinalizer::new(fixture.database.clone()), 1)
+            .with_fault_injector(CoordinatorFaultInjector::block_once_at(
+                CrashFaultPoint::TerminalJobCompletionBefore,
+                Arc::clone(&barrier),
+                Arc::clone(&entered),
+            ));
+    let completed_data = || FinalizationData {
+        outcome: FinalizationOutcome::Completed,
+        release_reason: Some("completed".into()),
+        ..FinalizationData::default()
+    };
+
+    let held = published(&fixture, "c006-cancel-held").await;
+    let held_handle = supervisor
+        .register(FinalizationCommand::Request {
+            identity: held.identity.clone(),
+            data: completed_data(),
+            claim: Some(held.claim),
+        })
+        .await
+        .expect("first job registers");
+    while !entered.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+
+    let abandoned = published(&fixture, "c006-cancel-waiting").await;
+    let abandoned_request = abandoned.identity.db_request_id;
+    let abandoned_claim = abandoned.claim.clone();
+    let waiting_task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move {
+            supervisor
+                .register(FinalizationCommand::Request {
+                    identity: abandoned.identity,
+                    data: completed_data(),
+                    claim: Some(abandoned.claim),
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while supervisor.snapshot().waiting_registrations == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second completion waits for a job slot");
+    assert_eq!(fixture.router.active_request_count("account-a"), 2);
+
+    waiting_task.abort();
+    assert!(
+        waiting_task.await.is_err(),
+        "the waiting registration was cancelled"
+    );
+
+    let cancelled = supervisor.snapshot();
+    assert_eq!(cancelled.abandoned_registrations, 1);
+    assert_eq!(cancelled.waiting_registrations, 0);
+    // Only the held completion keeps its claim; the cancelled wait released
+    // its own.
+    assert_eq!(fixture.router.active_request_count("account-a"), 1);
+    assert!(
+        matches!(
+            abandoned_claim.release_active_claim(),
+            Ok(ClaimTransition::AlreadyTransitioned)
+        ),
+        "the cancelled registration released its claim"
+    );
+    // The durable request is untouched and stays reconcilable.
+    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
+
+    barrier.wait();
+    held_handle.wait().await.expect("held job completes");
+    supervisor.drain().await;
     assert_eq!(supervisor.snapshot().active_jobs, 0);
     assert_eq!(fixture.router.active_request_count("account-a"), 0);
+    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_reports_waiting_completions_instead_of_claiming_quiescence() {
+    // A shutdown must not report quiescence while an accepted completion
+    // still waits for a slot, and it must not wait forever either.
+    let fixture = fixture().await;
+    let barrier = Arc::new(Barrier::new(2));
+    let entered = Arc::new(AtomicBool::new(false));
+    let supervisor =
+        FinalizationSupervisor::with_capacity(DurableFinalizer::new(fixture.database.clone()), 1)
+            .with_fault_injector(CoordinatorFaultInjector::block_once_at(
+                CrashFaultPoint::TerminalJobCompletionBefore,
+                Arc::clone(&barrier),
+                Arc::clone(&entered),
+            ));
+    let completed_data = || FinalizationData {
+        outcome: FinalizationOutcome::Completed,
+        release_reason: Some("completed".into()),
+        ..FinalizationData::default()
+    };
+
+    let held = published(&fixture, "c006-drain-held").await;
+    let held_handle = supervisor
+        .register(FinalizationCommand::Request {
+            identity: held.identity,
+            data: completed_data(),
+            claim: Some(held.claim),
+        })
+        .await
+        .expect("first job registers");
+    while !entered.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    let waiting = published(&fixture, "c006-drain-waiting").await;
+    let waiting_task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move {
+            let handle = supervisor
+                .register(FinalizationCommand::Request {
+                    identity: waiting.identity,
+                    data: completed_data(),
+                    claim: Some(waiting.claim),
+                })
+                .await?;
+            handle.wait().await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while supervisor.snapshot().waiting_registrations == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second completion waits for a job slot");
+
+    // The deadline is a bound on the drain, not a readiness proof: the
+    // waiting gauge above already established that work is outstanding.
+    let drained = tokio::time::timeout(
+        Duration::from_secs(5),
+        supervisor.drain_with_timeout(Duration::from_millis(20)),
+    )
+    .await
+    .expect("the drain deadline returns instead of hanging");
+    match drained.expect_err("waiting work is not quiescent") {
+        FinalizationDrainError::Timeout { active_jobs } => {
+            assert_eq!(active_jobs, 2, "one job and one waiting completion remain");
+        }
+        other => panic!("unexpected drain failure: {other:?}"),
+    }
+
+    barrier.wait();
+    held_handle.wait().await.expect("held job completes");
+    waiting_task
+        .await
+        .expect("waiting registration completes")
+        .expect("waiting finalization converges");
+    supervisor.drain().await;
+    assert_eq!(supervisor.snapshot().active_jobs, 0);
+    assert_eq!(supervisor.snapshot().waiting_registrations, 0);
+    assert_eq!(pending_request_count(&fixture).await, 0);
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn above_capacity_burst_completes_without_leaking_job_entries() {
+    // More simultaneous completions than the supervisor admits all finalize,
+    // and repeated waves leave no job entry, claim, or waiting registration
+    // behind.
+    let fixture = fixture().await;
+    // Hold the one job slot before it completes so every other completion of
+    // the burst is observably waiting at the same time.
+    let barrier = Arc::new(Barrier::new(2));
+    let entered = Arc::new(AtomicBool::new(false));
+    let supervisor =
+        FinalizationSupervisor::with_capacity(DurableFinalizer::new(fixture.database.clone()), 1)
+            .with_fault_injector(CoordinatorFaultInjector::block_once_at(
+                CrashFaultPoint::TerminalJobCompletionBefore,
+                Arc::clone(&barrier),
+                Arc::clone(&entered),
+            ));
+    let completed =
+        |attempt: eggpool::coordinator::PublishedAttempt| FinalizationCommand::Request {
+            identity: attempt.identity,
+            data: FinalizationData {
+                outcome: FinalizationOutcome::Completed,
+                release_reason: Some("completed".into()),
+                ..FinalizationData::default()
+            },
+            claim: Some(attempt.claim),
+        };
+
+    let held = published(&fixture, "c006-burst-held").await;
+    let held_handle = supervisor
+        .register(completed(held))
+        .await
+        .expect("held completion registers");
+    while !entered.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+
+    let mut waiting_tasks = Vec::new();
+    for index in 0..4 {
+        let attempt = published(&fixture, &format!("c006-burst-waiting-{index}")).await;
+        waiting_tasks.push(tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move {
+                let handle = supervisor.register(completed(attempt)).await?;
+                handle.wait().await
+            }
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while supervisor.snapshot().waiting_registrations < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the burst waits for the single job slot");
+    let pressure = supervisor.snapshot();
+    assert_eq!(pressure.active_jobs, 1);
+    assert_eq!(pressure.waiting_registrations, 4);
+    assert_eq!(pressure.capacity_waits, 4);
+
+    barrier.wait();
+    held_handle.wait().await.expect("held completion finalizes");
+    for task in waiting_tasks {
+        task.await
+            .expect("burst completion registration survives")
+            .expect("burst completion finalizes");
+    }
+    let settled = supervisor.snapshot();
+    assert_eq!(settled.active_jobs, 0);
+    assert_eq!(settled.waiting_registrations, 0);
+    assert_eq!(settled.abandoned_registrations, 0);
+    assert_eq!(settled.failed_jobs, 0);
+    assert_eq!(fixture.router.active_request_count("account-a"), 0);
+
+    // A second wave on the same supervisor still leaves no entry behind.
+    for index in 0..3 {
+        let attempt = published(&fixture, &format!("c006-burst-second-{index}")).await;
+        supervisor
+            .register(completed(attempt))
+            .await
+            .expect("second-wave completion registers")
+            .wait()
+            .await
+            .expect("second-wave completion finalizes");
+    }
+    let second_wave = supervisor.snapshot();
+    assert_eq!(second_wave.active_jobs, 0);
+    assert_eq!(second_wave.waiting_registrations, 0);
+    assert_eq!(fixture.router.active_request_count("account-a"), 0);
+    // The burst converges on a live instance: no request stays pending and
+    // no reservation stays active after it.
+    assert_eq!(pending_request_count(&fixture).await, 0);
+    assert_eq!(
+        fixture.estimator.snapshot(&["account-a".into()])["account-a"].reserved_requests,
+        0
+    );
     fixture.database.close().await.expect("database closes");
 }
 

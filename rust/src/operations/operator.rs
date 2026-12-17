@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_rusqlite::{OptionalExtension, rusqlite::params};
 
 use crate::{
@@ -33,6 +33,7 @@ pub const VALID_MODEL_INFO_STATUSES: [&str; 6] = [
     "unmatched",
 ];
 pub const MAX_OPERATOR_ROWS: u32 = 10_000;
+pub const COST_REPRICING_BOUNDARY: &str = "An OpenAI-family or Gemini row with a positive cache read and a reported prompt count equal to stored input is treated as pre-change: stored input includes the cache read, so it is subtracted; missing or inconsistent facts default to canonical uncached input.";
 
 pub fn account_list(config: &Config) -> Vec<Value> {
     config
@@ -106,6 +107,9 @@ pub struct CostSummary {
     pub skipped_missing_tokens: usize,
     pub old_total: i64,
     pub new_total: i64,
+    pub pre_change_inclusive_rows: usize,
+    pub canonical_uncached_input_rows: usize,
+    pub input_convention_boundary: &'static str,
     pub changes: Vec<CostChange>,
 }
 
@@ -328,9 +332,22 @@ pub async fn explain_accounts(
 }
 
 pub async fn refresh_model_info_from_catalog(
-    _config: &Config,
+    config: &Config,
     database: &Database,
 ) -> Result<(usize, usize), DatabaseError> {
+    let configured_display_names = config
+        .model_info
+        .overrides
+        .iter()
+        .filter_map(|(model_id, override_)| {
+            override_
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| (model_id.clone(), name.to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
     let rows: Vec<(String, Option<String>, String, String, String)> = database.call(|connection| {
         let mut statement = connection.prepare("SELECT model_id, display_name, protocol, capabilities, source_metadata FROM models WHERE model_id != '__deprecated__' ORDER BY model_id LIMIT ?1")?;
         statement.query_map([i64::from(MAX_OPERATOR_ROWS)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?.collect()
@@ -338,19 +355,139 @@ pub async fn refresh_model_info_from_catalog(
     let (created, updated) = database.with_transaction(move |connection| {
         let mut created = 0;
         let mut updated = 0;
-        for (model_id, display_name, protocol, capabilities, source_metadata) in rows {
-            let mut detail = object_from_text(&capabilities);
+        for (model_id, catalog_display_name, protocol, capabilities, source_metadata) in rows {
+            let existing: Option<(String, String)> = connection
+                .query_row(
+                    "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id = ?1",
+                    [&model_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let is_new = existing.is_none();
+            let (mut detail, mut provenance) = existing
+                .map(|(detail, provenance)| (object_from_text(&detail), object_from_text(&provenance)))
+                .unwrap_or_default();
+            let mut provider_fields = source_provenance_fields(&provenance, "provider_catalog");
+            let operator_fields = source_provenance_fields(&provenance, "operator");
+            let capabilities = object_from_text(&capabilities);
             let source = object_from_text(&source_metadata);
-            if !source.is_empty() { detail.insert("source_metadata".into(), Value::Object(source.clone())); }
-            detail.insert("protocol".into(), Value::String(protocol));
-            if let Some(display_name) = display_name { detail.insert("display_name".into(), Value::String(display_name)); }
+
+            for (key, value) in capabilities {
+                if provenance_field_source(&operator_fields, &key) == Some("operator") {
+                    provider_fields.remove(&key);
+                    continue;
+                }
+                detail.insert(key.clone(), value);
+                provider_fields.insert(key, json!({"source":"provider_catalog"}));
+            }
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "protocol",
+                Some(Value::String(protocol)),
+            );
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "source_metadata",
+                Some(Value::Object(source.clone())),
+            );
+
+            let database_display_name: Option<String> = connection
+                .query_row(
+                    "SELECT display_name FROM model_info_overrides WHERE model_id = ?1",
+                    [&model_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty());
+            let declared_display_name = database_display_name
+                .or_else(|| configured_display_names.get(&model_id).cloned());
+            if let Some(display_name) = declared_display_name {
+                detail.insert("display_name".into(), Value::String(display_name));
+                provider_fields.remove("display_name");
+            } else if provenance_field_source(&operator_fields, "display_name") == Some("operator") {
+                provider_fields.remove("display_name");
+            } else {
+                set_catalog_fact(
+                    &mut detail,
+                    &mut provider_fields,
+                    &operator_fields,
+                    "display_name",
+                    catalog_display_name.map(Value::String),
+                );
+            }
+
+            let input_modalities = source
+                .get(crate::public_model_facts::INPUT_MODALITIES_KEY)
+                .filter(|value| !value.is_null())
+                .cloned();
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                crate::public_model_facts::INPUT_MODALITIES_KEY,
+                input_modalities,
+            );
+            let license = source
+                .get("license")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| Value::String(value.to_owned()));
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "license",
+                license,
+            );
+            let created_at = source
+                .get("created_at")
+                .or_else(|| source.get("created"))
+                .filter(|value| !value.is_null())
+                .cloned();
+            set_catalog_fact(
+                &mut detail,
+                &mut provider_fields,
+                &operator_fields,
+                "first_listed_at",
+                created_at,
+            );
+
+            let sources = provenance
+                .entry("sources")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !sources.is_object() {
+                *sources = Value::Object(serde_json::Map::new());
+            }
+            let sources = sources.as_object_mut().expect("sources object created");
+            let provider_catalog = sources
+                .entry("provider_catalog")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !provider_catalog.is_object() {
+                *provider_catalog = Value::Object(serde_json::Map::new());
+            }
+            let provider_catalog = provider_catalog
+                .as_object_mut()
+                .expect("provider catalog object created");
+            provider_catalog.insert(
+                "source".into(),
+                Value::String("provider_catalog".into()),
+            );
+            provider_catalog.insert("fields".into(), Value::Object(provider_fields));
+
             let detail_json = serde_json::to_string(&Value::Object(detail)).unwrap_or_else(|_| "{}".into());
-            let provenance = json!({"sources": {"provider_catalog": {"source": "provider_catalog"}}}).to_string();
-            let changed = connection.execute(
+            let provenance_json = serde_json::to_string(&Value::Object(provenance)).unwrap_or_else(|_| "{}".into());
+            connection.execute(
                 "INSERT INTO model_info_canonical (model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at) VALUES (?1,'fresh',?2,?3,?4,'{}',0,datetime('now'),datetime('now'),datetime('now'),datetime('now','+1 day')) ON CONFLICT(model_id) DO UPDATE SET status='fresh',summary=excluded.summary,detail_json=excluded.detail_json,provenance_json=excluded.provenance_json,last_seen_at=excluded.last_seen_at,last_refreshed_at=excluded.last_refreshed_at,next_refresh_at=excluded.next_refresh_at",
-                params![model_id, format!("Provider catalog model {model_id}"), detail_json, provenance],
+                params![model_id, format!("Provider catalog model {model_id}"), detail_json, provenance_json],
             )?;
-            if changed == 1 { created += 1; } else { updated += 1; }
+            if is_new { created += 1; } else { updated += 1; }
         }
         Ok((created, updated))
     }).await?;
@@ -586,7 +723,7 @@ pub async fn recompute_costs(
     apply: bool,
 ) -> Result<CostSummary, DatabaseError> {
     let limit = limit.map(|value| i64::from(value.min(MAX_OPERATOR_ROWS)));
-    let rows: Vec<CostRow> = database.call(move |connection| { let sql = "SELECT id,model_id,provider_id,exactness,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_microdollars,provider_cost_microdollars,reserved_microdollars,raw_usage_json FROM requests WHERE status!='pending' ORDER BY started_at DESC,id DESC"; let sql = if limit.is_some() { format!("{sql} LIMIT ?1") } else { sql.into() }; let mut statement = connection.prepare(&sql)?; let mapper = |row: &tokio_rusqlite::rusqlite::Row<'_>| CostRow::from_row(row); match limit { Some(limit) => statement.query_map([limit], mapper)?.collect(), None => statement.query_map([], mapper)?.collect() } }).await?;
+    let rows: Vec<CostRow> = database.call(move |connection| { let sql = "SELECT id,model_id,provider_id,exactness,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_microdollars,provider_cost_microdollars,reserved_microdollars,input_tokens_reported,upstream_protocol FROM requests WHERE status!='pending' ORDER BY started_at DESC,id DESC"; let sql = if limit.is_some() { format!("{sql} LIMIT ?1") } else { sql.into() }; let mut statement = connection.prepare(&sql)?; let mapper = |row: &tokio_rusqlite::rusqlite::Row<'_>| CostRow::from_row(row); match limit { Some(limit) => statement.query_map([limit], mapper)?.collect(), None => statement.query_map([], mapper)?.collect() } }).await?;
     let mut summary = CostSummary {
         scanned: rows.len(),
         updated: 0,
@@ -595,6 +732,9 @@ pub async fn recompute_costs(
         skipped_missing_tokens: 0,
         old_total: 0,
         new_total: 0,
+        pre_change_inclusive_rows: 0,
+        canonical_uncached_input_rows: 0,
+        input_convention_boundary: COST_REPRICING_BOUNDARY,
         changes: Vec::new(),
     };
     let mut updates = Vec::new();
@@ -610,11 +750,15 @@ pub async fn recompute_costs(
             summary.new_total = summary.new_total.saturating_add(row.old_cost);
             continue;
         }
-        let Some((new_cost, exactness)) = price_cost(database, &row).await? else {
+        let Some((new_cost, exactness, convention)) = price_cost(database, &row).await? else {
             summary.skipped_no_snapshot += 1;
             summary.new_total = summary.new_total.saturating_add(row.old_cost);
             continue;
         };
+        match convention {
+            CostInputConvention::PreChangeInclusivePrompt => summary.pre_change_inclusive_rows += 1,
+            CostInputConvention::CanonicalUncached => summary.canonical_uncached_input_rows += 1,
+        }
         summary.new_total = summary.new_total.saturating_add(new_cost);
         if new_cost == row.old_cost && row.exactness != "estimated" && row.exactness != "unknown" {
             summary.skipped += 1;
@@ -662,7 +806,7 @@ pub async fn repair_costs(
     let query_provider = provider.clone();
     let query_since = since.clone();
     let rows: Vec<CostRow> = database.call(move |connection| {
-        let sql = "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.local_cost_microdollars,r.local_cost_exactness,a.name,r.raw_usage_json FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR COALESCE(r.provider_id,'') LIKE '%'||?1||'%' OR COALESCE(a.name,'') LIKE '%'||?1||'%') AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,-1)";
+        let sql = "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.input_tokens_reported,r.upstream_protocol,r.local_cost_microdollars,r.local_cost_exactness,a.name FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR COALESCE(r.provider_id,'') LIKE '%'||?1||'%' OR COALESCE(a.name,'') LIKE '%'||?1||'%') AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,-1)";
         let mut statement = connection.prepare(sql)?;
         statement.query_map(params![query_provider, query_since, limit], CostRow::from_repair_row)?.collect()
     }).await?;
@@ -691,9 +835,23 @@ pub async fn repair_costs(
             continue;
         };
         summary.suspicious += 1;
-        let local = match (row.local_cost, row.local_exactness.clone()) {
-            (Some(cost), Some(exactness)) => Some((cost, exactness)),
-            _ => price_cost(database, &row).await?,
+        let convention = decide_cost_input_convention(
+            row.upstream_protocol.as_deref(),
+            row.input_tokens,
+            row.cache_read,
+            row.input_tokens_reported,
+        )
+        .convention;
+        // A stored local estimate for a pre-change row used the same prompt
+        // count convention, so recompute it rather than carrying the double
+        // count into this repair path.
+        let local = match (convention, row.local_cost, row.local_exactness.clone()) {
+            (CostInputConvention::PreChangeInclusivePrompt, _, _) | (_, None, _) | (_, _, None) => {
+                price_cost(database, &row)
+                    .await?
+                    .map(|(cost, exactness, _)| (cost, exactness))
+            }
+            (_, Some(cost), Some(exactness)) => Some((cost, exactness)),
         };
         let Some((local_cost, local_exactness)) = local else {
             continue;
@@ -858,25 +1016,77 @@ pub async fn explain_dashboard(
     Ok(result)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CostInputConvention {
+    PreChangeInclusivePrompt,
+    CanonicalUncached,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CostInputDecision {
+    regular_input_tokens: i64,
+    convention: CostInputConvention,
+}
+
+/// Decide the regular-input counter from persisted protocol and usage facts.
+/// Missing or inconsistent facts default to canonical uncached input (the
+/// stored input is unchanged). Anthropic is always canonical because its
+/// stored input never included cache reads; the OpenAI-family and Gemini
+/// protocols share an inclusive reported prompt count, so a pre-change row of
+/// either kind is priced with the cache read subtracted.
+fn decide_cost_input_convention(
+    upstream_protocol: Option<&str>,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    input_tokens_reported: Option<i64>,
+) -> CostInputDecision {
+    let input_tokens = input_tokens.max(0);
+    let cache_read_tokens = cache_read_tokens.max(0);
+    let reported_matches_canonical = input_tokens_reported.is_some_and(|reported| {
+        reported >= 0 && reported == input_tokens.saturating_add(cache_read_tokens)
+    });
+    let is_pre_change_inclusive = matches!(upstream_protocol, Some("openai" | "gemini"))
+        && cache_read_tokens > 0
+        && !reported_matches_canonical
+        && input_tokens_reported == Some(input_tokens);
+
+    if is_pre_change_inclusive {
+        CostInputDecision {
+            regular_input_tokens: input_tokens.saturating_sub(cache_read_tokens),
+            convention: CostInputConvention::PreChangeInclusivePrompt,
+        }
+    } else {
+        CostInputDecision {
+            regular_input_tokens: input_tokens,
+            convention: CostInputConvention::CanonicalUncached,
+        }
+    }
+}
+
 type PriceRates = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
 async fn price_cost(
     database: &Database,
     row: &CostRow,
-) -> Result<Option<(i64, String)>, DatabaseError> {
+) -> Result<Option<(i64, String, CostInputConvention)>, DatabaseError> {
     let model = row.model_id.clone();
     let provider = row.provider_id.clone();
     let snapshot: Option<PriceRates> = database
         .call(move |connection| connection.query_row("SELECT COALESCE(input_per_million_microdollars,CAST(input_price_per_1k * 1000000000 AS INTEGER)),COALESCE(output_per_million_microdollars,CAST(output_price_per_1k * 1000000000 AS INTEGER)),cache_read_per_million_microdollars,cache_write_per_million_microdollars FROM model_price_snapshots WHERE model_id=?1 AND provider_id=?2 ORDER BY captured_at DESC,id DESC LIMIT 1", params![model, provider], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional())
         .await?;
+    let decision = decide_cost_input_convention(
+        row.upstream_protocol.as_deref(),
+        row.input_tokens,
+        row.cache_read,
+        row.input_tokens_reported,
+    );
     let Some((input, output, cache_read, cache_write)) = snapshot else {
+        // A row with no price snapshot is not priced at all. That is the
+        // pre-existing behaviour and this milestone does not change it: a row
+        // written after the convention change keeps the amount it had.
         return Ok(None);
     };
-    let regular_input = if usage_includes_cached_input(row.raw_usage.as_deref()) {
-        (row.input_tokens - row.cache_read - row.cache_write).max(0)
-    } else {
-        row.input_tokens.max(0)
-    };
+    let regular_input = decision.regular_input_tokens;
     let mut cost = 0_i64;
     let categories = [
         (regular_input, input, 3_000_000_i64),
@@ -896,6 +1106,7 @@ async fn price_cost(
         return Ok(Some((
             fallback_cost(regular_input, row.output_tokens.max(row.reasoning)),
             "estimated".into(),
+            decision.convention,
         )));
     }
     let mut partial = false;
@@ -915,6 +1126,7 @@ async fn price_cost(
     Ok(Some((
         cost.min(250_000_000),
         if partial { "partial" } else { "derived" }.into(),
+        decision.convention,
     )))
 }
 
@@ -923,14 +1135,6 @@ fn fallback_cost(input_tokens: i64, output_tokens: i64) -> i64 {
         + (output_tokens.max(0) as i128 * 15_000_000_i128))
         / 1_000_000)
         .min(250_000_000_i128) as i64
-}
-
-fn usage_includes_cached_input(raw_usage: Option<&str>) -> bool {
-    raw_usage
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.get("prompt_tokens_details").cloned())
-        .and_then(|value| value.as_object().cloned())
-        .is_some_and(|details| details.contains_key("cached_tokens"))
 }
 
 fn repair_reason(row: &CostRow) -> Option<String> {
@@ -995,10 +1199,11 @@ struct CostRow {
     old_cost: i64,
     provider_cost: Option<i64>,
     reserved: i64,
+    input_tokens_reported: Option<i64>,
+    upstream_protocol: Option<String>,
     local_cost: Option<i64>,
     local_exactness: Option<String>,
     account_name: Option<String>,
-    raw_usage: Option<String>,
 }
 impl CostRow {
     fn from_row(row: &tokio_rusqlite::rusqlite::Row<'_>) -> tokio_rusqlite::rusqlite::Result<Self> {
@@ -1019,20 +1224,20 @@ impl CostRow {
             old_cost: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
             provider_cost: row.get(10)?,
             reserved: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+            input_tokens_reported: row.get(12)?,
+            upstream_protocol: row.get(13)?,
             local_cost: None,
             local_exactness: None,
             account_name: None,
-            raw_usage: row.get(12)?,
         })
     }
     fn from_repair_row(
         row: &tokio_rusqlite::rusqlite::Row<'_>,
     ) -> tokio_rusqlite::rusqlite::Result<Self> {
         let mut value = Self::from_row(row)?;
-        value.local_cost = row.get(12)?;
-        value.local_exactness = row.get(13)?;
-        value.account_name = row.get(14)?;
-        value.raw_usage = row.get(15)?;
+        value.local_cost = row.get(14)?;
+        value.local_exactness = row.get(15)?;
+        value.account_name = row.get(16)?;
         Ok(value)
     }
     fn tokens(&self) -> i64 {
@@ -1067,6 +1272,45 @@ fn object_from_text(text: &str) -> serde_json::Map<String, Value> {
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
+}
+fn source_provenance_fields(provenance: &Map<String, Value>, source: &str) -> Map<String, Value> {
+    provenance
+        .get("sources")
+        .and_then(Value::as_object)
+        .and_then(|sources| sources.get(source))
+        .and_then(Value::as_object)
+        .and_then(|entry| entry.get("fields"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+fn provenance_field_source<'a>(fields: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
+    fields
+        .get(field)
+        .and_then(Value::as_object)
+        .and_then(|fact| fact.get("source"))
+        .and_then(Value::as_str)
+}
+fn set_catalog_fact(
+    detail: &mut Map<String, Value>,
+    catalog_fields: &mut Map<String, Value>,
+    operator_fields: &Map<String, Value>,
+    key: &str,
+    value: Option<Value>,
+) {
+    if provenance_field_source(operator_fields, key) == Some("operator") {
+        catalog_fields.remove(key);
+        return;
+    }
+    if let Some(value) = value {
+        detail.insert(key.to_owned(), value);
+        catalog_fields.insert(key.to_owned(), json!({"source":"provider_catalog"}));
+    } else {
+        if provenance_field_source(catalog_fields, key) == Some("provider_catalog") {
+            detail.remove(key);
+        }
+        catalog_fields.remove(key);
+    }
 }
 fn period_modifier(period: &str) -> &'static str {
     match period {

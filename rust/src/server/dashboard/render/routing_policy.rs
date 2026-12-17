@@ -155,11 +155,11 @@ pub(in crate::server::dashboard) fn render_routing_policy(
          it inherited. Policy changes apply to the next request and never rewrite history.</p>\
          <form method=\"post\" action=\"/admin/routing/mode\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-         <label>Exposure mode \
+         <div class=\"form-field\"><label>Exposure mode</label>\
          <select name=\"mode\">\
          <option value=\"consolidated\"{c1}>Consolidated — canonical model names</option>\
          <option value=\"separate\"{c2}>Separate — provider-qualified model names</option>\
-         </select></label>\
+         </select></div>\
          <button type=\"submit\">Save mode</button></form></section>\
          <section class=\"panel\"><h2>Provider model policy</h2>\
          <p>A disabled pair is never selected for that model, whatever the catalog says.</p>\
@@ -217,6 +217,8 @@ mod tests {
         assert!(!body.contains("provider<script>"));
         assert!(body.contains("model&lt;&amp;&gt;"));
         assert!(body.contains("action=\"/admin/routing/model-policy/remove\""));
+        assert!(body.contains("<div class=\"form-field\"><label>Exposure mode</label>"));
+        assert!(body.contains("</select></div>"));
         assert!(body.contains("Separate — provider-qualified model names"));
         assert!(body.contains("selected"));
     }

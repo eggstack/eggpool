@@ -48,15 +48,16 @@ with checksums; there is no second Rust-local copy to synchronize.
 
 ## CLI, errors, version
 
-`rust/src/cli.rs:24-97` owns the command tree (`serve`, `connect`, `logout`,
+`rust/src/cli.rs:24-108` owns the command tree (`serve`, `connect`, `logout`,
 `check-config`, `edit`, `getkey`, `newkey`, `configsetup`, `configremote`,
 `deploy`, `accounts`, `dashboard`, `db`, `models`, `modelinfo`, `stats`,
-`onboard`, `croncheck`, `ensure-running`, `migrate`, `stop`, `restart`,
-`init-config`, `help`, `recover`, `uninstall`, `update`,
-`install-provenance`, `set`, `rehash`, `runtime-status`, `status`, `backup`,
-`version` — 34 top-level `Command` variants; `configsetup`, `accounts`,
-`dashboard`, `db`, `models`, `modelinfo`, `stats`, `deploy`, and `connect`
-take subcommands). `rust/src/runtime.rs` owns command dispatch, stable exit-code
+`users`, `audit`, `settlements`, `tariff`, `onboard`, `croncheck`,
+`ensure-running`, `migrate`, `stop`, `restart`, `init-config`, `help`,
+`recover`, `uninstall`, `update`, `install-provenance`, `set`, `rehash`,
+`runtime-status`, `status`, `backup`, `version` — 38 top-level `Command`
+variants; `configsetup`, `accounts`, `dashboard`, `db`, `models`,
+`modelinfo`, `stats`, `users`, `audit`, `settlements`, `tariff`,
+`deploy`, and `connect` take subcommands). `rust/src/runtime.rs` owns command dispatch, stable exit-code
 adaptation, human output, and JSON output. CLI-only prompts remain in the
 runtime adapter.
 The reusable local process workflow is `rust/src/operations/lifecycle.rs`

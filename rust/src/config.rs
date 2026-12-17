@@ -127,6 +127,20 @@ impl Default for UpstreamConfig {
     }
 }
 
+/// A retired configuration key.
+///
+/// The leaf has left the configuration surface, but the loader accepts the
+/// key for one release so an existing operator file still loads. The value is
+/// never read: the key is ignored, and the instance reports it once at
+/// startup and on `eggpool check-config`.
+pub const RETIRED_WORKER_THREADS_KEY: &str = "database.worker_threads";
+
+/// The release in which the retired key stops being accepted.
+///
+/// The removal lands in 0.9.0, so the key is tolerated in 0.9.0 and stops
+/// being accepted in 0.9.1.
+pub const RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DatabaseConfig {
@@ -134,7 +148,11 @@ pub struct DatabaseConfig {
     pub busy_timeout_ms: u32,
     pub wal: bool,
     pub synchronous: String,
-    pub worker_threads: u8,
+    /// Retired: the key is accepted for one release, ignored, and never
+    /// read. It is excluded from the serialized shape, so it is not a schema
+    /// path and the reload policy carries no row for it.
+    #[serde(skip_serializing, rename = "worker_threads")]
+    pub retired_worker_threads: Option<u8>,
     pub journal_size_limit: Option<u64>,
 }
 impl Default for DatabaseConfig {
@@ -144,7 +162,7 @@ impl Default for DatabaseConfig {
             busy_timeout_ms: 5000,
             wal: true,
             synchronous: "NORMAL".into(),
-            worker_threads: 1,
+            retired_worker_threads: None,
             journal_size_limit: None,
         }
     }
@@ -169,6 +187,1012 @@ impl Default for ReadinessProbeConfig {
             initial_probe: true,
         }
     }
+}
+
+/// Deployment posture. `local` is canonical and the default; an
+/// operator-public profile is opt-in and refuses to start unless its declared
+/// prerequisites hold. See [`crate::deployment`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DeploymentConfig {
+    /// Parsed by [`crate::deployment::resolve`]. This module deliberately
+    /// repeats no accepted literal: the vocabulary has one owner.
+    pub profile: String,
+    /// Resolved by [`crate::deployment::resolve_capacity`]. The default is
+    /// inherited from the selected deployment profile.
+    pub capacity: String,
+}
+
+impl Default for DeploymentConfig {
+    fn default() -> Self {
+        Self {
+            profile: crate::deployment::DeploymentProfile::default()
+                .as_str()
+                .to_owned(),
+            capacity: crate::deployment::capacity_inherit_value().to_owned(),
+        }
+    }
+}
+
+impl DeploymentConfig {
+    /// Resolve and check the declared profile against the whole configuration.
+    /// This is the only conversion from configuration text to a profile.
+    pub fn resolve(
+        &self,
+        config: &Config,
+    ) -> Result<crate::deployment::DeploymentProfile, ConfigError> {
+        crate::deployment::resolve(&self.profile, config)
+            .map_err(|error| ConfigError::validation(error.to_string()))
+    }
+}
+
+/// Longest operator-supplied brand name.
+pub(crate) const PUBLIC_SITE_BRAND_NAME_MAX: usize = 120;
+/// Longest operator-supplied tagline.
+pub(crate) const PUBLIC_SITE_TAGLINE_MAX: usize = 200;
+/// Longest operator-supplied landing paragraph.
+pub(crate) const PUBLIC_SITE_INTRO_MAX: usize = 2_000;
+/// Longest operator-supplied pricing body.
+pub(crate) const PUBLIC_SITE_PRICING_COPY_MAX: usize = 4_000;
+
+/// Public-site branding.
+///
+/// There is deliberately no on/off switch here: the deployment profile is the
+/// switch. A closed profile mounts no public route and reads no operator
+/// asset, so a fully populated section changes nothing until the profile
+/// allows it. Every leaf is restart-required because the branding snapshot is a
+/// published-generation fact.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PublicSiteConfig {
+    /// Optional directory of operator images. Never read under a closed
+    /// deployment profile.
+    pub assets_dir: Option<String>,
+    /// Displayed product name; empty uses the embedded name.
+    pub brand_name: String,
+    /// One line under the name.
+    pub tagline: String,
+    /// Landing paragraph.
+    pub intro: String,
+    /// Body of the pricing page.
+    pub pricing_copy: String,
+    /// Empty or a #rrggbb color.
+    pub primary_color: String,
+    /// Empty or a #rrggbb color.
+    pub accent_color: String,
+    /// Empty or an absolute http(s) URL.
+    pub terms_url: String,
+    /// Empty or an absolute http(s) URL.
+    pub privacy_url: String,
+}
+
+/// Operator-configured authorship facts used only by public statistics.
+///
+/// Missing entries are intentionally unmapped; author names are never
+/// inferred from model ids, providers, or catalogue metadata.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PublicStatsConfig {
+    /// Exact model-id to author-name mappings.
+    pub model_authors: BTreeMap<String, String>,
+}
+
+impl PublicStatsConfig {
+    /// Return the explicitly configured author for an exact model id.
+    #[must_use]
+    pub fn author_for_model(&self, model_id: &str) -> Option<&str> {
+        self.model_authors.get(model_id).map(String::as_str)
+    }
+}
+
+/// Whether a value is exactly a hash followed by six hexadecimal digits.
+pub(crate) fn is_hex_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+}
+
+/// Whether a value is an absolute http(s) URL with a host.
+///
+/// A relative path and a non-HTTP scheme such as a script URL are both
+/// refused: the value is rendered into a link the public page emits.
+pub(crate) fn is_absolute_http_url(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && host.contains('.')
+}
+
+/// Validate the public-site section.
+///
+/// The check is pure: it reads no file and touches no filesystem. The
+/// operator-asset directory is checked where IO already happens, at
+/// generation build.
+fn validate_public_site(site: &PublicSiteConfig) -> Result<(), ConfigError> {
+    if let Some(directory) = site.assets_dir.as_deref()
+        && directory.trim().is_empty()
+    {
+        return Err(ConfigError::validation(
+            "public_site.assets_dir must not be empty when it is set",
+        ));
+    }
+    for (name, value, max) in [
+        (
+            "public_site.brand_name",
+            site.brand_name.as_str(),
+            PUBLIC_SITE_BRAND_NAME_MAX,
+        ),
+        (
+            "public_site.tagline",
+            site.tagline.as_str(),
+            PUBLIC_SITE_TAGLINE_MAX,
+        ),
+        (
+            "public_site.intro",
+            site.intro.as_str(),
+            PUBLIC_SITE_INTRO_MAX,
+        ),
+        (
+            "public_site.pricing_copy",
+            site.pricing_copy.as_str(),
+            PUBLIC_SITE_PRICING_COPY_MAX,
+        ),
+    ] {
+        if value.chars().count() > max {
+            return Err(ConfigError::validation(format!(
+                "{name} must be at most {max} characters"
+            )));
+        }
+    }
+    for (name, value) in [
+        ("public_site.primary_color", site.primary_color.as_str()),
+        ("public_site.accent_color", site.accent_color.as_str()),
+    ] {
+        if !value.is_empty() && !is_hex_color(value) {
+            return Err(ConfigError::validation(format!(
+                "{name} must be empty or a #rrggbb color"
+            )));
+        }
+    }
+    for (name, value) in [
+        ("public_site.terms_url", site.terms_url.as_str()),
+        ("public_site.privacy_url", site.privacy_url.as_str()),
+    ] {
+        if !value.is_empty() && !is_absolute_http_url(value) {
+            return Err(ConfigError::validation(format!(
+                "{name} must be empty or an absolute http(s) URL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the exact model-id and author-name leaves in the public statistics map.
+fn validate_public_stats(stats: &PublicStatsConfig) -> Result<(), ConfigError> {
+    for (model_id, author_name) in &stats.model_authors {
+        if model_id.is_empty()
+            || model_id.trim() != model_id
+            || model_id
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(ConfigError::validation(
+                "public_stats.model_authors model ids must be non-empty and contain no whitespace or control characters",
+            ));
+        }
+        // An author name is a display label, so an internal space is
+        // legitimate; only the edges and control characters are refused.
+        if author_name.is_empty()
+            || author_name.trim() != author_name
+            || author_name.chars().any(|character| character.is_control())
+        {
+            return Err(ConfigError::validation(
+                "public_stats.model_authors author names must be non-empty, carry no leading or trailing whitespace, and contain no control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Longest accepted SMTP host name or IP literal.
+const EMAIL_HOST_MAX: usize = 255;
+/// Longest accepted address in a From header.
+const EMAIL_ADDRESS_MAX: usize = 320;
+/// Longest accepted local part of an address.
+const EMAIL_LOCAL_PART_MAX: usize = 64;
+/// Longest accepted operator base URL for a registration link.
+const REGISTRATION_BASE_URL_MAX: usize = 2_048;
+
+/// Whether a value is one bounded address: exactly one at-sign, a non-empty
+/// local part, and a non-empty domain, with no whitespace or control byte.
+pub(crate) fn is_email_address(value: &str) -> bool {
+    if value.is_empty() || value.len() > EMAIL_ADDRESS_MAX {
+        return false;
+    }
+    if value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+    let mut parts = value.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !local.is_empty()
+        && local.len() <= EMAIL_LOCAL_PART_MAX
+        && !domain.is_empty()
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+/// Outbound email delivery over standard SMTP.
+///
+/// There is deliberately no provider here: the section describes a plain SMTP
+/// submission, so no vendor SDK, endpoint, or provider-specific field exists.
+/// The password is a configuration secret and never reaches SQLite; the
+/// section is inert unless email is enabled.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EmailConfig {
+    /// Whether outbound mail may be attempted at all.
+    pub enabled: bool,
+    /// SMTP server host or IP literal.
+    pub host: String,
+    /// SMTP submission port.
+    pub port: u16,
+    /// starttls, implicit, or none (loopback only).
+    pub tls: String,
+    /// SMTP username. Present with a password reference or absent.
+    pub username: String,
+    /// SMTP password, held as a configuration secret.
+    pub password: Option<SecretString>,
+    /// Environment variable naming the SMTP password.
+    pub password_env: String,
+    /// Envelope and header sender.
+    pub from_address: String,
+    /// Display name in the From header; empty uses the address.
+    pub from_name: String,
+    /// Connect and send timeout in seconds.
+    pub timeout_s: u64,
+}
+
+impl std::fmt::Debug for EmailConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("password_env", &self.password_env)
+            .field("from_address", &self.from_address)
+            .field("from_name", &self.from_name)
+            .field("timeout_s", &self.timeout_s)
+            .finish()
+    }
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 587,
+            tls: "starttls".into(),
+            username: String::new(),
+            password: None,
+            password_env: String::new(),
+            from_address: String::new(),
+            from_name: String::new(),
+            timeout_s: 10,
+        }
+    }
+}
+
+impl EmailConfig {
+    /// Resolve the SMTP password, inline value first, then the environment.
+    ///
+    /// The value is returned only to the mailer that must present it.
+    #[must_use]
+    pub fn resolved_password(&self) -> Option<String> {
+        self.password
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.password_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.password_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether every leaf a send needs is present.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.enabled && !self.host.trim().is_empty() && is_email_address(&self.from_address)
+    }
+
+    /// The display name for the From header.
+    #[must_use]
+    pub fn sender_name(&self) -> &str {
+        let name = self.from_name.trim();
+        if name.is_empty() {
+            self.from_address.as_str()
+        } else {
+            name
+        }
+    }
+}
+
+/// Self-service registration.
+///
+/// Inert by default and inert under a closed deployment profile. The base URL
+/// exists because a verification link must not be built from the request's
+/// Host header, which is attacker-controlled.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RegistrationConfig {
+    /// Whether the registration routes are mounted.
+    pub enabled: bool,
+    /// The configured verification baseline; the stored override wins.
+    pub verification_required: bool,
+    /// Whether administrator-issued invitations may be accepted.
+    pub invitations_enabled: bool,
+    /// Absolute base URL used to build links. Required for either intake.
+    pub base_url: String,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            verification_required: true,
+            invitations_enabled: false,
+            base_url: String::new(),
+        }
+    }
+}
+
+impl RegistrationConfig {
+    /// Whether this section declares a usable registration surface.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled && !self.base_url.trim().is_empty()
+    }
+
+    /// Whether administrator-issued invitations are a usable intake path.
+    #[must_use]
+    pub fn is_inviting(&self) -> bool {
+        self.invitations_enabled && !self.base_url.trim().is_empty()
+    }
+
+    /// Whether either public member-intake path is usable.
+    #[must_use]
+    pub fn has_intake(&self) -> bool {
+        self.is_enabled() || self.is_inviting()
+    }
+}
+
+/// Longest accepted settlement endpoint URL.
+const BILLING_ENDPOINT_MAX: usize = 2_048;
+
+/// Settlement delivery to one operator-configured endpoint.
+///
+/// The section is inert unless the deployment profile is the paid one: a
+/// closed or invited instance never reads it, resolves its
+/// credential, or builds a client, so an absent section changes nothing.
+///
+/// The bearer credential is a configuration secret. It is held as
+/// [`SecretString`], never stored in SQLite, never exported, and never rendered
+/// by `Debug`.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BillingConfig {
+    /// Absolute endpoint URL: https, or http only for a loopback host.
+    pub endpoint: String,
+    /// Bearer credential, held as a configuration secret.
+    pub token: Option<SecretString>,
+    /// Environment variable naming the bearer credential.
+    pub token_env: String,
+    /// Per-attempt request timeout in seconds.
+    pub timeout_s: u64,
+    /// Settlement records attempted per delivery pass.
+    pub batch_size: u32,
+    /// Whether the prepaid/allowance ledger is authoritative for admission.
+    ///
+    /// Restart-required, profile-independent, and off by default: with it off
+    /// no balance is read, no split row is written, and no `402` is reachable.
+    pub allowance_accounting: bool,
+}
+
+impl std::fmt::Debug for BillingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BillingConfig")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("timeout_s", &self.timeout_s)
+            .field("batch_size", &self.batch_size)
+            .field("allowance_accounting", &self.allowance_accounting)
+            .finish()
+    }
+}
+
+impl Default for BillingConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            token: None,
+            token_env: String::new(),
+            timeout_s: 10,
+            batch_size: 32,
+            allowance_accounting: false,
+        }
+    }
+}
+
+impl BillingConfig {
+    /// Resolve the bearer credential, inline value first, then the environment.
+    ///
+    /// The value is returned only to the client that must present it. An empty
+    /// or unset variable yields `None` rather than an empty header, so an
+    /// unresolved credential can never become a request that the receiver
+    /// rejects as unauthenticated while looking configured here.
+    #[must_use]
+    pub fn resolved_token(&self) -> Option<String> {
+        self.token
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.token_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.token_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether this section declares a destination at all.
+    #[must_use]
+    pub fn has_endpoint(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+    }
+
+    /// Whether the section can actually deliver: a destination and a resolved
+    /// credential.
+    ///
+    /// This is the question the paid profile's prerequisite asks. It reads the
+    /// environment when `token_env` is used, which is why it is not part of
+    /// [`Config::validate`]: an inert section must never make an unrelated
+    /// `local` configuration fail to load.
+    #[must_use]
+    pub fn is_deliverable(&self) -> bool {
+        self.has_endpoint() && self.resolved_token().is_some()
+    }
+
+    /// The endpoint split into the origin a transport is built from and the
+    /// path one record is posted to.
+    ///
+    /// The transport appends the target to the base path, so an endpoint with
+    /// no path yields target `/` and reproduces the configured URL exactly.
+    /// Returns `None` when no endpoint is configured.
+    #[must_use]
+    pub fn endpoint_parts(&self) -> Option<(String, String)> {
+        let (scheme, authority, path) = split_endpoint(&self.endpoint)?;
+        let origin = format!("{scheme}://{authority}");
+        let target = if path.is_empty() {
+            "/".to_owned()
+        } else {
+            path.to_owned()
+        };
+        Some((origin, target))
+    }
+
+    /// Whether the endpoint is both shaped correctly and secured the way the
+    /// contract requires: `https`, or `http` only for a loopback host.
+    ///
+    /// The paid profile's prerequisite uses this so a refusal names the
+    /// endpoint rule instead of surfacing a generic validation error.
+    #[must_use]
+    pub fn endpoint_is_usable(&self) -> bool {
+        match split_endpoint(&self.endpoint) {
+            Some((scheme, authority, _path)) => {
+                scheme == "https" || is_loopback_host(authority_host(authority))
+            }
+            None => false,
+        }
+    }
+}
+
+/// Longest accepted checkout or top-up URL.
+const PAYMENTS_URL_MAX: usize = 2_048;
+
+/// One dollar expressed in the ledger's unit.
+const PAYMENTS_DOLLAR_MICRODOLLARS: i64 = 1_000_000;
+
+/// The operator payment boundary.
+///
+/// EggPool holds no payment instrument, no cardholder datum, and no processor
+/// credential. This section names where a browser is sent for checkout, where
+/// an auto top-up request is delivered, and the two shared secrets: the
+/// redirect signing key and the credential the operator service presents when
+/// it confirms a payment (ADR-0015 decision 4).
+///
+/// The section is inert when absent. Both credentials are configuration
+/// secrets, held as [`SecretString`], never stored in SQLite, never exported,
+/// and never rendered by `Debug`.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PaymentsConfig {
+    /// Absolute URL the browser is redirected to for checkout.
+    pub checkout_base_url: String,
+    /// HMAC key for the signed checkout redirect, held as a secret.
+    pub signing_key: Option<SecretString>,
+    /// Environment variable naming the signing key.
+    pub signing_key_env: String,
+    /// Credential the operator service presents, held as a secret.
+    pub grant_token: Option<SecretString>,
+    /// Environment variable naming the grant credential.
+    pub grant_token_env: String,
+    /// Absolute URL an auto top-up request is delivered to.
+    pub topup_url: String,
+    /// Default top-up amount in microdollars; whole dollars only.
+    pub default_amount_microdollars: i64,
+    /// Admin ceiling for one top-up or one plan price; whole dollars only.
+    pub max_amount_microdollars: i64,
+    /// Balance below which auto top-up fires; whole dollars only.
+    pub auto_topup_threshold_microdollars: i64,
+}
+
+impl std::fmt::Debug for PaymentsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentsConfig")
+            .field("checkout_base_url", &self.checkout_base_url)
+            .field(
+                "signing_key",
+                &self.signing_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("signing_key_env", &self.signing_key_env)
+            .field(
+                "grant_token",
+                &self.grant_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("grant_token_env", &self.grant_token_env)
+            .field("topup_url", &self.topup_url)
+            .field(
+                "default_amount_microdollars",
+                &self.default_amount_microdollars,
+            )
+            .field("max_amount_microdollars", &self.max_amount_microdollars)
+            .field(
+                "auto_topup_threshold_microdollars",
+                &self.auto_topup_threshold_microdollars,
+            )
+            .finish()
+    }
+}
+
+impl Default for PaymentsConfig {
+    fn default() -> Self {
+        Self {
+            checkout_base_url: String::new(),
+            signing_key: None,
+            signing_key_env: String::new(),
+            grant_token: None,
+            grant_token_env: String::new(),
+            topup_url: String::new(),
+            default_amount_microdollars: 20_000_000,
+            max_amount_microdollars: 50_000_000,
+            auto_topup_threshold_microdollars: 5_000_000,
+        }
+    }
+}
+
+impl PaymentsConfig {
+    /// Resolve the redirect signing key, inline value first, then the
+    /// environment.
+    ///
+    /// The value is returned only to the code that must sign or verify a
+    /// redirect. An empty or unset variable yields `None` rather than a zero
+    /// key, so an unresolved secret can never silently sign anything.
+    #[must_use]
+    pub fn resolved_signing_key(&self) -> Option<String> {
+        self.signing_key
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.signing_key_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.signing_key_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Resolve the credential the operator service presents, inline value
+    /// first, then the environment.
+    #[must_use]
+    pub fn resolved_grant_token(&self) -> Option<String> {
+        self.grant_token
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_owned())
+            .or_else(|| {
+                if self.grant_token_env.trim().is_empty() {
+                    None
+                } else {
+                    env::var(self.grant_token_env.trim()).ok()
+                }
+            })
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn has_signing_key_leaf(&self) -> bool {
+        self.signing_key
+            .as_ref()
+            .is_some_and(|secret| !secret.expose_secret().trim().is_empty())
+            || !self.signing_key_env.trim().is_empty()
+    }
+
+    /// Whether a member can start a checkout redirect.
+    #[must_use]
+    pub fn checkout_configured(&self) -> bool {
+        !self.checkout_base_url.trim().is_empty() && self.has_signing_key_leaf()
+    }
+
+    /// Whether the operator service may present a credit grant.
+    #[must_use]
+    pub fn grants_configured(&self) -> bool {
+        self.grant_token
+            .as_ref()
+            .is_some_and(|secret| !secret.expose_secret().trim().is_empty())
+            || !self.grant_token_env.trim().is_empty()
+    }
+
+    /// Whether an auto top-up request has a destination.
+    #[must_use]
+    pub fn topup_configured(&self) -> bool {
+        !self.topup_url.trim().is_empty() && self.has_signing_key_leaf()
+    }
+
+    /// Whether any part of the boundary is configured.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.checkout_configured() || self.grants_configured() || self.topup_configured()
+    }
+}
+
+/// Validate the payment boundary.
+///
+/// Pure: it reads no file, resolves no name, and opens no socket. A missing
+/// signing key, a cleartext non-loopback URL, a ceiling below the default, or
+/// a threshold above the ceiling is a configuration defect rather than a
+/// choice, because the first charge would otherwise be the discovery.
+fn validate_payments(payments: &PaymentsConfig) -> Result<(), ConfigError> {
+    let amounts = [
+        payments.default_amount_microdollars,
+        payments.max_amount_microdollars,
+        payments.auto_topup_threshold_microdollars,
+    ];
+    if amounts
+        .iter()
+        .any(|value| value % PAYMENTS_DOLLAR_MICRODOLLARS != 0)
+    {
+        return Err(ConfigError::validation(
+            "payments amounts must be whole dollars expressed as integer microdollars",
+        ));
+    }
+    if payments.default_amount_microdollars <= 0
+        || payments.max_amount_microdollars < payments.default_amount_microdollars
+        || payments.auto_topup_threshold_microdollars < 0
+        || payments.auto_topup_threshold_microdollars > payments.max_amount_microdollars
+    {
+        return Err(ConfigError::validation(
+            "payments.max_amount_microdollars must be at least the default, and the threshold must be between zero and the ceiling",
+        ));
+    }
+    let inline_signing = payments
+        .signing_key
+        .as_ref()
+        .map(|secret| secret.expose_secret().trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if payments.signing_key.is_some() && inline_signing.is_none() {
+        return Err(ConfigError::validation(
+            "payments.signing_key must not be empty",
+        ));
+    }
+    if inline_signing.is_some() && !payments.signing_key_env.trim().is_empty() {
+        return Err(ConfigError::validation(
+            "payments.signing_key and payments.signing_key_env are mutually exclusive",
+        ));
+    }
+    let inline_grant = payments
+        .grant_token
+        .as_ref()
+        .map(|secret| secret.expose_secret().trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if payments.grant_token.is_some() && inline_grant.is_none() {
+        return Err(ConfigError::validation(
+            "payments.grant_token must not be empty",
+        ));
+    }
+    if inline_grant.is_some() && !payments.grant_token_env.trim().is_empty() {
+        return Err(ConfigError::validation(
+            "payments.grant_token and payments.grant_token_env are mutually exclusive",
+        ));
+    }
+    for (leaf, value) in [
+        (
+            "payments.checkout_base_url",
+            payments.checkout_base_url.as_str(),
+        ),
+        ("payments.topup_url", payments.topup_url.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            continue;
+        }
+        if value.len() > PAYMENTS_URL_MAX {
+            return Err(ConfigError::validation(format!(
+                "{leaf} must be at most {PAYMENTS_URL_MAX} bytes"
+            )));
+        }
+        let Some((scheme, authority, _path)) = split_endpoint(value) else {
+            return Err(ConfigError::validation(format!(
+                "{leaf} must be an absolute http(s) URL with a host and no query or fragment"
+            )));
+        };
+        if scheme == "http" && !is_loopback_host(authority_host(authority)) {
+            return Err(ConfigError::validation(format!(
+                "{leaf} must use https unless the host is loopback"
+            )));
+        }
+    }
+    let has_signing = inline_signing.is_some() || !payments.signing_key_env.trim().is_empty();
+    if (!payments.checkout_base_url.trim().is_empty() || !payments.topup_url.trim().is_empty())
+        && !has_signing
+    {
+        return Err(ConfigError::validation(
+            "payments.checkout_base_url and payments.topup_url require payments.signing_key or payments.signing_key_env",
+        ));
+    }
+    Ok(())
+}
+
+/// Split an absolute endpoint into scheme, authority, and path.
+///
+/// Returns `None` for anything that is not an absolute http(s) URL: a
+/// relative path, another scheme, an empty authority, and any query or
+/// fragment are all refused. The check is textual and resolves no name.
+fn split_endpoint(value: &str) -> Option<(&str, &str, &str)> {
+    let value = value.trim();
+    if value.len() > BILLING_ENDPOINT_MAX || value.contains(['?', '#']) {
+        return None;
+    }
+    let (scheme, rest) = value.split_once("://")?;
+    if !matches!(scheme, "https" | "http") {
+        return None;
+    }
+    if rest.contains('@') {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, path))
+}
+
+/// The host part of an authority, without a port and without IPv6 brackets.
+fn authority_host(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or_default();
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => authority,
+    }
+}
+
+/// Validate the billing section.
+///
+/// The check is pure: it reads no file and resolves no name. Credential
+/// resolution happens at the paid profile's prerequisite, which is the only
+/// place the section is used, so an unresolved environment variable is a
+/// refusal to start rather than a silently empty header.
+fn validate_billing(billing: &BillingConfig) -> Result<(), ConfigError> {
+    if !(1..=60).contains(&billing.timeout_s) {
+        return Err(ConfigError::validation(
+            "billing.timeout_s must be between 1 and 60",
+        ));
+    }
+    if !(1..=128).contains(&billing.batch_size) {
+        return Err(ConfigError::validation(
+            "billing.batch_size must be between 1 and 128",
+        ));
+    }
+    // A blank inline secret is a half-written leaf, not a configured
+    // credential: `resolved_token` drops it, so treating it as present here
+    // would let validation pass and then refuse the profile for a token the
+    // operator believes they set.
+    let inline_token = billing
+        .token
+        .as_ref()
+        .map(|secret| secret.expose_secret().trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if billing.token.is_some() && inline_token.is_none() {
+        return Err(ConfigError::validation("billing.token must not be empty"));
+    }
+    let has_inline = inline_token.is_some();
+    let has_env = !billing.token_env.trim().is_empty();
+    if has_inline && has_env {
+        return Err(ConfigError::validation(
+            "billing.token and billing.token_env are mutually exclusive",
+        ));
+    }
+    if !billing.has_endpoint() {
+        // A credential with no destination is a half-written section, not an
+        // inert one: it is refused so the operator notices before a public
+        // profile is selected.
+        if has_inline || has_env {
+            return Err(ConfigError::validation(
+                "billing.endpoint must be set when a bearer credential is configured",
+            ));
+        }
+        return Ok(());
+    }
+    if !has_inline && !has_env {
+        return Err(ConfigError::validation(
+            "billing.endpoint requires billing.token or billing.token_env",
+        ));
+    }
+    let Some((scheme, authority, _path)) = split_endpoint(&billing.endpoint) else {
+        return Err(ConfigError::validation(
+            "billing.endpoint must be an absolute http(s) URL with a host and no query or fragment",
+        ));
+    };
+    if scheme == "http" && !is_loopback_host(authority_host(authority)) {
+        return Err(ConfigError::validation(
+            "billing.endpoint must use https unless the host is loopback: a bearer credential on              a cleartext connection is a configuration defect",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the email section.
+///
+/// The check is pure: it reads no file, resolves no name, and opens no socket.
+/// A credential on a cleartext non-loopback connection is refused as a
+/// configuration defect rather than accepted as a choice.
+fn validate_email(email: &EmailConfig) -> Result<(), ConfigError> {
+    if email.host.len() > EMAIL_HOST_MAX {
+        return Err(ConfigError::validation(format!(
+            "email.host must be at most {EMAIL_HOST_MAX} bytes"
+        )));
+    }
+    if email.port == 0 {
+        return Err(ConfigError::validation(
+            "email.port must be between 1 and 65535",
+        ));
+    }
+    if !(1..=60).contains(&email.timeout_s) {
+        return Err(ConfigError::validation(
+            "email.timeout_s must be between 1 and 60",
+        ));
+    }
+    validate_enum(&email.tls, &["starttls", "implicit", "none"], "email.tls")?;
+    let has_username = !email.username.trim().is_empty();
+    // The same rule as the billing token: an empty inline secret resolves to
+    // nothing, so it is refused here instead of producing a mailer that cannot
+    // authenticate while the section looks complete.
+    let inline_password = email
+        .password
+        .as_ref()
+        .map(|secret| !secret.expose_secret().trim().is_empty())
+        .unwrap_or(false);
+    if email.password.is_some() && !inline_password {
+        return Err(ConfigError::validation("email.password must not be empty"));
+    }
+    let has_password = inline_password || !email.password_env.trim().is_empty();
+    if has_username != has_password {
+        return Err(ConfigError::validation(
+            "email.username and email.password or email.password_env must be set together",
+        ));
+    }
+    if !email.from_address.is_empty() && !is_email_address(&email.from_address) {
+        return Err(ConfigError::validation(
+            "email.from_address must be one bounded address with exactly one at-sign",
+        ));
+    }
+    if !email.enabled {
+        return Ok(());
+    }
+    if email.host.trim().is_empty() {
+        return Err(ConfigError::validation(
+            "email.host must not be empty when email.enabled is true",
+        ));
+    }
+    if !is_email_address(&email.from_address) {
+        return Err(ConfigError::validation(
+            "email.from_address must be one bounded address when email.enabled is true",
+        ));
+    }
+    if email.tls == "none" && !is_loopback_host(&email.host) {
+        return Err(ConfigError::validation(
+            "email.tls = \"none\" is accepted only for a loopback email.host: a credential on a \
+             cleartext non-loopback connection is a configuration defect",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the registration section.
+fn validate_registration(registration: &RegistrationConfig) -> Result<(), ConfigError> {
+    if !registration.base_url.is_empty() {
+        if registration.base_url.len() > REGISTRATION_BASE_URL_MAX {
+            return Err(ConfigError::validation(format!(
+                "registration.base_url must be at most {REGISTRATION_BASE_URL_MAX} bytes"
+            )));
+        }
+        if !is_absolute_http_url(&registration.base_url) {
+            return Err(ConfigError::validation(
+                "registration.base_url must be an absolute http(s) URL with a host",
+            ));
+        }
+        let rest = registration
+            .base_url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or_default();
+        if registration.base_url.contains('#') {
+            return Err(ConfigError::validation(
+                "registration.base_url must not carry a fragment",
+            ));
+        }
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority.contains('@') {
+            return Err(ConfigError::validation(
+                "registration.base_url must not carry credentials",
+            ));
+        }
+        // A query is refused anywhere in the value, not just in the
+        // authority: `https://host/path?x=1` would otherwise pass and then
+        // produce a link with two question marks.
+        if registration.base_url.contains('?') {
+            return Err(ConfigError::validation(
+                "registration.base_url must not carry a query",
+            ));
+        }
+    }
+    if (registration.enabled || registration.invitations_enabled)
+        && registration.base_url.trim().is_empty()
+    {
+        return Err(ConfigError::validation(
+            "registration.base_url must be set when registration.enabled or registration.invitations_enabled is true",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -372,6 +1396,9 @@ impl Default for LimitsConfig {
 
 /// Optional process-local fairness controls for authenticated inference.
 /// Both rates use a 60-second token bucket; `None` keeps that rule disabled.
+/// `max_tracked_principals` bounds per-principal fairness buckets, raw-body
+/// active keys, policy snapshots, and requested-token buckets; live changes
+/// apply to subsequent requests on the serving generation.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdmissionFairnessConfig {
@@ -508,6 +1535,14 @@ pub struct AccountConfig {
     pub api_key: Option<SecretString>,
     pub api_key_env: String,
     pub enabled: bool,
+    /// Operator attestation that this upstream's terms permit redistributing
+    /// the account's traffic to people the operator did not create offline.
+    ///
+    /// Absence means *not approved*: the closed posture is the default. The
+    /// flag is required only by an operator-public deployment profile and is
+    /// inert under `local`. It is a configuration fact, not a durable record:
+    /// there is no timestamp, actor, or attestation history.
+    pub redistribution_approved: bool,
     pub weight: f64,
     pub five_hour_offset_microdollars: i64,
     pub weekly_offset_microdollars: i64,
@@ -524,6 +1559,7 @@ impl std::fmt::Debug for AccountConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("api_key_env", &self.api_key_env)
             .field("enabled", &self.enabled)
+            .field("redistribution_approved", &self.redistribution_approved)
             .field("weight", &self.weight)
             .field(
                 "five_hour_offset_microdollars",
@@ -550,6 +1586,7 @@ impl Default for AccountConfig {
             api_key: None,
             api_key_env: String::new(),
             enabled: true,
+            redistribution_approved: false,
             weight: 1.0,
             five_hour_offset_microdollars: 0,
             weekly_offset_microdollars: 0,
@@ -1225,6 +2262,37 @@ impl Default for ModelInfoSourcesConfig {
         }
     }
 }
+impl ModelInfoSourcesConfig {
+    /// Enabled external model-info sources that have no fetcher in this build.
+    pub fn enabled_external_sources(&self) -> Vec<&'static str> {
+        [
+            ("openrouter", self.openrouter.enabled),
+            ("artificial_analysis", self.artificial_analysis.enabled),
+            ("huggingface", self.huggingface.enabled),
+        ]
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect()
+    }
+
+    /// A truthful, secret-free notice for sources configured but not fetched.
+    pub fn external_source_notice(&self) -> Option<String> {
+        let enabled = self.enabled_external_sources();
+        if enabled.is_empty() {
+            return None;
+        }
+        let source_word = if enabled.len() == 1 {
+            "source"
+        } else {
+            "sources"
+        };
+        let verb = if enabled.len() == 1 { "has" } else { "have" };
+        Some(format!(
+            "Enabled external model-info {source_word} ({}) {verb} no fetcher in this build and will publish nothing.",
+            enabled.join(", ")
+        ))
+    }
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ModelInfoAliasConfig {
@@ -1483,6 +2551,13 @@ fn model_router_policies(
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    pub deployment: DeploymentConfig,
+    pub public_site: PublicSiteConfig,
+    pub public_stats: PublicStatsConfig,
+    pub email: EmailConfig,
+    pub registration: RegistrationConfig,
+    pub billing: BillingConfig,
+    pub payments: PaymentsConfig,
     pub server: ServerConfig,
     pub upstream: UpstreamConfig,
     pub database: DatabaseConfig,
@@ -1514,6 +2589,29 @@ pub struct Config {
 pub type AppConfig = Config;
 
 impl Config {
+    /// The profile this configuration selects.
+    ///
+    /// An unvalidated configuration whose value is unrecognized falls back to
+    /// `local`, which is the closed posture: an unknown value can never widen
+    /// exposure. Load-time validation rejects it long before this is read.
+    ///
+    /// This answers *which* profile is configured. Whether the instance may
+    /// start under it is a separate question answered by
+    /// [`crate::deployment::resolve`], which configuration validation and the
+    /// generation factory both call. Keeping the two apart is what lets a
+    /// selection policy reason about an operator-public posture before the
+    /// milestone that makes such an instance startable.
+    pub fn deployment_profile(&self) -> crate::deployment::DeploymentProfile {
+        crate::deployment::DeploymentProfile::parse(&self.deployment.profile).unwrap_or_default()
+    }
+
+    /// Resolve the configured capacity posture. This accessor is deterministic
+    /// and I/O-free; validation and operator diagnostics share the same owner.
+    pub fn capacity(&self) -> Result<crate::deployment::ResolvedCapacity, ConfigError> {
+        crate::deployment::resolve_capacity(self)
+            .map_err(|error| ConfigError::validation(error.to_string()))
+    }
+
     /// Compile the optional virtual-router registry before publishing a
     /// configuration candidate.  Compilation is structural only and never
     /// queries catalog/provider state.
@@ -1633,19 +2731,42 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), ConfigError> {
-        for (name, rate) in [
+        // Exposure posture first: a configuration that names an unimplemented
+        // profile must never reach account, model, or account-credential work
+        // that assumes an ordinary `local` instance.
+        self.deployment.resolve(self)?;
+        crate::deployment::resolve_capacity(self)
+            .map_err(|error| ConfigError::validation(error.to_string()))?;
+        validate_public_site(&self.public_site)?;
+        validate_public_stats(&self.public_stats)?;
+        validate_email(&self.email)?;
+        validate_registration(&self.registration)?;
+        validate_billing(&self.billing)?;
+        validate_payments(&self.payments)?;
+        // The two leaves have different ceilings, because they measure
+        // different things. The per-principal rate is one caller's share of
+        // the instance, so sixty thousand a minute is already an extreme
+        // ceiling for a single caller. The global rate is the instance's own
+        // envelope: a public deployment sized for several thousand requests
+        // per second needs a ceiling the code-owned default sits below, and
+        // the operator must be able to express a larger envelope explicitly.
+        // The code-owned default is therefore never stricter than the
+        // operator's own maximum.
+        for (name, rate, maximum) in [
             (
                 "admission_fairness.requests_per_minute_per_principal",
                 self.admission_fairness.requests_per_minute_per_principal,
+                60_000_u32,
             ),
             (
                 "admission_fairness.global_requests_per_minute",
                 self.admission_fairness.global_requests_per_minute,
+                600_000,
             ),
         ] {
-            if rate.is_some_and(|rate| rate == 0 || rate > 60_000) {
+            if rate.is_some_and(|rate| rate == 0 || rate > maximum) {
                 return Err(ConfigError::validation(format!(
-                    "{name} must be between 1 and 60000 when set"
+                    "{name} must be between 1 and {maximum} when set"
                 )));
             }
         }
@@ -2708,6 +3829,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_stats_author_map_defaults_empty_and_uses_exact_lookups() {
+        let mut absent: Config = toml::from_str("").expect("parse absent config");
+        absent.validate().expect("absent author map is valid");
+        assert!(absent.public_stats.model_authors.is_empty());
+        assert_eq!(absent.public_stats.author_for_model("missing-model"), None);
+
+        let mut empty: Config =
+            toml::from_str("[public_stats]\nmodel_authors = {}\n").expect("parse empty author map");
+        empty.validate().expect("empty author map is valid");
+        assert!(empty.public_stats.model_authors.is_empty());
+        assert_eq!(empty.public_stats.author_for_model("missing-model"), None);
+
+        let mut populated: Config =
+            toml::from_str("[public_stats.model_authors]\n\"vendor/model-a\" = \"OpenAI\"\n")
+                .expect("parse populated author map");
+        populated.validate().expect("populated author map is valid");
+        assert_eq!(populated.public_stats.model_authors.len(), 1);
+        assert_eq!(
+            populated.public_stats.author_for_model("vendor/model-a"),
+            Some("OpenAI")
+        );
+        assert_eq!(
+            populated.public_stats.author_for_model("vendor/model-b"),
+            None
+        );
+
+        let mut multiword: Config =
+            toml::from_str("[public_stats.model_authors]\n\"vendor/model-c\" = \"OpenAI Inc\"\n")
+                .expect("parse a multiword author name");
+        multiword
+            .validate()
+            .expect("a multiword author name is valid");
+        assert_eq!(
+            multiword.public_stats.author_for_model("vendor/model-c"),
+            Some("OpenAI Inc")
+        );
+    }
+
+    #[test]
+    fn public_stats_author_map_rejects_whitespace_and_control_leaves() {
+        for (model_id, author_name) in [
+            ("", "OpenAI"),
+            (" model", "OpenAI"),
+            ("model id", "OpenAI"),
+            ("model\u{0001}id", "OpenAI"),
+            ("model", ""),
+            ("model", " OpenAI"),
+            ("model", "OpenAI "),
+            ("model", "OpenAI"),
+        ] {
+            let mut config = Config::default();
+            config
+                .public_stats
+                .model_authors
+                .insert(model_id.to_owned(), author_name.to_owned());
+            let error = config.validate().expect_err("invalid author mapping");
+            assert!(error.to_string().contains("public_stats.model_authors"));
+        }
+    }
+
+    #[test]
     fn defaults_match_the_current_product_contract() {
         let config = Config::default();
         assert_eq!(config.server.host, "0.0.0.0");
@@ -2845,7 +4027,7 @@ mod tests {
         assert!(config.validate().is_ok());
 
         config.admission_fairness.requests_per_minute_per_principal = Some(1);
-        config.admission_fairness.global_requests_per_minute = Some(60_000);
+        config.admission_fairness.global_requests_per_minute = Some(600_000);
         config.admission_fairness.max_tracked_principals = 65_536;
         assert!(config.validate().is_ok());
 
@@ -2853,10 +4035,20 @@ mod tests {
             let mut invalid = Config::default();
             invalid.admission_fairness.requests_per_minute_per_principal = rate;
             assert!(invalid.validate().is_err());
+        }
+        // The global rate carries the instance's envelope, so its ceiling is
+        // higher than one caller's share.
+        for rate in [Some(0), Some(600_001)] {
             let mut invalid = Config::default();
             invalid.admission_fairness.global_requests_per_minute = rate;
             assert!(invalid.validate().is_err());
         }
+        // The code-owned global default must be expressible by an operator,
+        // so the operator's own ceiling is never stricter than it.
+        let mut at_the_ceiling = Config::default();
+        at_the_ceiling.admission_fairness.global_requests_per_minute =
+            Some(crate::deployment::PUBLIC_GLOBAL_REQUESTS_PER_MINUTE);
+        assert!(at_the_ceiling.validate().is_ok());
 
         for limit in [0, 65_537] {
             let mut invalid = Config::default();
@@ -3187,6 +4379,38 @@ mod tests {
         disabled
             .validate()
             .expect("false switches do not start execution");
+    }
+
+    #[test]
+    fn inert_external_model_info_notice_is_secret_free_and_ignores_disabled_sources() {
+        let mut config = Config::default();
+        config.model_info.sources.openrouter.api_key = Some("secret-sentinel".to_owned());
+        let notice = config
+            .model_info
+            .sources
+            .external_source_notice()
+            .expect("default enabled external source is reported");
+        assert!(notice.contains("openrouter"));
+        assert!(notice.contains("no fetcher in this build"));
+        assert!(notice.contains("publish nothing"));
+        assert!(!notice.contains("secret-sentinel"));
+        assert!(!notice.contains("provider_catalog"));
+
+        config.model_info.sources.openrouter.enabled = false;
+        assert!(config.model_info.sources.external_source_notice().is_none());
+        config.model_info.sources.artificial_analysis.enabled = true;
+        let notice = config
+            .model_info
+            .sources
+            .external_source_notice()
+            .expect("enabled artificial-analysis source is reported");
+        assert!(notice.contains("artificial_analysis"));
+        assert!(!notice.contains("openrouter"));
+        assert!(!notice.contains("secret-sentinel"));
+
+        config.model_info.sources.artificial_analysis.enabled = false;
+        config.model_info.sources.huggingface.enabled = false;
+        assert!(config.model_info.sources.external_source_notice().is_none());
     }
 
     #[test]

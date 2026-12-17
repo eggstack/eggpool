@@ -1,0 +1,11 @@
+schema_version = 1
+
+[[targets]]
+target = "aarch64-apple-darwin"
+strategy = "native_cargo"
+host_os = "macos"
+host_arch = "aarch64"
+toolchain = { rust = "1.89.0" }
+floor = { kind = "none" }
+qualification = "native"
+support = "required"
