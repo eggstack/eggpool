@@ -60,7 +60,8 @@ pub(crate) async fn published_page_inputs(
     let (declared_model_ids, catalog_models, rates, benchmark_read) = database
         .call(move |connection| {
             let declared = public_offering::read_declared_on_connection(connection).ok();
-            let catalog_models = crate::catalog::read_catalog_models(connection).ok();
+            let catalog_models =
+                crate::db::domains::catalog::read_models_on_connection(connection).ok();
             let rates = public_site_content::read_public_rates_on_connection(connection).ok();
             let benchmark_read = match (&declared, &catalog_models, &rates) {
                 (Some(declared), Some(_), Some(_)) => {

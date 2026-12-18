@@ -312,7 +312,7 @@ impl ModelCatalogCache {
             .list_all()
             .await?;
         let catalog = CatalogRepository::new(database);
-        let model_rows = catalog.list_models().await?;
+        let model_rows = super::read_catalog_models(database).await?;
         let provider_rows = catalog.list_provider_models().await?;
         let support_rows = catalog.list_account_model_support().await?;
         let refresh_rows = catalog.list_refresh_state().await?;

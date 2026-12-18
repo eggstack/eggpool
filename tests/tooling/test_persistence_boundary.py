@@ -38,11 +38,7 @@ DRIVER = re.compile(r"(?<![A-Za-z0-9_])(?:rusqlite|tokio_rusqlite)(?![A-Za-z0-9_
 # (quoted-SQL occurrences, lines importing a driver). A new offender or a
 # higher count fails; porting removes entries in later milestones.
 ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
-    "catalog/reads.rs": (2, 6),
-    "health/repository.rs": (12, 5),
-    "operations/backup.rs": (3, 1),
     "operations/metrics.rs": (4, 1),
-    "operations/model_info_facts.rs": (10, 9),
     "server/dashboard/tests.rs": (9, 1),
 }
 
@@ -197,6 +193,11 @@ PORTED_M005_MODULES = (
     "public_stats.rs",
     "server/public_site.rs",
     "public_site_docs.rs",
+    "catalog/reads.rs",
+    "health/repository.rs",
+    "operations/backup.rs",
+    "operations/model_info_facts.rs",
+
 )
 
 
