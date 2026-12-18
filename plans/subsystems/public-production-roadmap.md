@@ -897,8 +897,8 @@ This roadmap closes only when:
 | Milestone | Status | Implementation plan | Closure record | Blockers |
 |---|---|---|---|---|
 | public-production M001 — retire upstream redistribution attestation | closed | [001](implementation/public-production/001-retire-upstream-redistribution-attestation.md) | [001](closure/public-production/001-status.md) | — |
-| public-production M002 — shared persistence contract and schema authority | active | [002](implementation/public-production/002-shared-persistence-contract-and-schema-authority.md) | — | None — ADR-0042 accepted |
-| public-production M003 — port identity and control-plane persistence | blocked | [003](implementation/public-production/003-port-identity-and-control-plane-persistence.md) | — | Hard: public-production M002 |
+| public-production M002 — shared persistence contract and schema authority | closed | [002](implementation/public-production/002-shared-persistence-contract-and-schema-authority.md) | [002](closure/public-production/002-status.md) | — |
+| public-production M003 — port identity and control-plane persistence | ready | [003](implementation/public-production/003-port-identity-and-control-plane-persistence.md) | — | None — public-production M002 closed |
 | public-production M004 — port money, budget, and admission persistence | blocked | [004](implementation/public-production/004-port-money-budget-and-admission-persistence.md) | — | Hard: public-production M003 |
 | public-production M005 — port public, telemetry, health, and read-model persistence | blocked | [005](implementation/public-production/005-port-public-telemetry-health-and-read-model-persistence.md) | — | Hard: public-production M004 |
 | public-production M006 — PostgreSQL backend for single-node public deployments | blocked | [006](implementation/public-production/006-postgresql-backend-for-single-node-public-deployments.md) | — | Hard: public-production M005 and ADR-0042 acceptance |
