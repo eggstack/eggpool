@@ -18,7 +18,6 @@ use tokio::sync::Semaphore;
 
 use crate::db::Database;
 use crate::db::domains::identity as persistence;
-pub(crate) use crate::db::domains::identity::access_state_and_principal_with;
 
 const MAX_PASSWORD_BYTES: usize = 1024;
 const MIN_PASSWORD_BYTES: usize = 12;

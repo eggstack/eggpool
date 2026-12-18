@@ -24,7 +24,6 @@ pub(crate) const MAX_RETAINED_ROWS: usize = 10_000;
 const MAX_BATCH_EVENTS: usize = CHANNEL_CAPACITY;
 const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 const RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-const SQLITE_MAX: i64 = i64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum SecurityEventCode {
@@ -354,55 +353,27 @@ impl SecurityEventWriter {
         }
 
         let flushed = drained;
-        let rows: Vec<(EventKey, i64)> = aggregates.into_iter().collect();
         let retention_cutoff = unix_now().saturating_sub(RETENTION_SECONDS);
-        let result = self
-            .database
-            .with_transaction(move |connection| {
-                for (key, event_count) in rows {
-                    connection.execute(
-                        "INSERT INTO security_events \
-                         (window_start, event_code, outcome, principal_kind, user_id, event_count) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                         ON CONFLICT(window_start, event_code, outcome, principal_kind, COALESCE(user_id, '')) \
-                         DO UPDATE SET event_count = CASE \
-                             WHEN security_events.event_count > ?7 - excluded.event_count THEN ?7 \
-                             ELSE security_events.event_count + excluded.event_count END",
-                        (
-                            key.window_start,
-                            key.code.as_str(),
-                            key.outcome.as_str(),
-                            key.principal_kind.as_str(),
-                            key.user_id,
-                            event_count,
-                            SQLITE_MAX,
-                        ),
-                    )?;
-                }
-                if prune_expired {
-                    connection.execute(
-                        "DELETE FROM security_events WHERE window_start < ?1",
-                        [retention_cutoff],
-                    )?;
-                }
-                let row_count: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM security_events",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let excess = row_count.saturating_sub(MAX_RETAINED_ROWS as i64);
-                if excess > 0 {
-                    connection.execute(
-                        "DELETE FROM security_events WHERE id IN (\
-                           SELECT id FROM security_events \
-                           ORDER BY window_start ASC, id ASC LIMIT ?1\
-                         )",
-                        [excess],
-                    )?;
-                }
-                Ok(())
-            })
-            .await;
+        let aggregates = aggregates
+            .into_iter()
+            .map(
+                |(key, event_count)| crate::db::domains::security_events::SecurityEventAggregate {
+                    window_start: key.window_start,
+                    code: key.code,
+                    outcome: key.outcome,
+                    principal_kind: key.principal_kind,
+                    user_id: key.user_id,
+                    event_count,
+                },
+            )
+            .collect();
+        let result = crate::db::domains::security_events::flush(
+            &self.database,
+            aggregates,
+            prune_expired,
+            retention_cutoff,
+        )
+        .await;
         match result {
             Ok(()) => {
                 if prune_expired {
@@ -448,6 +419,7 @@ fn saturating_increment(counter: &AtomicU64, amount: u64) {
 mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    use crate::db::domains::security_events as event_store;
     use crate::db::{Database, DatabaseConfig, MigrationRunner};
 
     use super::{
@@ -511,27 +483,7 @@ mod tests {
             ));
         }
         assert_eq!(writer.lock().await.flush_available().await.unwrap(), 3);
-        let rows: Vec<(i64, String, String, String, Option<String>, i64)> = database
-            .call(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT window_start, event_code, outcome, principal_kind, user_id, event_count \
-                     FROM security_events",
-                )?;
-                statement
-                    .query_map([], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await
-            .unwrap();
+        let rows = event_store::test_read_rows(&database).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, window);
         assert_eq!(rows[0].1, "sign_in_failed");
@@ -568,14 +520,7 @@ mod tests {
         let (_directory, database) = database().await;
         let (_sink, writer) = pipeline(database.clone());
         let expired = window_start() - RETENTION_SECONDS - 60;
-        database
-            .call(move |connection| {
-                connection.execute(
-                    "INSERT INTO security_events(window_start, event_code, outcome, principal_kind, user_id, event_count) VALUES (?1, 'sign_in_failed', 'refused', 'anonymous', NULL, 1)",
-                    [expired],
-                )?;
-                Ok(())
-            })
+        event_store::test_seed_expired_event(&database, expired)
             .await
             .expect("seed expired security event");
 
@@ -585,10 +530,7 @@ mod tests {
             assert_eq!(writer.flush_available().await.unwrap(), 0);
         }
 
-        let remaining: i64 = database
-            .call(|connection| {
-                connection.query_row("SELECT COUNT(*) FROM security_events", [], |row| row.get(0))
-            })
+        let remaining = event_store::test_count_events(&database)
             .await
             .expect("count retained events");
         assert_eq!(remaining, 0);
@@ -601,22 +543,7 @@ mod tests {
         let (sink, writer) = pipeline(database.clone());
         let now = window_start();
         let expired = now - (30 * 24 * 60 * 60) - 60;
-        database
-            .call(move |connection| {
-                connection.execute(
-                    "INSERT INTO security_events(window_start, event_code, outcome, principal_kind, user_id, event_count) \
-                     VALUES (?1, 'sign_in_failed', 'refused', 'anonymous', NULL, 1)",
-                    [expired],
-                )?;
-                for index in 0..MAX_RETAINED_ROWS as i64 {
-                    connection.execute(
-                        "INSERT INTO security_events(window_start, event_code, outcome, principal_kind, user_id, event_count) \
-                         VALUES (?1, 'agent_token_rejected', 'refused', 'agent_token', ?2, 1)",
-                        (now, format!("user-{index}")),
-                    )?;
-                }
-                Ok(())
-            })
+        event_store::test_seed_expiry_and_capacity(&database, expired, now)
             .await
             .unwrap();
         assert!(sink.record_at(
@@ -627,25 +554,10 @@ mod tests {
             now,
         ));
         writer.lock().await.flush_available().await.unwrap();
-        let (count, expired_count, newest_count): (i64, i64, i64) = database
-            .call(move |connection| {
-                Ok((
-                    connection
-                        .query_row("SELECT COUNT(*) FROM security_events", [], |row| row.get(0))?,
-                    connection.query_row(
-                        "SELECT COUNT(*) FROM security_events WHERE window_start = ?1",
-                        [expired],
-                        |row| row.get(0),
-                    )?,
-                    connection.query_row(
-                        "SELECT event_count FROM security_events WHERE user_id = 'newest-user'",
-                        [],
-                        |row| row.get(0),
-                    )?,
-                ))
-            })
-            .await
-            .unwrap();
+        let (count, expired_count, newest_count) =
+            event_store::test_retention_counts(&database, expired)
+                .await
+                .unwrap();
         assert_eq!(count, MAX_RETAINED_ROWS as i64);
         assert_eq!(expired_count, 0);
         assert_eq!(newest_count, 1);

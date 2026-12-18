@@ -12,11 +12,12 @@ use std::{
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tokio_rusqlite::{OptionalExtension, rusqlite::params};
+
+use crate::db::domains::operator::CostRow;
 
 use crate::{
     Config,
-    db::{Database, DatabaseError},
+    db::{Database, DatabaseError, domains::operator as operator_persistence},
     routing::RoutingRequestFacts,
     runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory},
 };
@@ -348,169 +349,166 @@ pub async fn refresh_model_info_from_catalog(
                 .map(|name| (model_id.clone(), name.to_owned()))
         })
         .collect::<BTreeMap<_, _>>();
-    let rows: Vec<(String, Option<String>, String, String, String)> = database.call(|connection| {
-        let mut statement = connection.prepare("SELECT model_id, display_name, protocol, capabilities, source_metadata FROM models WHERE model_id != '__deprecated__' ORDER BY model_id LIMIT ?1")?;
-        statement.query_map([i64::from(MAX_OPERATOR_ROWS)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?.collect()
-    }).await?;
-    let (created, updated) = database.with_transaction(move |connection| {
-        let mut created = 0;
-        let mut updated = 0;
-        for (model_id, catalog_display_name, protocol, capabilities, source_metadata) in rows {
-            let existing: Option<(String, String)> = connection
-                .query_row(
-                    "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id = ?1",
-                    [&model_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let is_new = existing.is_none();
-            let (mut detail, mut provenance) = existing
-                .map(|(detail, provenance)| (object_from_text(&detail), object_from_text(&provenance)))
-                .unwrap_or_default();
-            let mut provider_fields = source_provenance_fields(&provenance, "provider_catalog");
-            let operator_fields = source_provenance_fields(&provenance, "operator");
-            let capabilities = object_from_text(&capabilities);
-            let source = object_from_text(&source_metadata);
+    let rows =
+        operator_persistence::list_catalog_models_for_info(database, i64::from(MAX_OPERATOR_ROWS))
+            .await?;
+    operator_persistence::refresh_model_info_from_catalog(
+        database,
+        rows,
+        move |row, existing, database_display_name| {
+            merge_catalog_model_info(
+                row,
+                existing,
+                database_display_name,
+                &configured_display_names,
+            )
+        },
+    )
+    .await
+}
 
-            for (key, value) in capabilities {
-                if provenance_field_source(&operator_fields, &key) == Some("operator") {
-                    provider_fields.remove(&key);
-                    continue;
-                }
-                detail.insert(key.clone(), value);
-                provider_fields.insert(key, json!({"source":"provider_catalog"}));
-            }
-            set_catalog_fact(
-                &mut detail,
-                &mut provider_fields,
-                &operator_fields,
-                "protocol",
-                Some(Value::String(protocol)),
-            );
-            set_catalog_fact(
-                &mut detail,
-                &mut provider_fields,
-                &operator_fields,
-                "source_metadata",
-                Some(Value::Object(source.clone())),
-            );
+fn merge_catalog_model_info(
+    row: operator_persistence::CatalogInfoModel,
+    existing: Option<(String, String)>,
+    database_display_name: Option<String>,
+    configured_display_names: &BTreeMap<String, String>,
+) -> operator_persistence::ModelInfoCanonicalWrite {
+    let (mut detail, mut provenance) = existing
+        .map(|(detail, provenance)| (object_from_text(&detail), object_from_text(&provenance)))
+        .unwrap_or_default();
+    let mut provider_fields = source_provenance_fields(&provenance, "provider_catalog");
+    let operator_fields = source_provenance_fields(&provenance, "operator");
+    let capabilities = object_from_text(&row.capabilities);
+    let source = object_from_text(&row.source_metadata);
 
-            let database_display_name: Option<String> = connection
-                .query_row(
-                    "SELECT display_name FROM model_info_overrides WHERE model_id = ?1",
-                    [&model_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten()
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty());
-            let declared_display_name = database_display_name
-                .or_else(|| configured_display_names.get(&model_id).cloned());
-            if let Some(display_name) = declared_display_name {
-                detail.insert("display_name".into(), Value::String(display_name));
-                provider_fields.remove("display_name");
-            } else if provenance_field_source(&operator_fields, "display_name") == Some("operator") {
-                provider_fields.remove("display_name");
-            } else {
-                set_catalog_fact(
-                    &mut detail,
-                    &mut provider_fields,
-                    &operator_fields,
-                    "display_name",
-                    catalog_display_name.map(Value::String),
-                );
-            }
-
-            let input_modalities = source
-                .get(crate::public_model_facts::INPUT_MODALITIES_KEY)
-                .filter(|value| !value.is_null())
-                .cloned();
-            set_catalog_fact(
-                &mut detail,
-                &mut provider_fields,
-                &operator_fields,
-                crate::public_model_facts::INPUT_MODALITIES_KEY,
-                input_modalities,
-            );
-            let license = source
-                .get("license")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| Value::String(value.to_owned()));
-            set_catalog_fact(
-                &mut detail,
-                &mut provider_fields,
-                &operator_fields,
-                "license",
-                license,
-            );
-            let created_at = source
-                .get("created_at")
-                .or_else(|| source.get("created"))
-                .filter(|value| !value.is_null())
-                .cloned();
-            set_catalog_fact(
-                &mut detail,
-                &mut provider_fields,
-                &operator_fields,
-                "first_listed_at",
-                created_at,
-            );
-
-            let sources = provenance
-                .entry("sources")
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if !sources.is_object() {
-                *sources = Value::Object(serde_json::Map::new());
-            }
-            let sources = sources.as_object_mut().expect("sources object created");
-            let provider_catalog = sources
-                .entry("provider_catalog")
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if !provider_catalog.is_object() {
-                *provider_catalog = Value::Object(serde_json::Map::new());
-            }
-            let provider_catalog = provider_catalog
-                .as_object_mut()
-                .expect("provider catalog object created");
-            provider_catalog.insert(
-                "source".into(),
-                Value::String("provider_catalog".into()),
-            );
-            provider_catalog.insert("fields".into(), Value::Object(provider_fields));
-
-            let detail_json = serde_json::to_string(&Value::Object(detail)).unwrap_or_else(|_| "{}".into());
-            let provenance_json = serde_json::to_string(&Value::Object(provenance)).unwrap_or_else(|_| "{}".into());
-            connection.execute(
-                "INSERT INTO model_info_canonical (model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at) VALUES (?1,'fresh',?2,?3,?4,'{}',0,datetime('now'),datetime('now'),datetime('now'),datetime('now','+1 day')) ON CONFLICT(model_id) DO UPDATE SET status='fresh',summary=excluded.summary,detail_json=excluded.detail_json,provenance_json=excluded.provenance_json,last_seen_at=excluded.last_seen_at,last_refreshed_at=excluded.last_refreshed_at,next_refresh_at=excluded.next_refresh_at",
-                params![model_id, format!("Provider catalog model {model_id}"), detail_json, provenance_json],
-            )?;
-            if is_new { created += 1; } else { updated += 1; }
+    for (key, value) in capabilities {
+        if provenance_field_source(&operator_fields, &key) == Some("operator") {
+            provider_fields.remove(&key);
+            continue;
         }
-        Ok((created, updated))
-    }).await?;
-    Ok((created, updated))
+        detail.insert(key.clone(), value);
+        provider_fields.insert(key, json!({"source":"provider_catalog"}));
+    }
+    set_catalog_fact(
+        &mut detail,
+        &mut provider_fields,
+        &operator_fields,
+        "protocol",
+        Some(Value::String(row.protocol)),
+    );
+    set_catalog_fact(
+        &mut detail,
+        &mut provider_fields,
+        &operator_fields,
+        "source_metadata",
+        Some(Value::Object(source.clone())),
+    );
+
+    let database_display_name = database_display_name
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let declared_display_name =
+        database_display_name.or_else(|| configured_display_names.get(&row.model_id).cloned());
+    if let Some(display_name) = declared_display_name {
+        detail.insert("display_name".into(), Value::String(display_name));
+        provider_fields.remove("display_name");
+    } else if provenance_field_source(&operator_fields, "display_name") == Some("operator") {
+        provider_fields.remove("display_name");
+    } else {
+        set_catalog_fact(
+            &mut detail,
+            &mut provider_fields,
+            &operator_fields,
+            "display_name",
+            row.display_name.map(Value::String),
+        );
+    }
+
+    let input_modalities = source
+        .get(crate::public_model_facts::INPUT_MODALITIES_KEY)
+        .filter(|value| !value.is_null())
+        .cloned();
+    set_catalog_fact(
+        &mut detail,
+        &mut provider_fields,
+        &operator_fields,
+        crate::public_model_facts::INPUT_MODALITIES_KEY,
+        input_modalities,
+    );
+    let license = source
+        .get("license")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| Value::String(value.to_owned()));
+    set_catalog_fact(
+        &mut detail,
+        &mut provider_fields,
+        &operator_fields,
+        "license",
+        license,
+    );
+    let created_at = source
+        .get("created_at")
+        .or_else(|| source.get("created"))
+        .filter(|value| !value.is_null())
+        .cloned();
+    set_catalog_fact(
+        &mut detail,
+        &mut provider_fields,
+        &operator_fields,
+        "first_listed_at",
+        created_at,
+    );
+
+    let sources = provenance
+        .entry("sources")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !sources.is_object() {
+        *sources = Value::Object(serde_json::Map::new());
+    }
+    let sources = sources.as_object_mut().expect("sources object created");
+    let provider_catalog = sources
+        .entry("provider_catalog")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !provider_catalog.is_object() {
+        *provider_catalog = Value::Object(serde_json::Map::new());
+    }
+    let provider_catalog = provider_catalog
+        .as_object_mut()
+        .expect("provider catalog object created");
+    provider_catalog.insert("source".into(), Value::String("provider_catalog".into()));
+    provider_catalog.insert("fields".into(), Value::Object(provider_fields));
+
+    let detail_json = serde_json::to_string(&Value::Object(detail)).unwrap_or_else(|_| "{}".into());
+    let provenance_json =
+        serde_json::to_string(&Value::Object(provenance)).unwrap_or_else(|_| "{}".into());
+    let model_id = row.model_id;
+    operator_persistence::ModelInfoCanonicalWrite {
+        summary: format!("Provider catalog model {model_id}"),
+        model_id,
+        detail_json,
+        provenance_json,
+    }
 }
 
 pub async fn list_model_info(
     database: &Database,
     status: Option<&str>,
 ) -> Result<Vec<Value>, DatabaseError> {
-    let status = status.map(str::to_owned);
-    database.call(move |connection| {
-        let mut statement = connection.prepare("SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE (?1 IS NULL OR status = ?1) ORDER BY status, model_id LIMIT ?2")?;
-        statement.query_map(params![status, i64::from(MAX_OPERATOR_ROWS)], model_info_value)?.collect()
-    }).await
+    operator_persistence::list_model_info(
+        database,
+        status.map(str::to_owned),
+        i64::from(MAX_OPERATOR_ROWS),
+    )
+    .await
 }
 
 pub async fn show_model_info(
     database: &Database,
     model_id: &str,
 ) -> Result<Option<Value>, DatabaseError> {
-    let model_id = model_id.to_owned();
-    database.call(move |connection| connection.query_row("SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE lower(model_id)=lower(?1)", [model_id], model_info_value).optional()).await
+    operator_persistence::show_model_info(database, model_id.to_owned()).await
 }
 
 /// Return the newest bounded, metadata-only model observations for dashboard
@@ -519,118 +517,7 @@ pub async fn list_compact_model_observations(
     database: &Database,
     model_id: &str,
 ) -> Result<Vec<Value>, DatabaseError> {
-    let model_id = model_id.to_owned();
-    database
-        .call(move |connection| {
-            let mut statement = connection.prepare(
-                r#"SELECT o.source, o.source_model_id, o.provider_id, o.observed_at,
-                      o.confidence, o.normalized_json
-               FROM model_info_observations o
-               INNER JOIN (
-                   SELECT source, MAX(observed_at) AS max_observed
-                   FROM model_info_observations
-                   WHERE lower(model_id)=lower(?1)
-                   GROUP BY source
-               ) latest
-                 ON o.source=latest.source AND o.observed_at=latest.max_observed
-               WHERE lower(o.model_id)=lower(?1)
-               ORDER BY o.source, o.confidence DESC LIMIT 50"#,
-            )?;
-            let mut observations = statement
-                .query_map([&model_id], |row| {
-                    let normalized: String = row.get(5)?;
-                    let normalized = serde_json::from_str::<Value>(&normalized).unwrap_or_else(
-                        |error| {
-                            tracing::warn!(
-                                error = %error,
-                                "operator model observation has corrupt normalized JSON; using empty object"
-                            );
-                            json!({})
-                        },
-                    );
-                    Ok(json!({
-                        "source": row.get::<_, String>(0)?,
-                        "source_model_id": row.get::<_, String>(1)?,
-                        "provider_id": row.get::<_, Option<String>>(2)?,
-                        "observed_at": row.get::<_, String>(3)?,
-                        "confidence": row.get::<_, f64>(4)?,
-                        "display_name": normalized.get("display_name"),
-                        "context_window": normalized.get("context_window"),
-                        "max_output_tokens": normalized.get("max_output_tokens"),
-                        "modalities": normalized.get("modalities"),
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            // Python's provider-catalog source publishes an observation from
-            // the authoritative catalog even when no persisted observation
-            // row exists. Preserve that projection only when canonical
-            // provenance explicitly records the source.
-            let provenance = connection
-                .query_row(
-                    "SELECT provenance_json FROM model_info_canonical WHERE lower(model_id)=lower(?1)",
-                    [&model_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            let has_provider_catalog = provenance
-                .as_deref()
-                .and_then(|value| serde_json::from_str::<Value>(value).ok())
-                .is_some_and(|value| {
-                    let sources = value.get("sources").unwrap_or(&value);
-                    sources.as_array().is_some_and(|items| {
-                        items.iter().any(|item| item.as_str() == Some("provider_catalog"))
-                    }) || sources
-                        .as_object()
-                        .is_some_and(|items| items.contains_key("provider_catalog"))
-                });
-            if has_provider_catalog
-                && !observations
-                    .iter()
-                    .any(|row| row["source"].as_str() == Some("provider_catalog"))
-            {
-                let mut statement = connection.prepare(
-                    "SELECT model_id, provider_id, display_name, last_seen_at FROM models WHERE lower(model_id)=lower(?1) LIMIT 1",
-                )?;
-                if let Some((source_model_id, provider_id, display_name, observed_at)) = statement
-                    .query_row([&model_id], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, String>(3)?,
-                        ))
-                    })
-                    .optional()?
-                {
-                    observations.push(json!({
-                        "source": "provider_catalog",
-                        "source_model_id": source_model_id,
-                        "provider_id": provider_id,
-                        "observed_at": observed_at,
-                        "confidence": 1.0,
-                        "display_name": display_name,
-                        "context_window": Value::Null,
-                        "max_output_tokens": Value::Null,
-                        "modalities": Value::Null,
-                    }));
-                }
-            }
-            observations.sort_by(|left, right| {
-                left["source"]
-                    .as_str()
-                    .cmp(&right["source"].as_str())
-                    .then_with(|| {
-                        right["confidence"]
-                            .as_f64()
-                            .partial_cmp(&left["confidence"].as_f64())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-            });
-            observations.truncate(50);
-            Ok(observations)
-        })
-        .await
+    operator_persistence::list_compact_model_observations(database, model_id.to_owned()).await
 }
 
 pub async fn list_aliases(
@@ -638,28 +525,37 @@ pub async fn list_aliases(
     model_id: &str,
     source: Option<&str>,
 ) -> Result<Vec<Value>, DatabaseError> {
-    let model_id = model_id.to_owned();
-    let source = source.map(str::to_owned);
-    database.call(move |connection| {
-        let mut statement = connection.prepare("SELECT source,alias,provider_id,confidence,active,last_seen_at FROM model_info_aliases WHERE lower(model_id)=lower(?1) AND (?2 IS NULL OR source=?2) ORDER BY source,last_seen_at DESC LIMIT ?3")?;
-        statement.query_map(params![model_id, source, i64::from(MAX_OPERATOR_ROWS)], |row| Ok(json!({"source": row.get::<_, String>(0)?, "alias": row.get::<_, String>(1)?, "provider_id": row.get::<_, Option<String>>(2)?, "confidence": row.get::<_, Option<f64>>(3)?, "active": row.get::<_, i64>(4)? != 0, "last_seen_at": row.get::<_, Option<String>>(5)?})))?.collect()
-    }).await
+    operator_persistence::list_aliases(
+        database,
+        model_id.to_owned(),
+        source.map(str::to_owned),
+        i64::from(MAX_OPERATOR_ROWS),
+    )
+    .await
 }
 
 pub async fn seed_configured_aliases(
     config: &Config,
     database: &Database,
 ) -> Result<usize, DatabaseError> {
-    let aliases = config.model_info.aliases.clone();
-    database.with_transaction(move |connection| {
-        let mut count = 0;
-        for alias in aliases {
-            if alias.model_id.trim().is_empty() || alias.source.trim().is_empty() || alias.source_model_id.trim().is_empty() { continue; }
-            let changed = connection.execute("INSERT INTO model_info_aliases (model_id,provider_id,alias,source,confidence,active,notes) VALUES (?1,?2,?3,?4,1.0,1,?5) ON CONFLICT(provider_id,alias,source) DO UPDATE SET model_id=excluded.model_id,confidence=excluded.confidence,active=1,last_seen_at=CURRENT_TIMESTAMP,notes=excluded.notes", params![alias.model_id, alias.provider_id, alias.source_model_id, alias.source, alias.notes])?;
-            count += usize::from(changed > 0);
-        }
-        Ok(count)
-    }).await
+    let aliases = config
+        .model_info
+        .aliases
+        .iter()
+        .filter(|alias| {
+            !alias.model_id.trim().is_empty()
+                && !alias.source.trim().is_empty()
+                && !alias.source_model_id.trim().is_empty()
+        })
+        .map(|alias| operator_persistence::ConfiguredAliasWrite {
+            model_id: alias.model_id.clone(),
+            provider_id: alias.provider_id.clone(),
+            alias: alias.source_model_id.clone(),
+            source: alias.source.clone(),
+            notes: alias.notes.clone(),
+        })
+        .collect();
+    operator_persistence::seed_configured_aliases(database, aliases).await
 }
 
 pub async fn repair_model_info(
@@ -667,21 +563,13 @@ pub async fn repair_model_info(
     limit: u32,
 ) -> Result<(usize, usize, usize, usize), DatabaseError> {
     let limit = i64::from(limit.min(MAX_OPERATOR_ROWS));
-    let rows: Vec<(String, String)> = database
-        .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT model_id,detail_json FROM model_info_canonical ORDER BY model_id LIMIT ?1",
-            )?;
-            statement
-                .query_map([limit], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect()
-        })
-        .await?;
+    let rows = operator_persistence::list_model_info_repair_rows(database, limit).await?;
     let mut upgraded = 0;
     let mut skipped = 0;
     let mut errors = 0;
-    for (model_id, detail_json) in &rows {
-        let Ok(mut detail) = serde_json::from_str::<Value>(detail_json) else {
+    for row in &rows {
+        let model_id = &row.model_id;
+        let Ok(mut detail) = serde_json::from_str::<Value>(&row.detail_json) else {
             errors += 1;
             continue;
         };
@@ -693,22 +581,22 @@ pub async fn repair_model_info(
             skipped += 1;
             continue;
         }
-        let limits: Option<String> = database.call({ let model_id = model_id.clone(); move |connection| connection.query_row("SELECT json_object('effective_context',json_extract(capabilities,'$.context_tokens'),'external_context',json_extract(source_metadata,'$.context_window_external'),'effective_output',json_extract(capabilities,'$.max_output_tokens'),'external_output',json_extract(source_metadata,'$.max_output_tokens')) FROM models WHERE model_id=?1", [model_id], |row| row.get(0)).optional() }).await?;
-        if let Some(limits) = limits.and_then(|text: String| serde_json::from_str(&text).ok()) {
+        let limits =
+            operator_persistence::model_limits_for_repair(database, model_id.clone()).await?;
+        if let Some(limits) = limits.and_then(|text| serde_json::from_str(&text).ok()) {
             object.insert("limits".into(), limits);
         }
         let serialized = serde_json::to_string(&detail).unwrap_or_else(|_| "{}".into());
-        database.with_transaction({ let model_id = model_id.clone(); move |connection| { connection.execute("UPDATE model_info_canonical SET detail_json=?1,provenance_json=json_set(provenance_json,'$.backfilled_limits',true) WHERE model_id=?2", params![serialized, model_id]).map(|_| ()) } }).await?;
+        operator_persistence::update_model_info_repair(database, model_id.clone(), serialized)
+            .await?;
         upgraded += 1;
     }
     Ok((rows.len(), upgraded, skipped, errors))
 }
 
 pub async fn transcoding_stats(database: &Database, period: &str) -> Result<Value, DatabaseError> {
-    validate_period(period).map_err(|error| DatabaseError::Sqlite {
-        operation: "validate period".into(),
-        source: Box::new(tokio_rusqlite::rusqlite::Error::InvalidParameterName(error)),
-    })?;
+    validate_period(period)
+        .map_err(|error| operator_persistence::invalid_parameter_error("validate period", error))?;
     // The dashboard repository owns the transcoding derivation so the CLI and
     // the HTTP endpoint report the same counts and the same per-direction
     // breakdown instead of each carrying its own SQL.
@@ -723,7 +611,7 @@ pub async fn recompute_costs(
     apply: bool,
 ) -> Result<CostSummary, DatabaseError> {
     let limit = limit.map(|value| i64::from(value.min(MAX_OPERATOR_ROWS)));
-    let rows: Vec<CostRow> = database.call(move |connection| { let sql = "SELECT id,model_id,provider_id,exactness,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_microdollars,provider_cost_microdollars,reserved_microdollars,input_tokens_reported,upstream_protocol FROM requests WHERE status!='pending' ORDER BY started_at DESC,id DESC"; let sql = if limit.is_some() { format!("{sql} LIMIT ?1") } else { sql.into() }; let mut statement = connection.prepare(&sql)?; let mapper = |row: &tokio_rusqlite::rusqlite::Row<'_>| CostRow::from_row(row); match limit { Some(limit) => statement.query_map([limit], mapper)?.collect(), None => statement.query_map([], mapper)?.collect() } }).await?;
+    let rows = operator_persistence::recompute_cost_rows(database, limit).await?;
     let mut summary = CostSummary {
         scanned: rows.len(),
         updated: 0,
@@ -775,20 +663,14 @@ pub async fn recompute_costs(
             new_exactness: exactness.clone(),
             reason: None,
         });
-        updates.push((row.id, new_cost, exactness));
+        updates.push(operator_persistence::RequestCostUpdate {
+            id: row.id,
+            cost: new_cost,
+            exactness,
+        });
     }
     if apply && !updates.is_empty() {
-        database
-            .with_transaction(move |connection| {
-                for (id, cost, exactness) in updates {
-                    connection.execute(
-                        "UPDATE requests SET cost_microdollars=?1,exactness=?2 WHERE id=?3",
-                        params![cost, exactness, id],
-                    )?;
-                }
-                Ok(())
-            })
-            .await?;
+        operator_persistence::apply_recomputed_costs(database, updates).await?;
     }
     Ok(summary)
 }
@@ -803,13 +685,9 @@ pub async fn repair_costs(
     let provider = provider.map(str::to_owned);
     let since = since.map(str::to_owned);
     let limit = limit.map(|value| i64::from(value.min(MAX_OPERATOR_ROWS)));
-    let query_provider = provider.clone();
-    let query_since = since.clone();
-    let rows: Vec<CostRow> = database.call(move |connection| {
-        let sql = "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.input_tokens_reported,r.upstream_protocol,r.local_cost_microdollars,r.local_cost_exactness,a.name FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR COALESCE(r.provider_id,'') LIKE '%'||?1||'%' OR COALESCE(a.name,'') LIKE '%'||?1||'%') AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,-1)";
-        let mut statement = connection.prepare(sql)?;
-        statement.query_map(params![query_provider, query_since, limit], CostRow::from_repair_row)?.collect()
-    }).await?;
+    let rows =
+        operator_persistence::repair_cost_rows(database, provider.clone(), since.clone(), limit)
+            .await?;
     let mut summary = RepairSummary {
         scanned: rows.len(),
         suspicious: 0,
@@ -902,35 +780,36 @@ pub async fn repair_costs(
         .sort_by_key(|change| std::cmp::Reverse((change.new_cost - change.old_cost).abs()));
     if apply && !updates.is_empty() {
         let audit_changes = summary.changes.clone();
-        let audit_provider = provider.clone();
-        let audit_since = since.clone();
-        database
-            .with_transaction(move |connection| {
-                for (id, cost, exactness) in updates {
-                    let audit = audit_changes
-                        .iter()
-                        .find(|change| change.request_id == id);
-                    let (old_cost, old_exactness, reason) = audit
-                        .map(|change| {
-                            (
-                                change.old_cost,
-                                change.old_exactness.clone(),
-                                change.reason.clone().unwrap_or_else(|| "repair".into()),
-                            )
-                        })
-                        .unwrap_or((0, "unknown".into(), "repair".into()));
-                    connection.execute(
-                        "UPDATE requests SET cost_microdollars=?1,exactness=?2 WHERE id=?3",
-                        params![cost, exactness, id],
-                    )?;
-                    connection.execute(
-                        "INSERT INTO request_cost_repairs (request_id,old_cost_microdollars,new_cost_microdollars,old_exactness,new_exactness,reason,provider_filter,since_date) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                        params![id, old_cost, cost, old_exactness, exactness, reason, audit_provider, audit_since],
-                    )?;
+        let repair_writes = updates
+            .into_iter()
+            .map(|(id, cost, exactness)| {
+                let audit = audit_changes.iter().find(|change| change.request_id == id);
+                let (old_cost, old_exactness, reason) = audit
+                    .map(|change| {
+                        (
+                            change.old_cost,
+                            change.old_exactness.clone(),
+                            change.reason.clone().unwrap_or_else(|| "repair".into()),
+                        )
+                    })
+                    .unwrap_or((0, "unknown".into(), "repair".into()));
+                operator_persistence::RequestCostRepairWrite {
+                    id,
+                    cost,
+                    exactness,
+                    old_cost,
+                    old_exactness,
+                    reason,
                 }
-                Ok(())
             })
-            .await?;
+            .collect();
+        operator_persistence::apply_cost_repairs(
+            database,
+            repair_writes,
+            provider.clone(),
+            since.clone(),
+        )
+        .await?;
     }
     Ok(summary)
 }
@@ -942,78 +821,19 @@ pub async fn explain_dashboard(
     group_by: &str,
 ) -> Result<Vec<ExplainQuery>, DatabaseError> {
     validate_dashboard_options(period, bucket, group_by).map_err(|error| {
-        DatabaseError::Sqlite {
-            operation: "validate dashboard options".into(),
-            source: Box::new(tokio_rusqlite::rusqlite::Error::InvalidParameterName(error)),
-        }
+        operator_persistence::invalid_parameter_error("validate dashboard options", error)
     })?;
-    let group_expr = match group_by {
-        "provider" => "r.provider_id",
-        "model" => "r.model_id",
-        "account" => "CAST(r.account_id AS TEXT)",
-        _ => "r.provider_id || '/' || r.model_id",
-    };
-    let bucket_expr = if bucket == "day" {
-        "strftime('%Y-%m-%d 00:00:00',r.started_at)"
-    } else {
-        "strftime('%Y-%m-%d %H:00:00',r.started_at)"
-    };
-    let modifier = period_modifier(period);
-    let queries = vec![
-        (
-            "fetch_timeseries",
-            format!(
-                "SELECT {bucket_expr},COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY 1"
-            ),
-        ),
-        (
-            "fetch_grouped_timeseries",
-            format!(
-                "SELECT {bucket_expr},{group_expr},COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY 1,2"
-            ),
-        ),
-        (
-            "fetch_summary",
-            format!(
-                "SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens),SUM(cost_microdollars) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now')"
-            ),
-        ),
-        (
-            "fetch_account_stats",
-            format!(
-                "SELECT r.account_id,COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY r.account_id"
-            ),
-        ),
-        (
-            "fetch_model_stats",
-            format!(
-                "SELECT r.model_id,COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY r.model_id"
-            ),
-        ),
-        (
-            "fetch_bandwidth_timeseries",
-            format!(
-                "SELECT {bucket_expr},SUM(bytes_received),SUM(bytes_emitted) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY 1"
-            ),
-        ),
-    ];
-    let mut result = Vec::new();
-    for (name, sql) in queries {
-        let plan: Vec<String> = database
-            .call({
-                let sql = sql.clone();
-                move |connection| {
-                    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                    statement.query_map([], |row| row.get(3))?.collect()
-                }
-            })
-            .await?;
-        result.push(ExplainQuery {
-            name: name.into(),
-            plan,
-        });
-    }
-    Ok(result)
+    let plans = operator_persistence::explain_dashboard(
+        database,
+        period_modifier(period),
+        bucket.to_owned(),
+        group_by.to_owned(),
+    )
+    .await?;
+    Ok(plans
+        .into_iter()
+        .map(|(name, plan)| ExplainQuery { name, plan })
+        .collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1063,17 +883,16 @@ fn decide_cost_input_convention(
     }
 }
 
-type PriceRates = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
-
 async fn price_cost(
     database: &Database,
     row: &CostRow,
 ) -> Result<Option<(i64, String, CostInputConvention)>, DatabaseError> {
-    let model = row.model_id.clone();
-    let provider = row.provider_id.clone();
-    let snapshot: Option<PriceRates> = database
-        .call(move |connection| connection.query_row("SELECT COALESCE(input_per_million_microdollars,CAST(input_price_per_1k * 1000000000 AS INTEGER)),COALESCE(output_per_million_microdollars,CAST(output_price_per_1k * 1000000000 AS INTEGER)),cache_read_per_million_microdollars,cache_write_per_million_microdollars FROM model_price_snapshots WHERE model_id=?1 AND provider_id=?2 ORDER BY captured_at DESC,id DESC LIMIT 1", params![model, provider], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional())
-        .await?;
+    let snapshot = operator_persistence::price_snapshot(
+        database,
+        row.model_id.clone(),
+        row.provider_id.clone(),
+    )
+    .await?;
     let decision = decide_cost_input_convention(
         row.upstream_protocol.as_deref(),
         row.input_tokens,
@@ -1185,61 +1004,7 @@ fn repaired_cost(row: &CostRow, local_cost: i64, local_exactness: &str) -> (i64,
     (cost, "estimated".into())
 }
 
-#[derive(Debug)]
-struct CostRow {
-    id: i64,
-    model_id: String,
-    provider_id: String,
-    exactness: String,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read: i64,
-    cache_write: i64,
-    reasoning: i64,
-    old_cost: i64,
-    provider_cost: Option<i64>,
-    reserved: i64,
-    input_tokens_reported: Option<i64>,
-    upstream_protocol: Option<String>,
-    local_cost: Option<i64>,
-    local_exactness: Option<String>,
-    account_name: Option<String>,
-}
 impl CostRow {
-    fn from_row(row: &tokio_rusqlite::rusqlite::Row<'_>) -> tokio_rusqlite::rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            model_id: row.get(1)?,
-            provider_id: row
-                .get::<_, Option<String>>(2)?
-                .unwrap_or_else(|| "opencode-go".into()),
-            exactness: row
-                .get::<_, Option<String>>(3)?
-                .unwrap_or_else(|| "unknown".into()),
-            input_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-            output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-            cache_read: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-            cache_write: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-            reasoning: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-            old_cost: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-            provider_cost: row.get(10)?,
-            reserved: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
-            input_tokens_reported: row.get(12)?,
-            upstream_protocol: row.get(13)?,
-            local_cost: None,
-            local_exactness: None,
-            account_name: None,
-        })
-    }
-    fn from_repair_row(
-        row: &tokio_rusqlite::rusqlite::Row<'_>,
-    ) -> tokio_rusqlite::rusqlite::Result<Self> {
-        let mut value = Self::from_row(row)?;
-        value.local_cost = row.get(14)?;
-        value.local_exactness = row.get(15)?;
-        value.account_name = row.get(16)?;
-        Ok(value)
-    }
     fn tokens(&self) -> i64 {
         self.input_tokens.max(0)
             + self.output_tokens.max(self.reasoning).max(0)
@@ -1248,25 +1013,6 @@ impl CostRow {
     }
 }
 
-fn model_info_value(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<Value> {
-    let detail: String = row.get(3)?;
-    let provenance: String = row.get(4)?;
-    let conflicts: String = row.get(5)?;
-    let parse_or_empty = |text: &str| {
-        serde_json::from_str::<Value>(text).unwrap_or_else(|error| {
-            tracing::warn!(
-                error = %error,
-                "operator model_info has corrupt JSON column; using empty object"
-            );
-            json!({})
-        })
-    };
-    Ok(
-        json!({"model_id":row.get::<_,String>(0)?,"status":row.get::<_,String>(1)?,"summary":row.get::<_,Option<String>>(2)?,"detail":parse_or_empty(&detail),"provenance":parse_or_empty(&provenance),"conflicts":parse_or_empty(&conflicts),"sparse":row.get::<_,i64>(6)? != 0,"first_seen_at":row.get::<_,String>(7)?,"last_seen_at":row.get::<_,String>(8)?,"last_refreshed_at":row.get::<_,Option<String>>(9)?,"next_refresh_at":row.get::<_,Option<String>>(10)?}),
-    )
-}
 fn object_from_text(text: &str) -> serde_json::Map<String, Value> {
     serde_json::from_str::<Value>(text)
         .ok()
