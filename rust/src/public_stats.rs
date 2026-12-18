@@ -1381,7 +1381,7 @@ mod tests {
         latency_histogram_percentiles, project_author_shares, project_geography_shares,
         project_provider_shares, share_pct,
     };
-    use crate::db::repositories::{
+    use crate::db::domains::usage::{
         PUBLIC_MONTH_MODELS_SQL, PUBLIC_MONTH_SERIES_SQL, PUBLIC_MONTH_TOTALS_SQL,
         PUBLIC_STATS_MODELS_SQL, PUBLIC_STATS_SERIES_SQL, PUBLIC_STATS_TOTALS_SQL,
         PUBLIC_WEEK_MODELS_SQL, PUBLIC_WEEK_PREVIOUS_MODELS_SQL, PUBLIC_WEEK_SERIES_SQL,

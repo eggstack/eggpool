@@ -37,10 +37,7 @@ DRIVER = re.compile(r"(?<![A-Za-z0-9_])(?:rusqlite|tokio_rusqlite)(?![A-Za-z0-9_
 # until public-production M003-M005 port them by domain. Each entry is
 # (quoted-SQL occurrences, lines importing a driver). A new offender or a
 # higher count fails; porting removes entries in later milestones.
-ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
-    "operations/metrics.rs": (4, 1),
-    "server/dashboard/tests.rs": (9, 1),
-}
+ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {}
 
 
 def _read(path: Path) -> str:
@@ -90,12 +87,8 @@ def _violations(files: dict[str, str]) -> list[str]:
 
 def test_only_backend_adapters_import_drivers_or_embed_new_sql() -> None:
     scanned = _scan_workspace()
-    assert scanned, "persistence boundary census found no unported modules"
-    assert not _violations(
-        {relative: (SRC / relative).read_text(encoding="utf-8") for relative in scanned}
-    )
-    stale = sorted(set(ALLOWED_UNPORTED) - set(scanned))
-    assert not stale, f"remove ported modules from ALLOWED_UNPORTED: {stale}"
+    assert scanned == {}, f"SQL/driver use remains outside rust/src/db/: {scanned}"
+    assert not ALLOWED_UNPORTED, f"domain allowances remain: {ALLOWED_UNPORTED}"
 
 
 def test_boundary_guard_detects_a_deliberate_new_offender() -> None:
@@ -197,7 +190,12 @@ PORTED_M005_MODULES = (
     "health/repository.rs",
     "operations/backup.rs",
     "operations/model_info_facts.rs",
-
+    "operations/metrics.rs",
+    "server/dashboard/api.rs",
+    "server/dashboard/routes.rs",
+    "server/dashboard/admin.rs",
+    "server/dashboard/tests.rs",
+    "server/dashboard/render/runtime.rs",
 )
 
 

@@ -33,7 +33,7 @@ pub(in crate::server::dashboard) fn render_cache_page(
     // The routing-policy facts are derived from the routing module's own
     // reported capability surface, so the page follows the router instead of
     // asserting what the router does.
-    let routing_policy = db::repositories::routing_policy_facts();
+    let routing_policy = db::domains::dashboard::routing_policy_facts();
     let routing_uses = |uses: bool| {
         if uses {
             "yes".to_owned()

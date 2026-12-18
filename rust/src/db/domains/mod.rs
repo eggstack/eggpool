@@ -16,11 +16,13 @@ pub mod coordinator_endpoints;
 pub mod coordinator_finalization;
 pub mod coordinator_publication;
 pub mod coordinator_reconciliation;
+pub mod dashboard;
 pub mod funding_source;
 pub mod health;
 pub mod identity;
 pub mod instance_budget;
 pub mod lifecycle;
+pub mod metrics;
 pub mod model_info_facts;
 pub mod model_policy;
 pub mod operator;
@@ -32,9 +34,11 @@ pub mod public_stats;
 pub mod registration;
 pub mod reload;
 pub mod request;
+pub mod retention;
 pub mod routing_policy;
 pub mod security_events;
 pub mod session;
+pub mod usage;
 pub mod user_budget;
 
 #[cfg(test)]
