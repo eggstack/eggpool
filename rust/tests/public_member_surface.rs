@@ -147,7 +147,6 @@ fn public_config() -> Config {
     };
     provider.accounts.push(AccountConfig {
         name: "account-a".to_owned(),
-        redistribution_approved: true,
         ..AccountConfig::default()
     });
     config.providers.insert("provider-a".to_owned(), provider);

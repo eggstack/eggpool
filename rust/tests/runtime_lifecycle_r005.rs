@@ -153,14 +153,24 @@ fn deployment_profile_changes_require_a_restart() {
 
 #[test]
 fn the_redistribution_attestation_requires_a_restart() {
-    // The attestation is an authorization fact captured in the published
-    // generation: flipping it under a running instance must not change the
-    // eligible account set. The path carries an account id, so it can never
-    // match an exact table row and the prefix arm would otherwise classify
-    // it live.
-    assert_eq!(
-        disposition_for("accounts.provider-a/account-a.redistribution_approved"),
-        ReloadDisposition::RestartRequired
+    // The retired attestation key is not part of the serialized shape, so
+    // it is not a classified configuration path at all. Every live account
+    // leaf keeps its existing classification.
+    let mut config = Config::default();
+    let mut provider = ProviderConfig {
+        id: "provider-a".into(),
+        ..Default::default()
+    };
+    provider.accounts.push(AccountConfig {
+        name: "account-a".into(),
+        retired_redistribution_approved: Some(true),
+        ..Default::default()
+    });
+    config.providers.insert("provider-a".into(), provider);
+    let serialized = serde_json::to_string(&config).expect("config serializes");
+    assert!(
+        !serialized.contains("redistribution_approved"),
+        "{serialized}"
     );
     // Every other account leaf stays live.
     assert_eq!(

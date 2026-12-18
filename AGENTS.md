@@ -140,11 +140,12 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   restart-required; diagnostics stay secret-free. `[integrations].advertise_base_url`
   is live-reloadable profile output only and never changes the listen socket;
   do not overload `[server].host` for client advertisement.
-- An `accounts.*` leaf that carries an authorization fact must pin a suffix
-  rule inside `config_reload_policy::disposition_for`. The `accounts.` prefix
-  arm is `Live`, and an exact `FIELD_DISPOSITIONS` row can never match a path
-  that carries an account id, so the redistribution attestation leaf is
-  classified there instead.
+- Account identity carries no legal attestation. The retired
+  `redistribution_approved` key is tolerated for one release as an ignored,
+  unserialized `Option<bool>` on `AccountConfig`; operator-public profiles
+  require at least one enabled upstream account, and upstream terms compliance
+  is the operator's responsibility. Reload policy carries no row for the
+  retired key.
 - The public site is gated twice: the router mounts `/site` only under an
   operator-public deployment profile, and `server/middleware.rs::authenticate`
   returns early for a public path before the access-state read. Do not add

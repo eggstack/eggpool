@@ -51,7 +51,7 @@ fn serve_config_path(
         .local_addr()
         .expect("temporary port is readable")
         .port();
-    let deployment = provider_config_body(profile, "redistribution_approved = true\n").replace(
+    let deployment = provider_config_body(profile, "").replace(
         "http://127.0.0.1:11300",
         &format!("http://127.0.0.1:{port}"),
     );
@@ -225,31 +225,33 @@ token = "fixture-billing-token"
 }
 
 #[test]
-fn attested_operator_public_profiles_resolve_with_their_prerequisites() {
+fn operator_public_profiles_resolve_with_enabled_accounts_and_no_attestation() {
     let directory = tempdir().expect("temporary directory");
     for profile in ["public-invited", "public-paid"] {
-        let path = config_path(
-            directory.path(),
-            &provider_config_body(profile, "redistribution_approved = true\n"),
-        );
+        let path = config_path(directory.path(), &provider_config_body(profile, ""));
         let config = load(&path).expect("declared public-profile prerequisites resolve");
         assert_eq!(config.deployment_profile().as_str(), profile);
     }
 }
 
 #[test]
-fn an_unattested_operator_public_profile_names_the_missing_prerequisite() {
+fn an_operator_public_profile_without_an_enabled_account_names_the_prerequisite() {
     let directory = tempdir().expect("temporary directory");
     for profile in ["public-invited", "public-paid"] {
-        let path = config_path(directory.path(), &provider_config_body(profile, ""));
-        let error = load(&path).expect_err("an unattested public profile is rejected");
+        let path = config_path(
+            directory.path(),
+            &provider_config_body(profile, "enabled = false\n"),
+        );
+        let error =
+            load(&path).expect_err("a public profile without an enabled account is rejected");
         let message = error.to_string();
         assert!(message.contains(profile), "{message}");
         assert!(
-            message.contains("redistribution_approved = true"),
+            message.contains("at least one enabled upstream account"),
             "{message}"
         );
         assert!(message.contains("[[providers.<id>.accounts]]"), "{message}");
+        assert!(!message.contains("redistribution_approved"), "{message}");
         assert!(!message.contains("not implemented"), "{message}");
     }
 }
@@ -257,8 +259,8 @@ fn an_unattested_operator_public_profile_names_the_missing_prerequisite() {
 #[test]
 fn paid_profile_requires_a_resolved_billing_credential() {
     let directory = tempdir().expect("temporary directory");
-    let body = provider_config_body("public-paid", "redistribution_approved = true\n")
-        .replace("token = \"fixture-billing-token\"\n", "");
+    let body =
+        provider_config_body("public-paid", "").replace("token = \"fixture-billing-token\"\n", "");
     let path = config_path(directory.path(), &body);
     let error = load(&path).expect_err("a paid profile without a credential fails closed");
     let message = error.to_string();
@@ -306,7 +308,7 @@ fn check_config_reports_the_resolved_profile() {
 #[test]
 fn public_paid_requires_the_declared_origin() {
     let directory = tempdir().expect("temporary directory");
-    let body = provider_config_body("public-paid", "redistribution_approved = true\n")
+    let body = provider_config_body("public-paid", "")
         .replace("base_url = \"http://127.0.0.1:11300\"", "base_url = \"\"");
     let path = config_path(directory.path(), &body);
     let error = load(&path).expect_err("paid profile without an origin fails closed");
@@ -346,7 +348,7 @@ fn check_config_reports_wildcard_listener_without_echoing_proxy_or_secret() {
     let directory = tempdir().expect("temporary directory");
     let path = config_path_with_bind(
         directory.path(),
-        &provider_config_body("public-invited", "redistribution_approved = true\n"),
+        &provider_config_body("public-invited", ""),
         "0.0.0.0",
         11300,
     );
@@ -378,7 +380,7 @@ fn check_config_reports_wildcard_listener_without_echoing_proxy_or_secret() {
 }
 
 #[test]
-fn check_config_reports_the_attested_account_count() {
+fn check_config_reports_enabled_accounts_and_retired_keys() {
     let directory = tempdir().expect("temporary directory");
     let path = config_path(
         directory.path(),
@@ -396,20 +398,48 @@ fn check_config_reports_the_attested_account_count() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Attested accounts: 1 of 1"), "{stdout}");
+    assert!(stdout.contains("Enabled accounts: 1 of 1"), "{stdout}");
+    assert!(
+        stdout.contains("Retired keys: providers.<id>.accounts.redistribution_approved"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("0.9.1"), "{stdout}");
+    assert!(
+        !stdout.contains("redistribution_approved = true"),
+        "{stdout}"
+    );
+
+    // A file without the retired key reports none.
+    let clean = config_path(directory.path(), &provider_config_body("local", ""));
+    let output = Command::new(env!("CARGO_BIN_EXE_eggpool"))
+        .arg("--config")
+        .arg(&clean)
+        .arg("check-config")
+        .output()
+        .expect("check-config runs");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Enabled accounts: 1 of 1"), "{stdout}");
+    assert!(stdout.contains("Retired keys: none"), "{stdout}");
 }
 
 #[test]
-fn check_config_fails_for_an_unattested_operator_public_profile() {
+fn check_config_fails_for_an_operator_public_profile_without_enabled_accounts() {
     let directory = tempdir().expect("temporary directory");
-    let path = config_path(directory.path(), &provider_config_body("public-paid", ""));
+    let path = config_path(
+        directory.path(),
+        &provider_config_body("public-paid", "enabled = false\n"),
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_eggpool"))
         .arg("--config")
         .arg(&path)
         .arg("check-config")
         .output()
         .expect("check-config runs");
-    assert!(!output.status.success(), "an unattested profile must fail");
+    assert!(
+        !output.status.success(),
+        "a profile without an enabled account must fail"
+    );
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -417,18 +447,16 @@ fn check_config_fails_for_an_unattested_operator_public_profile() {
     );
     assert!(combined.contains("public-paid"), "{combined}");
     assert!(
-        combined.contains("redistribution_approved = true"),
+        combined.contains("at least one enabled upstream account"),
         "{combined}"
     );
+    assert!(!combined.contains("redistribution_approved"), "{combined}");
 }
 
 #[test]
 fn check_config_accepts_a_fully_configured_paid_profile() {
     let directory = tempdir().expect("temporary directory");
-    let path = config_path(
-        directory.path(),
-        &provider_config_body("public-paid", "redistribution_approved = true\n"),
-    );
+    let path = config_path(directory.path(), &provider_config_body("public-paid", ""));
     let output = Command::new(env!("CARGO_BIN_EXE_eggpool"))
         .arg("--config")
         .arg(&path)

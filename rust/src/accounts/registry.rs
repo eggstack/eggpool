@@ -46,11 +46,6 @@ pub struct AccountIdentity {
     pub account_name: String,
     pub provider_id: String,
     pub enabled: bool,
-    /// Operator attestation that this upstream's terms permit redistributing
-    /// the account's traffic. It is an authorization fact, captured once in
-    /// the published generation; it is never a health signal and never a
-    /// score term.
-    pub redistribution_approved: bool,
     pub has_usable_credentials: bool,
     pub routing_priority: u32,
     pub weight: f64,
@@ -67,7 +62,6 @@ impl fmt::Debug for AccountIdentity {
             .field("account_name", &self.account_name)
             .field("provider_id", &self.provider_id)
             .field("enabled", &self.enabled)
-            .field("redistribution_approved", &self.redistribution_approved)
             .field("has_usable_credentials", &self.has_usable_credentials)
             .field("routing_priority", &self.routing_priority)
             .field("weight", &self.weight)
@@ -263,7 +257,6 @@ impl AccountRegistry {
                     account_name: configured.name.clone(),
                     provider_id: provider_id.clone(),
                     enabled: configured.enabled,
-                    redistribution_approved: configured.redistribution_approved,
                     has_usable_credentials,
                     routing_priority: provider.routing_priority,
                     weight: configured.weight,

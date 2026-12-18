@@ -29,13 +29,13 @@ profile = "local"
 `local` stays the default and changes nothing: no public route is mounted and
 `/v1` keeps its existing authentication. The two operator-public values are
 opt-in, and each starts only when its own prerequisites hold. `public-invited`
-requires at least one enabled attested account, one member-intake arm
+requires at least one enabled upstream account, one member-intake arm
 (`[registration].enabled` or `[registration].invitations_enabled`), the declared
 public origin (`[registration].base_url`), and a configured `[email]` section
 while verification is in effect or invitations are enabled. `public-paid`
-requires an attested account, a usable `[billing]` endpoint with a resolved
-secret, and the same declared public origin; it adds no intake requirement of
-its own. A missing item is refused, naming the configuration key, instead of
+requires an enabled upstream account, a usable `[billing]` endpoint with a
+resolved secret, and the same declared public origin; it adds no intake
+requirement of its own. A missing item is refused, naming the configuration key, instead of
 starting a half-configured instance. A public profile can never widen exposure
 by being mistyped: an unrecognised value is refused and lists the accepted ones.
 
@@ -65,45 +65,43 @@ cannot publish a profile that was never resolved. It is restart-required:
 profile decides which routes and prerequisites exist at startup.
 
 `eggpool check-config` prints the resolved profile as its first detail line. It also
-prints `Attested accounts: {attested} of {enabled}` so a `local` operator can see what would
+prints `Enabled accounts: {enabled} of {total}` so a `local` operator can see what would
 qualify before switching profiles. The line is a count: no account name, key, or environment
 value is echoed.
 
-### Upstream redistribution attestation
+### Upstream accounts and operator responsibility
 
-An operator-public profile requires at least one upstream account the operator has attested may
-be redistributed to people the operator did not create offline. The attestation is a per-account
-configuration fact, not a durable record: there is no timestamp, actor, or attestation history,
-and configuration is the authority.
-
-```toml
-[[providers.opencode-go.accounts]]
-name = "personal"
-redistribution_approved = true
-```
-
-The key is absent by default, and absence means *not approved*: the closed posture is the default.
-It is inert under `local`, which never requires an attestation and never filters an account
-because of it.
-
-Under an operator-public profile the key is a startup prerequisite. A configuration with no
-enabled attested account is refused with a message that names the profile and the exact
-configuration path:
-
-```
-deployment profile "public-invited" requires at least one enabled upstream account with `redistribution_approved = true` under `[[providers.<id>.accounts]]`
-```
+An operator-public profile requires at least one enabled upstream account under
+`[[providers.<id>.accounts]]`. That is a factual resource check: the runtime does
+not verify upstream terms, does not grant redistribution permission, and does not
+read an attestation. Confirming and maintaining the right to use each upstream
+account for the selected deployment is the operator's responsibility.
 
 An operator-public profile starts once its own prerequisites hold, and then it
-serves the public site and the member-intake arm it declared. The refusal never
-names an account, a key, or an environment value: it is a count-based statement
-about the configuration.
+serves the public site and the member-intake arm it declared. A configuration
+with no enabled upstream account is refused with a message that names the profile
+and the configuration path:
 
-When an operator-public profile does start, an account without the attestation is never offered as
-a routing candidate, and the exclusion is recorded as `redistribution_unattested`. That is an
-authorization decision, not a health signal: the account keeps its health, quota, and dashboard
-rows, and it is excluded before scoring rather than ranked lower. Flipping the key is
-restart-required, so a running instance keeps the eligible set it was published with.
+```
+deployment profile "public-invited" requires at least one enabled upstream account under `[[providers.<id>.accounts]]`
+```
+
+The refusal never names an account, a key, or an environment value: it is a
+count-based statement about the configuration.
+
+Enabled accounts are offered as routing candidates under their real fences:
+credentials, personal binding and grants, model policy, budgets, health, and
+quota. The account keeps its health, quota, and dashboard rows.
+
+#### Retired key: `redistribution_approved`
+
+The per-account `redistribution_approved` key is retired. During the 0.9.0
+tolerance release it is still accepted as a well-typed boolean, ignored, and
+never read; a malformed value is still a configuration error. Startup and
+`eggpool check-config` print one bounded, secret-free notice naming the key and
+the release in which it stops being accepted (0.9.1). In the following release
+the usual unknown-key rejection applies. Remove the key from your configuration;
+the example configuration no longer includes it.
 
 ### Capacity posture
 
@@ -910,7 +908,7 @@ delivery leaves no usable link behind.
 ## Billing settlement
 
 `public-paid` is the only profile that produces a charge. It starts when its
-declarations hold: an attested upstream account and a resolved `[billing]`
+declarations hold: an enabled upstream account and a resolved `[billing]`
 endpoint with a resolved bearer credential. A missing item is refused at
 start-up with a diagnostic naming the configuration path, never the secret.
 

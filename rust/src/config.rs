@@ -141,6 +141,17 @@ pub const RETIRED_WORKER_THREADS_KEY: &str = "database.worker_threads";
 /// being accepted in 0.9.1.
 pub const RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
 
+/// The retired per-account redistribution attestation key.
+///
+/// The loader accepts the key for one release, ignores its value, and never
+/// reads it. The notice names the key and the release in which the key stops
+/// being accepted.
+pub const RETIRED_REDISTRIBUTION_APPROVED_KEY: &str =
+    "providers.<id>.accounts.redistribution_approved";
+
+/// The release in which the retired attestation key stops being accepted.
+pub const RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DatabaseConfig {
@@ -1535,14 +1546,11 @@ pub struct AccountConfig {
     pub api_key: Option<SecretString>,
     pub api_key_env: String,
     pub enabled: bool,
-    /// Operator attestation that this upstream's terms permit redistributing
-    /// the account's traffic to people the operator did not create offline.
-    ///
-    /// Absence means *not approved*: the closed posture is the default. The
-    /// flag is required only by an operator-public deployment profile and is
-    /// inert under `local`. It is a configuration fact, not a durable record:
-    /// there is no timestamp, actor, or attestation history.
-    pub redistribution_approved: bool,
+    /// Retired: the key is accepted for one release, ignored, and never
+    /// read. It is excluded from the serialized shape, so it is not a schema
+    /// path and the reload policy carries no row for it.
+    #[serde(skip_serializing, rename = "redistribution_approved")]
+    pub retired_redistribution_approved: Option<bool>,
     pub weight: f64,
     pub five_hour_offset_microdollars: i64,
     pub weekly_offset_microdollars: i64,
@@ -1559,7 +1567,6 @@ impl std::fmt::Debug for AccountConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("api_key_env", &self.api_key_env)
             .field("enabled", &self.enabled)
-            .field("redistribution_approved", &self.redistribution_approved)
             .field("weight", &self.weight)
             .field(
                 "five_hour_offset_microdollars",
@@ -1586,7 +1593,7 @@ impl Default for AccountConfig {
             api_key: None,
             api_key_env: String::new(),
             enabled: true,
-            redistribution_approved: false,
+            retired_redistribution_approved: None,
             weight: 1.0,
             five_hour_offset_microdollars: 0,
             weekly_offset_microdollars: 0,

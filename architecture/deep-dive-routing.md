@@ -102,20 +102,12 @@ derives it from `RoutingConfig` (`local_quota_mode`, `fairness_mode`, `fairness_
 
 Before that per-account scoring, a generation snapshot of personal upstream
 bindings drops an account that is withdrawn, ambiguously owned, or bound to
-someone other than the request principal (`personal_upstream`). A missing
+someone other than the request principal (`personal_upstream`). The retired
+per-account redistribution attestation is not an eligibility predicate: an
+enabled account is offered under its real gates, and upstream terms compliance
+is the operator's responsibility. A missing
 binding leaves the account shared. The legacy shared-key principal has no user
 id and cannot select a bound account.
-
-Under an operator-public deployment profile, `EligibilityPolicy::from_config`
-also sets `require_redistribution_approval` from
-`config.deployment_profile().is_operator_public()`. The attestation check runs
-before the personal binding and before any candidate is built: an account whose
-operator attestation is absent is excluded with `redistribution_unattested`.
-The flag is an authorization fact about the operator's own configuration, not a
-health signal and not a score term, so the account keeps its health, quota, and
-dashboard rows and is excluded rather than ranked lower. The attestation rides
-on `AccountIdentity` from the single registry constructor, so no request reads
-configuration to make the decision.
 
 Per account, `candidate_for_account` checks, in order: enabled, usable credentials,
 requested provider (`no_provider` when the account has no provider vs `wrong_provider`),
@@ -131,7 +123,7 @@ snapshot reports `quota_exhausted`, distinct from the `HardCap` estimator gate b
 `thinking_conflicting`, `thinking_toggle_unsupported`/`thinking_toggle_unknown`,
 `thinking_effort_unsupported`/`thinking_effort_unknown`,
 `thinking_budget_unsupported`/`thinking_budget_unknown`, `protocol_mismatch`,
-`redistribution_unattested`, `malformed_score`). `probe_unavailable` is not an eligibility code:
+`malformed_score`). `probe_unavailable` is not an eligibility code:
 `router.rs::select_and_claim_with_preference` adds it after eligibility when
 `try_acquire_request` loses the half-open probe race. Request-provided capability policy
 overrides configured policy only when non-empty; scoring collections stay `BTreeMap`-ordered.

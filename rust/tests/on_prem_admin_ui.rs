@@ -2254,7 +2254,6 @@ async fn the_accounts_page_shows_the_redistribution_attestation_state() {
     };
     provider.accounts.push(eggpool::config::AccountConfig {
         name: "attested-account".into(),
-        redistribution_approved: true,
         ..Default::default()
     });
     provider.accounts.push(eggpool::config::AccountConfig {
@@ -2305,7 +2304,7 @@ async fn the_accounts_page_shows_the_redistribution_attestation_state() {
     )
     .await;
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-    assert!(page.contains(">Attested</th>"), "{page}");
+    assert!(!page.contains(">Attested</th>"), "{page}");
     assert!(page.contains("attested-account"), "{page}");
     assert!(page.contains("plain-account"), "{page}");
 
