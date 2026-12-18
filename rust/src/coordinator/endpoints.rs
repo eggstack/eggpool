@@ -1724,37 +1724,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     let credentials = CredentialStore::from_config_near(config, config_path);
     let durable_accounts: Vec<Account> = match durable_accounts_override {
         Some(accounts) => accounts,
-        None => database
-            .call(|connection| {
-                let mut statement = connection
-                    .prepare(
-                        "SELECT id, name, api_key_env, enabled, weight, provider_id FROM accounts",
-                    )
-                    .map_err(|error| {
-                        tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?;
-                let rows = statement
-                    .query_map([], |row| {
-                        Ok(Account {
-                            id: row.get(0)?,
-                            name: row.get(1)?,
-                            api_key_env: row.get(2)?,
-                            enabled: row.get(3)?,
-                            weight: row.get(4)?,
-                            provider_id: row.get(5)?,
-                        })
-                    })
-                    .map_err(|error| {
-                        tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?;
-                let mut accounts = Vec::new();
-                for row in rows {
-                    accounts.push(row.map_err(|error| {
-                        tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?);
-                }
-                Ok(accounts)
-            })
+        None => crate::db::domains::coordinator_endpoints::durable_accounts(database)
             .await
             .map_err(|error| format!("inference account load failed: {error}"))?,
     };
@@ -1771,34 +1741,10 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         }
     }
     // Seed durable model rows so routing has candidates without refresh.
-    let durable_models: Vec<(String, String, String)> = database
-        .call(|connection| {
-            let mut statement = connection
-                .prepare("SELECT model_id, protocol, provider_id FROM models")
-                .map_err(|error| {
-                    tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|error| {
-                    tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })?;
-            let mut models = Vec::new();
-            for row in rows {
-                models.push(row.map_err(|error| {
-                    tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })?);
-            }
-            Ok(models)
-        })
-        .await
-        .unwrap_or_default();
+    let durable_models: Vec<(String, String, String)> =
+        crate::db::domains::coordinator_endpoints::durable_models(database)
+            .await
+            .unwrap_or_default();
     // Seed non-destructively: a durable row is stored knowledge, not a live
     // authoritative observation, so it must not withdraw the account's other
     // models. An authoritative single-model update would compute

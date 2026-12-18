@@ -32,10 +32,6 @@ DRIVER = re.compile(r"(?<![A-Za-z0-9_])(?:rusqlite|tokio_rusqlite)(?![A-Za-z0-9_
 # higher count fails; porting removes entries in later milestones.
 ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "catalog/reads.rs": (2, 6),
-    "coordinator/endpoints.rs": (2, 6),
-    "coordinator/finalization.rs": (8, 7),
-    "coordinator/publication.rs": (13, 7),
-    "coordinator/reconciliation.rs": (13, 0),
     "health/repository.rs": (12, 5),
     "operations/backup.rs": (3, 1),
     "operations/config_mutation.rs": (2, 0),
