@@ -4,10 +4,9 @@
 //! overrides stay here so the CLI and administrator console share one path.
 
 use serde_json::{Map, Value, json};
-use tokio_rusqlite::rusqlite::{self, OptionalExtension, params};
 
 use crate::{
-    db::{Database, DatabaseError},
+    db::{Database, DatabaseError, domains::model_info_facts as model_info_db},
     public_stats::validate_public_benchmark_row,
 };
 
@@ -91,19 +90,22 @@ pub async fn set_benchmark(
         "observed_at": input.observed_at,
     });
 
-    database
-        .with_transaction(move |connection| {
-            if !model_exists(connection, &model_id)? {
-                return Ok(Err(ModelInfoFactsError::ModelNotFound));
+    model_info_db::mutate(
+        database,
+        model_id,
+        actor_id,
+        true,
+        move |exists, existing, updated_at| {
+            if !exists {
+                return Err(ModelInfoFactsError::ModelNotFound);
             }
-            let existing = read_canonical(connection, &model_id)?;
             let (mut detail, mut provenance) = match existing.as_ref() {
-                Some((detail, provenance)) => match (
-                    parse_object(detail, "detail"),
-                    parse_object(provenance, "provenance"),
+                Some(existing) => match (
+                    parse_object(&existing.detail_json, "detail"),
+                    parse_object(&existing.provenance_json, "provenance"),
                 ) {
                     (Ok(detail), Ok(provenance)) => (detail, provenance),
-                    (Err(error), _) | (_, Err(error)) => return Ok(Err(error)),
+                    (Err(error), _) | (_, Err(error)) => return Err(error),
                 },
                 None => (Map::new(), Map::new()),
             };
@@ -126,27 +128,27 @@ pub async fn set_benchmark(
                         != Some(source.as_str())
             });
             if rows.len() == before && rows.len() >= MAX_BENCHMARKS_PER_MODEL {
-                return Ok(Err(ModelInfoFactsError::BenchmarkLimitExceeded {
+                return Err(ModelInfoFactsError::BenchmarkLimitExceeded {
                     limit: MAX_BENCHMARKS_PER_MODEL,
-                }));
+                });
             }
             rows.push(row);
             detail.insert("benchmarks".into(), Value::Array(rows));
-            let updated_at = database_timestamp(connection)?;
             mark_operator_provenance(&mut provenance, "benchmarks", &updated_at, false);
-            let detail_json = json_object(&detail);
-            let provenance_json = json_object(&provenance);
-            write_canonical(
-                connection,
-                &model_id,
-                existing.is_some(),
-                &detail_json,
-                &provenance_json,
-            )?;
-            write_audit(connection, &actor_id, "model_info_benchmark_set", &model_id)?;
-            Ok(Ok(()))
-        })
-        .await??;
+            Ok((
+                (),
+                Some(model_info_db::ModelInfoFactsWrite {
+                    canonical: Some(model_info_db::CanonicalFactsWrite {
+                        detail_json: json_object(&detail),
+                        provenance_json: json_object(&provenance),
+                    }),
+                    overrides: None,
+                    audit_action: "model_info_benchmark_set".to_owned(),
+                }),
+            ))
+        },
+    )
+    .await??;
     Ok(())
 }
 
@@ -172,25 +174,28 @@ pub async fn clear_benchmarks(
         }
         _ => return Err(ModelInfoFactsError::InvalidBenchmarkSelector),
     };
-    let outcome = database
-        .with_transaction(move |connection| {
-            if !model_exists(connection, &model_id)? {
-                return Ok(Err(ModelInfoFactsError::ModelNotFound));
+    model_info_db::mutate(
+        database,
+        model_id,
+        actor_id,
+        true,
+        move |exists, existing, updated_at| {
+            if !exists {
+                return Err(ModelInfoFactsError::ModelNotFound);
             }
-            let Some((detail_text, provenance_text)) = read_canonical(connection, &model_id)?
-            else {
-                return Ok(Ok(0));
+            let Some(existing) = existing else {
+                return Ok((0, None));
             };
-            let mut detail = match parse_object(&detail_text, "detail") {
+            let mut detail = match parse_object(&existing.detail_json, "detail") {
                 Ok(detail) => detail,
-                Err(error) => return Ok(Err(error)),
+                Err(error) => return Err(error),
             };
-            let mut provenance = match parse_object(&provenance_text, "provenance") {
+            let mut provenance = match parse_object(&existing.provenance_json, "provenance") {
                 Ok(provenance) => provenance,
-                Err(error) => return Ok(Err(error)),
+                Err(error) => return Err(error),
             };
             let Some(rows) = detail.get("benchmarks").and_then(Value::as_array) else {
-                return Ok(Ok(0));
+                return Ok((0, None));
             };
             let before = rows.len();
             let rows = rows
@@ -211,32 +216,28 @@ pub async fn clear_benchmarks(
                 .collect::<Vec<_>>();
             let removed = before - rows.len();
             if removed == 0 {
-                return Ok(Ok(0));
+                return Ok((0, None));
             }
             if rows.is_empty() {
                 detail.remove("benchmarks");
             } else {
                 detail.insert("benchmarks".into(), Value::Array(rows));
             }
-            let updated_at = database_timestamp(connection)?;
             mark_operator_provenance(&mut provenance, "benchmarks", &updated_at, true);
-            write_canonical(
-                connection,
-                &model_id,
-                true,
-                &json_object(&detail),
-                &json_object(&provenance),
-            )?;
-            write_audit(
-                connection,
-                &actor_id,
-                "model_info_benchmarks_cleared",
-                &model_id,
-            )?;
-            Ok(Ok(removed))
-        })
-        .await??;
-    Ok(outcome)
+            Ok((
+                removed,
+                Some(model_info_db::ModelInfoFactsWrite {
+                    canonical: Some(model_info_db::CanonicalFactsWrite {
+                        detail_json: json_object(&detail),
+                        provenance_json: json_object(&provenance),
+                    }),
+                    overrides: None,
+                    audit_action: "model_info_benchmarks_cleared".to_owned(),
+                }),
+            ))
+        },
+    )
+    .await?
 }
 
 /// Set any requested per-model facts, optionally changing benchmark visibility in the same transaction.
@@ -268,24 +269,25 @@ pub async fn set_facts(
         || update.display_name.is_some()
         || update.operator_note.is_some();
 
-    database
-        .with_transaction(move |connection| {
-            if !model_exists(connection, &model_id)? {
-                return Ok(Err(ModelInfoFactsError::ModelNotFound));
+    model_info_db::mutate(
+        database,
+        model_id,
+        actor_id,
+        has_detail_updates,
+        move |exists, existing, updated_at| {
+            if !exists {
+                return Err(ModelInfoFactsError::ModelNotFound);
             }
-            let existing = if has_detail_updates {
-                read_canonical(connection, &model_id)?
-            } else {
-                None
-            };
             let (mut detail, mut provenance) = match existing.as_ref() {
-                Some((detail, provenance)) => match (parse_object(detail, "detail"), parse_object(provenance, "provenance")) {
+                Some(existing) => match (
+                    parse_object(&existing.detail_json, "detail"),
+                    parse_object(&existing.provenance_json, "provenance"),
+                ) {
                     (Ok(detail), Ok(provenance)) => (detail, provenance),
-                    (Err(error), _) | (_, Err(error)) => return Ok(Err(error)),
+                    (Err(error), _) | (_, Err(error)) => return Err(error),
                 },
                 None => (Map::new(), Map::new()),
             };
-            let updated_at = database_timestamp(connection)?;
             if let Some(value) = update.family.as_deref() {
                 detail.insert("family".into(), Value::String(value.into()));
                 mark_operator_provenance(&mut provenance, "family", &updated_at, false);
@@ -302,54 +304,36 @@ pub async fn set_facts(
                 detail.insert("operator_note".into(), Value::String(value.into()));
                 mark_operator_provenance(&mut provenance, "operator_note", &updated_at, false);
             }
-            if has_detail_updates {
-                let detail_json = json_object(&detail);
-                let provenance_json = json_object(&provenance);
-                write_canonical(connection, &model_id, existing.is_some(), &detail_json, &provenance_json)?;
-            }
-            if update.family.is_some()
+            let canonical = has_detail_updates.then(|| model_info_db::CanonicalFactsWrite {
+                detail_json: json_object(&detail),
+                provenance_json: json_object(&provenance),
+            });
+            let has_override_updates = update.family.is_some()
                 || update.display_name.is_some()
                 || update.operator_note.is_some()
-                || update.hide_benchmark_sources.is_some()
-            {
-                connection.execute(
-                    "INSERT OR IGNORE INTO model_info_overrides (model_id) VALUES (?1)",
-                    [&model_id],
-                )?;
-                if let Some(value) = update.family.as_deref() {
-                    connection.execute(
-                        "UPDATE model_info_overrides SET family=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
-                        params![value, model_id],
-                    )?;
-                }
-                if let Some(value) = update.display_name.as_deref() {
-                    connection.execute(
-                        "UPDATE model_info_overrides SET display_name=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
-                        params![value, model_id],
-                    )?;
-                }
-                if let Some(value) = update.operator_note.as_deref() {
-                    connection.execute(
-                        "UPDATE model_info_overrides SET notes=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
-                        params![value, model_id],
-                    )?;
-                }
-                if let Some(hidden) = update.hide_benchmark_sources {
-                    connection.execute(
-                        "UPDATE model_info_overrides SET hide_benchmark_sources=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
-                        params![i64::from(hidden), model_id],
-                    )?;
-                }
-            }
+                || update.hide_benchmark_sources.is_some();
+            let overrides = has_override_updates.then(|| model_info_db::ModelInfoOverridesWrite {
+                family: update.family.clone(),
+                display_name: update.display_name.clone(),
+                notes: update.operator_note.clone(),
+                hide_benchmark_sources: update.hide_benchmark_sources,
+            });
             let action = if update.hide_benchmark_sources.is_some() && !has_detail_updates {
                 "model_info_benchmarks_visibility_set"
             } else {
                 "model_info_facts_set"
             };
-            write_audit(connection, &actor_id, action, &model_id)?;
-            Ok(Ok(()))
-        })
-        .await??;
+            Ok((
+                (),
+                Some(model_info_db::ModelInfoFactsWrite {
+                    canonical,
+                    overrides,
+                    audit_action: action.to_owned(),
+                }),
+            ))
+        },
+    )
+    .await??;
     Ok(())
 }
 
@@ -454,27 +438,6 @@ fn validate_actor(actor_id: &str) -> Result<String, ModelInfoFactsError> {
     }
 }
 
-fn model_exists(connection: &rusqlite::Connection, model_id: &str) -> rusqlite::Result<bool> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM models WHERE model_id=?1)",
-        [model_id],
-        |row| row.get(0),
-    )
-}
-
-fn read_canonical(
-    connection: &rusqlite::Connection,
-    model_id: &str,
-) -> rusqlite::Result<Option<(String, String)>> {
-    connection
-        .query_row(
-            "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id=?1",
-            [model_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-}
-
 fn parse_object(
     text: &str,
     field: &'static str,
@@ -487,44 +450,4 @@ fn parse_object(
 
 fn json_object(object: &Map<String, Value>) -> String {
     serde_json::to_string(&Value::Object(object.clone())).expect("a JSON object is serializable")
-}
-
-fn database_timestamp(connection: &rusqlite::Connection) -> rusqlite::Result<String> {
-    connection.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
-        row.get(0)
-    })
-}
-
-fn write_canonical(
-    connection: &rusqlite::Connection,
-    model_id: &str,
-    exists: bool,
-    detail_json: &str,
-    provenance_json: &str,
-) -> rusqlite::Result<()> {
-    if exists {
-        connection.execute(
-            "UPDATE model_info_canonical SET detail_json=?1, provenance_json=?2 WHERE model_id=?3",
-            params![detail_json, provenance_json, model_id],
-        )?;
-    } else {
-        connection.execute(
-            "INSERT INTO model_info_canonical              (model_id, status, detail_json, provenance_json, conflicts_json, sparse)              VALUES (?1, 'manual_override', ?2, ?3, '{}', 0)",
-            params![model_id, detail_json, provenance_json],
-        )?;
-    }
-    Ok(())
-}
-
-fn write_audit(
-    connection: &rusqlite::Connection,
-    actor_id: &str,
-    action: &str,
-    model_id: &str,
-) -> rusqlite::Result<()> {
-    connection.execute(
-        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id)          VALUES (?1, ?2, 'model_info', ?3)",
-        params![actor_id, action, model_id],
-    )?;
-    Ok(())
 }

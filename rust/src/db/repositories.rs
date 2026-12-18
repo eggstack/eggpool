@@ -1647,14 +1647,7 @@ impl CatalogRepository {
     }
 
     pub async fn list_models(&self) -> Result<Vec<CatalogModel>, DatabaseError> {
-        self.database.call(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT model_id, display_name, protocol, capabilities, source_metadata,\n\
-                        protocol_source, CAST(first_seen_at AS TEXT), CAST(last_seen_at AS TEXT), resolution_status, provider_id\n\
-                 FROM models ORDER BY model_id",
-            )?;
-            statement.query_map([], catalog_model_from_row)?.collect()
-        }).await
+        crate::db::domains::catalog::read_models(&self.database).await
     }
 
     pub async fn list_provider_models(&self) -> Result<Vec<ProviderModelMetadata>, DatabaseError> {
@@ -3722,23 +3715,6 @@ fn model_from_row(
         protocol: row.get(2)?,
         provider_id: row.get(3)?,
         resolution_status: row.get(4)?,
-    })
-}
-
-fn catalog_model_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<CatalogModel> {
-    Ok(CatalogModel {
-        model_id: row.get(0)?,
-        display_name: row.get(1)?,
-        protocol: row.get(2)?,
-        capabilities: row.get(3)?,
-        source_metadata: row.get(4)?,
-        protocol_source: row.get(5)?,
-        first_seen_at: row.get(6)?,
-        last_seen_at: row.get(7)?,
-        resolution_status: row.get(8)?,
-        provider_id: row.get(9)?,
     })
 }
 

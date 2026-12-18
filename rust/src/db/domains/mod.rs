@@ -5,19 +5,23 @@
 
 pub mod accounts;
 pub mod admission;
+pub mod backup;
 pub mod billing_delivery;
 pub mod billing_ledger;
 pub mod billing_payments;
 pub mod billing_tariff;
+pub mod catalog;
 pub mod commercial_plan;
 pub mod coordinator_endpoints;
 pub mod coordinator_finalization;
 pub mod coordinator_publication;
 pub mod coordinator_reconciliation;
 pub mod funding_source;
+pub mod health;
 pub mod identity;
 pub mod instance_budget;
 pub mod lifecycle;
+pub mod model_info_facts;
 pub mod model_policy;
 pub mod operator;
 pub mod personal_upstream;
