@@ -1,6 +1,6 @@
 # Public Production Milestone 4 — Port money, budget, and admission persistence
 
-Status: active
+Status: implemented
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
