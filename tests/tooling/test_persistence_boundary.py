@@ -13,8 +13,7 @@ MANIFEST = ROOT / "rust/assets/db/schema_manifest.json"
 CONTRACT_TEST = ROOT / "rust/tests/persistence_contract.rs"
 
 SQL_QUOTE = re.compile(
-    r"""(?is)(?:"|')[ \t\r\n]*(?:SELECT(?![A-Za-z0-9_])|"""
-    r"""INSERT[ \t\r\n]+INTO(?![A-Za-z0-9_])|"""
+    r"""(?is)(?:"|')[ \t\r\n]*(?:INSERT[ \t\r\n]+INTO(?![A-Za-z0-9_])|"""
     r"""UPDATE[ \t\r\n]+[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]+SET(?![A-Za-z0-9_])|"""
     r"""DELETE[ \t\r\n]+FROM(?![A-Za-z0-9_])|"""
     r"""CREATE[ \t\r\n]+(?:TABLE|INDEX|TRIGGER|"""
@@ -23,6 +22,14 @@ SQL_QUOTE = re.compile(
     r"""DROP[ \t\r\n]+(?:TABLE|INDEX|TRIGGER)(?![A-Za-z0-9_])|"""
     r"""PRAGMA(?![A-Za-z0-9_])|"""
     r"""WITH[ \t\r\n]+[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]+AS(?![A-Za-z0-9_]))"""
+)
+SELECT_QUOTE = re.compile(
+    r"(?is)(?P<quote>[\"'])[ \t\r\n]*"
+    r"(?P<keyword>select)(?![A-Za-z0-9_])(?P<body>.*?)(?P=quote)"
+)
+SELECT_SQL_SIGNAL = re.compile(
+    r"(?i)(?:\bFROM\b|\*|[0-9]|_|%|'|\bEXISTS\b|\bCOUNT\b|"
+    r"\bCASE\b|\bjson_|\bcoalesce\b|\bCAST\b|\browid\b)"
 )
 DRIVER = re.compile(r"(?<![A-Za-z0-9_])(?:rusqlite|tokio_rusqlite)(?![A-Za-z0-9_])")
 
@@ -34,17 +41,9 @@ ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "catalog/reads.rs": (2, 6),
     "health/repository.rs": (12, 5),
     "operations/backup.rs": (3, 1),
-    "operations/config_mutation.rs": (2, 0),
     "operations/metrics.rs": (4, 1),
     "operations/model_info_facts.rs": (10, 9),
-    "operations/terminal.rs": (3, 0),
-    "public_offering.rs": (6, 11),
-    "public_site_content.rs": (19, 19),
-    "public_site_docs.rs": (1, 0),
-    "public_stats.rs": (10, 3),
-    "runtime.rs": (1, 0),
     "server/dashboard/tests.rs": (9, 1),
-    "server/public_site.rs": (0, 1),
 }
 
 
@@ -54,6 +53,12 @@ def _read(path: Path) -> str:
 
 def _scan_text(text: str) -> tuple[int, int]:
     sql = len(SQL_QUOTE.findall(text))
+    sql += sum(
+        1
+        for match in SELECT_QUOTE.finditer(text)
+        if match.group("keyword") == "SELECT"
+        or SELECT_SQL_SIGNAL.search(match.group("body"))
+    )
     driver = sum(1 for line in text.splitlines() if DRIVER.search(line))
     return sql, driver
 
@@ -157,6 +162,20 @@ PORTED_M004_MODULES = (
 )
 
 
+def test_boundary_guard_fails_on_reintroduced_sql_in_m005_ported_modules() -> None:
+    assert not (set(PORTED_M005_MODULES) & set(ALLOWED_UNPORTED))
+    for relative in PORTED_M005_MODULES:
+        offenders = _violations(
+            {
+                relative: (
+                    'pub fn query() { let _ = "SELECT * FROM models"; }\n'
+                    "use tokio_rusqlite::Connection;\n"
+                )
+            }
+        )
+        assert offenders == [f"{relative} adds SQL/driver use outside the adapter"]
+
+
 def test_boundary_guard_fails_on_reintroduced_sql_in_m004_ported_modules() -> None:
     assert len(PORTED_M004_MODULES) == 15
     assert not (set(PORTED_M004_MODULES) & set(ALLOWED_UNPORTED))
@@ -172,11 +191,25 @@ def test_boundary_guard_fails_on_reintroduced_sql_in_m004_ported_modules() -> No
         assert offenders == [f"{relative} adds SQL/driver use outside the adapter"]
 
 
+PORTED_M005_MODULES = (
+    "public_offering.rs",
+    "public_site_content.rs",
+    "public_stats.rs",
+    "server/public_site.rs",
+    "public_site_docs.rs",
+)
+
+
 def test_boundary_guard_keeps_adapter_use_inside_db() -> None:
     adapter = "db/sqlite_adapter.rs"
     assert adapter.startswith("db/")
     assert _scan_text('let sql = "SELECT * FROM accounts";') == (1, 0)
     assert _scan_text("use rusqlite::Connection;") == (0, 1)
+
+
+def test_select_keyword_heuristic_distinguishes_prose_from_sql() -> None:
+    assert _scan_text('let prompt = "Select a provider to connect:";') == (0, 0)
+    assert _scan_text('let sql = "select * from users";') == (1, 0)
 
 
 def test_schema_manifest_aligns_with_v87_migration_authority() -> None:

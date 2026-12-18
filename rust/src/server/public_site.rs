@@ -32,12 +32,12 @@ use super::{
     },
 };
 use crate::{
+    public_offering::PublishedRead,
     public_site::{PublicSiteBranding, SITE_CSS},
     public_site_content::{
         EffectiveBranding, EffectivePage, PublicSitePage, PublicSiteState, appearance_overrides,
         body_paragraphs, default_page, effective_branding, effective_page, listed_plans,
-        read_markdown_page, read_markdown_page_summaries_on_connection, read_pages_on_connection,
-        read_state_on_connection,
+        read_markdown_page,
     },
     public_site_docs::{
         DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic, with_origin,
@@ -1041,29 +1041,6 @@ fn benchmark_rows(
     group.map_or(&[], |group| group.benchmarks.as_slice())
 }
 
-/// What a page asks the published-set read to include in its one acquisition.
-#[derive(Clone)]
-enum PublishedRead {
-    /// The directory: the published set and every published fact line.
-    Directory,
-    /// The sitemap: the published ids alone, with no catalog fact parsed.
-    Sitemap,
-    /// One model page: the set plus that model's own facts and benchmark rows.
-    Model(String),
-    /// The comparison page: the set, the resolved pair, and the pair's facts
-    /// and benchmark rows.
-    Comparison([Option<String>; 2]),
-}
-
-/// The benchmark rows a published-set acquisition read for the page.
-struct PublishedBenchmarkRead {
-    /// The raw benchmark inputs, parsed into the published projection after
-    /// the gate is released.
-    inputs: crate::public_stats::PublicBenchmarkInputs,
-    /// The comparison pair resolved against the published set.
-    pair: Option<(String, String)>,
-}
-
 /// One page's published-set inputs: the model facts and the benchmark rows
 /// the page renders, both from the same gate acquisition.
 struct PublishedPage {
@@ -1074,54 +1051,6 @@ struct PublishedPage {
     /// The resolved comparison pair, when the page asked for one.
     comparison_pair: Option<(String, String)>,
 }
-
-/// Read one page's benchmark rows on the published-set connection.
-///
-/// The rows are read inside the same gate acquisition as the published set,
-/// so a model or comparison page takes no extra acquisition for its
-/// benchmarks. The reader keeps the owner's bounded statement, fails closed
-/// into empty rows on a query error, and never queries for a model the
-/// operator does not publish. The list is the page's own bounded identifiers:
-/// one model or the comparison pair.
-fn read_published_benchmarks(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-    read: &PublishedRead,
-    published_model_ids: &[String],
-    hidden_sources: &BTreeSet<String>,
-) -> Option<PublishedBenchmarkRead> {
-    match read {
-        PublishedRead::Directory | PublishedRead::Sitemap => None,
-        PublishedRead::Model(model_id) => {
-            if !published_model_ids
-                .iter()
-                .any(|published| published == model_id)
-            {
-                return None;
-            }
-            let model_ids = std::slice::from_ref(model_id);
-            let inputs = crate::public_stats::PublicBenchmarkInputs::new(model_ids, hidden_sources);
-            Some(PublishedBenchmarkRead {
-                inputs: crate::public_stats::read_public_benchmarks_on_connection(
-                    connection, inputs,
-                ),
-                pair: None,
-            })
-        }
-        PublishedRead::Comparison(requested) => {
-            let (first, second) = resolve_comparison_pair(published_model_ids, requested.clone())?;
-            let model_ids = vec![first.clone(), second.clone()];
-            let inputs =
-                crate::public_stats::PublicBenchmarkInputs::new(&model_ids, hidden_sources);
-            Some(PublishedBenchmarkRead {
-                inputs: crate::public_stats::read_public_benchmarks_on_connection(
-                    connection, inputs,
-                ),
-                pair: Some((first, second)),
-            })
-        }
-    }
-}
-
 /// The catalog rows a page parses for its rendered facts.
 ///
 /// The directory renders one fact line per published model, so it parses the
@@ -1177,50 +1106,23 @@ async fn published_models(
         .filter(|(_, override_config)| override_config.hide_benchmark_sources)
         .map(|(model_id, _)| model_id.clone())
         .collect::<BTreeSet<String>>();
-    let servable_for_read = servable.clone();
     let read_for_parse = read.clone();
-    // The stored inputs a page renders — the operator's declaration, the
-    // durable catalog rows, the active tariff's rates, and the page's own
-    // benchmark rows — are read inside one gate acquisition, and each owner
-    // keeps its own statement. The rates are never cached or precomputed:
-    // every request reads them again, so a tariff edit is live on the next
-    // request. The benchmark rows are only queried when every published-set
-    // input succeeded and the page names a published model or a resolvable
-    // pair, so a failed or unsupported page read keeps its existing fallback.
-    let (declared, rows, rates, benchmark_read) = state
-        .database
-        .call(move |connection| {
-            let declared = crate::public_offering::read_declared_on_connection(connection);
-            let rows = crate::catalog::read_catalog_models(connection);
-            let rates = crate::public_site_content::read_public_rates_on_connection(connection);
-            let benchmark_read = match (&declared, &rows, &rates) {
-                (Ok(declared_ids), Ok(_), Ok(_)) => {
-                    crate::public_offering::published_from_declared(
-                        declared_ids.clone(),
-                        &servable_for_read,
-                    )
-                    .ok()
-                    .and_then(|offering| {
-                        read_published_benchmarks(
-                            &*connection,
-                            &read,
-                            &offering.published_model_ids,
-                            &hidden_benchmark_sources,
-                        )
-                    })
-                }
-                _ => None,
-            };
-            Ok((declared, rows, rates, benchmark_read))
-        })
-        .await
-        .ok()?;
-    let offering =
-        crate::public_offering::published_from_declared(declared.ok()?, &servable).ok()?;
-    let (benchmarks, comparison_pair) = match benchmark_read {
-        Some(read) => (read.inputs.into_groups(), read.pair),
-        None => (Vec::new(), None),
-    };
+    // One typed operation preserves the shared acquisition for stored model
+    // inputs and fresh rates. Benchmark JSON parsing remains after the gate.
+    let inputs = crate::db::domains::public_read_models::published_page_inputs(
+        &state.database,
+        &servable,
+        read,
+        &hidden_benchmark_sources,
+    )
+    .await
+    .ok()?;
+    let declared = inputs.declared_model_ids?;
+    let rows = inputs.catalog_models?;
+    let rates = inputs.rates?;
+    let offering = crate::public_offering::published_from_declared(declared, &servable).ok()?;
+    let benchmarks = inputs.benchmarks.unwrap_or_default();
+    let comparison_pair = inputs.comparison_pair;
     let parse_ids = catalog_rows_to_parse(
         &read_for_parse,
         &offering.published_model_ids,
@@ -1240,12 +1142,10 @@ async fn published_models(
         }
     }
     let rows = rows
-        .ok()?
         .into_iter()
         .map(|row| (row.model_id.clone(), row))
         .collect::<BTreeMap<String, crate::db::repositories::CatalogModel>>();
     let rates = rates
-        .ok()?
         .into_iter()
         .map(|rate| (rate.model_id.clone(), rate))
         .collect::<BTreeMap<String, crate::public_site_content::PublicRate>>();
@@ -1319,43 +1219,6 @@ fn requested_comparison_pair(uri: &Uri) -> [Option<String>; 2] {
         }
     }
     requested
-}
-
-/// Resolve the comparison pair against the published vocabulary.
-///
-/// Each side resolves on its own: an absent, unknown, or repeated identifier
-/// resolves to the first published model that is not already chosen, in the
-/// operator's order. With two or more published models the rule always yields
-/// two distinct models.
-fn resolve_comparison_pair(
-    published: &[String],
-    requested: [Option<String>; 2],
-) -> Option<(String, String)> {
-    if published.len() < 2 {
-        return None;
-    }
-    let mut chosen: Vec<String> = Vec::with_capacity(2);
-    for candidate in requested {
-        let resolved = candidate
-            .as_deref()
-            .and_then(|candidate| published.iter().find(|id| id.as_str() == candidate))
-            .filter(|id| !chosen.iter().any(|chosen| chosen == *id))
-            .cloned()
-            .or_else(|| {
-                published
-                    .iter()
-                    .find(|id| !chosen.iter().any(|chosen| chosen == *id))
-                    .cloned()
-            });
-        if let Some(model_id) = resolved {
-            chosen.push(model_id);
-        }
-    }
-    if chosen.len() == 2 {
-        Some((chosen[0].clone(), chosen[1].clone()))
-    } else {
-        None
-    }
 }
 
 /// Percent-encode one value for a query string.
@@ -1859,26 +1722,15 @@ pub(super) async fn site_content(state: &AppState) -> Option<SiteContent> {
     // page set, and the operator's page rows — are read inside one gate
     // acquisition. Each owner keeps its own statement, so no SQL moves here,
     // and each piece keeps its own fallback and its own warning.
-    let (stored, pages, operator_pages) = match state
-        .database
-        .call(|connection| {
-            Ok((
-                read_state_on_connection(connection),
-                read_pages_on_connection(connection),
-                read_markdown_page_summaries_on_connection(connection),
-            ))
-        })
-        .await
-    {
-        Ok((stored, pages, operator_pages)) => (
-            stored.map_err(|_| ()),
-            pages.map_err(|_| ()),
-            operator_pages.map_err(|_| ()),
-        ),
-        // A gate that could not be acquired refused all three reads, so each
-        // piece reports its own failure and takes its own fallback.
-        Err(_) => (Err(()), Err(()), Err(())),
-    };
+    let (stored, pages, operator_pages) =
+        match crate::db::domains::public_site_content::read_shell(&state.database).await {
+            Ok(shell) => (
+                shell.state.ok_or(()),
+                shell.pages.ok_or(()),
+                shell.markdown_pages.ok_or(()),
+            ),
+            Err(_) => (Err(()), Err(()), Err(())),
+        };
     let stored = match stored {
         Ok(stored) => Some(stored),
         Err(()) => {
