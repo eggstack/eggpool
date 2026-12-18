@@ -770,7 +770,7 @@ impl DurableFinalizer {
                             None => ("request", identity.db_request_id.to_string()),
                         };
                         let account_id = user_id.clone().unwrap_or_default();
-                        if let Some(outcome) = crate::billing::ledger::settle_usage(
+                        if let Some(outcome) = crate::db::domains::billing_ledger::settle_usage(
                             connection,
                             identity.db_request_id,
                             &account_id,
@@ -786,7 +786,7 @@ impl DurableFinalizer {
                                 );
                             }
                             if let Some((default_amount, default_threshold)) = topup_defaults {
-                                crate::billing::payments::maybe_enqueue_topup(
+                                crate::db::domains::billing_payments::maybe_enqueue_topup(
                                     connection,
                                     &account_id,
                                     outcome.prepaid_posting_id,
@@ -797,7 +797,7 @@ impl DurableFinalizer {
                         }
                     }
                     None => {
-                        crate::billing::ledger::release_split(connection, identity.db_request_id)?;
+                        crate::db::domains::billing_ledger::release_split(connection, identity.db_request_id)?;
                     }
                 }
             }
