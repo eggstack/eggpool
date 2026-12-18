@@ -11,6 +11,8 @@ use std::{
 use thiserror::Error;
 
 use crate::db::Database;
+use crate::db::domains::model_policy as model_policy_db;
+pub(crate) use crate::db::domains::model_policy::read_revision;
 
 // Non-serving policy services retain a small default; each serving generation
 // sizes its request snapshot cache from admission_fairness.max_tracked_principals.
@@ -357,39 +359,6 @@ pub struct ModelPolicyService {
 
 type AdminSessionFence = crate::web_session::SessionFence;
 
-fn validate_mutation_actor(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    actor_id: &str,
-    fence: Option<&AdminSessionFence>,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
-    let Some(fence) = fence else {
-        return Ok(());
-    };
-    if !fence.validates_actor(connection, actor_id, true)? {
-        return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-    }
-    Ok(())
-}
-
-/// A designation naming a missing profile is a typed refusal. The body error
-/// arrives as `Sqlite` from the transaction runner, and as `Transaction` only
-/// when a rollback also failed; both mean the same missing row.
-fn designation_error(error: crate::db::DatabaseError) -> ModelPolicyError {
-    let missing_profile = match &error {
-        crate::db::DatabaseError::Sqlite { source, .. }
-        | crate::db::DatabaseError::Transaction { source } => matches!(
-            source.as_ref(),
-            tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows
-        ),
-        _ => false,
-    };
-    if missing_profile {
-        ModelPolicyError::DefaultProfileNotFound
-    } else {
-        ModelPolicyError::Database(error)
-    }
-}
-
 impl std::fmt::Debug for ModelPolicyService {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -404,22 +373,6 @@ impl std::fmt::Debug for ModelPolicyService {
             )
             .finish()
     }
-}
-
-/// The policy revision the request path probes before it serves a cached
-/// snapshot.
-///
-/// The probe stays a per-request read: an operator command can commit a
-/// revision while the instance is serving, so a cached snapshot is never
-/// served without a fresh revision.
-pub(crate) fn read_revision(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-) -> Result<i64, tokio_rusqlite::rusqlite::Error> {
-    connection.query_row(
-        "SELECT revision FROM policy_state WHERE singleton = 1",
-        [],
-        |row| row.get::<_, i64>(0),
-    )
 }
 
 impl ModelPolicyService {
@@ -489,61 +442,21 @@ impl ModelPolicyService {
         let rate_tier = validate_rate_tier(rate_tier)?;
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                connection.execute(
-                    "INSERT INTO policy_profiles(id, name, default_effect, max_concurrent, \
-                     max_requests_per_minute, max_tokens_per_second, created_by, updated_by) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                    (
-                        &id,
-                        &name,
-                        default_effect,
-                        rate_tier.max_concurrent.map(i64::from),
-                        rate_tier.max_requests_per_minute.map(i64::from),
-                        rate_tier.max_tokens_per_second.map(i64::from),
-                        &actor_id,
-                    ),
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'create_profile', 'profile', ?2)",
-                    (&actor_id, &id),
-                )?;
-                Ok(())
-            })
-            .await?;
+        model_policy_db::create_profile(
+            &self.database,
+            id,
+            name,
+            default_effect,
+            rate_tier,
+            actor_id,
+            mutation_fence,
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<PolicyProfileSummary>, ModelPolicyError> {
-        self.database
-            .call(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT p.id, p.name, p.default_effect, p.preferred_model_id, p.version, \
-                            p.max_concurrent, p.max_requests_per_minute, p.max_tokens_per_second, \
-                            (SELECT COUNT(*) FROM user_profile_assignments a WHERE a.profile_id = p.id), \
-                            (SELECT COUNT(*) FROM profile_model_rules r WHERE r.profile_id = p.id), \
-                            COALESCE(p.id = (SELECT default_member_profile_id FROM policy_state WHERE singleton = 1), 0) \
-                     FROM policy_profiles p ORDER BY p.name COLLATE NOCASE, p.id LIMIT 200",
-                )?;
-                statement
-                    .query_map([], |row| {
-                        Ok(PolicyProfileSummary {
-                            id: row.get(0)?,
-                            name: row.get(1)?,
-                            default_effect: row.get(2)?,
-                            preferred_model_id: row.get(3)?,
-                            version: row.get(4)?,
-                            rate_tier: tier_from_parts(row.get(5)?, row.get(6)?, row.get(7)?),
-                            assigned_users: row.get(8)?,
-                            model_rules: row.get(9)?,
-                            is_default_member_profile: row.get(10)?,
-                        })
-                    })?
-                    .collect()
-            })
+        model_policy_db::list_profiles(&self.database)
             .await
             .map_err(ModelPolicyError::Database)
     }
@@ -551,15 +464,7 @@ impl ModelPolicyService {
     pub async fn list_profile_assignments(
         &self,
     ) -> Result<Vec<(String, String)>, ModelPolicyError> {
-        self.database
-            .call(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT user_id, profile_id FROM user_profile_assignments ORDER BY user_id",
-                )?;
-                statement
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect()
-            })
+        model_policy_db::list_profile_assignments(&self.database)
             .await
             .map_err(ModelPolicyError::Database)
     }
@@ -567,16 +472,7 @@ impl ModelPolicyService {
     pub async fn list_user_overrides(
         &self,
     ) -> Result<Vec<(String, String, String)>, ModelPolicyError> {
-        self.database
-            .call(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT user_id, model_id, effect FROM user_policy_overrides \
-                     ORDER BY user_id, model_id",
-                )?;
-                statement
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                    .collect()
-            })
+        model_policy_db::list_user_overrides(&self.database)
             .await
             .map_err(ModelPolicyError::Database)
     }
@@ -584,48 +480,19 @@ impl ModelPolicyService {
     pub async fn list_profile_rules(
         &self,
     ) -> Result<Vec<PolicyProfileRuleSummary>, ModelPolicyError> {
-        self.database
-            .call(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT profile_id, model_id, effect FROM profile_model_rules \
-                     ORDER BY profile_id, model_id LIMIT 2000",
-                )?;
-                statement
-                    .query_map([], |row| {
-                        Ok(PolicyProfileRuleSummary {
-                            profile_id: row.get(0)?,
-                            model_id: row.get(1)?,
-                            effect: row.get(2)?,
-                        })
-                    })?
-                    .collect()
-            })
+        model_policy_db::list_profile_rules(&self.database)
             .await
             .map_err(ModelPolicyError::Database)
     }
 
     pub async fn default_member_profile(&self) -> Result<Option<String>, ModelPolicyError> {
-        self.database
-            .call(|connection| {
-                connection.query_row(
-                    "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-            })
+        model_policy_db::default_member_profile(&self.database)
             .await
             .map_err(ModelPolicyError::Database)
     }
 
     pub async fn prepaid_profile(&self) -> Result<Option<String>, ModelPolicyError> {
-        self.database
-            .call(|connection| {
-                connection.query_row(
-                    "SELECT prepaid_profile_id FROM policy_state WHERE singleton = 1",
-                    [],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-            })
+        model_policy_db::prepaid_profile(&self.database)
             .await
             .map_err(ModelPolicyError::Database)
     }
@@ -647,53 +514,19 @@ impl ModelPolicyService {
             .transpose()?;
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                if let Some(profile_id) = profile_id.as_deref() {
-                    let exists = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
-                        [profile_id],
-                        |row| row.get::<_, bool>(0),
-                    )?;
-                    if !exists {
-                        return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-                    }
-                }
-                let current: Option<String> = connection.query_row(
-                    "SELECT prepaid_profile_id FROM policy_state WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if current == profile_id {
-                    return Ok(false);
-                }
-                connection.execute(
-                    "UPDATE policy_state SET prepaid_profile_id = ?1 WHERE singleton = 1",
-                    [profile_id.as_deref()],
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    (
-                        &actor_id,
-                        if profile_id.is_some() {
-                            "set_prepaid_profile"
-                        } else {
-                            "clear_prepaid_profile"
-                        },
-                        if profile_id.is_some() {
-                            "profile"
-                        } else {
-                            "instance"
-                        },
-                        profile_id.as_deref().unwrap_or("singleton"),
-                    ),
-                )?;
-                Ok(true)
-            })
-            .await
-            .map_err(designation_error)
+        match model_policy_db::set_prepaid_profile(
+            &self.database,
+            profile_id,
+            actor_id,
+            mutation_fence,
+        )
+        .await?
+        {
+            model_policy_db::DesignationOutcome::Changed(changed) => Ok(changed),
+            model_policy_db::DesignationOutcome::Missing => {
+                Err(ModelPolicyError::DefaultProfileNotFound)
+            }
+        }
     }
 
     pub async fn set_default_member_profile(
@@ -713,53 +546,19 @@ impl ModelPolicyService {
             .transpose()?;
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                if let Some(profile_id) = profile_id.as_deref() {
-                    let exists = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
-                        [profile_id],
-                        |row| row.get::<_, bool>(0),
-                    )?;
-                    if !exists {
-                        return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-                    }
-                }
-                let current: Option<String> = connection.query_row(
-                    "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if current == profile_id {
-                    return Ok(false);
-                }
-                connection.execute(
-                    "UPDATE policy_state SET default_member_profile_id = ?1 WHERE singleton = 1",
-                    [profile_id.as_deref()],
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    (
-                        &actor_id,
-                        if profile_id.is_some() {
-                            "set_default_member_profile"
-                        } else {
-                            "clear_default_member_profile"
-                        },
-                        if profile_id.is_some() {
-                            "profile"
-                        } else {
-                            "instance"
-                        },
-                        profile_id.as_deref().unwrap_or("singleton"),
-                    ),
-                )?;
-                Ok(true)
-            })
-            .await
-            .map_err(designation_error)
+        match model_policy_db::set_default_member_profile(
+            &self.database,
+            profile_id,
+            actor_id,
+            mutation_fence,
+        )
+        .await?
+        {
+            model_policy_db::DesignationOutcome::Changed(changed) => Ok(changed),
+            model_policy_db::DesignationOutcome::Missing => {
+                Err(ModelPolicyError::DefaultProfileNotFound)
+            }
+        }
     }
 
     pub async fn remove_profile_rule(
@@ -772,29 +571,15 @@ impl ModelPolicyService {
         let profile_id = profile_id.to_owned();
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                let removed = connection.execute(
-                    "DELETE FROM profile_model_rules WHERE profile_id = ?1 AND model_id = ?2",
-                    (&profile_id, &model_id),
-                )?;
-                if removed == 1 {
-                    connection.execute(
-                        "UPDATE policy_profiles SET version = version + 1, updated_by = ?2, \
-                         updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                        (&profile_id, &actor_id),
-                    )?;
-                    connection.execute(
-                        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                         VALUES (?1, 'remove_profile_rule', 'profile', ?2)",
-                        (&actor_id, &profile_id),
-                    )?;
-                }
-                Ok(removed == 1)
-            })
-            .await
-            .map_err(ModelPolicyError::Database)
+        model_policy_db::remove_profile_rule(
+            &self.database,
+            profile_id,
+            model_id,
+            actor_id,
+            mutation_fence,
+        )
+        .await
+        .map_err(ModelPolicyError::Database)
     }
 
     /// Compare-and-swap profile metadata. A stale browser form gets a conflict
@@ -817,37 +602,20 @@ impl ModelPolicyService {
         let id = id.to_owned();
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                let changed = connection.execute(
-                    "UPDATE policy_profiles SET name = ?1, default_effect = ?2, \
-                     max_concurrent = ?3, max_requests_per_minute = ?4, \
-                     max_tokens_per_second = ?5, version = version + 1, updated_by = ?6, \
-                     updated_at = CURRENT_TIMESTAMP \
-                     WHERE id = ?7 AND version = ?8",
-                    (
-                        &name,
-                        effect,
-                        rate_tier.max_concurrent.map(i64::from),
-                        rate_tier.max_requests_per_minute.map(i64::from),
-                        rate_tier.max_tokens_per_second.map(i64::from),
-                        &actor_id,
-                        &id,
-                        expected_version,
-                    ),
-                )?;
-                if changed == 1 {
-                    connection.execute(
-                        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                         VALUES (?1, 'update_profile', 'profile', ?2)",
-                        (&actor_id, &id),
-                    )?;
-                }
-                Ok(changed == 1)
-            })
-            .await
-            .map_err(ModelPolicyError::Database)
+        model_policy_db::update_profile(
+            &self.database,
+            model_policy_db::UpdateProfileCommand {
+                id,
+                name,
+                effect,
+                rate_tier,
+                expected_version,
+                actor_id,
+                fence: mutation_fence,
+            },
+        )
+        .await
+        .map_err(ModelPolicyError::Database)
     }
 
     pub async fn delete_profile(
@@ -862,37 +630,15 @@ impl ModelPolicyService {
         let id = id.to_owned();
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                let assigned: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM user_profile_assignments WHERE profile_id = ?1)",
-                    [&id],
-                    |row| row.get(0),
-                )?;
-                let is_default: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM policy_state WHERE singleton = 1 AND default_member_profile_id = ?1)",
-                    [&id],
-                    |row| row.get(0),
-                )?;
-                if assigned || is_default {
-                    return Ok(false);
-                }
-                let changed = connection.execute(
-                    "DELETE FROM policy_profiles WHERE id = ?1 AND version = ?2",
-                    (&id, expected_version),
-                )?;
-                if changed == 1 {
-                    connection.execute(
-                        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                         VALUES (?1, 'delete_profile', 'profile', ?2)",
-                        (&actor_id, &id),
-                    )?;
-                }
-                Ok(changed == 1)
-            })
-            .await
-            .map_err(ModelPolicyError::Database)
+        model_policy_db::delete_profile(
+            &self.database,
+            id,
+            expected_version,
+            actor_id,
+            mutation_fence,
+        )
+        .await
+        .map_err(ModelPolicyError::Database)
     }
 
     pub async fn set_profile_rule(
@@ -907,30 +653,15 @@ impl ModelPolicyService {
         let profile_id = profile_id.to_owned();
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                connection.execute(
-                    "INSERT INTO profile_model_rules(profile_id, model_id, effect, created_by, updated_by) \
-                     VALUES (?1, ?2, ?3, ?4, ?4) \
-                     ON CONFLICT(profile_id, model_id) DO UPDATE SET \
-                         effect = excluded.effect, updated_by = excluded.updated_by, \
-                         updated_at = CURRENT_TIMESTAMP",
-                    (&profile_id, &model_id, effect, &actor_id),
-                )?;
-                connection.execute(
-                    "UPDATE policy_profiles SET version = version + 1, updated_by = ?2, \
-                     updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                    (&profile_id, &actor_id),
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'set_profile_rule', 'profile', ?2)",
-                    (&actor_id, &profile_id),
-                )?;
-                Ok(())
-            })
-            .await?;
+        model_policy_db::set_profile_rule(
+            &self.database,
+            profile_id,
+            model_id,
+            effect,
+            actor_id,
+            mutation_fence,
+        )
+        .await?;
         Ok(())
     }
 
@@ -947,68 +678,26 @@ impl ModelPolicyService {
             .map(str::to_owned);
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                let default_effect = connection.query_row(
-                    "SELECT default_effect FROM policy_profiles WHERE id = ?1",
-                    [&profile_id],
-                    |row| row.get::<_, String>(0),
-                )?;
-                if let Some(model_id) = model_id.as_deref() {
-                    let rule = connection
-                        .query_row(
-                            "SELECT effect FROM profile_model_rules \
-                             WHERE profile_id = ?1 AND model_id = ?2",
-                            (&profile_id, model_id),
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()?;
-                    let effect = rule
-                        .as_deref()
-                        .map(Effect::parse)
-                        .unwrap_or_else(|| Effect::parse(&default_effect));
-                    let instance_denied = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM instance_model_denials WHERE model_id = ?1)",
-                        [model_id],
-                        |row| row.get::<_, bool>(0),
-                    )?;
-                    if effect == Effect::Deny || instance_denied {
-                        return Err(tokio_rusqlite::rusqlite::Error::InvalidParameterName(
-                            "preferred model is denied by policy".to_owned(),
-                        ));
-                    }
-                }
-                connection.execute(
-                    "UPDATE policy_profiles SET preferred_model_id = ?2, \
-                     version = version + 1, updated_by = ?3, updated_at = CURRENT_TIMESTAMP \
-                     WHERE id = ?1",
-                    (&profile_id, model_id, &actor_id),
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'set_profile_preference', 'profile', ?2)",
-                    (&actor_id, &profile_id),
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(|error| {
-                let preferred_denied = match &error {
-                    crate::db::DatabaseError::Transaction { source }
-                    | crate::db::DatabaseError::Sqlite { source, .. } => matches!(
-                        source.as_ref(),
-                        tokio_rusqlite::rusqlite::Error::InvalidParameterName(_)
-                    ),
-                    _ => false,
-                };
-                if preferred_denied {
-                    ModelPolicyError::PreferredModelDenied
-                } else {
-                    ModelPolicyError::Database(error)
-                }
-            })?;
-        Ok(())
+        match model_policy_db::set_profile_preference(
+            &self.database,
+            profile_id,
+            model_id,
+            actor_id,
+            mutation_fence,
+            |default_effect, rule_effect, instance_denied| {
+                let effect = rule_effect
+                    .map(Effect::parse)
+                    .unwrap_or_else(|| Effect::parse(default_effect));
+                effect != Effect::Deny && !instance_denied
+            },
+        )
+        .await?
+        {
+            model_policy_db::ProfilePreferenceOutcome::Updated => Ok(()),
+            model_policy_db::ProfilePreferenceOutcome::PreferredModelDenied => {
+                Err(ModelPolicyError::PreferredModelDenied)
+            }
+        }
     }
 
     pub async fn assign_profile(
@@ -1021,26 +710,14 @@ impl ModelPolicyService {
         let profile_id = profile_id.to_owned();
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                connection.execute(
-                    "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by) \
-                     VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(user_id) DO UPDATE SET \
-                         profile_id = excluded.profile_id, \
-                         version = user_profile_assignments.version + 1, \
-                         assigned_by = excluded.assigned_by, updated_at = CURRENT_TIMESTAMP",
-                    (&user_id, &profile_id, &actor_id),
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'assign_profile', 'user', ?2)",
-                    (&actor_id, &user_id),
-                )?;
-                Ok(())
-            })
-            .await?;
+        model_policy_db::assign_profile(
+            &self.database,
+            user_id,
+            profile_id,
+            actor_id,
+            mutation_fence,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1056,25 +733,15 @@ impl ModelPolicyService {
         let effect = validate_effect(effect)?;
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                connection.execute(
-                    "INSERT INTO user_policy_overrides(user_id, model_id, effect, updated_by) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT(user_id, model_id) DO UPDATE SET \
-                         effect = excluded.effect, updated_by = excluded.updated_by, \
-                         updated_at = CURRENT_TIMESTAMP",
-                    (&user_id, &model_id, effect, &actor_id),
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'set_user_override', 'user', ?2)",
-                    (&actor_id, &user_id),
-                )?;
-                Ok(())
-            })
-            .await?;
+        model_policy_db::set_user_override(
+            &self.database,
+            user_id,
+            model_id,
+            effect,
+            actor_id,
+            mutation_fence,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1088,24 +755,15 @@ impl ModelPolicyService {
         let model_id = validate_model_id(model_id)?.to_owned();
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                let removed = connection.execute(
-                    "DELETE FROM user_policy_overrides WHERE user_id = ?1 AND model_id = ?2",
-                    (&user_id, &model_id),
-                )?;
-                if removed == 1 {
-                    connection.execute(
-                        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                         VALUES (?1, 'remove_user_override', 'user', ?2)",
-                        (&actor_id, &user_id),
-                    )?;
-                }
-                Ok(removed == 1)
-            })
-            .await
-            .map_err(ModelPolicyError::Database)
+        model_policy_db::remove_user_override(
+            &self.database,
+            user_id,
+            model_id,
+            actor_id,
+            mutation_fence,
+        )
+        .await
+        .map_err(ModelPolicyError::Database)
     }
 
     pub async fn set_instance_denial(
@@ -1117,33 +775,14 @@ impl ModelPolicyService {
         let model_id = validate_model_id(model_id)?.to_owned();
         let actor_id = actor_id.to_owned();
         let mutation_fence = self.mutation_fence.clone();
-        self.database
-            .with_transaction(move |connection| {
-                validate_mutation_actor(connection, &actor_id, mutation_fence.as_ref())?;
-                if denied {
-                    connection.execute(
-                        "INSERT INTO instance_model_denials(model_id, created_by) \
-                         VALUES (?1, ?2) ON CONFLICT(model_id) DO NOTHING",
-                        (&model_id, &actor_id),
-                    )?;
-                } else {
-                    connection.execute(
-                        "DELETE FROM instance_model_denials WHERE model_id = ?1",
-                        [&model_id],
-                    )?;
-                }
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, ?2, 'model', ?3)",
-                    (
-                        &actor_id,
-                        if denied { "deny_model" } else { "allow_model" },
-                        &model_id,
-                    ),
-                )?;
-                Ok(())
-            })
-            .await?;
+        model_policy_db::set_instance_denial(
+            &self.database,
+            model_id,
+            actor_id,
+            denied,
+            mutation_fence,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1172,152 +811,84 @@ impl ModelPolicyService {
         user_id: &str,
     ) -> Result<Arc<ModelPolicySnapshot>, ModelPolicyError> {
         let key = user_id.to_owned();
-        let user_id_for_db = key.clone();
-        let snapshot = self
-            .database
-            .with_transaction(move |connection| {
-                let (revision, default_member_profile_id, designated_prepaid_profile_id) =
-                    connection.query_row(
-                        "SELECT revision, default_member_profile_id, prepaid_profile_id \
-                         FROM policy_state WHERE singleton = 1",
-                        [],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, Option<String>>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                            ))
-                        },
-                    )?;
-                let user = connection
-                    .query_row(
-                        "SELECT role FROM users WHERE id = ?1 AND state = 'active'",
-                        [&user_id_for_db],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                let Some(role) = user else {
-                    return Ok(None);
-                };
-                let profile = connection
-                    .query_row(
-                        "SELECT p.id, p.default_effect, p.preferred_model_id, p.max_concurrent, \
-                                p.max_requests_per_minute, p.max_tokens_per_second \
-                         FROM user_profile_assignments a \
-                         JOIN policy_profiles p ON p.id = a.profile_id \
-                         WHERE a.user_id = ?1",
-                        [&user_id_for_db],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                tier_from_parts(row.get(3)?, row.get(4)?, row.get(5)?),
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let plan_displaced_profile_id: Option<Option<String>> = connection
-                    .query_row(
-                        "SELECT displaced_profile_id FROM user_plan_assignments WHERE user_id = ?1",
-                        [&user_id_for_db],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let member_own_profile_id = match plan_displaced_profile_id {
-                    Some(displaced_profile_id) => displaced_profile_id,
-                    None => profile.as_ref().map(|(id, _, _, _)| id.clone()),
-                };
-                let default_member_rate_tier = default_member_profile_id
-                    .as_deref()
-                    .map(|profile_id| read_profile_rate_tier(connection, profile_id))
-                    .transpose()?
-                    .flatten()
-                    .unwrap_or_default();
-                // The assignment ceiling remains unchanged. Its fallback carries
-                // ceilings only; authorization continues to use the assigned profile.
-                let rate_tier = profile
-                    .as_ref()
-                    .map(|(_, _, _, tier)| *tier)
-                    .unwrap_or(default_member_rate_tier);
-                let prepaid_profile_id = designated_prepaid_profile_id
-                    .as_deref()
-                    .or(member_own_profile_id.as_deref())
-                    .or(default_member_profile_id.as_deref());
-                let prepaid_rate_tier = match prepaid_profile_id {
-                    Some(profile_id)
-                        if profile
-                            .as_ref()
-                            .is_some_and(|(assigned_id, _, _, _)| assigned_id == profile_id) =>
-                    {
-                        profile
-                            .as_ref()
-                            .map(|(_, _, _, tier)| *tier)
-                            .unwrap_or_default()
-                    }
-                    Some(profile_id)
-                        if default_member_profile_id.as_deref() == Some(profile_id) =>
-                    {
-                        default_member_rate_tier
-                    }
-                    Some(profile_id) => {
-                        read_profile_rate_tier(connection, profile_id)?.unwrap_or_default()
-                    }
-                    None => ProfileRateTier::default(),
-                };
-                let profile_rules = query_rules(
-                    connection,
-                    "SELECT r.model_id, r.effect FROM profile_model_rules r \
-                     JOIN user_profile_assignments a ON a.profile_id = r.profile_id \
-                     WHERE a.user_id = ?1",
-                    &user_id_for_db,
-                )?;
-                let user_overrides = query_rules(
-                    connection,
-                    "SELECT model_id, effect FROM user_policy_overrides WHERE user_id = ?1",
-                    &user_id_for_db,
-                )?;
-                let mut statement =
-                    connection.prepare("SELECT model_id FROM instance_model_denials")?;
-                let instance_denials = statement
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<BTreeSet<_>, _>>()?;
-                Ok(Some(ModelPolicySnapshot {
-                    revision,
-                    role,
-                    default_effect: profile
-                        .as_ref()
-                        .map(|(_, effect, _, _)| Effect::parse(effect)),
-                    preferred_model_id: profile.and_then(|(_, _, preferred, _)| preferred),
-                    rate_tier,
-                    prepaid_rate_tier,
-                    profile_rules,
-                    user_overrides,
-                    instance_denials,
-                }))
-            })
+        let data = model_policy_db::rebuild_snapshot(&self.database, key.clone())
             .await?
             .ok_or(ModelPolicyError::UserUnavailable)?;
-        let snapshot = Arc::new(snapshot);
+        let model_policy_db::ModelPolicySnapshotData {
+            revision,
+            role,
+            default_member_profile_id,
+            designated_prepaid_profile_id,
+            assigned_profile,
+            plan_displaced_profile_id,
+            profile_rate_tiers,
+            profile_rules,
+            user_overrides,
+            instance_denials,
+        } = data;
+        let member_own_profile_id = match plan_displaced_profile_id {
+            Some(displaced_profile_id) => displaced_profile_id,
+            None => assigned_profile.as_ref().map(|profile| profile.id.clone()),
+        };
+        let default_member_rate_tier = default_member_profile_id
+            .as_deref()
+            .and_then(|profile_id| profile_rate_tiers.get(profile_id))
+            .copied()
+            .unwrap_or_default();
+        // The assignment ceiling remains unchanged. Its fallback carries
+        // ceilings only; authorization continues to use the assigned profile.
+        let rate_tier = assigned_profile
+            .as_ref()
+            .map(|profile| profile.rate_tier)
+            .unwrap_or(default_member_rate_tier);
+        let prepaid_profile_id = designated_prepaid_profile_id
+            .as_deref()
+            .or(member_own_profile_id.as_deref())
+            .or(default_member_profile_id.as_deref());
+        let prepaid_rate_tier = match prepaid_profile_id {
+            Some(profile_id)
+                if assigned_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.id == profile_id) =>
+            {
+                assigned_profile
+                    .as_ref()
+                    .map(|profile| profile.rate_tier)
+                    .unwrap_or_default()
+            }
+            Some(profile_id) if default_member_profile_id.as_deref() == Some(profile_id) => {
+                default_member_rate_tier
+            }
+            Some(profile_id) => profile_rate_tiers
+                .get(profile_id)
+                .copied()
+                .unwrap_or_default(),
+            None => ProfileRateTier::default(),
+        };
+        let snapshot = Arc::new(ModelPolicySnapshot {
+            revision,
+            role,
+            default_effect: assigned_profile
+                .as_ref()
+                .map(|profile| Effect::parse(&profile.default_effect)),
+            preferred_model_id: assigned_profile.and_then(|profile| profile.preferred_model_id),
+            profile_rules: profile_rules
+                .into_iter()
+                .map(|(model_id, effect)| (model_id, Effect::parse(&effect)))
+                .collect(),
+            user_overrides: user_overrides
+                .into_iter()
+                .map(|(model_id, effect)| (model_id, Effect::parse(&effect)))
+                .collect(),
+            rate_tier,
+            prepaid_rate_tier,
+            instance_denials: instance_denials.into_iter().collect(),
+        });
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(key, snapshot.clone());
         }
         Ok(snapshot)
     }
-}
-
-fn read_profile_rate_tier(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-    profile_id: &str,
-) -> Result<Option<ProfileRateTier>, tokio_rusqlite::rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT max_concurrent, max_requests_per_minute, max_tokens_per_second \
-             FROM policy_profiles WHERE id = ?1",
-            [profile_id],
-            |row| Ok(tier_from_parts(row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
 }
 
 fn validate_rate_tier(tier: ProfileRateTier) -> Result<ProfileRateTier, ModelPolicyError> {
@@ -1333,23 +904,6 @@ fn validate_rate_tier(tier: ProfileRateTier) -> Result<ProfileRateTier, ModelPol
         Ok(tier)
     } else {
         Err(ModelPolicyError::InvalidPolicyInput)
-    }
-}
-
-fn tier_from_parts(
-    max_concurrent: Option<i64>,
-    max_requests_per_minute: Option<i64>,
-    max_tokens_per_second: Option<i64>,
-) -> ProfileRateTier {
-    let convert = |value: Option<i64>| {
-        value
-            .and_then(|value| u32::try_from(value).ok())
-            .filter(|value| *value > 0)
-    };
-    ProfileRateTier {
-        max_concurrent: convert(max_concurrent),
-        max_requests_per_minute: convert(max_requests_per_minute),
-        max_tokens_per_second: convert(max_tokens_per_second),
     }
 }
 
@@ -1372,25 +926,6 @@ fn validate_model_id(model_id: &str) -> Result<&str, ModelPolicyError> {
     }
     Ok(model_id)
 }
-
-fn query_rules(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-    sql: &str,
-    user_id: &str,
-) -> Result<BTreeMap<String, Effect>, tokio_rusqlite::rusqlite::Error> {
-    let mut statement = connection.prepare(sql)?;
-    statement
-        .query_map([user_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .map(|row| {
-            let (model_id, effect) = row?;
-            Ok((model_id, Effect::parse(&effect)))
-        })
-        .collect()
-}
-
-use tokio_rusqlite::rusqlite::OptionalExtension;
 
 #[cfg(test)]
 mod policy_cache_tests {

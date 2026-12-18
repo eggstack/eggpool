@@ -34,18 +34,7 @@ pub(crate) async fn reconcile(
     process: &ProcessRuntime,
 ) -> Result<StartupRecoveryReport, StartupRecoveryError> {
     let reconciler = CrashReconciler::new(process.database());
-    let affected_accounts = process
-        .database()
-        .call(|connection| {
-            connection.query_row(
-                "SELECT COUNT(DISTINCT account_id) FROM (\
-                SELECT account_id FROM requests WHERE status = 'pending'\
-                UNION SELECT account_id FROM reservations WHERE status = 'active'\
-             )",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-        })
+    let affected_accounts = crate::db::domains::lifecycle::affected_accounts(&process.database())
         .await?
         .max(0) as usize;
     let mut aggregate = StartupRecoveryReport {
@@ -83,13 +72,8 @@ pub(crate) async fn reconcile(
                 "{{\"interrupted_requests\":{},\"released_reservations\":{},\"affected_accounts\":{}}}",
                 aggregate.requests_interrupted, aggregate.reservations_released, affected_accounts,
             );
-            process.database().with_transaction(move |connection| {
-                connection.execute(
-                    "INSERT INTO operational_events (event_type, details_json) VALUES ('crash_recovery', ?1)",
-                    [details],
-                )?;
-                Ok(())
-            }).await?;
+            crate::db::domains::lifecycle::record_crash_recovery(&process.database(), details)
+                .await?;
             process.set_startup_recovery_report(aggregate.clone());
             return Ok(aggregate);
         }

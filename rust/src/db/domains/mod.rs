@@ -4,5 +4,9 @@
 //! closure or naming a driver type. SQL and row mapping stay here.
 
 pub mod identity;
+pub mod lifecycle;
+pub mod model_policy;
 pub mod registration;
+pub mod reload;
+pub mod routing_policy;
 pub mod session;

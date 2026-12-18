@@ -183,20 +183,14 @@ impl RoutingPolicyService {
     /// Return the current snapshot. One indexed revision read per call; the
     /// rebuild happens only when the revision moved.
     pub async fn snapshot(&self) -> Result<Arc<RoutingPolicySnapshot>, RoutingPolicyError> {
-        let revision = self
-            .database
-            .call(|connection| repository::read_revision(connection))
-            .await?;
+        let revision = crate::db::domains::routing_policy::read_revision(&self.database).await?;
         if let Ok(cache) = self.cache.lock()
             && let Some(snapshot) = cache.as_ref()
             && snapshot.revision() == revision
         {
             return Ok(Arc::clone(snapshot));
         }
-        let rows = self
-            .database
-            .with_transaction(|connection| repository::load_rows(connection))
-            .await?;
+        let rows = crate::db::domains::routing_policy::load_rows(&self.database).await?;
         let snapshot = Arc::new(RoutingPolicySnapshot::from_rows(rows));
         if let Ok(mut cache) = self.cache.lock() {
             *cache = Some(Arc::clone(&snapshot));
@@ -210,19 +204,7 @@ impl RoutingPolicyService {
         actor_id: &str,
     ) -> Result<(), RoutingPolicyError> {
         let actor_id = validate_actor(actor_id)?.to_owned();
-        self.database
-            .with_transaction(move |connection| {
-                repository::write_mode(connection, mode, &actor_id)?;
-                repository::insert_audit(
-                    connection,
-                    &actor_id,
-                    "set_exposure_mode",
-                    "mode",
-                    "singleton",
-                    Some(mode.as_str()),
-                )?;
-                Ok(())
-            })
+        crate::db::domains::routing_policy::set_exposure_mode(&self.database, mode, actor_id)
             .await?;
         Ok(())
     }
@@ -237,30 +219,14 @@ impl RoutingPolicyService {
         let provider_id = validate_provider_id(provider_id)?.to_owned();
         let model_id = validate_model_id(model_id)?.to_owned();
         let actor_id = validate_actor(actor_id)?.to_owned();
-        self.database
-            .with_transaction(move |connection| {
-                repository::upsert_model_policy(
-                    connection,
-                    &provider_id,
-                    &model_id,
-                    enabled,
-                    &actor_id,
-                )?;
-                repository::insert_audit(
-                    connection,
-                    &actor_id,
-                    if enabled {
-                        "enable_provider_model"
-                    } else {
-                        "disable_provider_model"
-                    },
-                    "provider_model",
-                    &model_id,
-                    Some(&provider_id),
-                )?;
-                Ok(())
-            })
-            .await?;
+        crate::db::domains::routing_policy::set_model_policy(
+            &self.database,
+            provider_id,
+            model_id,
+            enabled,
+            actor_id,
+        )
+        .await?;
         Ok(())
     }
 
@@ -273,23 +239,13 @@ impl RoutingPolicyService {
         let provider_id = validate_provider_id(provider_id)?.to_owned();
         let model_id = validate_model_id(model_id)?.to_owned();
         let actor_id = validate_actor(actor_id)?.to_owned();
-        let removed = self
-            .database
-            .with_transaction(move |connection| {
-                let removed = repository::delete_model_policy(connection, &provider_id, &model_id)?;
-                if removed {
-                    repository::insert_audit(
-                        connection,
-                        &actor_id,
-                        "revert_provider_model",
-                        "provider_model",
-                        &model_id,
-                        Some(&provider_id),
-                    )?;
-                }
-                Ok(removed)
-            })
-            .await?;
+        let removed = crate::db::domains::routing_policy::remove_model_policy(
+            &self.database,
+            provider_id,
+            model_id,
+            actor_id,
+        )
+        .await?;
         Ok(removed)
     }
 
@@ -308,26 +264,14 @@ impl RoutingPolicyService {
             .map(str::to_owned);
         let overlay = validate_metadata(overlay)?;
         let actor_id = validate_actor(actor_id)?.to_owned();
-        self.database
-            .with_transaction(move |connection| {
-                repository::upsert_metadata(
-                    connection,
-                    &model_id,
-                    provider_id.as_deref(),
-                    &overlay,
-                    &actor_id,
-                )?;
-                repository::insert_audit(
-                    connection,
-                    &actor_id,
-                    "set_model_metadata",
-                    "metadata",
-                    &model_id,
-                    provider_id.as_deref(),
-                )?;
-                Ok(())
-            })
-            .await?;
+        crate::db::domains::routing_policy::set_metadata(
+            &self.database,
+            model_id,
+            provider_id,
+            overlay,
+            actor_id,
+        )
+        .await?;
         Ok(())
     }
 
@@ -343,24 +287,13 @@ impl RoutingPolicyService {
             .transpose()?
             .map(str::to_owned);
         let actor_id = validate_actor(actor_id)?.to_owned();
-        let removed = self
-            .database
-            .with_transaction(move |connection| {
-                let removed =
-                    repository::delete_metadata(connection, &model_id, provider_id.as_deref())?;
-                if removed {
-                    repository::insert_audit(
-                        connection,
-                        &actor_id,
-                        "revert_model_metadata",
-                        "metadata",
-                        &model_id,
-                        provider_id.as_deref(),
-                    )?;
-                }
-                Ok(removed)
-            })
-            .await?;
+        let removed = crate::db::domains::routing_policy::remove_metadata(
+            &self.database,
+            model_id,
+            provider_id,
+            actor_id,
+        )
+        .await?;
         Ok(removed)
     }
 
@@ -368,10 +301,7 @@ impl RoutingPolicyService {
         &self,
         limit: i64,
     ) -> Result<Vec<RoutingPolicyAuditRow>, RoutingPolicyError> {
-        let rows = self
-            .database
-            .call(move |connection| repository::recent_audit(connection, limit))
-            .await?;
+        let rows = crate::db::domains::routing_policy::recent_audit(&self.database, limit).await?;
         Ok(rows)
     }
 }

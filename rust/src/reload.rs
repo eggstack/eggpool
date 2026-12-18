@@ -145,29 +145,29 @@ enum ReloadPreparationError {
 }
 
 #[derive(Debug, Clone)]
-struct ProviderProjection {
-    provider_id: String,
-    base_url: String,
-    protocols_json: String,
+pub(crate) struct ProviderProjection {
+    pub(crate) provider_id: String,
+    pub(crate) base_url: String,
+    pub(crate) protocols_json: String,
 }
 
 #[derive(Debug, Clone)]
-struct AuthBackoffRow {
-    id: i64,
-    account_id: i64,
-    model_id: Option<String>,
-    status_code: Option<i64>,
-    error_class: Option<String>,
-    consecutive_failures: i64,
-    backoff_until: Option<String>,
-    last_failure_at: String,
-    updated_at: String,
+pub(crate) struct AuthBackoffRow {
+    pub(crate) id: i64,
+    pub(crate) account_id: i64,
+    pub(crate) model_id: Option<String>,
+    pub(crate) status_code: Option<i64>,
+    pub(crate) error_class: Option<String>,
+    pub(crate) consecutive_failures: i64,
+    pub(crate) backoff_until: Option<String>,
+    pub(crate) last_failure_at: String,
+    pub(crate) updated_at: String,
 }
 
 #[derive(Debug, Clone)]
-struct AccountProjection {
-    id: i64,
-    config: AccountConfig,
+pub(crate) struct AccountProjection {
+    pub(crate) id: i64,
+    pub(crate) config: AccountConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -204,9 +204,10 @@ impl PersistenceDelta {
             .iter()
             .filter_map(|name| ids_by_name.get(name.as_str()).copied())
             .collect::<Vec<_>>();
-        let auth_rows = load_auth_rows(database, &auth_reset_account_ids)
-            .await
-            .map_err(|_| ReloadPreparationError::Persistence)?;
+        let auth_rows =
+            crate::db::domains::reload::load_auth_rows(database, auth_reset_account_ids.clone())
+                .await
+                .map_err(|_| ReloadPreparationError::Persistence)?;
         let existing_fingerprint = (
             existing.len(),
             existing.iter().map(|account| account.id).max().unwrap_or(0),
@@ -233,13 +234,7 @@ impl PersistenceDelta {
         transaction: &DatabaseTransaction,
     ) -> Result<(), ReloadPreparationError> {
         let expected = self.existing_fingerprint;
-        let observed = transaction
-            .call(move |connection| {
-                let mut statement = connection.prepare("SELECT COUNT(*), MAX(id) FROM accounts")?;
-                let (count, max_id): (i64, Option<i64>) =
-                    statement.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                Ok((count, max_id))
-            })
+        let observed = crate::db::domains::reload::accounts_snapshot(transaction)
             .await
             .map_err(|_| ReloadPreparationError::Persistence)?;
         let observed = (
@@ -253,33 +248,24 @@ impl PersistenceDelta {
     }
 
     async fn apply(&self, transaction: &DatabaseTransaction) -> Result<(), DatabaseError> {
-        let providers = self.providers.clone();
-        let accounts = self.accounts.clone();
-        let auth_ids = self.auth_reset_account_ids.clone();
-        transaction
-            .call(move |connection| {
-                apply_provider_rows(connection, &providers)?;
-                apply_account_rows(connection, &accounts)?;
-                clear_auth_rows(connection, &auth_ids)?;
-                Ok(())
-            })
-            .await
+        crate::db::domains::reload::apply_reload(
+            transaction,
+            self.providers.clone(),
+            self.accounts.clone(),
+            self.auth_reset_account_ids.clone(),
+        )
+        .await
     }
 
     async fn restore(&self, transaction: &DatabaseTransaction) -> Result<(), DatabaseError> {
-        let providers = self.old_providers.clone();
-        let accounts = self.old_accounts.clone();
-        let auth_ids = self.auth_reset_account_ids.clone();
-        let auth_rows = self.auth_rows.clone();
-        transaction
-            .call(move |connection| {
-                apply_provider_rows(connection, &providers)?;
-                apply_account_rows(connection, &accounts)?;
-                clear_auth_rows(connection, &auth_ids)?;
-                restore_auth_rows(connection, &auth_rows)?;
-                Ok(())
-            })
-            .await
+        crate::db::domains::reload::restore_reload(
+            transaction,
+            self.old_providers.clone(),
+            self.old_accounts.clone(),
+            self.auth_reset_account_ids.clone(),
+            self.auth_rows.clone(),
+        )
+        .await
     }
 }
 
@@ -1029,151 +1015,6 @@ fn available_task_specs(
             available.contains(&spec.callback_kind) || current_names.contains(spec.name.as_str())
         })
         .collect()
-}
-
-fn apply_provider_rows(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    providers: &[ProviderProjection],
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
-    for provider in providers {
-        connection.execute(
-            "INSERT INTO providers (provider_id, base_url, protocols) VALUES (?1, ?2, ?3) ON CONFLICT(provider_id) DO UPDATE SET base_url=excluded.base_url, protocols=excluded.protocols, enabled=1",
-            tokio_rusqlite::rusqlite::params![
-                provider.provider_id,
-                provider.base_url,
-                provider.protocols_json
-            ],
-        )?;
-    }
-    if providers.is_empty() {
-        connection.execute("UPDATE providers SET enabled = 0 WHERE enabled = 1", [])?;
-    } else {
-        let placeholders = (1..=providers.len())
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ids = providers
-            .iter()
-            .map(|provider| provider.provider_id.as_str())
-            .collect::<Vec<_>>();
-        connection.execute(
-            &format!(
-                "UPDATE providers SET enabled = 0 WHERE enabled = 1 AND provider_id NOT IN ({placeholders})"
-            ),
-            tokio_rusqlite::rusqlite::params_from_iter(ids),
-        )?;
-    }
-    Ok(())
-}
-
-fn apply_account_rows(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    accounts: &[AccountProjection],
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
-    for account in accounts {
-        connection.execute(
-            "INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(name) DO UPDATE SET api_key_env=excluded.api_key_env, enabled=excluded.enabled, weight=excluded.weight, provider_id=excluded.provider_id",
-            tokio_rusqlite::rusqlite::params![
-                account.id,
-                account.config.name,
-                account.config.api_key_env,
-                account.config.enabled as i64,
-                account.config.weight,
-                account.config.provider_id
-            ],
-        )?;
-    }
-    if accounts.is_empty() {
-        connection.execute("UPDATE accounts SET enabled = 0 WHERE enabled = 1", [])?;
-    } else {
-        let placeholders = (1..=accounts.len())
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let names = accounts
-            .iter()
-            .map(|account| account.config.name.as_str())
-            .collect::<Vec<_>>();
-        connection.execute(
-            &format!(
-                "UPDATE accounts SET enabled = 0 WHERE enabled = 1 AND name NOT IN ({placeholders})"
-            ),
-            tokio_rusqlite::rusqlite::params_from_iter(names),
-        )?;
-    }
-    Ok(())
-}
-
-fn clear_auth_rows(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    account_ids: &[i64],
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
-    for account_id in account_ids {
-        connection.execute(
-            "DELETE FROM account_backoffs WHERE account_id = ?1 AND reason = 'authentication_failed'",
-            [account_id],
-        )?;
-    }
-    Ok(())
-}
-
-fn restore_auth_rows(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    rows: &[AuthBackoffRow],
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
-    for row in rows {
-        connection.execute(
-            "INSERT OR REPLACE INTO account_backoffs (id, account_id, model_id, reason, status_code, error_class, consecutive_failures, backoff_until, last_failure_at, updated_at) VALUES (?1, ?2, ?3, 'authentication_failed', ?4, ?5, ?6, ?7, ?8, ?9)",
-            tokio_rusqlite::rusqlite::params![
-                row.id,
-                row.account_id,
-                row.model_id,
-                row.status_code,
-                row.error_class,
-                row.consecutive_failures,
-                row.backoff_until,
-                row.last_failure_at,
-                row.updated_at
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-async fn load_auth_rows(
-    database: &crate::db::Database,
-    ids: &[i64],
-) -> Result<Vec<AuthBackoffRow>, DatabaseError> {
-    let ids = ids.to_vec();
-    database
-        .call(move |connection| {
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let placeholders = (1..=ids.len())
-                .map(|index| format!("?{index}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut statement = connection.prepare(&format!(
-                "SELECT id, account_id, model_id, status_code, error_class, consecutive_failures, backoff_until, last_failure_at, updated_at FROM account_backoffs WHERE reason = 'authentication_failed' AND account_id IN ({placeholders})"
-            ))?;
-            statement
-                .query_map(tokio_rusqlite::rusqlite::params_from_iter(ids), |row| {
-                    Ok(AuthBackoffRow {
-                        id: row.get(0)?,
-                        account_id: row.get(1)?,
-                        model_id: row.get(2)?,
-                        status_code: row.get(3)?,
-                        error_class: row.get(4)?,
-                        consecutive_failures: row.get(5)?,
-                        backoff_until: row.get(6)?,
-                        last_failure_at: row.get(7)?,
-                        updated_at: row.get(8)?,
-                    })
-                })?
-                .collect()
-        })
-        .await
 }
 
 #[cfg(test)]
