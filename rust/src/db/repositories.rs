@@ -7,6 +7,8 @@ use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 use super::{Database, DatabaseError};
 use crate::public_latency::LATENCY_BUCKET_COUNT;
 
+pub use super::domains::request::{Request, RequestRepository};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
     pub id: i64,
@@ -145,23 +147,6 @@ pub struct CatalogPersistenceBatch {
     pub support: BTreeSet<(i64, String)>,
     pub refresh: Vec<CatalogRefreshWrite>,
     pub pings: Vec<CatalogPingWrite>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Request {
-    pub id: i64,
-    pub proxy_request_id: Option<String>,
-    pub account_id: i64,
-    pub provider_id: String,
-    pub model_id: String,
-    pub protocol: String,
-    pub streamed: bool,
-    pub status: String,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cost_microdollars: i64,
-    pub started_at: String,
-    pub completed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1905,83 +1890,6 @@ fn canonical_stored(value: &str) -> String {
 
 fn timestamp(value: i64) -> String {
     value.to_string()
-}
-
-#[derive(Debug, Clone)]
-pub struct RequestRepository {
-    database: Database,
-}
-
-impl RequestRepository {
-    pub fn new(database: &Database) -> Self {
-        Self {
-            database: database.clone(),
-        }
-    }
-
-    pub async fn get_by_id(&self, id: i64) -> Result<Option<Request>, DatabaseError> {
-        self.database
-            .call(move |connection| {
-                connection
-                    .query_row(&request_sql("WHERE id = ?1"), [id], request_from_row)
-                    .optional()
-            })
-            .await
-    }
-
-    pub async fn list_recent(&self, limit: u32) -> Result<Vec<Request>, DatabaseError> {
-        let limit = i64::from(limit.min(1_000));
-        self.database
-            .call(move |connection| {
-                let mut statement = connection.prepare(&format!(
-                    "{} ORDER BY started_at DESC, id DESC LIMIT ?1",
-                    request_sql("")
-                ))?;
-                statement.query_map([limit], request_from_row)?.collect()
-            })
-            .await
-    }
-
-    pub async fn create_pending(
-        &self,
-        account_id: i64,
-        model_id: String,
-        protocol: String,
-        provider_id: String,
-        proxy_request_id: String,
-        streamed: bool,
-    ) -> Result<i64, DatabaseError> {
-        self.database.with_transaction(move |connection| {
-            connection.execute(
-                "INSERT INTO requests\n\
-                 (account_id, model_id, status, protocol, streamed, proxy_request_id, provider_id)\n\
-                 VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6)",
-                params![account_id, model_id, protocol, streamed as i64, proxy_request_id, provider_id],
-            )?;
-            Ok(connection.last_insert_rowid())
-        }).await
-    }
-
-    pub async fn complete(
-        &self,
-        id: i64,
-        status: String,
-        input_tokens: i64,
-        output_tokens: i64,
-        cost_microdollars: i64,
-    ) -> Result<bool, DatabaseError> {
-        self.database
-            .with_transaction(move |connection| {
-                let changed = connection.execute(
-                    "UPDATE requests SET status = ?1, completed_at = CURRENT_TIMESTAMP,\n\
-                 input_tokens = ?2, output_tokens = ?3, cost_microdollars = ?4\n\
-                 WHERE id = ?5 AND status = 'pending'",
-                    params![status, input_tokens, output_tokens, cost_microdollars, id],
-                )?;
-                Ok(changed == 1)
-            })
-            .await
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -3870,34 +3778,6 @@ fn refresh_state_from_row(
         last_successful_refresh_at: row.get(2)?,
         last_outcome: row.get(3)?,
         model_count: row.get(4)?,
-    })
-}
-
-fn request_sql(condition: &str) -> String {
-    format!(
-        "SELECT id, proxy_request_id, account_id, provider_id, model_id, protocol,\n\
-             streamed, status, input_tokens, output_tokens, cost_microdollars, started_at, completed_at\n\
-             FROM requests {condition}"
-    )
-}
-
-fn request_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<Request> {
-    Ok(Request {
-        id: row.get(0)?,
-        proxy_request_id: row.get(1)?,
-        account_id: row.get(2)?,
-        provider_id: row.get(3)?,
-        model_id: row.get(4)?,
-        protocol: row.get(5)?,
-        streamed: row.get::<_, i64>(6)? != 0,
-        status: row.get(7)?,
-        input_tokens: row.get(8)?,
-        output_tokens: row.get(9)?,
-        cost_microdollars: row.get(10)?,
-        started_at: row.get(11)?,
-        completed_at: row.get(12)?,
     })
 }
 
