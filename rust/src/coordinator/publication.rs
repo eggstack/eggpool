@@ -12,11 +12,11 @@ use tokio::sync::oneshot;
 tokio::task_local! {
     static REQUEST_COUNTRY: Option<&'static str>;
 }
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
 use crate::{
+    db::domains::coordinator_publication::{PreparedRoutingDecisionRow, TransactionOutcome},
     db::{Database, DatabaseError},
-    routing::{ClaimError, ClaimTransition, SelectionClaim, SelectionSnapshot},
+    routing::{ClaimError, ClaimTransition, SelectionClaim},
 };
 
 const DEFAULT_RESERVATION_TTL_SECONDS: i64 = 900;
@@ -212,7 +212,7 @@ impl PublicationFaultInjector {
         *self.fired.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn take(&self, stage: PublicationStage) -> bool {
+    pub(crate) fn take(&self, stage: PublicationStage) -> bool {
         let mut requested = self.requested.lock().unwrap_or_else(|e| e.into_inner());
         if requested.as_ref() != Some(&stage) {
             return false;
@@ -222,7 +222,7 @@ impl PublicationFaultInjector {
         true
     }
 
-    fn pause(&self, stage: PublicationStage) {
+    pub(crate) fn pause(&self, stage: PublicationStage) {
         let pause = self.pause.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(pause) = pause.as_ref().filter(|pause| pause.stage == stage) {
             pause.entered.store(true, Ordering::Release);
@@ -301,26 +301,6 @@ pub enum PublicationOutcome {
     /// A duplicate invocation observed the already-published attempt. The
     /// incoming claim has been rolled back and must not be released again.
     AlreadyPublished(Box<FinalizationIdentity>),
-}
-
-#[derive(Debug)]
-enum TransactionOutcome {
-    Created {
-        request_id: i64,
-        attempt_id: i64,
-        reservation_id: i64,
-        routing_decision_id: i64,
-    },
-    Observed(Box<FinalizationIdentity>),
-    Conflict,
-    PrincipalChanged,
-    BudgetExceeded,
-    BudgetNotEnforceable,
-    InsufficientFunds {
-        topup_hint_microdollars: Option<i64>,
-    },
-    ModelNotPriced,
-    PriorAttemptNotFinalized,
 }
 
 /// Secret-free, process-local count of admissions where the rate buckets'
@@ -479,7 +459,9 @@ impl PublicationService {
             input.reservation_ttl_seconds,
         ) {
             Ok(prepared) => prepared,
-            Err(error) => return self.rollback_after_error(claim, error),
+            Err(error) => {
+                return self.rollback_after_error(claim, PublicationError::Database(error));
+            }
         };
         let transaction = self
             .publish_transaction(&claim, &input, &attribution, prepared)
@@ -646,560 +628,22 @@ impl PublicationService {
         attribution: &crate::identity::RequestAttribution,
         prepared: PreparedRoutingDecisionRow,
     ) -> Result<TransactionOutcome, PublicationError> {
-        let database = self.database.clone();
-        let input = input.clone();
-        let attribution = attribution.clone();
-        let account_name = claim.account_name().to_owned();
-        let account_id = claim.account_id();
-        let provider_id = claim.provider_id().to_owned();
-        let model_id = claim.canonical_model_id().to_owned();
-        let upstream_protocol = input.upstream_protocol.clone();
-        let projected_tokens = claim.projected_tokens();
-        let projected_cost = claim.projected_cost_microdollars();
-        let injector = self.fault_injector.clone();
-        let transaction_injector = injector.clone();
-        // Accounting widens the tariff snapshot gate, and nothing else: a
-        // profile that writes no settlement still records no settlement.
-        let billing_enabled = self.billing_enabled || self.accounting_enabled;
-        let accounting_enabled = self.accounting_enabled;
-        let default_topup_microdollars = self.default_topup_microdollars;
-        let result = database
-            .with_named_transaction(crate::db::TransactionKind::Publication, move |connection| {
-                if let Some(user_id) = attribution.user_id.as_deref() {
-                    let current: Option<(String, i64)> = crate::db::hot_statements::query_row(
-                        connection,
-                            "SELECT state, auth_epoch FROM users WHERE id = ?1",
-                            [user_id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .optional()?;
-                    if !current.is_some_and(|(state, epoch)| {
-                        state == "active" && Some(epoch) == attribution.auth_epoch
-                    }) {
-                        return Ok(TransactionOutcome::PrincipalChanged);
-                    }
-                    if let Some(credential_id) = attribution.credential_id.as_deref() {
-                        let credential_active: bool = match attribution.principal_kind {
-                            crate::identity::PrincipalKind::AgentToken => crate::db::hot_statements::query_row(connection,
-                                "SELECT EXISTS(SELECT 1 FROM user_credentials \
-                                 WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL \
-                                 AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP))",
-                                (credential_id, user_id),
-                                |row| row.get(0),
-                            )?,
-                            crate::identity::PrincipalKind::BrowserSession => crate::db::hot_statements::query_row(connection,
-                                "SELECT EXISTS(SELECT 1 FROM web_sessions \
-                                 WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL \
-                                 AND expires_at > CURRENT_TIMESTAMP \
-                                 AND last_used_at > datetime('now', '-12 hours'))",
-                                (credential_id, user_id),
-                                |row| row.get(0),
-                            )?,
-                            crate::identity::PrincipalKind::LegacySharedKey => true,
-                        };
-                        if !credential_active {
-                            return Ok(TransactionOutcome::PrincipalChanged);
-                        }
-                    }
-                }
-                let existing = crate::db::hot_statements::query_row(
-                    connection,
-                        "SELECT id, account_id, model_id, provider_id, protocol, streamed, status,\n\
-                                user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id\n\
-                         FROM requests WHERE proxy_request_id = ?1",
-                        [&input.proxy_request_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, i64>(5)?,
-                                row.get::<_, String>(6)?,
-                                row.get::<_, Option<String>>(7)?,
-                                row.get::<_, Option<String>>(8)?,
-                                row.get::<_, Option<i64>>(9)?,
-                                row.get::<_, String>(10)?,
-                                row.get::<_, String>(11)?,
-                                row.get::<_, Option<String>>(12)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-
-                if let Some((
-                    request_id,
-                    _existing_account_id,
-                    existing_model_id,
-                    _existing_provider_id,
-                    existing_protocol,
-                    existing_streamed,
-                    existing_status,
-                    existing_user_id,
-                    existing_credential_id,
-                    existing_auth_epoch,
-                    existing_principal_kind,
-                    existing_request_kind,
-                    existing_parent_proxy_request_id,
-                )) = existing
-                {
-                    if existing_model_id != model_id
-                        || existing_protocol != input.client_protocol
-                        || existing_streamed != i64::from(input.streamed)
-                        || existing_user_id != attribution.user_id
-                        || existing_credential_id != attribution.credential_id
-                        || existing_auth_epoch != attribution.auth_epoch
-                        || existing_principal_kind != attribution.principal_kind.as_str()
-                        || existing_request_kind != attribution.request_kind.as_str()
-                        || existing_parent_proxy_request_id != attribution.parent_proxy_request_id
-                    {
-                        return Ok(TransactionOutcome::Conflict);
-                    }
-                    if existing_status != "pending" {
-                        return Ok(TransactionOutcome::Conflict);
-                    }
-                    let existing_attempt = crate::db::hot_statements::query_row(
-                        connection,
-                            "SELECT a.id, a.account_id, a.provider_id, a.model_id,\n\
-                                    a.protocol, r.id\n\
-                             FROM request_attempts a\n\
-                             LEFT JOIN reservations r ON r.request_id = a.request_id\n\
-                                 AND r.account_id = a.account_id\n\
-                                 AND r.model_id = a.model_id\n\
-                             WHERE a.request_id = ?1 AND a.attempt_number = ?2\n\
-                             ORDER BY r.id DESC LIMIT 1",
-                            params![request_id, input.attempt_number],
-                            |row| {
-                                Ok((
-                                    row.get::<_, i64>(0)?,
-                                    row.get::<_, i64>(1)?,
-                                    row.get::<_, String>(2)?,
-                                    row.get::<_, String>(3)?,
-                                    row.get::<_, String>(4)?,
-                                    row.get::<_, Option<i64>>(5)?,
-                                ))
-                            },
-                        )
-                        .optional()?;
-                    if let Some((
-                        attempt_id,
-                        existing_account_id,
-                        existing_provider_id,
-                        existing_model_id,
-                        existing_protocol,
-                        reservation_id,
-                    )) = existing_attempt
-                    {
-                        if existing_account_id != account_id
-                            || existing_provider_id != provider_id
-                            || existing_model_id != model_id
-                            || existing_protocol != upstream_protocol
-                        {
-                            return Ok(TransactionOutcome::Conflict);
-                        }
-                        let Some(reservation_id) = reservation_id else {
-                            return Ok(TransactionOutcome::Conflict);
-                        };
-                        let existing_account_name = crate::db::hot_statements::query_row(connection,
-                            "SELECT name FROM accounts WHERE id = ?1",
-                            [existing_account_id],
-                            |row| row.get::<_, String>(0),
-                        )?;
-                        return Ok(TransactionOutcome::Observed(Box::new(FinalizationIdentity {
-                            proxy_request_id: input.proxy_request_id,
-                            db_request_id: request_id,
-                            attempt_id,
-                            reservation_id,
-                            account_id: existing_account_id,
-                            account_name: existing_account_name,
-                            provider_id: existing_provider_id,
-                            model_id: existing_model_id.clone(),
-                            upstream_model_id: existing_model_id,
-                            client_protocol: input.client_protocol,
-                            upstream_protocol,
-                            attempt_number: input.attempt_number,
-                            user_id: attribution.user_id,
-                            credential_id: attribution.credential_id,
-                            auth_epoch: attribution.auth_epoch,
-                            principal_kind: attribution.principal_kind,
-                            request_kind: attribution.request_kind,
-                            parent_proxy_request_id: attribution.parent_proxy_request_id,
-                        })));
-                    }
-                    if input.attempt_number > 1 {
-                        let prior_attempt = crate::db::hot_statements::query_row(
-                            connection,
-                                "SELECT a.completed_at, r.status
-                                 FROM request_attempts a
-                                 LEFT JOIN reservations r ON r.request_id = a.request_id
-                                     AND r.account_id = a.account_id
-                                     AND r.model_id = a.model_id
-                                 WHERE a.request_id = ?1 AND a.attempt_number = ?2
-                                 ORDER BY r.id DESC LIMIT 1",
-                                params![request_id, input.attempt_number - 1],
-                                |row| {
-                                    Ok((
-                                        row.get::<_, Option<String>>(0)?,
-                                        row.get::<_, Option<String>>(1)?,
-                                    ))
-                                },
-                            )
-                            .optional()?;
-                        if prior_attempt.is_none()
-                            || prior_attempt
-                                .as_ref()
-                                .is_some_and(|(completed, reservation)| {
-                                    completed.is_none() || reservation.as_deref() == Some("active")
-                                })
-                        {
-                            return Ok(TransactionOutcome::PriorAttemptNotFinalized);
-                        }
-                    }
-                    if attribution.user_id.is_some() {
-                        let (retry_check, retry_hold) = crate::db::domains::user_budget::check_retry(
-                            connection,
-                            request_id,
-                            projected_tokens,
-                            projected_cost,
-                            input.budget_proof.as_ref(),
-                        )?;
-                        match retry_check {
-                            crate::user_budget::BudgetCheck::Exceeded => {
-                                return Ok(TransactionOutcome::BudgetExceeded);
-                            }
-                            crate::user_budget::BudgetCheck::NotEnforceable => {
-                                return Ok(TransactionOutcome::BudgetNotEnforceable);
-                            }
-                            crate::user_budget::BudgetCheck::Allowed => {}
-                        }
-                        crate::db::domains::user_budget::extend_reservation(
-                            connection,
-                            request_id,
-                            retry_hold.tokens,
-                            retry_hold.microdollars,
-                        )?;
-                    }
-                    // Instance-global intersection applies to every retry,
-                    // attributed or not. Requests that never took an
-                    // instance hold skip this path entirely.
-                    {
-                        let (instance_check, instance_hold) =
-                            crate::db::domains::instance_budget::check_retry(
-                                connection,
-                                request_id,
-                                projected_tokens,
-                                projected_cost,
-                                input.budget_proof.as_ref(),
-                            )?;
-                        match instance_check {
-                            crate::user_budget::BudgetCheck::Exceeded => {
-                                return Ok(TransactionOutcome::BudgetExceeded);
-                            }
-                            crate::user_budget::BudgetCheck::NotEnforceable => {
-                                return Ok(TransactionOutcome::BudgetNotEnforceable);
-                            }
-                            crate::user_budget::BudgetCheck::Allowed => {}
-                        }
-                        if let Some(hold) = instance_hold {
-                            crate::db::domains::instance_budget::extend_reservation(
-                                connection,
-                                request_id,
-                                hold.tokens,
-                                hold.microdollars,
-                            )?;
-                        }
-                    }
-                    // A retry attempt on an existing pending request is valid
-                    // only after the previous attempt's durable and local
-                    // release boundary has converged.
-                    crate::db::hot_statements::execute(connection,
-                        "UPDATE requests SET account_id = ?, reserved_microdollars = ?,\n\
-                         provider_id = ? WHERE id = ? AND status = 'pending'",
-                        params![account_id, projected_cost, provider_id, request_id],
-                    )?;
-                    return insert_attempt_rows(
-                        connection,
-                        transaction_injector.as_ref(),
-                        AttemptRows {
-                            input: &input,
-                            prepared: &prepared,
-                            request_id,
-                            account_id,
-                            account_name: &account_name,
-                            provider_id: &provider_id,
-                            model_id: &model_id,
-                            upstream_protocol: &upstream_protocol,
-                            projected_tokens,
-                            projected_cost,
-                        },
-                    );
-                }
-
-                let budget_hold = if let Some(user_id) = attribution.user_id.as_deref() {
-                    let (check, permit, hold) = crate::db::domains::user_budget::check_initial(
-                        connection,
-                        user_id,
-                        &model_id,
-                        projected_tokens,
-                        projected_cost,
-                        input.budget_proof.as_ref(),
-                    )?;
-                    match check {
-                        crate::user_budget::BudgetCheck::Exceeded => {
-                            return Ok(TransactionOutcome::BudgetExceeded);
-                        }
-                        crate::user_budget::BudgetCheck::NotEnforceable => {
-                            return Ok(TransactionOutcome::BudgetNotEnforceable);
-                        }
-                        crate::user_budget::BudgetCheck::Allowed => {}
-                    }
-                    Some((permit, hold))
-                } else {
-                    None
-                };
-                // Instance-global intersection covers every admitted call,
-                // including unattributed legacy-key requests, so no identity
-                // switch can bypass a shared ceiling. With no matching
-                // instance rule this takes no hold and writes no rows.
-                let instance_hold = {
-                    let (check, permit, hold) = crate::db::domains::instance_budget::check_initial(
-                        connection,
-                        &model_id,
-                        projected_tokens,
-                        projected_cost,
-                        input.budget_proof.as_ref(),
-                    )?;
-                    match check {
-                        crate::user_budget::BudgetCheck::Exceeded => {
-                            return Ok(TransactionOutcome::BudgetExceeded);
-                        }
-                        crate::user_budget::BudgetCheck::NotEnforceable => {
-                            return Ok(TransactionOutcome::BudgetNotEnforceable);
-                        }
-                        crate::user_budget::BudgetCheck::Allowed => {}
-                    }
-                    permit.map(|permit| (permit, hold))
-                };
-
-                let (tariff_revision, tariff_free, plan_id, plan_assignment_version) = if billing_enabled {
-                    let (revision, input_price, output_price, cache_read_price, cache_write_price, free) =
-                        crate::db::hot_statements::query_row(
-                            connection,
-                            crate::db::hot_statements::BILLING_TARIFF_SNAPSHOT_SQL,
-                            params![provider_id, model_id],
-                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?,
-                                row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?,
-                                row.get::<_, Option<i64>>(4)?, row.get::<_, Option<i64>>(5)?)),
-                        )?;
-                    let prices = [input_price, output_price, cache_read_price, cache_write_price, free];
-                    let priced = prices.iter().filter(|value| value.is_some()).count();
-                    if priced != 0 && priced != prices.len() {
-                        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
-                    }
-                    let complete = priced == prices.len();
-                    let tariff_free = complete && free.is_some_and(|value| value != 0);
-                    let assignment = if let Some(user_id) = attribution.user_id.as_deref() {
-                        crate::db::hot_statements::query_row(
-                            connection,
-                            crate::db::hot_statements::BILLING_PLAN_ASSIGNMENT_SQL,
-                            [user_id],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                        ).optional()?
-                    } else { None };
-                    (complete.then_some(revision), tariff_free, assignment.as_ref().map(|value| value.0.clone()),
-                        assignment.map(|value| value.1))
-                } else { (None, false, None, None) };
-                if accounting_enabled && tariff_revision.is_none() {
-                    return Ok(TransactionOutcome::ModelNotPriced);
-                }
-
-                // The split is fixed against money that exists, inside this
-                // same transaction, before the request row is written. An
-                // unfunded request returns here, so the rollback leaves no
-                // request row and consumes no provider attempt.
-                let ledger_split = if accounting_enabled {
-                    match attribution.user_id.as_deref() {
-                        Some(user_id) => {
-                            // A complete explicit free tariff bypasses only the
-                            // member ledger gate; operator budget holds above remain
-                            // based on projected upstream cost.
-                            let hold_microdollars = if tariff_free {
-                                0
-                            } else {
-                                budget_hold
-                                    .as_ref()
-                                    .map_or(projected_cost, |(_, hold)| hold.microdollars)
-                            };
-                            let split = crate::db::domains::billing_ledger::admission_split(
-                                connection,
-                                user_id,
-                                hold_microdollars,
-                                default_topup_microdollars,
-                            )?;
-                            if !split.funded {
-                                return Ok(TransactionOutcome::InsufficientFunds {
-                                    topup_hint_microdollars: split.topup_hint_microdollars,
-                                });
-                            }
-                            Some(split)
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                let ledger_account = attribution.user_id.clone();
-                // The ceiling follows the source that funded the request. A
-                // zero hold draws on neither bucket, so it runs at the prepaid
-                // set; with accounting disabled the assignment set applies and
-                // no prediction exists.
-                let hold_microdollars = budget_hold
-                    .as_ref()
-                    .map_or(projected_cost, |(_, hold)| hold.microdollars);
-                // The source follows the money the split actually moved: any
-                // plan allowance in the hold selects the plan set, a wholly
-                // prepaid hold or a zero hold selects the prepaid set, and an
-                // unpriced or accounting-disabled admission keeps the
-                // assignment set.
-                let (rate_source, has_funding_source) =
-                    rate_source_for_split(ledger_split.as_ref(), hold_microdollars);
-                // A request with no funding source performed no funding
-                // prediction, so there is nothing a prediction could disagree
-                // with and the counter stays silent.
-                if has_funding_source {
-                    note_spend_source_disagreement_if(input.predicted_source, rate_source);
-                }
-                let resolved_rate_tier = crate::model_policy::resolve_rate_tier(
-                    input.plan_rate_tier,
-                    input.prepaid_rate_tier,
-                    rate_source,
-                );
-                // One pool per member: the ceiling counts every active
-                // reservation, whatever source funded it, and still inside the
-                // admission transaction, so a refusal leaves no row.
-                if let Some(user_id) = attribution.user_id.as_deref()
-                    && crate::db::domains::user_budget::profile_concurrency_exceeded(
-                        connection,
-                        user_id,
-                        resolved_rate_tier.max_concurrent.map(i64::from),
-                    )?
-                {
-                    return Ok(TransactionOutcome::BudgetExceeded);
-                }
-
-                // The second bucket is charged once per logical request,
-                // after every deterministic admission check and before any
-                // row is written. It is process-local and has no
-                // transactional rollback; a later insert failure therefore
-                // consumes this request's quantum, which only narrows the
-                // member's burst by one request.
-                match crate::user_budget::admit_token_rate(
-                    resolved_rate_tier.max_tokens_per_second,
-                    input.token_rate.as_ref(),
-                    attribution.user_id.as_deref(),
-                    input.budget_proof.as_ref(),
-                ) {
-                    crate::user_budget::TokenRateOutcome::Allowed
-                    | crate::user_budget::TokenRateOutcome::Disabled => {}
-                    crate::user_budget::TokenRateOutcome::Exceeded => {
-                        return Ok(TransactionOutcome::BudgetExceeded);
-                    }
-                    crate::user_budget::TokenRateOutcome::NotEnforceable => {
-                        return Ok(TransactionOutcome::BudgetNotEnforceable);
-                    }
-                }
-                fail_sql(
-                    transaction_injector.as_ref(),
-                    PublicationStage::RequestInsert,
-                )?;
-                crate::db::hot_statements::execute(
-                    connection,
-                    crate::db::hot_statements::BILLING_REQUEST_INSERT_SQL,
-                    params![
-                        account_id, model_id, input.client_protocol, i64::from(input.streamed),
-                        projected_cost, input.proxy_request_id, provider_id,
-                        i64::from(input.attempt_number == 1), attribution.user_id,
-                        attribution.credential_id, attribution.auth_epoch,
-                        attribution.principal_kind.as_str(), attribution.request_kind.as_str(),
-                        attribution.parent_proxy_request_id, tariff_revision, plan_id,
-                        plan_assignment_version, input.client_country,
-                    ],
-                )?;
-                let request_id = connection.last_insert_rowid();
-                if let (Some(user_id), Some(split)) =
-                    (ledger_account.as_deref(), ledger_split.as_ref())
-                {
-                    crate::db::domains::billing_ledger::write_split(
-                        connection,
-                        request_id,
-                        user_id,
-                        split,
-                        input.reservation_ttl_seconds,
-                    )?;
-                }
-                if let (Some(user_id), Some((permit, hold))) =
-                    (attribution.user_id.as_deref(), budget_hold.as_ref())
-                {
-                    crate::db::domains::user_budget::insert_reservation(
-                        connection,
-                        crate::user_budget::BudgetReservationSpec {
-                            request_id,
-                            user_id,
-                            model_id: &model_id,
-                            tokens: hold.tokens,
-                            microdollars: hold.microdollars,
-                            ttl_seconds: input.reservation_ttl_seconds,
-                            hold: *hold,
-                        },
-                        permit,
-                    )?;
-                }
-                if let Some((permit, hold)) = instance_hold.as_ref() {
-                    crate::db::domains::instance_budget::insert_reservation(
-                        connection,
-                        crate::instance_budget::InstanceReservationSpec {
-                            request_id,
-                            model_id: &model_id,
-                            tokens: hold.tokens,
-                            microdollars: hold.microdollars,
-                            ttl_seconds: input.reservation_ttl_seconds,
-                            hold: *hold,
-                        },
-                        permit,
-                    )?;
-                }
-                insert_attempt_rows(
-                    connection,
-                    transaction_injector.as_ref(),
-                    AttemptRows {
-                        input: &input,
-                        prepared: &prepared,
-                        request_id,
-                        account_id,
-                        account_name: &account_name,
-                        provider_id: &provider_id,
-                        model_id: &model_id,
-                        upstream_protocol: &upstream_protocol,
-                        projected_tokens,
-                        projected_cost,
-                    },
-                )
-            })
-            .await;
-        match result {
-            Ok(outcome) => Ok(outcome),
-            Err(error) => {
-                if let Some(stage) = injector
-                    .as_ref()
-                    .and_then(PublicationFaultInjector::fired_stage)
-                {
-                    Err(PublicationError::Injected { stage })
-                } else {
-                    Err(PublicationError::Database(error))
-                }
-            }
-        }
+        crate::db::domains::coordinator_publication::publish(
+            &self.database,
+            crate::db::domains::coordinator_publication::PublicationPersistenceInput {
+                claim,
+                input,
+                attribution,
+                prepared,
+                billing_is_enabled: self.billing_enabled,
+                accounting_enabled_flag: self.accounting_enabled,
+                default_topup: self.default_topup_microdollars,
+                fault_injector: self.fault_injector.clone(),
+                rate_source_for_split_fn: rate_source_for_split,
+                note_spend_source_disagreement_if_fn: note_spend_source_disagreement_if,
+            },
+        )
+        .await
     }
 
     /// Compensate an interruption after the durable transaction committed.
@@ -1233,29 +677,12 @@ impl PublicationService {
         &self,
         identity: &FinalizationIdentity,
     ) -> Result<(), PublicationError> {
-        let identity = identity.clone();
-        self.database
-            .with_named_transaction(crate::db::TransactionKind::Other, move |connection| {
-                crate::db::hot_statements::execute(
-                    connection,
-                    "UPDATE request_attempts SET error_class = 'PublicationInterrupted',\n\
-                     release_reason = 'publication_interrupted',\n\
-                     completed_at = CURRENT_TIMESTAMP\n\
-                     WHERE id = ?1 AND completed_at IS NULL",
-                    [identity.attempt_id],
-                )?;
-                crate::db::hot_statements::execute(
-                    connection,
-                    "UPDATE reservations SET status = 'released',\n\
-                     released_at = CURRENT_TIMESTAMP,\n\
-                     release_reason = 'publication_interrupted'\n\
-                     WHERE id = ?1 AND status = 'active'",
-                    [identity.reservation_id],
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(PublicationError::Database)
+        crate::db::domains::coordinator_publication::compensate_post_commit(
+            &self.database,
+            identity,
+        )
+        .await
+        .map_err(PublicationError::Database)
     }
 
     fn validate(
@@ -1383,19 +810,6 @@ impl PublicationService {
     }
 }
 
-fn fail_sql(
-    injector: Option<&PublicationFaultInjector>,
-    stage: PublicationStage,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
-    if let Some(injector) = injector {
-        injector.pause(stage);
-    }
-    if injector.is_some_and(|value| value.take(stage)) {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
-    }
-    Ok(())
-}
-
 /// Assemble the worst-case budget proof for one selected claim from the
 /// admission-carried facts on its snapshot and the operator tariff snapshot
 /// for the selected provider. `None` tariff means unknown price: hard USD
@@ -1409,173 +823,6 @@ pub fn budget_proof_for_claim(
         requested_output_tokens: claim.budget_requested_output_tokens(),
         tariff_microdollars_per_million_tokens,
     }
-}
-
-/// Bounded routing-decision facts prepared from a borrowed selection snapshot
-/// before acquiring the database gate. Only fields persisted by
-/// `insert_attempt_rows` enter the worker transaction; the runtime snapshot
-/// stays outside that boundary.
-#[derive(Debug, Clone)]
-struct PreparedRoutingDecisionRow {
-    exclusions_json: String,
-    score_components_json: String,
-    selected_score: Option<f64>,
-    top_score: Option<f64>,
-    eligible_count: i64,
-    scored_count: i64,
-    excluded_count: i64,
-    selected_account_id: Option<i64>,
-    selected_priority: Option<u32>,
-    top_account_name: Option<String>,
-    reservation_expiry_modifier: String,
-}
-
-impl PreparedRoutingDecisionRow {
-    fn prepare(
-        snapshot: &SelectionSnapshot,
-        reservation_ttl_seconds: i64,
-    ) -> Result<Self, PublicationError> {
-        let exclusion_rows = snapshot
-            .exclusions
-            .iter()
-            .map(|exclusion| {
-                serde_json::json!({
-                    "account": exclusion.account_name,
-                    "reason": exclusion.reason_code,
-                })
-            })
-            .collect::<Vec<_>>();
-        let exclusions_json =
-            serde_json::to_string(&exclusion_rows).map_err(|_| map_precompute_failure())?;
-        let score_components_json = snapshot
-            .selected_score
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|_| map_precompute_failure())?
-            .unwrap_or_else(|| "{}".to_owned());
-        Ok(Self {
-            exclusions_json,
-            score_components_json,
-            selected_score: snapshot
-                .selected_score
-                .as_ref()
-                .map(|score| score.final_score()),
-            top_score: snapshot
-                .candidates
-                .first()
-                .map(|candidate| candidate.score.final_score()),
-            eligible_count: snapshot.eligible_candidate_count as i64,
-            scored_count: snapshot.candidates.len() as i64,
-            excluded_count: snapshot.exclusions.len() as i64,
-            selected_account_id: snapshot.selected_account_id,
-            selected_priority: snapshot.selected_priority,
-            top_account_name: snapshot.top_account_name.clone(),
-            reservation_expiry_modifier: format!("+{reservation_ttl_seconds} seconds"),
-        })
-    }
-}
-
-/// Serialization for the prepared routing row cannot fail against SQLite, so
-/// it maps to the existing database-transaction error category without
-/// starting a transaction or widening the public error enum.
-fn map_precompute_failure() -> PublicationError {
-    PublicationError::Database(DatabaseError::Transaction {
-        source: Box::new(tokio_rusqlite::rusqlite::Error::InvalidQuery),
-    })
-}
-
-struct AttemptRows<'a> {
-    input: &'a PublicationInput,
-    prepared: &'a PreparedRoutingDecisionRow,
-    request_id: i64,
-    account_id: i64,
-    account_name: &'a str,
-    provider_id: &'a str,
-    model_id: &'a str,
-    upstream_protocol: &'a str,
-    projected_tokens: i64,
-    projected_cost: i64,
-}
-
-fn insert_attempt_rows(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    injector: Option<&PublicationFaultInjector>,
-    rows: AttemptRows<'_>,
-) -> Result<TransactionOutcome, tokio_rusqlite::rusqlite::Error> {
-    fail_sql(injector, PublicationStage::ReservationInsert)?;
-    crate::db::hot_statements::execute(
-        connection,
-        "INSERT INTO reservations\n\
-         (request_id, account_id, model_id, reserved_microdollars,\n\
-          estimated_tokens, expires_at)\n\
-         VALUES (?1, ?2, ?3, ?4, ?5, datetime('now', ?6))",
-        params![
-            rows.request_id,
-            rows.account_id,
-            rows.model_id,
-            rows.projected_cost,
-            rows.projected_tokens,
-            rows.prepared.reservation_expiry_modifier,
-        ],
-    )?;
-    let reservation_id = connection.last_insert_rowid();
-
-    fail_sql(injector, PublicationStage::AttemptInsert)?;
-    crate::db::hot_statements::execute(
-        connection,
-        "INSERT INTO request_attempts\n\
-         (request_id, attempt_number, account_id, provider_id, model_id, protocol, streamed)\n\
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            rows.request_id,
-            rows.input.attempt_number,
-            rows.account_id,
-            rows.provider_id,
-            rows.model_id,
-            rows.upstream_protocol,
-            i64::from(rows.input.streamed),
-        ],
-    )?;
-    let attempt_id = connection.last_insert_rowid();
-
-    fail_sql(injector, PublicationStage::RoutingDecisionInsert)?;
-    crate::db::hot_statements::execute(
-        connection,
-        "INSERT INTO routing_decisions\n\
-         (request_id, attempt_number, model_id, provider_id, protocol,\n\
-          selected_account_id, selected_account_name, selected_tier, selected_score,\n\
-          eligible_count, scored_count, attempted_excluded_count, top_score,\n\
-          top_score_account_name, exclude_reasons_json, score_components_json)\n\
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        params![
-            rows.request_id,
-            rows.input.attempt_number,
-            rows.model_id,
-            rows.provider_id,
-            rows.upstream_protocol,
-            rows.prepared.selected_account_id,
-            rows.account_name,
-            rows.prepared.selected_priority,
-            rows.prepared.selected_score,
-            rows.prepared.eligible_count,
-            rows.prepared.scored_count,
-            rows.prepared.excluded_count,
-            rows.prepared.top_score,
-            rows.prepared.top_account_name,
-            rows.prepared.exclusions_json,
-            rows.prepared.score_components_json,
-        ],
-    )?;
-    let routing_decision_id = connection.last_insert_rowid();
-
-    fail_sql(injector, PublicationStage::BeforeCommit)?;
-    Ok(TransactionOutcome::Created {
-        request_id: rows.request_id,
-        attempt_id,
-        reservation_id,
-        routing_decision_id,
-    })
 }
 
 #[cfg(test)]
