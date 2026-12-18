@@ -1031,7 +1031,7 @@ impl PublicationService {
                                     .as_ref()
                                     .map_or(projected_cost, |(_, hold)| hold.microdollars)
                             };
-                            let split = crate::billing::ledger::admission_split(
+                            let split = crate::db::domains::billing_ledger::admission_split(
                                 connection,
                                 user_id,
                                 hold_microdollars,
@@ -1130,7 +1130,7 @@ impl PublicationService {
                 if let (Some(user_id), Some(split)) =
                     (ledger_account.as_deref(), ledger_split.as_ref())
                 {
-                    crate::billing::ledger::write_split(
+                    crate::db::domains::billing_ledger::write_split(
                         connection,
                         request_id,
                         user_id,

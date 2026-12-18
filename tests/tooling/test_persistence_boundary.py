@@ -31,11 +31,6 @@ DRIVER = re.compile(r"(?<![A-Za-z0-9_])(?:rusqlite|tokio_rusqlite)(?![A-Za-z0-9_
 # (quoted-SQL occurrences, lines importing a driver). A new offender or a
 # higher count fails; porting removes entries in later milestones.
 ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
-    "billing/delivery.rs": (13, 1),
-    "billing/ledger.rs": (32, 13),
-    "billing/mod.rs": (16, 3),
-    "billing/payments.rs": (20, 5),
-    "billing/tariff.rs": (9, 4),
     "catalog/reads.rs": (2, 6),
     "coordinator/endpoints.rs": (2, 6),
     "coordinator/finalization.rs": (8, 7),

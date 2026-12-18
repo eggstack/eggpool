@@ -5,6 +5,10 @@
 
 pub mod accounts;
 pub mod admission;
+pub mod billing_delivery;
+pub mod billing_ledger;
+pub mod billing_payments;
+pub mod billing_tariff;
 pub mod commercial_plan;
 pub mod funding_source;
 pub mod identity;
@@ -18,3 +22,6 @@ pub mod routing_policy;
 pub mod security_events;
 pub mod session;
 pub mod user_budget;
+
+#[cfg(test)]
+mod billing_write_path_tests;
