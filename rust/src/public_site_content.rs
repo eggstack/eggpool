@@ -25,7 +25,6 @@ use crate::{
     db::{Database, DatabaseError},
     public_site::PublicSiteBranding,
 };
-use tokio_rusqlite::rusqlite::{self, OptionalExtension};
 
 /// The fixed page vocabulary, in navigation order.
 ///
@@ -801,102 +800,19 @@ pub fn validate_markdown_page(update: &MarkdownPageUpdate) -> Result<(), PublicS
     Ok(())
 }
 
-/// Read the stored instance state on one gate connection.
-///
-/// The owner keeps its own statement. A composed page read needs the row
-/// inside the acquisition it already holds, and the async entry point below
-/// is this same read with the acquisition around it.
-pub(crate) fn read_state_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<PublicSiteState> {
-    connection.query_row(
-        "SELECT revision, stats_enabled, currency_label, brand_name, tagline, intro, \
-                 pricing_copy, primary_color, accent_color, terms_url, privacy_url, \
-                 theme, page_color, surface_color, surface_alt_color, text_color, \
-                 muted_color, border_color, support_contact, updated_at, updated_by \
-                 FROM public_site_state WHERE singleton = 1",
-        [],
-        |row| {
-            Ok(PublicSiteState {
-                revision: row.get(0)?,
-                stats_enabled: row.get::<_, i64>(1)? != 0,
-                currency_label: row.get(2)?,
-                brand_name: row.get(3)?,
-                tagline: row.get(4)?,
-                intro: row.get(5)?,
-                pricing_copy: row.get(6)?,
-                primary_color: row.get(7)?,
-                accent_color: row.get(8)?,
-                terms_url: row.get(9)?,
-                privacy_url: row.get(10)?,
-                theme: row.get(11)?,
-                page_color: row.get(12)?,
-                surface_color: row.get(13)?,
-                surface_alt_color: row.get(14)?,
-                text_color: row.get(15)?,
-                muted_color: row.get(16)?,
-                border_color: row.get(17)?,
-                support_contact: row.get(18)?,
-                updated_at: row.get(19)?,
-                updated_by: row.get(20)?,
-            })
-        },
-    )
-}
-
 /// Read the stored instance state.
 pub async fn read_state(database: &Database) -> Result<PublicSiteState, PublicSiteContentError> {
-    let state = database
-        .call(|connection| read_state_on_connection(connection))
-        .await?;
-    Ok(state)
-}
-
-/// Read every stored page on one gate connection, in vocabulary order.
-///
-/// The owner keeps its own statement, so a composed read gets the same rows
-/// inside the acquisition it already holds.
-pub(crate) fn read_pages_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<PublicSitePage>> {
-    let mut statement = connection.prepare(
-        "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
-                 FROM public_site_pages",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(PublicSitePage {
-                slug: row.get(0)?,
-                title: row.get(1)?,
-                subtitle: row.get(2)?,
-                body: row.get(3)?,
-                enabled: row.get::<_, i64>(4)? != 0,
-                updated_at: row.get(5)?,
-                updated_by: row.get(6)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut pages = rows;
-    pages.sort_by_key(|page| {
-        PAGE_SLUGS
-            .iter()
-            .position(|slug| *slug == page.slug)
-            .unwrap_or(usize::MAX)
-    });
-    Ok(pages)
+    Ok(crate::db::domains::public_site_content::read_state(database).await?)
 }
 
 /// Read every stored page, in vocabulary order.
 pub async fn read_pages(
     database: &Database,
 ) -> Result<Vec<PublicSitePage>, PublicSiteContentError> {
-    let pages = database
-        .call(|connection| read_pages_on_connection(connection))
-        .await?;
-    Ok(pages)
+    Ok(crate::db::domains::public_site_content::read_pages(database).await?)
 }
 
-/// Read one stored page, or `None` when the slug names no page.
+/// Read one stored page, or None when the slug names no page.
 pub async fn read_page(
     database: &Database,
     slug: &str,
@@ -904,44 +820,7 @@ pub async fn read_page(
     if !is_known_slug(slug) {
         return Ok(None);
     }
-    let slug = slug.to_owned();
-    let page = database
-        .call(move |connection| {
-            connection
-                .query_row(
-                    "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
-                     FROM public_site_pages WHERE slug = ?1",
-                    [&slug],
-                    |row| {
-                        Ok(PublicSitePage {
-                            slug: row.get(0)?,
-                            title: row.get(1)?,
-                            subtitle: row.get(2)?,
-                            body: row.get(3)?,
-                            enabled: row.get::<_, i64>(4)? != 0,
-                            updated_at: row.get(5)?,
-                            updated_by: row.get(6)?,
-                        })
-                    },
-                )
-                .optional()
-        })
-        .await?;
-    Ok(page)
-}
-
-fn markdown_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MarkdownPage> {
-    Ok(MarkdownPage {
-        slug: row.get(0)?,
-        title: row.get(1)?,
-        summary: row.get(2)?,
-        body: row.get(3)?,
-        enabled: row.get::<_, i64>(4)? != 0,
-        in_nav: row.get::<_, i64>(5)? != 0,
-        nav_position: row.get(6)?,
-        updated_at: row.get(7)?,
-        updated_by: row.get(8)?,
-    })
+    Ok(crate::db::domains::public_site_content::read_page(database, slug).await?)
 }
 
 /// Read one operator Markdown page, or None when the slug names no page.
@@ -949,60 +828,14 @@ pub async fn read_markdown_page(
     database: &Database,
     slug: &str,
 ) -> Result<Option<MarkdownPage>, PublicSiteContentError> {
-    let slug = slug.to_owned();
-    let page = database
-        .call(move |connection| {
-            connection
-                .query_row(
-                    "SELECT slug, title, summary, body, enabled, in_nav, nav_position, \
-                     updated_at, updated_by FROM public_site_markdown_pages WHERE slug = ?1",
-                    [&slug],
-                    markdown_page_from_row,
-                )
-                .optional()
-        })
-        .await?;
-    Ok(page)
-}
-
-/// Read every operator Markdown page's row, without its body.
-///
-/// The read is bounded so a large set cannot make the public surface render
-/// an unbounded list of links, and it omits the body so the navigation, the
-/// footer, and the sitemap never carry a page's whole prose. The rows come
-/// back in navigation order, which is the order the three of them render in.
-/// The owner keeps its own statement, so a composed read gets the same rows
-/// inside the acquisition it already holds.
-pub(crate) fn read_markdown_page_summaries_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<MarkdownPageSummary>> {
-    let limit = MARKDOWN_PAGE_LIMIT as i64;
-    let mut statement = connection.prepare(
-        "SELECT slug, title, summary, enabled, in_nav, nav_position \
-                 FROM public_site_markdown_pages ORDER BY nav_position, slug LIMIT ?1",
-    )?;
-    statement
-        .query_map([limit], |row| {
-            Ok(MarkdownPageSummary {
-                slug: row.get(0)?,
-                title: row.get(1)?,
-                summary: row.get(2)?,
-                enabled: row.get::<_, i64>(3)? != 0,
-                in_nav: row.get::<_, i64>(4)? != 0,
-                nav_position: row.get(5)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()
+    Ok(crate::db::domains::public_site_content::read_markdown_page(database, slug).await?)
 }
 
 /// Read every operator Markdown page's row, without its body.
 pub async fn read_markdown_page_summaries(
     database: &Database,
 ) -> Result<Vec<MarkdownPageSummary>, PublicSiteContentError> {
-    let pages = database
-        .call(|connection| read_markdown_page_summaries_on_connection(connection))
-        .await?;
-    Ok(pages)
+    Ok(crate::db::domains::public_site_content::read_markdown_page_summaries(database).await?)
 }
 
 /// Write the instance state and audit the change.
@@ -1012,48 +845,7 @@ pub async fn write_state(
     update: &StateUpdate,
 ) -> Result<(), PublicSiteContentError> {
     validate_state(update)?;
-    let actor_id = actor_id.to_owned();
-    let update = update.clone();
-    database
-        .with_transaction(move |connection| {
-            connection.execute(
-                "UPDATE public_site_state SET stats_enabled = ?1, currency_label = ?2, \
-                 brand_name = ?3, tagline = ?4, intro = ?5, pricing_copy = ?6, \
-                 primary_color = ?7, accent_color = ?8, terms_url = ?9, privacy_url = ?10, \
-                 theme = ?11, page_color = ?12, surface_color = ?13, \
-                 surface_alt_color = ?14, text_color = ?15, muted_color = ?16, \
-                 border_color = ?17, support_contact = ?18, updated_at = CURRENT_TIMESTAMP, \
-                 updated_by = ?19 WHERE singleton = 1",
-                rusqlite::params![
-                    i64::from(update.stats_enabled),
-                    update.currency_label,
-                    update.brand_name,
-                    update.tagline,
-                    update.intro,
-                    update.pricing_copy,
-                    update.primary_color,
-                    update.accent_color,
-                    update.terms_url,
-                    update.privacy_url,
-                    update.theme,
-                    update.page_color,
-                    update.surface_color,
-                    update.surface_alt_color,
-                    update.text_color,
-                    update.muted_color,
-                    update.border_color,
-                    update.support_contact,
-                    actor_id,
-                ],
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                 VALUES (?1, 'public_site_state_update', 'instance', 'singleton')",
-                [&actor_id],
-            )?;
-            Ok(())
-        })
-        .await?;
+    crate::db::domains::public_site_content::write_state(database, actor_id, update).await?;
     Ok(())
 }
 
@@ -1064,36 +856,7 @@ pub async fn write_page(
     update: &PageUpdate,
 ) -> Result<(), PublicSiteContentError> {
     validate_page(update)?;
-    let actor_id = actor_id.to_owned();
-    let update = update.clone();
-    database
-        .with_transaction(move |connection| {
-            let changed = connection.execute(
-                "UPDATE public_site_pages SET title = ?2, subtitle = ?3, body = ?4, \
-                 enabled = ?5, updated_at = CURRENT_TIMESTAMP, updated_by = ?6 \
-                 WHERE slug = ?1",
-                rusqlite::params![
-                    update.slug,
-                    update.title,
-                    update.subtitle,
-                    update.body,
-                    i64::from(update.enabled),
-                    actor_id,
-                ],
-            )?;
-            if changed != 1 {
-                // The vocabulary is fixed and the migration seeds every slug, so
-                // a missing row is a broken store rather than an unknown page.
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                 VALUES (?1, 'public_site_page_update', 'public_site_page', ?2)",
-                rusqlite::params![actor_id, update.slug],
-            )?;
-            Ok(())
-        })
-        .await?;
+    crate::db::domains::public_site_content::write_page(database, actor_id, update).await?;
     Ok(())
 }
 
@@ -1104,36 +867,7 @@ pub async fn write_markdown_page(
     update: &MarkdownPageUpdate,
 ) -> Result<(), PublicSiteContentError> {
     validate_markdown_page(update)?;
-    let actor_id = actor_id.to_owned();
-    let update = update.clone();
-    database
-        .with_transaction(move |connection| {
-            connection.execute(
-                "INSERT INTO public_site_markdown_pages \
-                 (slug, title, summary, body, enabled, in_nav, nav_position, updated_at, updated_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, ?8) \
-                 ON CONFLICT(slug) DO UPDATE SET title = excluded.title, \
-                 summary = excluded.summary, body = excluded.body, enabled = excluded.enabled, \
-                 in_nav = excluded.in_nav, nav_position = excluded.nav_position, \
-                 updated_at = CURRENT_TIMESTAMP, updated_by = excluded.updated_by",
-                rusqlite::params![
-                    update.slug,
-                    update.title,
-                    update.summary,
-                    update.body,
-                    i64::from(update.enabled),
-                    i64::from(update.in_nav),
-                    update.nav_position,
-                    actor_id,
-                ],
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                 VALUES (?1, 'public_site_markdown_page_update', 'public_site_markdown_page', ?2)",
-                rusqlite::params![actor_id, update.slug],
-            )?;
-            Ok(())
-        })
+    crate::db::domains::public_site_content::write_markdown_page(database, actor_id, update)
         .await?;
     Ok(())
 }
@@ -1144,254 +878,44 @@ pub async fn delete_markdown_page(
     actor_id: &str,
     slug: &str,
 ) -> Result<bool, PublicSiteContentError> {
-    let actor_id = actor_id.to_owned();
-    let slug = slug.to_owned();
-    let deleted = database
-        .with_transaction(move |connection| {
-            let changed = connection.execute(
-                "DELETE FROM public_site_markdown_pages WHERE slug = ?1",
-                [slug.as_str()],
-            )?;
-            if changed > 0 {
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'public_site_markdown_page_delete', 'public_site_markdown_page', ?2)",
-                    rusqlite::params![actor_id, slug],
-                )?;
-            }
-            Ok(changed > 0)
-        })
-        .await?;
-    Ok(deleted)
+    Ok(
+        crate::db::domains::public_site_content::delete_markdown_page(database, actor_id, slug)
+            .await?,
+    )
 }
 
 /// Publish or unpublish one plan, and audit the change.
-///
-/// Returns whether a plan row changed. A plan that does not exist is refused
-/// rather than silently ignored.
 pub async fn set_plan_listed(
     database: &Database,
     actor_id: &str,
     plan_id: &str,
     listed: bool,
 ) -> Result<bool, PublicSiteContentError> {
-    let actor_id = actor_id.to_owned();
-    let plan_id = plan_id.to_owned();
-    let plan_key = plan_id.clone();
-    let changed = database
-        .with_transaction(move |connection| {
-            let changed = connection.execute(
-                "UPDATE commercial_plans SET listed_publicly = ?2, updated_by = ?3, \
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                rusqlite::params![plan_key.as_str(), i64::from(listed), actor_id.as_str()],
-            )?;
-            if changed == 1 {
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'plan_public_listing', 'commercial_plan', ?2)",
-                    rusqlite::params![actor_id.as_str(), plan_key.as_str()],
-                )?;
-            }
-            Ok(changed)
-        })
-        .await?;
+    let changed = crate::db::domains::public_site_content::set_plan_listed(
+        database, actor_id, plan_id, listed,
+    )
+    .await?;
     if changed == 0 {
-        return Err(PublicSiteContentError::UnknownPlan(plan_id));
+        return Err(PublicSiteContentError::UnknownPlan(plan_id.to_owned()));
     }
     Ok(true)
 }
 
 /// Every plan the operator chose to publish, ordered by id.
-///
-/// One query returns a listed plan joined with each of its caps, so a plan
-/// with no caps still appears exactly once. The join selects only the offer
-/// columns: no profile reference and no enforcement mode reach this struct.
 pub async fn listed_plans(database: &Database) -> Result<Vec<PublicPlan>, PublicSiteContentError> {
-    let plans = database
-        .call(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT p.id, p.name, p.description, p.price_microdollars, p.interval, \
-                        l.model_id, l.window, l.max_requests, l.max_tokens, \
-                        l.max_microdollars, l.max_concurrent \
-                 FROM commercial_plans AS p \
-                 LEFT JOIN commercial_plan_limits AS l ON l.plan_id = p.id \
-                 WHERE p.listed_publicly = 1 \
-                 ORDER BY p.id, ifnull(l.model_id, ''), l.window",
-            )?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<i64>>(7)?,
-                        row.get::<_, Option<i64>>(8)?,
-                        row.get::<_, Option<i64>>(9)?,
-                        row.get::<_, Option<i64>>(10)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut plans: Vec<PublicPlan> = Vec::new();
-            for (
-                id,
-                name,
-                description,
-                price,
-                interval,
-                model_id,
-                window,
-                requests,
-                tokens,
-                microdollars,
-                concurrent,
-            ) in rows
-            {
-                let index = match plans.iter().position(|plan| plan.id == id) {
-                    Some(index) => index,
-                    None => {
-                        plans.push(PublicPlan {
-                            id: id.clone(),
-                            name,
-                            description,
-                            price_microdollars: price,
-                            interval,
-                            limits: Vec::new(),
-                        });
-                        plans.len() - 1
-                    }
-                };
-                if let Some(window) = window {
-                    plans[index].limits.push(PublicPlanLimit {
-                        model_id,
-                        window,
-                        max_requests: requests,
-                        max_tokens: tokens,
-                        max_microdollars: microdollars,
-                        max_concurrent: concurrent,
-                    });
-                }
-            }
-            Ok(plans)
-        })
-        .await?;
-    Ok(plans)
-}
-
-/// One active-revision row before per-model aggregation.
-#[derive(Debug)]
-struct PublicRateRow {
-    model_id: String,
-    input_price: i64,
-    output_price: i64,
-    cache_read_price: i64,
-    cache_write_price: i64,
-    free: bool,
-}
-
-/// The metered rates of the active tariff revision, one row per model.
-///
-/// The active revision is the highest one stored. Rows are aggregated by model
-/// alone so provider identity never enters the projection: when a model is
-/// served by several providers at different component rates, each component is
-/// the highest of them and the row is marked an upper bound. A model is free
-/// only when every provider path for it is free.
-/// The owner keeps its own statement, so a composed read gets the same rows
-/// inside the acquisition it already holds.
-pub(crate) fn read_public_rates_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<PublicRate>> {
-    let revision: Option<i64> = connection.query_row(
-        "SELECT MAX(revision) FROM billing_tariff_revisions",
-        [],
-        |row| row.get(0),
-    )?;
-    let Some(revision) = revision else {
-        return Ok(Vec::new());
-    };
-    let mut statement = connection.prepare(
-        "SELECT model_id, input_price, output_price, cache_read_price, \
-                        cache_write_price, free \
-                 FROM billing_tariff_revisions WHERE revision = ?1 \
-                 ORDER BY model_id LIMIT 5000",
-    )?;
-    let rows = statement
-        .query_map([revision], |row| {
-            Ok(PublicRateRow {
-                model_id: row.get(0)?,
-                input_price: row.get(1)?,
-                output_price: row.get(2)?,
-                cache_read_price: row.get(3)?,
-                cache_write_price: row.get(4)?,
-                free: row.get::<_, i64>(5)? != 0,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut rates: Vec<PublicRate> = Vec::new();
-    for row in rows {
-        match rates.iter_mut().find(|rate| rate.model_id == row.model_id) {
-            Some(rate) => {
-                let differs = rate.input_price != row.input_price
-                    || rate.output_price != row.output_price
-                    || rate.cache_read_price != row.cache_read_price
-                    || rate.cache_write_price != row.cache_write_price;
-                rate.upper_bound |= differs;
-                rate.input_price = rate.input_price.max(row.input_price);
-                rate.output_price = rate.output_price.max(row.output_price);
-                rate.cache_read_price = rate.cache_read_price.max(row.cache_read_price);
-                rate.cache_write_price = rate.cache_write_price.max(row.cache_write_price);
-                rate.free &= row.free;
-            }
-            None => rates.push(PublicRate {
-                model_id: row.model_id,
-                input_price: row.input_price,
-                output_price: row.output_price,
-                cache_read_price: row.cache_read_price,
-                cache_write_price: row.cache_write_price,
-                free: row.free,
-                upper_bound: false,
-            }),
-        }
-    }
-    Ok(rates)
+    Ok(crate::db::domains::public_site_content::listed_plans(database).await?)
 }
 
 /// The metered rates of the active tariff revision, one row per model.
 pub async fn public_rates(database: &Database) -> Result<Vec<PublicRate>, PublicSiteContentError> {
-    let rates = database
-        .call(|connection| read_public_rates_on_connection(connection))
-        .await?;
-    Ok(rates)
+    Ok(crate::db::domains::public_site_content::public_rates(database).await?)
 }
 
 /// Whether every plan is publicly listed, keyed by plan id.
-///
-/// The console needs the current state of every plan, not only the published
-/// ones, so that the listing control can show what is listed and what is not.
-/// A plan with no entry here is not listed.
 pub async fn plan_listing_flags(
     database: &Database,
 ) -> Result<std::collections::BTreeMap<String, bool>, PublicSiteContentError> {
-    let flags = database
-        .call(|connection| {
-            let mut statement = connection
-                .prepare("SELECT id, listed_publicly FROM commercial_plans ORDER BY id")?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
-            })?;
-            let mut flags = std::collections::BTreeMap::new();
-            for row in rows {
-                let (id, listed) = row?;
-                flags.insert(id, listed);
-            }
-            Ok(flags)
-        })
-        .await?;
-    Ok(flags)
+    Ok(crate::db::domains::public_site_content::plan_listing_flags(database).await?)
 }
 
 /// The stored value when the operator wrote one, and the baseline otherwise.

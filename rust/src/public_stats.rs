@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio_rusqlite::rusqlite::{self, Connection, params_from_iter};
 
 use crate::db::Database;
 use crate::public_latency::{
@@ -40,11 +39,7 @@ pub const PUBLIC_MONTH_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// pins it against the query's own limit.
 pub(crate) const PUBLIC_WEEK_SERIES_MODEL_LIMIT: usize = 25;
 
-const PUBLIC_BENCHMARK_MODEL_LIMIT: usize = 25;
-const PUBLIC_BENCHMARK_OVERRIDE_SQL: &str =
-    "SELECT model_id FROM model_info_overrides WHERE hide_benchmark_sources <> 0 AND model_id IN";
-const PUBLIC_BENCHMARK_METADATA_SQL: &str =
-    "SELECT model_id, detail_json FROM model_info_canonical WHERE model_id IN";
+pub(crate) const PUBLIC_BENCHMARK_MODEL_LIMIT: usize = 25;
 
 /// Maximum reads admitted for one peer during a budget window.
 ///
@@ -1031,14 +1026,6 @@ fn process_period_cache() -> &'static PeriodSingleFlightCache {
     CACHE.get_or_init(PeriodSingleFlightCache::default)
 }
 
-fn model_id_query(sql_prefix: &str, model_count: usize) -> String {
-    let placeholders = (1..=model_count)
-        .map(|index| format!("?{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{sql_prefix} ({placeholders})")
-}
-
 fn current_epoch_nanos() -> Option<i128> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     i128::from(elapsed.as_secs())
@@ -1307,57 +1294,19 @@ impl PublicBenchmarkInputs {
     }
 }
 
-/// Read the benchmark tables for a prepared, bounded model list on a
-/// connection an existing acquisition already holds.
-///
-/// A list above the leaderboard bound, or an empty one, queries neither
-/// metadata table. A query failure leaves the stored inputs empty, exactly as
-/// the standalone reader's fail-closed fallback does, so a page composing this
-/// read keeps its published set when the benchmark projection is unavailable.
-pub(crate) fn read_public_benchmarks_on_connection(
-    connection: &Connection,
-    mut inputs: PublicBenchmarkInputs,
-) -> PublicBenchmarkInputs {
-    if inputs.model_ids.is_empty() || inputs.model_ids.len() > PUBLIC_BENCHMARK_MODEL_LIMIT {
-        return inputs;
+impl PublicBenchmarkInputs {
+    pub(crate) fn configured_hidden(&self) -> &BTreeSet<String> {
+        &self.configured_hidden
     }
-    let override_sql = model_id_query(PUBLIC_BENCHMARK_OVERRIDE_SQL, inputs.model_ids.len());
-    let stored_hidden = (|| -> rusqlite::Result<BTreeSet<String>> {
-        let mut statement = connection.prepare(&override_sql)?;
-        let rows = statement.query_map(params_from_iter(inputs.model_ids.iter()), |row| {
-            row.get::<_, String>(0)
-        })?;
-        rows.collect::<Result<BTreeSet<_>, _>>()
-    })();
-    let Ok(stored_hidden) = stored_hidden else {
-        return inputs;
-    };
-    inputs.stored_hidden = stored_hidden;
-    let readable_ids = inputs
-        .model_ids
-        .iter()
-        .filter(|model_id| {
-            !inputs.configured_hidden.contains(*model_id)
-                && !inputs.stored_hidden.contains(*model_id)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if readable_ids.is_empty() {
-        return inputs;
-    }
-    let metadata_sql = model_id_query(PUBLIC_BENCHMARK_METADATA_SQL, readable_ids.len());
-    let Ok(mut statement) = connection.prepare(&metadata_sql) else {
-        return inputs;
-    };
-    let Ok(rows) = statement.query_map(params_from_iter(readable_ids.iter()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    }) else {
-        return inputs;
-    };
-    inputs.metadata_rows = rows.collect::<Result<Vec<_>, _>>().unwrap_or_default();
-    inputs
-}
 
+    pub(crate) fn apply_rows(
+        &mut self,
+        rows: crate::db::domains::public_stats::PublicBenchmarkRows,
+    ) {
+        self.stored_hidden = rows.stored_hidden;
+        self.metadata_rows = rows.metadata_rows;
+    }
+}
 /// Read the published benchmark projection for the given model ids.
 ///
 /// The result contains one entry per requested model id, in the order given.
@@ -1371,22 +1320,20 @@ pub async fn public_benchmarks(
     if model_ids.is_empty() {
         return Vec::new();
     }
-    let prepared = PublicBenchmarkInputs::new(model_ids, hidden_sources);
+    let mut prepared = PublicBenchmarkInputs::new(model_ids, hidden_sources);
     if model_ids.len() > PUBLIC_BENCHMARK_MODEL_LIMIT {
         return prepared.into_groups();
     }
-    let requested_ids = model_ids.to_vec();
-    let hidden_sources = hidden_sources.clone();
-    let query_result = database
-        .call(move |connection| {
-            let inputs = PublicBenchmarkInputs::new(&requested_ids, &hidden_sources);
-            Ok(read_public_benchmarks_on_connection(connection, inputs))
-        })
-        .await;
-    match query_result {
-        Ok(inputs) => inputs.into_groups(),
-        Err(_) => prepared.into_groups(),
+    if let Ok(Some(rows)) = crate::db::domains::public_stats::read_benchmark_inputs(
+        database,
+        model_ids,
+        prepared.configured_hidden(),
+    )
+    .await
+    {
+        prepared.apply_rows(rows);
     }
+    prepared.into_groups()
 }
 
 /// Read one selected public period through its process-local 60-second single-flight cache.
@@ -1395,7 +1342,6 @@ pub async fn cached_for_period(
     period: PublicPeriod,
     model_authors: &BTreeMap<String, String>,
 ) -> Result<Arc<PublicPeriodStats>, crate::db::DatabaseError> {
-    let repository = crate::db::UsageRollupRepository::new(database);
     let model_authors = Arc::new(model_authors.clone());
     let database_identity = database.config().path.clone();
     process_period_cache()
@@ -1404,8 +1350,7 @@ pub async fn cached_for_period(
             &database_identity,
             Arc::clone(&model_authors),
             move || async move {
-                repository
-                    .public_stats_for_period(period, &model_authors)
+                crate::db::domains::public_stats::read_period(database, period, &model_authors)
                     .await
             },
         )
@@ -1416,15 +1361,13 @@ pub async fn cached_for_period(
 pub async fn cached(
     database: &crate::db::Database,
 ) -> Result<Arc<PublicStats>, crate::db::DatabaseError> {
-    let repository = crate::db::UsageRollupRepository::new(database);
     let database_identity = database.config().path.clone();
     process_cache()
         .get_or_refresh(&database_identity, move || async move {
-            repository.public_stats().await
+            crate::db::domains::public_stats::read_aggregate(database).await
         })
         .await
 }
-
 #[cfg(test)]
 mod tests {
     use super::PUBLIC_WEEK_SERIES_MODEL_LIMIT;
@@ -2417,135 +2360,11 @@ mod tests {
         assert_eq!(budget.check(None), PublicStatsReadVerdict::Admitted);
         assert_eq!(budget.retained(), 0);
     }
-
-    /// The catalog rewrites a withdrawn model's historical rows into the
-    /// shared `__deprecated__` bucket. That bucket is not a model a visitor
-    /// can ask for, so it must not appear in the per-model table and it must
-    /// not inflate the distinct-model count, while the traffic it carries
-    /// still counts in the published totals.
-    #[tokio::test]
-    async fn the_public_projection_omits_the_deprecated_bucket_but_keeps_its_traffic() {
-        use crate::db::repositories::UsageRollupRepository;
-        use crate::db::{Database, DatabaseConfig, MigrationRunner};
-        use tokio_rusqlite::rusqlite::params;
-
-        let directory = tempfile::TempDir::new().expect("a temporary directory");
-        let database = Database::open(DatabaseConfig {
-            path: directory
-                .path()
-                .join("public-stats.sqlite3")
-                .to_string_lossy()
-                .into_owned(),
-            ..DatabaseConfig::default()
-        })
-        .await
-        .expect("the database opens");
-        MigrationRunner::new(&database)
-            .run()
-            .await
-            .expect("the schema migrates");
-
-        database
-            .call(|connection| {
-                connection.execute(
-                    "INSERT INTO accounts(name, api_key_env, provider_id)
-                     VALUES ('m015-account-name', 'M015_PROBE_KEY', 'm015-secret-provider')",
-                    [],
-                )?;
-                let account_id = connection.query_row(
-                    "SELECT id FROM accounts WHERE name = 'm015-account-name'",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )?;
-                connection.execute(
-                    "INSERT INTO models(model_id, display_name, provider_id)
-                     VALUES ('m015-real-model', 'M015 real model', 'm015-secret-provider')",
-                    [],
-                )?;
-                connection.execute(
-                    "INSERT OR IGNORE INTO models(model_id, display_name, provider_id)
-                     VALUES ('__deprecated__', 'Deprecated models', 'm015-secret-provider')",
-                    [],
-                )?;
-                connection.execute(
-                    "INSERT INTO requests(
-                        account_id, model_id, status, input_tokens, output_tokens,
-                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms)
-                     VALUES (?1, 'm015-real-model', 'completed', 100, 40, 10.0,
-                        'm015-secret-provider', datetime('now', '-1 hour'), 1, 5)",
-                    params![account_id],
-                )?;
-                connection.execute(
-                    "INSERT INTO requests(
-                        account_id, model_id, status, input_tokens, output_tokens,
-                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms)
-                     VALUES (?1, '__deprecated__', 'completed', 70, 30, 20.0,
-                        'm015-secret-provider', datetime('now', '-1 hour'), 1, 8)",
-                    params![account_id],
-                )?;
-                Ok(())
-            })
-            .await
-            .expect("the fixture rows are inserted");
-
-        let stats = UsageRollupRepository::new(&database)
-            .public_stats()
-            .await
-            .expect("the projection runs");
-
-        // The deprecated bucket is not a model, so it is neither published as
-        // a per-model row nor counted as a distinct model.
-        assert_eq!(
-            stats.models.len(),
-            1,
-            "the deprecated bucket is not a per-model row: {:?}",
-            stats.models
-        );
-        assert_eq!(stats.models[0].model_id, "m015-real-model");
-        assert_eq!(stats.totals.distinct_models, 1);
-        assert!(
-            !stats
-                .models
-                .iter()
-                .any(|model| model.model_id == "__deprecated__"),
-            "the deprecated bucket is never published: {:?}",
-            stats.models
-        );
-
-        // The traffic it carried is still real traffic, so the published
-        // totals keep counting it.
-        assert_eq!(stats.totals.requests, 2);
-        assert_eq!(stats.totals.successes, 2);
-        assert_eq!(stats.totals.input_tokens, 170);
-        assert_eq!(stats.totals.output_tokens, 70);
-    }
 }
 
 #[cfg(test)]
 mod benchmark_projection_tests {
-    use super::{
-        PUBLIC_BENCHMARK_METADATA_SQL, PUBLIC_BENCHMARK_MODEL_LIMIT, PUBLIC_BENCHMARK_OVERRIDE_SQL,
-        model_id_query, observed_age, parse_observed_timestamp_nanos,
-    };
-
-    #[test]
-    fn benchmark_queries_use_only_bounded_parameterized_model_id_reads() {
-        assert_eq!(PUBLIC_BENCHMARK_MODEL_LIMIT, 25);
-        let override_sql =
-            model_id_query(PUBLIC_BENCHMARK_OVERRIDE_SQL, PUBLIC_BENCHMARK_MODEL_LIMIT);
-        let metadata_sql =
-            model_id_query(PUBLIC_BENCHMARK_METADATA_SQL, PUBLIC_BENCHMARK_MODEL_LIMIT);
-        for sql in [&override_sql, &metadata_sql] {
-            assert_eq!(sql.matches('?').count(), PUBLIC_BENCHMARK_MODEL_LIMIT);
-            assert!(sql.ends_with("?25)"));
-            assert!(!sql.contains("SELECT *"));
-        }
-        assert!(override_sql.starts_with("SELECT model_id FROM model_info_overrides"));
-        assert!(metadata_sql.starts_with("SELECT model_id, detail_json FROM model_info_canonical"));
-        assert!(!metadata_sql.contains("provider_id"));
-        assert!(!metadata_sql.contains("account_id"));
-        assert!(!metadata_sql.contains("cost_microdollars"));
-    }
+    use super::{observed_age, parse_observed_timestamp_nanos};
 
     #[test]
     fn benchmark_observation_age_parses_utc_and_offsets_and_rejects_invalid_or_future_values() {
