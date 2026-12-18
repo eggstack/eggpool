@@ -106,13 +106,15 @@ def test_the_retired_attestation_key_is_tolerated_but_not_a_field() -> None:
     assert "retired_redistribution_approved: None," in config, (
         "the retired field must default to absent"
     )
+    compact = " ".join(config.split())
     assert (
-        'pub const RETIRED_REDISTRIBUTION_APPROVED_KEY: &str = '
+        "pub const RETIRED_REDISTRIBUTION_APPROVED_KEY: &str = "
         '"providers.<id>.accounts.redistribution_approved";'
-    ) in config
+    ) in compact
     assert (
-        'pub const RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE: &str = "0.9.1";'
-    ) in config
+        "pub const RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE: "
+        '&str = "0.9.1";'
+    ) in compact
     example = (RUST / "config.example.toml").read_text(encoding="utf-8")
     assert "redistribution_approved" not in example, (
         "the example configuration must not document the retired key"
