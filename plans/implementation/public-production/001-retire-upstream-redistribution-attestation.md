@@ -1,6 +1,6 @@
 # Public Production Milestone 1 — Retire upstream redistribution attestation
 
-Status: in progress
+Status: implemented
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
