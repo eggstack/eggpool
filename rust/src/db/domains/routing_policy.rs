@@ -114,6 +114,13 @@ pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) ->
     }
 }
 
+/// Connection-level revision probe for a fused admission snapshot.
+pub(crate) fn read_revision_with(
+    connection: &tokio_rusqlite::rusqlite::Connection,
+) -> Result<i64, tokio_rusqlite::rusqlite::Error> {
+    repository::read_revision(connection)
+}
+
 pub(crate) async fn read_revision(database: &Database) -> Result<i64, DatabaseError> {
     database
         .call(|connection| repository::read_revision(connection))
