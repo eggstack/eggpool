@@ -6,13 +6,22 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "qualification-db-diagnostics")]
+use std::time::Instant;
 
 use thiserror::Error;
 #[cfg(feature = "qualification-dedicated-checkpointer")]
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio_rusqlite::{Connection as AsyncConnection, Error as AsyncSqliteError};
+
+#[cfg(test)]
+use crate::db::domains::retention::{
+    REQUEST_RETIREMENT_ID_COLUMN, REQUEST_RETIREMENT_ORDER, REQUEST_RETIREMENT_PREDICATE,
+    REQUEST_RETIREMENT_TABLE, WEB_SESSION_EXPIRED_RETIREMENT, WEB_SESSION_IDLE_RETIREMENT,
+    WEB_SESSION_REVOKED_RETIREMENT, delete_old_ordered_sql,
+};
 
 type SqliteConnection = tokio_rusqlite::rusqlite::Connection;
 type SqliteError = tokio_rusqlite::rusqlite::Error;
@@ -27,29 +36,6 @@ pub struct DatabaseConfig {
     pub synchronous: String,
     pub read_only: bool,
     pub journal_size_limit: Option<u64>,
-}
-
-/// A retention window carried in the unit the operator configured it in.
-///
-/// Every historical table is configured in days, and its field keeps that
-/// meaning. Model-info observations are configured in seconds
-/// (`[model_info].known_ttl_s`), so their window cannot be passed through
-/// a days field: the typed value is what makes the unit explicit at the
-/// deletion boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetentionWindow {
-    Days(u64),
-    Seconds(u64),
-}
-
-impl RetentionWindow {
-    /// The SQLite modifier the window applies to `datetime('now')`.
-    fn modifier(self) -> String {
-        match self {
-            Self::Days(days) => format!("-{} days", days.max(1)),
-            Self::Seconds(seconds) => format!("-{} seconds", seconds.max(1)),
-        }
-    }
 }
 
 /// Bounded, generation-selected retention work.  Each loop iteration uses a
@@ -1507,170 +1493,7 @@ impl Database {
         &self,
         policy: RetentionCleanupPolicy,
     ) -> Result<RetentionCleanupReport, DatabaseError> {
-        let row_limit = i64::from(policy.max_rows_per_batch.max(1));
-        let batch_limit = retention_batch_limit(&policy);
-        let target = policy.target_rows_per_tick;
-        let tick_budget = policy.max_tick_duration.max(Duration::from_millis(1));
-        let started = Instant::now();
-        let mut report = RetentionCleanupReport::default();
-
-        if target == 0 {
-            // A zero target asks for no retirement. The tick retires nothing
-            // and reports neither a reached target nor an exhausted set.
-            return Ok(report);
-        }
-
-        let mut exhausted = false;
-        loop {
-            if report.batches_completed >= batch_limit
-                || started.elapsed() >= tick_budget
-                || report.rows_changed >= target
-            {
-                break;
-            }
-            let changed = self
-                .with_transaction(move |connection| {
-                    let mut changed = 0_u64;
-                    changed += delete_old(
-                        connection,
-                        "reservations",
-                        "id",
-                        "request_id IN (SELECT id FROM requests WHERE status != 'pending' AND started_at < datetime('now', ?1))",
-                        RetentionWindow::Days(policy.request_days),
-                        row_limit,
-                    )?;
-                    changed += delete_old_ordered(
-                        connection,
-                        REQUEST_RETIREMENT_TABLE,
-                        REQUEST_RETIREMENT_ID_COLUMN,
-                        REQUEST_RETIREMENT_ORDER,
-                        // `reservations.request_id` is a foreign key into
-                        // `requests(id)`, so a request may only be deleted once
-                        // it has no remaining reservation rows. Deleting the
-                        // oldest request ids by age alone can select rows whose
-                        // reservations are not in the same `row_limit` batch,
-                        // which fails the whole tick with an FK error and
-                        // wedges every later retention run. Excluding requests
-                        // that still hold a reservation makes this order
-                        // independent: a request becomes eligible in the same
-                        // or the next batch, once its reservations are gone.
-                        REQUEST_RETIREMENT_PREDICATE,
-                        RetentionWindow::Days(policy.request_days),
-                        row_limit,
-                    )?;
-                    changed += delete_old(
-                        connection,
-                        "account_events",
-                        "id",
-                        "created_at < datetime('now', ?1)",
-                        RetentionWindow::Days(policy.event_days),
-                        row_limit,
-                    )?;
-                    changed += delete_old(
-                        connection,
-                        "provider_pings",
-                        "id",
-                        "probed_at < datetime('now', ?1)",
-                        RetentionWindow::Days(policy.ping_days),
-                        row_limit,
-                    )?;
-                    changed += delete_old(
-                        connection,
-                        "operational_events",
-                        "id",
-                        "occurred_at < datetime('now', ?1)",
-                        RetentionWindow::Days(policy.operational_event_days),
-                        row_limit,
-                    )?;
-                    changed += delete_old(
-                        connection,
-                        "routing_decisions",
-                        "id",
-                        "decision_made_at < datetime('now', ?1)",
-                        RetentionWindow::Days(policy.routing_decision_days),
-                        row_limit,
-                    )?;
-                    changed += delete_old(
-                        connection,
-                        "usage_rollups",
-                        "rowid",
-                        "bucket_start < datetime('now', ?1)",
-                        RetentionWindow::Days(policy.rollup_days),
-                        row_limit,
-                    )?;
-                    changed += delete_old(
-                        connection,
-                        "model_price_snapshots",
-                        "id",
-                        "captured_at < datetime('now', ?1)",
-                        RetentionWindow::Days(policy.price_snapshot_days),
-                        row_limit,
-                    )?;
-                    // The observation window is configured in seconds.
-                    // Ordering by `observed_at` lets the statement seek
-                    // the age index instead of scanning the table when no
-                    // observation is old enough to retire.
-                    changed += delete_old_ordered(
-                        connection,
-                        "model_info_observations",
-                        "id",
-                        "observed_at",
-                        "observed_at < datetime('now', ?1)",
-                        RetentionWindow::Seconds(policy.model_info_observation_seconds),
-                        row_limit,
-                    )?;
-                    // Registration rows expire on their own schedule, which is
-                    // the whole policy: a token or pending registration past
-                    // `expires_at` can no longer be redeemed, so no operator
-                    // knob is invented for it. Tokens go first so the delete
-                    // never depends on the cascade alone.
-                    changed += delete_expired(
-                        connection,
-                        "email_tokens",
-                        "id",
-                        "expires_at",
-                        "",
-                        row_limit,
-                    )?;
-                    // A consumed pending row is no longer pending: it is the
-                    // only durable address-to-member link password recovery can
-                    // follow, so it outlives its own expiry. Deleting it would
-                    // silently end self-service recovery one day after signup
-                    // and would free the address for a second registration.
-                    changed += delete_expired(
-                        connection,
-                        "pending_registrations",
-                        "id",
-                        "expires_at",
-                        "AND consumed_at IS NULL",
-                        row_limit,
-                    )?;
-                    // A browser session row is retired only once it can
-                    // no longer authenticate. `web_session::authenticate`
-                    // accepts a row only while it is not revoked, not
-                    // expired, and was used inside the idle window; the
-                    // session deletion matches those failures one
-                    // statement at a time so each selection rides the
-                    // index the schema carries for its column.
-                    changed += delete_unusable_web_sessions(connection, row_limit)?;
-                    Ok(changed)
-                })
-                .await?;
-            report.rows_changed = report.rows_changed.saturating_add(changed);
-            report.batches_completed = report.batches_completed.saturating_add(1);
-            if changed == 0 {
-                // No table held an eligible row any more: the eligible set is
-                // empty and the tick has nothing left to retire.
-                exhausted = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        report.target_reached = report.rows_changed >= target;
-        report.exhausted = exhausted;
-        report.budget_exhausted = !exhausted
-            && (report.batches_completed >= batch_limit || started.elapsed() >= tick_budget);
-        Ok(report)
+        super::domains::retention::cleanup_retention(self, policy).await
     }
 
     /// The oldest retained request's start.
@@ -2209,165 +2032,6 @@ fn synchronous_name(value: i64) -> String {
 #[cfg(feature = "qualification-db-diagnostics")]
 fn elapsed_us(started_at: Instant) -> u64 {
     started_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
-}
-
-/// The number of batches one tick may run.
-///
-/// The configured batch count is the floor: a tick always gets the passes the
-/// operator asked for. The row target raises it, because a target larger than
-/// one pass can retire needs more passes to reach it, and the time budget is
-/// what actually bounds the tick.
-fn retention_batch_limit(policy: &RetentionCleanupPolicy) -> u32 {
-    let per_batch = u64::from(policy.max_rows_per_batch.max(1));
-    let needed = policy.target_rows_per_tick.div_ceil(per_batch);
-    policy
-        .max_batches
-        .max(1)
-        .max(u32::try_from(needed).unwrap_or(u32::MAX))
-}
-
-fn delete_old(
-    connection: &mut SqliteConnection,
-    table: &str,
-    id_column: &str,
-    predicate: &str,
-    window: RetentionWindow,
-    limit: i64,
-) -> Result<u64, SqliteError> {
-    delete_old_ordered(
-        connection, table, id_column, id_column, predicate, window, limit,
-    )
-}
-
-/// The table the retention tick retires request history from.
-const REQUEST_RETIREMENT_TABLE: &str = "requests";
-
-/// The identifier column of the request table.
-const REQUEST_RETIREMENT_ID_COLUMN: &str = "id";
-
-/// The order the request retirement uses.
-///
-/// The age index carries `started_at`, so the selection is an indexed range
-/// and the row identifier keeps the order stable inside one instant.
-const REQUEST_RETIREMENT_ORDER: &str = "started_at, id";
-
-/// The predicate that makes a request row eligible for retirement.
-///
-/// A pending request is never eligible, a request older than the window is,
-/// and a request that still holds a reservation is not: the reservation's
-/// foreign key would fail the whole tick. The text is the shipped
-/// statement's predicate, byte for byte, so the guard below proves the plan
-/// of the statement the tick actually runs.
-const REQUEST_RETIREMENT_PREDICATE: &str = "status != 'pending' AND started_at < datetime('now', ?1)\n                         AND id NOT IN (SELECT request_id FROM reservations)";
-
-/// Delete rows under a retention window, oldest first by the stated order.
-///
-/// The order column is the one the table's index provides, so the selection
-/// is an indexed range and a bounded number of rows rather than a scan of the
-/// whole table. The request table orders by `started_at, id`, which is the
-/// order `idx_requests_started` already carries: the oldest history goes
-/// first, and the row identifier keeps the order stable within one instant.
-fn delete_old_ordered(
-    connection: &mut SqliteConnection,
-    table: &str,
-    id_column: &str,
-    order_column: &str,
-    predicate: &str,
-    window: RetentionWindow,
-    limit: i64,
-) -> Result<u64, SqliteError> {
-    let modifier = window.modifier();
-    let sql = delete_old_ordered_sql(table, id_column, order_column, predicate);
-    let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![modifier, limit])?;
-    Ok(changed as u64)
-}
-
-/// The statement that retires rows under a retention window, oldest first.
-///
-/// The order column is the one the table's index provides, so the selection
-/// is an indexed range and a bounded number of rows rather than a scan of the
-/// whole table. The request table orders by `started_at, id`, which is the
-/// order `idx_requests_started` already carries: the oldest history goes
-/// first, and the row identifier keeps the order stable within one instant.
-fn delete_old_ordered_sql(
-    table: &str,
-    id_column: &str,
-    order_column: &str,
-    predicate: &str,
-) -> String {
-    format!(
-        "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {predicate} ORDER BY {order_column} LIMIT ?2)"
-    )
-}
-
-/// Delete rows that are already past the expiry they recorded themselves.
-///
-/// This is the retention rule for short-lived credential rows: the row's own
-/// `expires_at` is the policy, the timestamps are written with
-/// `datetime('now')` so the comparison is exact, and there is no retain-days
-/// knob to misconfigure. `extra_predicate` narrows the rule for a table whose
-/// expired rows are not all disposable — a consumed pending registration keeps
-/// the address-to-member link that recovery depends on.
-fn delete_expired(
-    connection: &mut SqliteConnection,
-    table: &str,
-    id_column: &str,
-    expiry_column: &str,
-    extra_predicate: &str,
-    limit: i64,
-) -> Result<u64, SqliteError> {
-    let sql = format!(
-        "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {expiry_column} < datetime('now') {extra_predicate} ORDER BY {expiry_column} LIMIT ?1)"
-    );
-    let changed = connection.execute(&sql, tokio_rusqlite::rusqlite::params![limit])?;
-    Ok(changed as u64)
-}
-
-/// The statement that retires a revoked browser session.
-///
-/// A revoked row is one of the failures `web_session::authenticate`
-/// rejects on, and `revoked_at` is the index the schema carries for it,
-/// so the oldest revoked rows are a bounded indexed range.
-const WEB_SESSION_REVOKED_RETIREMENT: &str = "DELETE FROM web_sessions WHERE id IN (SELECT id FROM web_sessions WHERE revoked_at IS NOT NULL ORDER BY revoked_at LIMIT ?1)";
-
-/// The statement that retires an expired browser session.
-///
-/// An expired row is one of the failures `web_session::authenticate`
-/// rejects on, and `expires_at` is the index the schema carries for it,
-/// so the oldest expired rows are a bounded indexed range.
-const WEB_SESSION_EXPIRED_RETIREMENT: &str = "DELETE FROM web_sessions WHERE id IN (SELECT id FROM web_sessions WHERE expires_at <= CURRENT_TIMESTAMP ORDER BY expires_at LIMIT ?1)";
-
-/// The statement that retires a browser session idle past its window.
-///
-/// The modifier is bound from the same constant authentication uses, and
-/// `last_used_at` is the index the schema carries for it, so an idle row
-/// is retired without scanning the table.
-const WEB_SESSION_IDLE_RETIREMENT: &str = "DELETE FROM web_sessions WHERE id IN (SELECT id FROM web_sessions WHERE last_used_at <= datetime('now', ?1) ORDER BY last_used_at LIMIT ?2)";
-
-/// Delete browser sessions that can no longer authenticate.
-///
-/// Authentication accepts a row only while it is not revoked, not expired,
-/// and used inside the idle window, so each statement retires one of those
-/// failures. A row that still authenticates matches none of them, and each
-/// selection is bounded by the batch row limit.
-fn delete_unusable_web_sessions(
-    connection: &mut SqliteConnection,
-    limit: i64,
-) -> Result<u64, SqliteError> {
-    let mut changed = 0_u64;
-    changed += connection.execute(
-        WEB_SESSION_REVOKED_RETIREMENT,
-        tokio_rusqlite::rusqlite::params![limit],
-    )? as u64;
-    changed += connection.execute(
-        WEB_SESSION_EXPIRED_RETIREMENT,
-        tokio_rusqlite::rusqlite::params![limit],
-    )? as u64;
-    changed += connection.execute(
-        WEB_SESSION_IDLE_RETIREMENT,
-        tokio_rusqlite::rusqlite::params![crate::web_session::SESSION_IDLE_WINDOW, limit],
-    )? as u64;
-    Ok(changed)
 }
 
 /// A caller-controlled SQLite transaction.  It is deliberately not a general
@@ -3554,7 +3218,7 @@ mod retention_statement_tests {
                     )
                 ))?;
                 let rows = statement
-                    .query_map(tokio_rusqlite::rusqlite::params!["-30 days", 10], |row| {
+                    .query_map(tokio_rusqlite::rusqlite::params![0_i64, 10_i64], |row| {
                         row.get::<_, String>(3)
                     })?;
                 let mut details = Vec::new();
@@ -3676,13 +3340,13 @@ mod retention_statement_tests {
                         "model_info_observations",
                         "id",
                         "observed_at",
-                        "observed_at < datetime('now', ?1)",
+                        "observed_at < datetime(?1, 'unixepoch')",
                     )
                 ))?;
-                let rows = statement.query_map(
-                    tokio_rusqlite::rusqlite::params!["-86400 seconds", 10],
-                    |row| row.get::<_, String>(3),
-                )?;
+                let rows = statement
+                    .query_map(tokio_rusqlite::rusqlite::params![0_i64, 10_i64], |row| {
+                        row.get::<_, String>(3)
+                    })?;
                 let mut details = Vec::new();
                 for row in rows {
                     details.push(row?);
@@ -3712,22 +3376,32 @@ mod retention_statement_tests {
                 ] {
                     let mut prepared =
                         connection.prepare(&format!("EXPLAIN QUERY PLAN {statement}"))?;
-                    let rows = prepared
-                        .query_map(tokio_rusqlite::rusqlite::params![10], |row| {
-                            row.get::<_, String>(3)
-                        })?;
                     let mut plan = Vec::new();
-                    for row in rows {
-                        plan.push(row?);
+                    if statement == WEB_SESSION_REVOKED_RETIREMENT {
+                        let rows = prepared
+                            .query_map(tokio_rusqlite::rusqlite::params![10_i64], |row| {
+                                row.get::<_, String>(3)
+                            })?;
+                        for row in rows {
+                            plan.push(row?);
+                        }
+                    } else {
+                        let rows = prepared
+                            .query_map(tokio_rusqlite::rusqlite::params![0_i64, 10_i64], |row| {
+                                row.get::<_, String>(3)
+                            })?;
+                        for row in rows {
+                            plan.push(row?);
+                        }
                     }
                     details.push((expected.to_owned(), plan.join("\n")));
                 }
                 let mut prepared = connection
                     .prepare(&format!("EXPLAIN QUERY PLAN {WEB_SESSION_IDLE_RETIREMENT}"))?;
-                let rows = prepared.query_map(
-                    tokio_rusqlite::rusqlite::params![crate::web_session::SESSION_IDLE_WINDOW, 10],
-                    |row| row.get::<_, String>(3),
-                )?;
+                let rows = prepared
+                    .query_map(tokio_rusqlite::rusqlite::params![0_i64, 10_i64], |row| {
+                        row.get::<_, String>(3)
+                    })?;
                 let mut plan = Vec::new();
                 for row in rows {
                     plan.push(row?);

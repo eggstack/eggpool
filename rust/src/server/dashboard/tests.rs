@@ -5,7 +5,6 @@ use crate::server::middleware::{is_loopback_host, valid_key_shape, verify_api_ke
 use axum::http::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio_rusqlite::rusqlite::params;
 
 const RENDER_MODULE_SOURCES: [&str; 9] = [
     include_str!("render/mod.rs"),
@@ -332,24 +331,11 @@ async fn overview_html_and_summary_json_report_the_same_cache_read_ratio() {
         .run()
         .await
         .expect("migrations run");
-    database
-        .call(|connection| {
-            connection.execute(
-                "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
-            )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
-            connection.execute(
-                "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_counter_status, started_at) \
-                 VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, 'reported', datetime('now','-1 minute'))",
-                [],
-            )?;
-            Ok(())
-        })
+    crate::db::domains::dashboard::test_support::seed_cache_usage_fixture(&database)
         .await
         .expect("fixture rows insert");
 
-    let summary = crate::db::UsageRollupRepository::new(&database)
+    let summary = crate::db::domains::usage::UsageRollupRepository::new(&database)
         .dashboard_summary_basic("24h")
         .await
         .expect("summary reads");
@@ -413,37 +399,11 @@ async fn the_grouped_timeseries_reports_the_ungrouped_first_byte_average() {
         .run()
         .await
         .expect("migrations run");
-    database
-        .call(|connection| {
-            connection.execute(
-                "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
-            )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
-            // Two groups: the first carries two streamed requests, the second
-            // one streamed request next to three non-streamed ones, so an
-            // average weighted by the request count differs from an average
-            // weighted by the first-byte observations.
-            for (id, provider, streamed, first_byte_ms) in [
-                (1_i64, "provider-a", 1_i64, Some(100_i64)),
-                (2, "provider-a", 1, Some(200)),
-                (3, "provider-b", 1, Some(600)),
-                (4, "provider-b", 0, None),
-                (5, "provider-b", 0, None),
-                (6, "provider-b", 0, None),
-            ] {
-                connection.execute(
-                    "INSERT INTO requests (id, account_id, model_id, provider_id, status, streamed, first_byte_ms, started_at) \
-                     VALUES (?1, 1, 'model-a', ?4, 'completed', ?2, ?3, datetime('now','-1 minute'))",
-                    params![id, streamed, first_byte_ms, provider],
-                )?;
-            }
-            Ok(())
-        })
+    crate::db::domains::dashboard::test_support::seed_grouped_timeseries_fixture(&database)
         .await
         .expect("fixture rows insert");
 
-    let repository = crate::db::DashboardRepository::new(&database);
+    let repository = crate::db::domains::dashboard::DashboardRepository::new(&database);
     let plain = repository
         .timeseries_json("24h".into(), "hour".into(), None, None)
         .await
@@ -510,19 +470,19 @@ async fn reported_routing_policy_facts_are_derived_and_guarded() {
         .await
         .expect("migrations run");
 
-    let facts = crate::db::repositories::routing_policy_facts();
+    let facts = crate::db::domains::dashboard::routing_policy_facts();
     assert!(
         facts.routing_isolated(),
         "the routing module reports no cache or compression signal: {facts:?}"
     );
     assert_eq!(facts.mode, "reporting_only");
 
-    let stats = crate::db::DashboardRepository::new(&database)
+    let stats = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .observability_stats("24h")
         .await
         .expect("observability stats project");
     assert_eq!(
-        crate::db::repositories::routing_policy_guard(&stats["request_shaping"], &facts),
+        crate::db::domains::dashboard::routing_policy_guard(&stats["request_shaping"], &facts),
         None,
         "the reported routing-policy facts diverge from the routing module"
     );
@@ -530,8 +490,8 @@ async fn reported_routing_policy_facts_are_derived_and_guarded() {
     // Enabling the capability in the routing module changes the derived
     // facts, and the guard then fails against a projection that still
     // reports the old value.
-    let enabled = crate::db::repositories::routing_policy_facts_for(
-        &crate::db::repositories::RoutingCapabilitySurface::from_components([
+    let enabled = crate::db::domains::dashboard::routing_policy_facts_for(
+        &crate::db::domains::dashboard::RoutingCapabilitySurface::from_components([
             "quota_score".to_owned(),
             "cache_read_tokens".to_owned(),
         ]),
@@ -539,10 +499,11 @@ async fn reported_routing_policy_facts_are_derived_and_guarded() {
     assert!(enabled.uses_cache_metrics);
     assert!(!enabled.routing_isolated());
     assert_eq!(enabled.mode, "routing_aware");
-    let divergence =
-        crate::db::repositories::routing_policy_guard(&stats["request_shaping"], &enabled).expect(
-            "the guard must fail when the capability is enabled without the projection changing",
-        );
+    let divergence = crate::db::domains::dashboard::routing_policy_guard(
+        &stats["request_shaping"],
+        &enabled,
+    )
+    .expect("the guard must fail when the capability is enabled without the projection changing");
     assert!(
         divergence.contains("routing_uses_cache_metrics"),
         "unexpected divergence: {divergence}"
@@ -598,7 +559,7 @@ async fn overview_uses_the_shared_layout_and_keeps_valid_empty_account_markup() 
         .run()
         .await
         .expect("migrations run");
-    let summary = crate::db::UsageRollupRepository::new(&database)
+    let summary = crate::db::domains::usage::UsageRollupRepository::new(&database)
         .dashboard_summary_basic("24h")
         .await
         .expect("empty summary reads");
@@ -647,13 +608,13 @@ async fn dashboard_repository_loads_empty_telemetry_views() {
         .run()
         .await
         .expect("migrations run");
-    let data = crate::db::DashboardRepository::new(&database)
+    let data = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .load("24h")
         .await
         .expect("dashboard view-model queries succeed");
     assert!(data.latency_percentiles.is_empty());
     assert!(data.routing_selection.is_empty());
-    let stats = crate::db::DashboardRepository::new(&database)
+    let stats = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .observability_stats("24h")
         .await
         .expect("empty cache and runtime stats project");
@@ -739,28 +700,15 @@ async fn cache_page_renders_the_share_label_and_the_shared_boundary_sentence() {
         .run()
         .await
         .expect("migrations run");
-    database
-        .call(|connection| {
-            connection.execute(
-                "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
-            )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
-            connection.execute(
-                "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_counter_status, started_at) \
-                 VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, 'reported', datetime('now','-1 minute'))",
-                [],
-            )?;
-            Ok(())
-        })
+    crate::db::domains::dashboard::test_support::seed_cache_usage_fixture(&database)
         .await
         .expect("fixture rows insert");
 
-    let data = crate::db::DashboardRepository::new(&database)
+    let data = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .load("24h")
         .await
         .expect("dashboard view-model loads");
-    let stats = crate::db::DashboardRepository::new(&database)
+    let stats = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .observability_stats("24h")
         .await
         .expect("cache projection reads");
@@ -775,7 +723,7 @@ async fn cache_page_renders_the_share_label_and_the_shared_boundary_sentence() {
         "the cache page's card does not carry the pre-change boundary sentence"
     );
 
-    let summary = crate::db::UsageRollupRepository::new(&database)
+    let summary = crate::db::domains::usage::UsageRollupRepository::new(&database)
         .dashboard_summary_basic("24h")
         .await
         .expect("summary reads");

@@ -17,7 +17,7 @@ pub(in crate::server) async fn overview_page(state: AppState, query: PeriodQuery
         Ok(period) => period,
         Err(response) => return *response,
     };
-    let repository = db::UsageRollupRepository::new(&state.database);
+    let repository = db::domains::usage::UsageRollupRepository::new(&state.database);
     let summary = match repository.dashboard_summary_basic(period).await {
         Ok(summary) => summary,
         Err(_) => return degraded("dashboard data unavailable"),
@@ -26,7 +26,7 @@ pub(in crate::server) async fn overview_page(state: AppState, query: PeriodQuery
         Ok(accounts) => accounts,
         Err(_) => return degraded("dashboard data unavailable"),
     };
-    let page_data = match db::DashboardRepository::new(&state.database)
+    let page_data = match db::domains::dashboard::DashboardRepository::new(&state.database)
         .load(period)
         .await
     {
@@ -426,7 +426,7 @@ pub(super) async fn dashboard_data_page_with_options(
         Err(response) => return *response,
     };
     let theme = selected_theme(theme.as_deref().unwrap_or(&state.server.dashboard_theme));
-    let data = match db::DashboardRepository::new(&state.database)
+    let data = match db::domains::dashboard::DashboardRepository::new(&state.database)
         .load(period)
         .await
     {
@@ -436,7 +436,7 @@ pub(super) async fn dashboard_data_page_with_options(
             return degraded("dashboard data unavailable");
         }
     };
-    let summary = match db::UsageRollupRepository::new(&state.database)
+    let summary = match db::domains::usage::UsageRollupRepository::new(&state.database)
         .dashboard_summary_basic(period)
         .await
     {
@@ -447,7 +447,7 @@ pub(super) async fn dashboard_data_page_with_options(
         }
     };
     let observability = if matches!(active_nav, "runtime" | "cache") {
-        match db::DashboardRepository::new(&state.database)
+        match db::domains::dashboard::DashboardRepository::new(&state.database)
             .observability_stats(period)
             .await
         {
@@ -522,7 +522,7 @@ pub(super) async fn dashboard_data_page_with_options(
         .filter(|value| matches!(*value, "tokens" | "requests" | "cost" | "errors" | "bytes"))
         .unwrap_or("tokens");
     let timeseries_projection = if active_nav == "timeseries" {
-        match db::DashboardRepository::new(&state.database)
+        match db::domains::dashboard::DashboardRepository::new(&state.database)
             .grouped_timeseries_json(
                 period.to_owned(),
                 ts_bucket.to_owned(),

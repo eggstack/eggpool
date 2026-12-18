@@ -600,7 +600,7 @@ pub async fn transcoding_stats(database: &Database, period: &str) -> Result<Valu
     // The dashboard repository owns the transcoding derivation so the CLI and
     // the HTTP endpoint report the same counts and the same per-direction
     // breakdown instead of each carrying its own SQL.
-    crate::db::repositories::DashboardRepository::new(database)
+    crate::db::domains::dashboard::DashboardRepository::new(database)
         .transcoding_summary(period)
         .await
 }

@@ -8,7 +8,7 @@ pub(in crate::server) async fn summary(
         Ok(period) => period,
         Err(response) => return *response,
     };
-    let summary = match db::UsageRollupRepository::new(&state.database)
+    let summary = match db::domains::usage::UsageRollupRepository::new(&state.database)
         .dashboard_summary_basic(period)
         .await
     {
@@ -27,7 +27,7 @@ pub(super) async fn observability_api(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let stats = match db::DashboardRepository::new(&state.database)
+    let stats = match db::domains::dashboard::DashboardRepository::new(&state.database)
         .observability_stats(period)
         .await
     {
@@ -87,7 +87,7 @@ pub(in crate::server) async fn timeseries_api(
         Err(response) => return *response,
     };
     let bucket = normalized_bucket(query.bucket.as_deref(), period);
-    let rows = match db::DashboardRepository::new(&state.database)
+    let rows = match db::domains::dashboard::DashboardRepository::new(&state.database)
         .timeseries_json(
             period.to_owned(),
             bucket.to_owned(),
@@ -133,19 +133,20 @@ pub(in crate::server) async fn grouped_timeseries_api(
     let bucket = normalized_bucket(query.bucket.as_deref(), period);
     let group_by = normalized_group_by(query.group_by.as_deref().unwrap_or("provider_model"));
     let limit = query.limit.unwrap_or(12).clamp(1, 25);
-    let (rows, from_rollups) = match db::DashboardRepository::new(&state.database)
-        .grouped_timeseries_json(
-            period.to_owned(),
-            bucket.to_owned(),
-            group_by.to_owned(),
-            query.account,
-            query.model,
-        )
-        .await
-    {
-        Ok(value) => value,
-        Err(_) => return degraded("dashboard data unavailable"),
-    };
+    let (rows, from_rollups) =
+        match db::domains::dashboard::DashboardRepository::new(&state.database)
+            .grouped_timeseries_json(
+                period.to_owned(),
+                bucket.to_owned(),
+                group_by.to_owned(),
+                query.account,
+                query.model,
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return degraded("dashboard data unavailable"),
+        };
     if rows.is_empty() {
         return json_response(
             StatusCode::OK,

@@ -468,8 +468,7 @@ pub async fn run_retention_cleanup(
     policy: crate::db::RetentionCleanupPolicy,
     status: &crate::runtime_lifecycle::RetentionStatusStore,
 ) -> Result<(), TaskCallbackError> {
-    let report = database
-        .cleanup_retention(policy)
+    let report = crate::db::domains::retention::cleanup_retention(database, policy)
         .await
         .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
     // Expired durable health rows are retired on the same bounded maintenance
