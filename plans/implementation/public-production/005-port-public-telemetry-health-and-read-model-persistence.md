@@ -1,6 +1,6 @@
 # Public Production Milestone 5 — Port public, telemetry, health, and read-model persistence
 
-Status: blocked
+Status: active
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
