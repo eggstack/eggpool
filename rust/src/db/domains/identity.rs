@@ -62,6 +62,36 @@ pub enum IdentityOperation {
     VerifyApiTokenPrincipal,
 }
 
+impl IdentityOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::RecentUserRequests,
+        Self::GatewayAuditExport,
+        Self::BootstrapAdmin,
+        Self::ListUsers,
+        Self::GetUserByName,
+        Self::CreateMember,
+        Self::SetUserEnabled,
+        Self::AdminResetPassword,
+        Self::ListUserCredentials,
+        Self::RevokeUserCredential,
+        Self::TransitionToManaged,
+        Self::AdminAudit,
+        Self::SecurityEventAudit,
+        Self::IssueApiTokenAs,
+        Self::RevokeUserApiTokens,
+        Self::AccessState,
+        Self::AccessStateAndPrincipal,
+        Self::EnableManaged,
+        Self::MarkFreshUninitialized,
+        Self::ResetPassword,
+        Self::IssueApiToken,
+        Self::RevokeApiTokens,
+        Self::ActiveUserExists,
+        Self::VerifyPassword,
+        Self::VerifyApiTokenPrincipal,
+    ];
+}
+
 /// The declared atomic contract for every identity operation.
 pub const fn identity_operation_spec(operation: IdentityOperation) -> OperationSpec {
     match operation {

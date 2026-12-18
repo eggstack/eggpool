@@ -32,6 +32,27 @@ pub enum OperatorOperation {
     ExplainDashboard,
 }
 
+impl OperatorOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::CatalogModelsForInfo,
+        Self::RefreshModelInfoFromCatalog,
+        Self::ListModelInfo,
+        Self::ShowModelInfo,
+        Self::ListCompactModelObservations,
+        Self::ListAliases,
+        Self::SeedConfiguredAliases,
+        Self::ListModelInfoRepairRows,
+        Self::ModelLimitsForRepair,
+        Self::UpdateModelInfoRepair,
+        Self::RecomputeCostRows,
+        Self::PriceSnapshot,
+        Self::ApplyRecomputedCosts,
+        Self::RepairCostRows,
+        Self::ApplyCostRepairs,
+        Self::ExplainDashboard,
+    ];
+}
+
 /// Declared consistency and concurrency requirements for operator SQL.
 pub const fn operator_operation_spec(operation: OperatorOperation) -> OperationSpec {
     match operation {

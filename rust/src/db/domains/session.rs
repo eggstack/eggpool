@@ -124,6 +124,16 @@ pub enum SessionOperation {
     RevokeUserSessions,
 }
 
+impl SessionOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::Issue,
+        Self::LoadForAuth,
+        Self::RefreshLastUsed,
+        Self::Revoke,
+        Self::RevokeUserSessions,
+    ];
+}
+
 /// The declared atomic contract for every session operation.
 pub const fn session_operation_spec(operation: SessionOperation) -> OperationSpec {
     match operation {

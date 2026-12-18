@@ -397,8 +397,10 @@ Deep dives: [Routing and quota](deep-dive-routing.md),
 `rust/src/db/` (`connection.rs` serialized `tokio-rusqlite` gate with
 `bundled`/`backup` features, explicit caller-owned transactions;
 `migrations.rs` checksum-validated runner; `repositories.rs` typed
-account/catalog/model/request/ping/dashboard/usage plus health persistence;
-`mod.rs` facade; feature-gated `qualification.rs` tooling-only collector)
+catalog/model/request/ping/dashboard/usage plus health persistence;
+`domains/` typed domain repository modules; `contract/` the backend-neutral
+persistence contract; `mod.rs` facade; feature-gated `qualification.rs`
+tooling-only collector)
 is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.

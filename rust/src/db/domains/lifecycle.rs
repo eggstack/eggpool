@@ -13,6 +13,10 @@ pub enum LifecycleOperation {
     RecordCrashRecovery,
 }
 
+impl LifecycleOperation {
+    pub const ALL: &'static [Self] = &[Self::AffectedAccounts, Self::RecordCrashRecovery];
+}
+
 pub const fn lifecycle_operation_spec(operation: LifecycleOperation) -> OperationSpec {
     match operation {
         LifecycleOperation::AffectedAccounts => OperationSpec {

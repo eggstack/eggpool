@@ -18,6 +18,10 @@ pub enum SecurityEventOperation {
     Flush,
 }
 
+impl SecurityEventOperation {
+    pub const ALL: &'static [Self] = &[Self::Flush];
+}
+
 /// The declared atomic contract for each security-event persistence operation.
 pub const fn security_event_operation_spec(operation: SecurityEventOperation) -> OperationSpec {
     match operation {

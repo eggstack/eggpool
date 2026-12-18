@@ -20,6 +20,10 @@ pub enum AdmissionOperation {
     CredentialRead,
 }
 
+impl AdmissionOperation {
+    pub const ALL: &'static [Self] = &[Self::CredentialRead];
+}
+
 /// The declared atomic contract for the fused credential admission read.
 pub const fn admission_operation_spec(operation: AdmissionOperation) -> OperationSpec {
     match operation {

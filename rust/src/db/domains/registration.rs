@@ -36,6 +36,27 @@ pub enum RegistrationOperation {
     CompleteRecovery,
 }
 
+impl RegistrationOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::StoredVerification,
+        Self::SetVerificationOverride,
+        Self::PendingCount,
+        Self::IssueInvitation,
+        Self::DeleteIssuedInvitation,
+        Self::ListInvitations,
+        Self::InvitationPreview,
+        Self::RevokeInvitation,
+        Self::AcceptInvitation,
+        Self::Register,
+        Self::Taken,
+        Self::Verify,
+        Self::Resend,
+        Self::Recover,
+        Self::RecoveryTokenExists,
+        Self::CompleteRecovery,
+    ];
+}
+
 /// The declared atomic contract for every registration operation.
 pub const fn registration_operation_spec(operation: RegistrationOperation) -> OperationSpec {
     match operation {

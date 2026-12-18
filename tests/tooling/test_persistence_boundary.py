@@ -124,6 +124,35 @@ def test_boundary_guard_detects_a_deliberate_new_offender() -> None:
     assert offenders == ["domain/new.rs adds SQL/driver use outside the adapter"]
 
 
+PORTED_M003_MODULES = (
+    "identity.rs",
+    "web_session.rs",
+    "registration.rs",
+    "model_policy.rs",
+    "routing_policy.rs",
+    "security_events.rs",
+    "operations/operator.rs",
+    "reload.rs",
+    "runtime_lifecycle/recovery.rs",
+    "accounts/registry.rs",
+    "server/middleware.rs",
+)
+
+
+def test_boundary_guard_fails_on_reintroduced_sql_in_a_ported_module() -> None:
+    assert not (set(PORTED_M003_MODULES) & set(ALLOWED_UNPORTED))
+    for relative in PORTED_M003_MODULES:
+        offenders = _violations(
+            {
+                relative: (
+                    'pub fn query() { let _ = "SELECT * FROM users"; }\n'
+                    "use tokio_rusqlite::Connection;\n"
+                )
+            }
+        )
+        assert offenders == [f"{relative} adds SQL/driver use outside the adapter"]
+
+
 def test_boundary_guard_keeps_adapter_use_inside_db() -> None:
     adapter = "db/sqlite_adapter.rs"
     assert adapter.startswith("db/")

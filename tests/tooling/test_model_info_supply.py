@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FACTS = ROOT / "rust" / "src" / "operations" / "model_info_facts.rs"
 OPERATOR = ROOT / "rust" / "src" / "operations" / "operator.rs"
+OPERATOR_PERSISTENCE = ROOT / "rust" / "src" / "db" / "domains" / "operator.rs"
 CONFIG = ROOT / "rust" / "src" / "config.rs"
 RUNTIME = ROOT / "rust" / "src" / "runtime.rs"
 EXAMPLE = ROOT / "rust" / "config.example.toml"
@@ -84,10 +85,13 @@ def test_the_catalog_refresh_merges_and_never_weakens_a_catalog_fact() -> None:
     assert "set_catalog_fact(" in refresh
     # The refresh reads the stored row and merges into it, so the object it
     # writes carries the operator's own keys beside the catalog's.
-    assert "SELECT detail_json, provenance_json FROM model_info_canonical" in refresh
+    persistence = OPERATOR_PERSISTENCE.read_text(encoding="utf-8")
+    assert (
+        "SELECT detail_json, provenance_json FROM model_info_canonical" in persistence
+    ), "the refresh reads the stored row inside the typed persistence transaction"
     assert "object_from_text(&detail)" in refresh
     assert "serde_json::to_string(&Value::Object(detail))" in refresh
-    assert "detail_json, provenance_json]" in refresh, (
+    assert "write.detail_json, write.provenance_json]" in persistence, (
         "the write must carry the merged detail and provenance"
     )
 

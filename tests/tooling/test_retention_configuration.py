@@ -51,7 +51,7 @@ def test_the_retention_row_target_is_documented_in_the_template() -> None:
 
 
 CONNECTION = RUST_SRC / "db" / "connection.rs"
-WEB_SESSION = RUST_SRC / "web_session.rs"
+WEB_SESSION = RUST_SRC / "db" / "domains" / "session.rs"
 TASK_SUPERVISOR = RUST_SRC / "task_supervisor.rs"
 
 
