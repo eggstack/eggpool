@@ -102,9 +102,12 @@ derives it from `RoutingConfig` (`local_quota_mode`, `fairness_mode`, `fairness_
 
 Before that per-account scoring, a generation snapshot of personal upstream
 bindings drops an account that is withdrawn, ambiguously owned, or bound to
-someone other than the request principal (`personal_upstream`). The retired
-per-account redistribution attestation is not an eligibility predicate: an
-enabled account is offered under its real gates, and upstream terms compliance
+someone other than the request principal (`personal_upstream`). Grant and
+binding persistence lives in `db/domains/personal_upstream.rs`;
+`rust/src/personal_upstream.rs` retains validation, authorization decisions,
+config/env file mutation, and publish/rollback sequencing. File mutation
+remains node-local until public-production M007, and binding rows never store
+provider secrets. The retired per-account redistribution attestation is not an eligibility predicate: an enabled account is offered under its real gates, and upstream terms compliance
 is the operator's responsibility. A missing
 binding leaves the account shared. The legacy shared-key principal has no user
 id and cannot select a bound account.
