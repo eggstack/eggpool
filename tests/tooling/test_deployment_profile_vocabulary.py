@@ -92,50 +92,79 @@ def test_example_configuration_keeps_local_as_the_default() -> None:
     assert 'profile = "local"' in example
 
 
-def test_the_attestation_is_a_configuration_fact_that_defaults_closed() -> None:
+def test_the_retired_attestation_key_is_tolerated_but_not_a_field() -> None:
     config = (RUST_SRC / "config.rs").read_text(encoding="utf-8")
-    assert "pub redistribution_approved: bool," in config, (
-        "AccountConfig must carry the operator attestation"
+    assert "pub redistribution_approved: bool," not in config, (
+        "AccountConfig must not carry a live attestation field"
     )
-    assert re.search(r"redistribution_approved:\s*false", config), (
-        "an absent attestation must default to not approved"
+    assert '#[serde(skip_serializing, rename = "redistribution_approved")]' in config, (
+        "the retired key must stay out of the serialized shape"
     )
+    assert "pub retired_redistribution_approved: Option<bool>," in config, (
+        "AccountConfig must tolerate the retired boolean for one release"
+    )
+    assert "retired_redistribution_approved: None," in config, (
+        "the retired field must default to absent"
+    )
+    assert (
+        'pub const RETIRED_REDISTRIBUTION_APPROVED_KEY: &str = '
+        '"providers.<id>.accounts.redistribution_approved";'
+    ) in config
+    assert (
+        'pub const RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE: &str = "0.9.1";'
+    ) in config
     example = (RUST / "config.example.toml").read_text(encoding="utf-8")
-    assert "redistribution_approved = true" in example, (
-        "the example configuration must document the attestation key"
+    assert "redistribution_approved" not in example, (
+        "the example configuration must not document the retired key"
     )
 
 
-def test_the_attestation_leaf_is_not_live_and_uses_the_single_authority() -> None:
+def test_the_retired_attestation_leaf_is_not_classified_or_used() -> None:
     policy = (RUST_SRC / "config_reload_policy.rs").read_text(encoding="utf-8")
-    body = policy.split("pub fn disposition_for", 1)[-1]
-    assert 'path.starts_with("accounts.")' in body, (
-        "the account attestation rule must live inside disposition_for"
-    )
-    assert 'path.ends_with(".redistribution_approved")' in body, (
-        "the account attestation rule must key on the attestation leaf"
-    )
-    assert "ReloadDisposition::RestartRequired" in body
-    table = policy.split("const FIELD_DISPOSITIONS", 1)[-1].split("];", 1)[0]
-    assert "redistribution_approved" not in table, (
-        "an exact table row can never match a path carrying an account id"
+    assert "redistribution_approved" not in policy, (
+        "the reload policy must carry no row for the retired key"
     )
     assert policy.count("const FIELD_DISPOSITIONS") == 1, (
         "the disposition table must remain the only exact-path table"
     )
-
-
-def test_the_attestation_exclusion_is_an_authorization_decision() -> None:
     eligibility = (RUST_SRC / "routing/eligibility.rs").read_text(encoding="utf-8")
-    assert "pub require_redistribution_approval: bool," in eligibility, (
-        "the eligibility policy must carry the attestation requirement"
+    assert "require_redistribution_approval" not in eligibility, (
+        "the eligibility policy must not carry the retired requirement"
     )
-    assert '"redistribution_unattested"' in eligibility, (
-        "the exclusion needs a stable reason code"
+    assert '"redistribution_unattested"' not in eligibility, (
+        "the retired exclusion reason must be gone"
     )
     registry = (RUST_SRC / "accounts/registry.rs").read_text(encoding="utf-8")
-    assert "pub redistribution_approved: bool," in registry, (
-        "routing identity must carry the attestation"
+    assert "redistribution_approved" not in registry, (
+        "routing identity must carry no attestation field"
+    )
+    for path in sorted((RUST_SRC / "server/dashboard").rglob("*.rs")):
+        body = path.read_text(encoding="utf-8")
+        assert "redistribution_approved" not in body, (
+            f"{path.relative_to(ROOT).as_posix()} must not read the retired key"
+        )
+        assert ">Attested</th>" not in body, (
+            f"{path.relative_to(ROOT).as_posix()} must not render the retired column"
+        )
+
+
+def test_the_enabled_account_prerequisite_is_factual() -> None:
+    deployment = (RUST_SRC / "deployment.rs").read_text(encoding="utf-8")
+    assert "pub fn enabled_account_count" in deployment, (
+        "the prerequisite must count enabled upstream accounts"
+    )
+    assert "attested_account_count" not in deployment
+    assert "REDISTRIBUTION_APPROVAL_PREREQUISITE" not in deployment
+    assert "at least one enabled upstream account under" in deployment
+    runtime = (RUST_SRC / "runtime.rs").read_text(encoding="utf-8")
+    assert "Enabled accounts: {enabled_accounts} of {total_accounts}" in runtime, (
+        "check-config must report the enabled-account count"
+    )
+    assert "Attested accounts:" not in runtime, (
+        "check-config must not report an attestation count"
+    )
+    assert "RETIRED_REDISTRIBUTION_APPROVED_KEY" in runtime, (
+        "startup and check-config must report the retired key to the operator"
     )
 
 

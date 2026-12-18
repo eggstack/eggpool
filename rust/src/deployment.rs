@@ -153,10 +153,10 @@ impl DeploymentProfile {
         match self {
             Self::Local => Ok(()),
             Self::PublicInvited => {
-                if attested_account_count(config) == 0 {
+                if enabled_account_count(config) == 0 {
                     return Err(DeploymentProfileError::MissingPrerequisite {
                         profile: self.as_str(),
-                        prerequisite: REDISTRIBUTION_APPROVAL_PREREQUISITE,
+                        prerequisite: ENABLED_ACCOUNT_PREREQUISITE,
                     });
                 }
                 // A public instance needs at least one configured member
@@ -196,10 +196,10 @@ impl DeploymentProfile {
                 Ok(())
             }
             Self::PublicPaid => {
-                if attested_account_count(config) == 0 {
+                if enabled_account_count(config) == 0 {
                     return Err(DeploymentProfileError::MissingPrerequisite {
                         profile: self.as_str(),
-                        prerequisite: REDISTRIBUTION_APPROVAL_PREREQUISITE,
+                        prerequisite: ENABLED_ACCOUNT_PREREQUISITE,
                     });
                 }
                 if !config.billing.endpoint_is_usable() {
@@ -242,9 +242,10 @@ impl DeploymentProfile {
 
 /// The prerequisite every operator-public profile declares, rendered for a
 /// diagnostic. It names the configuration path and never an account: a
-/// diagnostic must not become a topology disclosure.
-const REDISTRIBUTION_APPROVAL_PREREQUISITE: &str = "at least one enabled upstream account with \
-`redistribution_approved = true` under `[[providers.<id>.accounts]]`";
+/// diagnostic must not become a topology disclosure. The operator remains
+/// responsible for upstream terms compliance; this is a factual resource check.
+const ENABLED_ACCOUNT_PREREQUISITE: &str =
+    "at least one enabled upstream account under `[[providers.<id>.accounts]]`";
 
 /// At least one member-intake arm must be declared by an invited instance.
 const INTAKE_PREREQUISITE: &str =
@@ -378,19 +379,20 @@ const CAPACITY_ADMISSION_RATE_PREREQUISITE: &str = "either
 `[admission_fairness].requests_per_minute_per_principal > 0` or
 `[admission_fairness].global_requests_per_minute > 0`";
 
-/// The number of configured accounts an operator has attested may be
-/// redistributed.
+/// The number of enabled upstream accounts the operator configured.
 ///
 /// The count is taken from [`Config::all_accounts`], which is exactly the set
 /// [`crate::accounts::AccountRegistry::from_config`] turns into routing
 /// identities, so the gate and the selector cannot disagree about which
-/// accounts exist. An account that is disabled does not satisfy the
-/// prerequisite: a disabled account is never a candidate.
-pub fn attested_account_count(config: &Config) -> usize {
+/// accounts exist. A disabled account does not satisfy the prerequisite: a
+/// disabled account is never a candidate. Upstream terms compliance is the
+/// operator's responsibility; the runtime checks only that an enabled account
+/// exists.
+pub fn enabled_account_count(config: &Config) -> usize {
     config
         .all_accounts()
         .into_iter()
-        .filter(|account| account.enabled && account.redistribution_approved)
+        .filter(|account| account.enabled)
         .count()
 }
 
@@ -434,7 +436,7 @@ impl DeploymentProfileError {
 /// 1. an unknown value is `Unknown`, because the value cannot be classified
 ///    and nothing else can be said about it;
 /// 2. `local` resolves, because it has no prerequisite;
-/// 3. an operator-public profile with no enabled attested account is
+/// 3. an operator-public profile with no enabled upstream account is
 ///    `MissingPrerequisite`, which is the operator's first actionable fact;
 /// 4. `public-paid` additionally requires its configured delivery endpoint
 ///    and resolved bearer credential.
@@ -585,15 +587,13 @@ mod tests {
     use super::*;
     use crate::config::{AccountConfig, ProviderConfig};
 
-    /// A configuration whose provider carries `count` enabled, attested
-    /// accounts.
-    fn config_with_attested_accounts(count: usize) -> Config {
+    /// A configuration whose provider carries `count` enabled accounts.
+    fn config_with_enabled_accounts(count: usize) -> Config {
         let mut config = Config::default();
         let accounts = (0..count)
             .map(|index| AccountConfig {
-                name: format!("attested-{index}"),
+                name: format!("enabled-{index}"),
                 enabled: true,
-                redistribution_approved: true,
                 ..AccountConfig::default()
             })
             .collect::<Vec<_>>();
@@ -691,24 +691,24 @@ mod tests {
     }
 
     #[test]
-    fn an_operator_public_profile_without_attestation_names_the_missing_prerequisite() {
+    fn an_operator_public_profile_without_an_enabled_account_names_the_prerequisite() {
         for profile in [
             DeploymentProfile::PublicInvited,
             DeploymentProfile::PublicPaid,
         ] {
             let error = resolve(profile.as_str(), &Config::default())
-                .expect_err("an unattested public profile fails closed");
+                .expect_err("a public profile without an enabled account fails closed");
             assert_eq!(
                 error,
                 DeploymentProfileError::MissingPrerequisite {
                     profile: profile.as_str(),
-                    prerequisite: REDISTRIBUTION_APPROVAL_PREREQUISITE,
+                    prerequisite: ENABLED_ACCOUNT_PREREQUISITE,
                 }
             );
             let message = error.to_string();
             assert!(message.contains(profile.as_str()), "{message}");
             assert!(
-                message.contains("redistribution_approved = true"),
+                message.contains("at least one enabled upstream account"),
                 "{message}"
             );
             assert!(message.contains("[[providers.<id>.accounts]]"), "{message}");
@@ -717,7 +717,7 @@ mod tests {
 
     /// A configuration an invited instance can start under.
     fn config_for_invited() -> Config {
-        let mut config = config_with_attested_accounts(1);
+        let mut config = config_with_enabled_accounts(1);
         config.registration.enabled = true;
         config.registration.base_url = "https://pool.example.test".to_owned();
         config.registration.verification_required = false;
@@ -726,7 +726,7 @@ mod tests {
 
     #[test]
     fn paid_profile_requires_billing_and_public_origin_without_printing_the_secret() {
-        let mut config = config_with_attested_accounts(1);
+        let mut config = config_with_enabled_accounts(1);
         let endpoint_error = resolve("public-paid", &config).expect_err("endpoint is missing");
         assert_eq!(
             endpoint_error,
@@ -768,8 +768,8 @@ mod tests {
     }
 
     #[test]
-    fn an_attested_invited_profile_names_each_missing_registration_fact() {
-        let mut config = config_with_attested_accounts(1);
+    fn an_invited_profile_with_enabled_account_names_each_missing_registration_fact() {
+        let mut config = config_with_enabled_accounts(1);
         let error = resolve("public-invited", &config).expect_err("registration is missing");
         assert_eq!(
             error,
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn the_precedence_order_is_unknown_then_local_then_prerequisite_then_unimplemented() {
         assert!(matches!(
-            resolve("nope", &config_with_attested_accounts(1)),
+            resolve("nope", &config_with_enabled_accounts(1)),
             Err(DeploymentProfileError::Unknown { .. })
         ));
         assert_eq!(
@@ -840,7 +840,7 @@ mod tests {
             Ok(DeploymentProfile::PublicInvited)
         );
         assert!(matches!(
-            resolve("public-paid", &config_with_attested_accounts(1)),
+            resolve("public-paid", &config_with_enabled_accounts(1)),
             Err(DeploymentProfileError::MissingPrerequisite {
                 prerequisite: BILLING_ENDPOINT_PREREQUISITE,
                 ..
@@ -849,8 +849,8 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_attested_account_does_not_satisfy_the_prerequisite() {
-        let mut config = config_with_attested_accounts(1);
+    fn a_disabled_account_does_not_satisfy_the_prerequisite() {
+        let mut config = config_with_enabled_accounts(1);
         for account in config
             .providers
             .values_mut()
@@ -858,7 +858,7 @@ mod tests {
         {
             account.enabled = false;
         }
-        assert_eq!(attested_account_count(&config), 0);
+        assert_eq!(enabled_account_count(&config), 0);
         assert!(matches!(
             resolve("public-invited", &config),
             Err(DeploymentProfileError::MissingPrerequisite { .. })
@@ -866,9 +866,9 @@ mod tests {
     }
 
     #[test]
-    fn the_attested_account_count_ignores_disabled_and_unattested_accounts() {
-        assert_eq!(attested_account_count(&Config::default()), 0);
-        assert_eq!(attested_account_count(&config_with_attested_accounts(3)), 3);
+    fn the_enabled_account_count_counts_only_enabled_accounts() {
+        assert_eq!(enabled_account_count(&Config::default()), 0);
+        assert_eq!(enabled_account_count(&config_with_enabled_accounts(3)), 3);
     }
 
     #[test]

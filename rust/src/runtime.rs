@@ -3087,18 +3087,32 @@ fn declared_capacity_scenario_line(
     ))
 }
 
-/// The notice for a retired configuration key that the loader still accepts.
+/// The notice for retired configuration keys that the loader still accepts.
 ///
-/// The key is ignored, so the notice names the key and the release in which
-/// the key stops being accepted. It never echoes the configured value.
+/// Each key is ignored, so the notice names the key and the release in which
+/// the key stops being accepted. It never echoes the configured value. When
+/// more than one key is present the lines are joined into one bounded notice.
 fn retired_configuration_notice(config: &config::Config) -> Option<String> {
-    config.database.retired_worker_threads.is_some().then(|| {
-        format!(
+    let mut notices = Vec::new();
+    if config.database.retired_worker_threads.is_some() {
+        notices.push(format!(
             "Warning: {} is retired and ignored; it stops being accepted in {}.",
             config::RETIRED_WORKER_THREADS_KEY,
             config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE,
-        )
-    })
+        ));
+    }
+    if config
+        .all_accounts()
+        .iter()
+        .any(|account| account.retired_redistribution_approved.is_some())
+    {
+        notices.push(format!(
+            "Warning: {} is retired and ignored; it stops being accepted in {}.",
+            config::RETIRED_REDISTRIBUTION_APPROVED_KEY,
+            config::RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE,
+        ));
+    }
+    (!notices.is_empty()).then(|| notices.join("\n"))
 }
 
 fn warn_retired_configuration_keys(config: &config::Config) {
@@ -3109,14 +3123,29 @@ fn warn_retired_configuration_keys(config: &config::Config) {
 
 /// The `check-config` line for the retired configuration keys a file carries.
 fn retired_configuration_check_line(config: &config::Config) -> String {
+    let mut keys = Vec::new();
     if config.database.retired_worker_threads.is_some() {
-        format!(
+        keys.push(format!(
             "{} (retired, ignored; no longer accepted after {})",
             config::RETIRED_WORKER_THREADS_KEY,
             config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE
-        )
-    } else {
+        ));
+    }
+    if config
+        .all_accounts()
+        .iter()
+        .any(|account| account.retired_redistribution_approved.is_some())
+    {
+        keys.push(format!(
+            "{} (retired, ignored; no longer accepted after {})",
+            config::RETIRED_REDISTRIBUTION_APPROVED_KEY,
+            config::RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE
+        ));
+    }
+    if keys.is_empty() {
         "none".to_owned()
+    } else {
+        keys.join(", ")
     }
 }
 
@@ -3150,15 +3179,16 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         }
     }
     let digest = config::content_digest(path)?;
-    let enabled_accounts = config
-        .all_accounts()
+    let accounts = config.all_accounts();
+    let total_accounts = accounts.len();
+    let enabled_accounts = accounts
         .into_iter()
         .filter(|account| account.enabled)
         .count();
-    // The attestation count is printed unconditionally so a `local` operator
-    // can see what would qualify before switching profiles. It is a count:
-    // no account name, key, or environment value is echoed.
-    let attested_accounts = crate::deployment::attested_account_count(&config);
+    // The enabled-account count is printed unconditionally so a `local`
+    // operator can see what would qualify before switching profiles. It is a
+    // count: no account name, key, or environment value is echoed. Upstream
+    // terms compliance is the operator's responsibility.
     let capacity = config.capacity()?;
     let listener_mode = listener_summary(
         &config.server.host,
@@ -3205,7 +3235,7 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let model_info_sources = model_info_sources_check_line(&config);
     let retired_keys = retired_configuration_check_line(&config);
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Attested accounts: {attested_accounts} of {enabled_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Retired keys: {retired_keys}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Enabled accounts: {enabled_accounts} of {total_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Retired keys: {retired_keys}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
         capacity.posture.as_str(),
@@ -5050,6 +5080,40 @@ mod tests {
         assert!(notice.contains(crate::config::RETIRED_WORKER_THREADS_KEY));
         assert!(notice.contains(crate::config::RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE));
         assert!(!notice.contains('7'));
+    }
+
+    #[test]
+    fn the_retired_attestation_notice_names_only_the_key_and_the_release() {
+        let mut config = crate::config::Config::default();
+        assert_eq!(retired_configuration_notice(&config), None);
+
+        let mut provider = crate::config::ProviderConfig {
+            id: "provider-a".into(),
+            ..Default::default()
+        };
+        for name in ["account-a", "account-b"] {
+            provider.accounts.push(crate::config::AccountConfig {
+                name: name.into(),
+                retired_redistribution_approved: Some(true),
+                ..Default::default()
+            });
+        }
+        config.providers.insert("provider-a".into(), provider);
+        let notice = retired_configuration_notice(&config).expect("the retired key is reported");
+        assert!(notice.contains(crate::config::RETIRED_REDISTRIBUTION_APPROVED_KEY));
+        assert!(
+            notice.contains(crate::config::RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE)
+        );
+        assert!(!notice.contains("true"));
+        assert!(!notice.contains("account-a"));
+        // One bounded notice for the file, however many accounts carry it.
+        assert_eq!(notice.lines().count(), 1, "{notice}");
+        let line = retired_configuration_check_line(&config);
+        assert!(line.contains(crate::config::RETIRED_REDISTRIBUTION_APPROVED_KEY));
+        assert!(
+            line.contains(crate::config::RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE)
+        );
+        assert!(!line.contains("true"));
     }
 
     #[test]

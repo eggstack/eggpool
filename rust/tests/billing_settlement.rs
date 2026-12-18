@@ -1089,7 +1089,6 @@ async fn a_paid_profile_settles_one_completed_request_while_delivery_is_unreacha
         },
         accounts: vec![AccountConfig {
             name: "fixture-account".to_owned(),
-            redistribution_approved: true,
             ..AccountConfig::default()
         }],
         static_models: vec![ProviderStaticModelConfig {

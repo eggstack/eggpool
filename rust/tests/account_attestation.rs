@@ -1,22 +1,26 @@
-//! Public-deployment M004: upstream redistribution attestation and profile
-//! eligibility.
+//! Public-production M001: upstream redistribution attestation is retired.
 //!
-//! The attestation is an operator fact about its own upstream's terms, not a
-//! durable record. These tests cover the configuration contract, the profile
-//! prerequisite and its precedence against the not-implemented arm, the
-//! identity and selection plumbing, and the secrecy of every diagnostic the
-//! refusal produces.
+//! The retired per-account key is tolerated for one release, ignored, and
+//! never read. These tests cover the tolerant parse, malformed rejection,
+//! the factual enabled-account prerequisite, routing eligibility without an
+//! attestation predicate, and the member personal-account path that the old
+//! attestation used to exclude.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
-    config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
+    config::{AccountConfig, ConfigError, ProviderAuthConfig, ProviderConfig},
     db::Account,
-    deployment::{DeploymentProfile, DeploymentProfileError, attested_account_count, resolve},
+    deployment::{DeploymentProfile, DeploymentProfileError, enabled_account_count, resolve},
     health::HealthManager,
+    operations::config_mutation::install_personal_account_files,
+    personal_upstream::personal_env_path,
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
 };
@@ -24,10 +28,10 @@ use tempfile::tempdir;
 
 const SENTINEL_SECRET: &str = "sentinel-upstream-secret-value";
 
-fn account(name: &str, approved: bool) -> AccountConfig {
+fn account(name: &str, enabled: bool) -> AccountConfig {
     AccountConfig {
         name: name.into(),
-        redistribution_approved: approved,
+        enabled,
         ..AccountConfig::default()
     }
 }
@@ -60,13 +64,13 @@ fn durable_account(id: i64, name: &str, enabled: bool) -> Account {
     }
 }
 
-fn config_path(directory: &Path, body: &str) -> std::path::PathBuf {
+fn config_path(directory: &Path, body: &str) -> PathBuf {
     let path = directory.join("config.toml");
     fs::write(&path, body).expect("config written");
     path
 }
 
-fn load(path: &Path) -> Result<Config, eggpool::config::ConfigError> {
+fn load(path: &Path) -> Result<Config, ConfigError> {
     Config::from_toml_bytes(path, fs::read(path).expect("config read").as_slice())
 }
 
@@ -100,12 +104,10 @@ fn routing_facts() -> RoutingRequestFacts {
 }
 
 /// A router over the given configuration and durable account rows.
-///
-/// The durable rows carry no attestation, so any attestation the registry
-/// reports must have come from the configuration snapshot.
 fn router_for(config: &Config, rows: &[Account]) -> RoutingRouter {
-    let registry = AccountRegistry::from_config(config, rows, &CredentialStore::default())
-        .expect("registry builds");
+    let credentials = CredentialStore::from_config(config);
+    let registry =
+        AccountRegistry::from_config(config, rows, &credentials).expect("registry builds");
     let mut catalog = ModelCatalogCache::default();
     let mut quotas = Vec::new();
     for identity in registry.all() {
@@ -140,7 +142,7 @@ fn router_for(config: &Config, rows: &[Account]) -> RoutingRouter {
 }
 
 #[test]
-fn an_absent_attestation_key_means_not_approved() {
+fn an_absent_retired_key_is_none_and_is_not_serialized() {
     let directory = tempdir().expect("temporary directory");
     let path = config_path(directory.path(), &config_body("local", ""));
     let config = load(&path).expect("configuration loads");
@@ -149,27 +151,53 @@ fn an_absent_attestation_key_means_not_approved() {
         .into_iter()
         .next()
         .expect("one account");
-    assert!(!configured.redistribution_approved);
+    assert!(configured.retired_redistribution_approved.is_none());
+    let serialized = serde_json::to_string(&config).expect("config serializes");
+    assert!(
+        !serialized.contains("redistribution_approved"),
+        "{serialized}"
+    );
 }
 
 #[test]
-fn an_explicit_attestation_key_parses() {
+fn a_retired_attestation_key_is_tolerated_ignored_and_not_serialized() {
     let directory = tempdir().expect("temporary directory");
     let path = config_path(
         directory.path(),
         &config_body("local", "redistribution_approved = true\n"),
     );
-    let config = load(&path).expect("configuration loads");
+    let config = load(&path).expect("the retired key is tolerated");
     let configured = config
         .all_accounts()
         .into_iter()
         .next()
         .expect("one account");
-    assert!(configured.redistribution_approved);
+    // Presence is all the loader keeps; the value is never read.
+    assert!(configured.retired_redistribution_approved.is_some());
+    let serialized = serde_json::to_string(&config).expect("config serializes");
+    assert!(
+        !serialized.contains("redistribution_approved"),
+        "{serialized}"
+    );
 }
 
 #[test]
-fn a_misspelled_attestation_key_is_rejected() {
+fn a_malformed_retired_attestation_value_is_still_rejected() {
+    let directory = tempdir().expect("temporary directory");
+    let path = config_path(
+        directory.path(),
+        &config_body("local", "redistribution_approved = \"yes\"\n"),
+    );
+    let error = load(&path).expect_err("a malformed retired value is rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("redistribution_approved") || message.contains("invalid type"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_misspelled_account_key_is_rejected() {
     let directory = tempdir().expect("temporary directory");
     let path = config_path(
         directory.path(),
@@ -181,34 +209,47 @@ fn a_misspelled_attestation_key_is_rejected() {
 }
 
 #[test]
-fn a_local_profile_resolves_with_no_attested_account() {
+fn a_local_profile_resolves_with_no_enabled_account() {
     let config = config_with(vec![account("account-a", false)]);
     assert_eq!(resolve("local", &config), Ok(DeploymentProfile::Local));
-    assert_eq!(attested_account_count(&config), 0);
+    assert_eq!(enabled_account_count(&config), 0);
 }
 
 #[test]
-fn an_operator_public_profile_without_attestation_names_the_missing_prerequisite() {
+fn an_operator_public_profile_without_an_enabled_account_names_the_prerequisite() {
     let config = config_with(vec![account("account-a", false)]);
-    let error =
-        resolve("public-invited", &config).expect_err("an unattested public profile fails closed");
-    assert!(matches!(
-        error,
-        DeploymentProfileError::MissingPrerequisite { .. }
-    ));
-    let message = error.to_string();
-    assert!(message.contains("public-invited"), "{message}");
-    assert!(
-        message.contains("redistribution_approved = true"),
-        "{message}"
-    );
-    assert!(message.contains("[[providers.<id>.accounts]]"), "{message}");
-    assert!(!message.contains("account-a"), "{message}");
+    for profile in ["public-invited", "public-paid"] {
+        let error = resolve(profile, &config).expect_err("a public profile fails closed");
+        assert!(matches!(
+            &error,
+            DeploymentProfileError::MissingPrerequisite { prerequisite, .. }
+                if prerequisite.contains("at least one enabled upstream account")
+        ));
+        let message = error.to_string();
+        assert!(message.contains(profile), "{message}");
+        assert!(
+            message.contains("at least one enabled upstream account"),
+            "{message}"
+        );
+        assert!(message.contains("[[providers.<id>.accounts]]"), "{message}");
+        assert!(!message.contains("redistribution_approved"), "{message}");
+        assert!(!message.contains("account-a"), "{message}");
+    }
 }
 
 #[test]
-fn an_attested_paid_profile_without_a_billing_endpoint_names_it() {
-    let config = config_with(vec![account("account-a", true)]);
+fn an_enabled_account_without_attestation_satisfies_the_prerequisite() {
+    let mut config = config_with(vec![account("account-a", true)]);
+    config.registration.enabled = true;
+    config.registration.base_url = "https://pool.example.test".to_owned();
+    config.registration.verification_required = false;
+    assert_eq!(
+        resolve("public-invited", &config),
+        Ok(DeploymentProfile::PublicInvited)
+    );
+
+    // The paid profile passes the account prerequisite and reaches its next
+    // factual prerequisite: the billing endpoint.
     let error = resolve("public-paid", &config).expect_err("a paid profile needs a destination");
     assert_eq!(
         error,
@@ -217,54 +258,33 @@ fn an_attested_paid_profile_without_a_billing_endpoint_names_it() {
             prerequisite: "a valid `[billing].endpoint` HTTPS URL (or loopback HTTP)",
         }
     );
-    let message = error.to_string();
-    assert!(message.contains("public-paid"), "{message}");
-    assert!(message.contains("[billing].endpoint"), "{message}");
-    assert!(!message.contains("account-a"), "{message}");
 }
 
 #[test]
-fn an_attested_but_disabled_account_does_not_satisfy_the_prerequisite() {
-    let mut config = config_with(vec![account("account-a", true)]);
-    config
-        .providers
-        .get_mut("provider-a")
-        .expect("provider")
-        .accounts[0]
-        .enabled = false;
-    assert_eq!(attested_account_count(&config), 0);
-    assert!(matches!(
-        resolve("public-invited", &config),
-        Err(DeploymentProfileError::MissingPrerequisite { .. })
-    ));
-}
-
-#[test]
-fn the_attested_account_count_counts_only_enabled_attested_accounts() {
+fn the_enabled_account_count_counts_only_enabled_accounts() {
     let config = config_with(vec![
         account("a", true),
         account("b", true),
         account("c", false),
     ]);
-    assert_eq!(attested_account_count(&config), 2);
+    assert_eq!(enabled_account_count(&config), 2);
+    assert_eq!(enabled_account_count(&Config::default()), 0);
 }
 
 #[test]
 fn the_precedence_is_unknown_then_local_then_prerequisite() {
-    let attested = config_with(vec![account("account-a", true)]);
-    let unattested = config_with(vec![account("account-a", false)]);
+    let enabled = config_with(vec![account("account-a", true)]);
+    let disabled = config_with(vec![account("account-a", false)]);
     assert!(matches!(
-        resolve("nope", &attested),
+        resolve("nope", &enabled),
         Err(DeploymentProfileError::Unknown { .. })
     ));
-    assert_eq!(resolve("local", &unattested), Ok(DeploymentProfile::Local));
+    assert_eq!(resolve("local", &disabled), Ok(DeploymentProfile::Local));
     assert!(matches!(
-        resolve("public-invited", &unattested),
+        resolve("public-invited", &disabled),
         Err(DeploymentProfileError::MissingPrerequisite { .. })
     ));
-    // An attested account satisfies the attestation arm, so the invited
-    // refusal is now the registration declaration that follows it.
-    let invited = resolve("public-invited", &attested).expect_err("registration is missing");
+    let invited = resolve("public-invited", &enabled).expect_err("registration is missing");
     assert!(matches!(
         invited,
         DeploymentProfileError::MissingPrerequisite { .. }
@@ -276,7 +296,7 @@ fn the_precedence_is_unknown_then_local_then_prerequisite() {
 }
 
 #[test]
-fn the_registry_carries_the_attestation_from_the_configuration_snapshot() {
+fn the_registry_identity_carries_no_attestation_field() {
     let config = config_with(vec![
         account("account-a", true),
         account("account-b", false),
@@ -287,25 +307,48 @@ fn the_registry_carries_the_attestation_from_the_configuration_snapshot() {
     ];
     let registry = AccountRegistry::from_config(&config, &rows, &CredentialStore::default())
         .expect("registry builds");
+    let identity = registry.get("account-a").expect("identity exists");
+    assert!(identity.enabled);
+    assert!(!registry.get("account-b").expect("identity exists").enabled);
+    let serialized = serde_json::to_string(identity).expect("identity serializes");
     assert!(
-        registry
-            .get("account-a")
-            .expect("identity exists")
-            .redistribution_approved
+        !serialized.contains("redistribution_approved"),
+        "{serialized}"
     );
-    assert!(
-        !registry
-            .get("account-b")
-            .expect("identity exists")
-            .redistribution_approved
-    );
-    // The registry still describes the configured topology: an unattested
-    // account is not hidden from health, quota, or the dashboard.
+    // The registry still describes the configured topology: an account is not
+    // hidden from health, quota, or the dashboard.
     assert_eq!(registry.all().count(), 2);
 }
 
 #[test]
-fn an_operator_public_policy_never_offers_an_unattested_candidate() {
+fn an_operator_public_policy_offers_every_enabled_account() {
+    let mut config = config_with(vec![account("account-a", true), account("account-b", true)]);
+    config.deployment.profile = "public-invited".into();
+    let rows = [
+        durable_account(1, "account-a", true),
+        durable_account(2, "account-b", true),
+    ];
+    let router = router_for(&config, &rows);
+    let plan = router.build_routing_plan(&routing_facts());
+    assert_eq!(plan.eligible_account_names.len(), 2, "{plan:?}");
+    assert!(
+        plan.eligible_account_names
+            .contains(&"account-a".to_owned())
+    );
+    assert!(
+        plan.eligible_account_names
+            .contains(&"account-b".to_owned())
+    );
+    assert!(
+        plan.exclusions
+            .iter()
+            .all(|exclusion| exclusion.reason_code != "redistribution_unattested"),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn a_disabled_account_is_still_excluded_for_its_real_reason() {
     let mut config = config_with(vec![
         account("account-a", true),
         account("account-b", false),
@@ -322,40 +365,145 @@ fn an_operator_public_policy_never_offers_an_unattested_candidate() {
         .exclusions
         .iter()
         .find(|exclusion| exclusion.account_name == "account-b")
-        .expect("the unattested account is excluded");
-    assert_eq!(exclusion.reason_code, "redistribution_unattested");
+        .expect("the disabled account is excluded");
+    assert_eq!(exclusion.reason_code, "disabled");
 }
 
 #[test]
-fn a_local_policy_ignores_the_attestation_entirely() {
-    let rows = [
-        durable_account(1, "account-a", true),
-        durable_account(2, "account-b", true),
-    ];
-    let attested = config_with(vec![account("account-a", true), account("account-b", true)]);
-    let plain = config_with(vec![
-        account("account-a", false),
-        account("account-b", false),
-    ]);
-    let attested_plan = router_for(&attested, &rows).build_routing_plan(&routing_facts());
-    let plain_plan = router_for(&plain, &rows).build_routing_plan(&routing_facts());
-    assert_eq!(
-        serde_json::to_string(&attested_plan).expect("plan serializes"),
-        serde_json::to_string(&plain_plan).expect("plan serializes")
+fn a_personal_account_installed_on_a_public_profile_is_eligible() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("config.toml");
+    fs::write(
+        &path,
+        r#"[deployment]
+profile = "public-invited"
+
+[registration]
+enabled = true
+base_url = "https://pool.example.test"
+verification_required = false
+
+[providers.provider-a]
+id = "provider-a"
+base_url = "https://provider-a.invalid/v1"
+protocols = ["openai"]
+
+[providers.provider-a.auth]
+mode = "none"
+
+[[providers.provider-a.accounts]]
+name = "existing"
+"#,
+    )
+    .expect("config written");
+    let env_path = personal_env_path(&path);
+    let env_var = "EGGPOOL_PERSONAL_TEST_KEY";
+    let (rollback, _transition) = install_personal_account_files(
+        &path,
+        &env_path,
+        "opencode-go",
+        "member-account",
+        env_var,
+        "personal-secret-value",
+    )
+    .expect("personal account installs");
+    let config = Config::from_toml(&path).expect("installed config loads");
+    assert!(
+        enabled_account_count(&config) >= 2,
+        "the installed account is enabled"
     );
-    assert_eq!(attested_plan.eligible_account_names.len(), 2);
+    let installed = config
+        .all_accounts()
+        .into_iter()
+        .find(|account| account.name == "member-account")
+        .expect("the personal account is configured");
+    assert!(installed.enabled);
+    assert!(installed.retired_redistribution_approved.is_none());
+
+    let rows = [
+        Account {
+            id: 1,
+            name: "existing".into(),
+            api_key_env: String::new(),
+            enabled: true,
+            weight: 1.0,
+            provider_id: "provider-a".into(),
+        },
+        Account {
+            id: 2,
+            name: "member-account".into(),
+            api_key_env: env_var.into(),
+            enabled: true,
+            weight: 1.0,
+            provider_id: "opencode-go".into(),
+        },
+    ];
+    // The shipped credential resolution path reads the adjacent environment
+    // file the installer wrote.
+    let credentials = CredentialStore::from_config_near(&config, Some(&path));
+    let registry = AccountRegistry::from_config(&config, &rows, &credentials)
+        .expect("registry builds with the installed credential");
+    let identity = registry.get("member-account").expect("identity exists");
+    assert!(identity.enabled);
+    assert!(identity.has_usable_credentials);
+
+    let mut catalog = ModelCatalogCache::default();
+    let mut quotas = Vec::new();
+    for identity in registry.all() {
+        catalog.set_account_provider(&identity.account_name, &identity.provider_id);
+        let mut model = ModelInput::new("model-a");
+        model.protocol = Some("openai".into());
+        model.protocol_source = Some("fixture".into());
+        model.resolution_status = ProtocolResolutionStatus::Resolved;
+        catalog
+            .update_from_account(
+                &identity.account_name,
+                &identity.provider_id,
+                &[model],
+                true,
+                true,
+            )
+            .expect("catalog account");
+        quotas.push(AccountQuota::new(identity.account_name.clone()));
+    }
+    let estimator = QuotaEstimator::new(quotas);
+    let health = HealthManager::new();
+    for identity in registry.all() {
+        health.register_account(identity.account_id, &identity.account_name);
+    }
+    let router = RoutingRouter::new(
+        registry,
+        catalog,
+        estimator,
+        Some(health),
+        EligibilityPolicy::from_config(&config),
+    );
+    let plan = router.build_routing_plan(&routing_facts());
+    assert!(
+        plan.eligible_account_names
+            .contains(&"member-account".to_owned()),
+        "{plan:?}"
+    );
+
+    // The real credential gate still fails closed: without a resolved
+    // credential the enabled personal account cannot enter the registry.
+    let missing = AccountRegistry::from_config(&config, &rows, &CredentialStore::default())
+        .expect_err("a missing credential fails closed");
+    assert!(missing.to_string().contains("member-account"), "{missing}");
+
+    rollback.restore().expect("rollback restores the files");
 }
 
 #[test]
 fn a_refusal_never_echoes_a_credential_or_an_account_name() {
     let mut config = config_with(vec![AccountConfig {
         name: "account-a".into(),
+        enabled: false,
         api_key: Some(SENTINEL_SECRET.into()),
         ..AccountConfig::default()
     }]);
     config.deployment.profile = "public-invited".into();
-    let error =
-        resolve("public-invited", &config).expect_err("an unattested public profile fails closed");
+    let error = resolve("public-invited", &config).expect_err("a public profile fails closed");
     let message = error.to_string();
     assert!(!message.contains(SENTINEL_SECRET), "{message}");
     assert!(!message.contains("account-a"), "{message}");

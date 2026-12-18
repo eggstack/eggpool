@@ -77,7 +77,6 @@ fn public_config() -> Config {
         name: "test-account".to_owned(),
         api_key: Some("test-account-key-12345678".into()),
         enabled: true,
-        redistribution_approved: true,
         weight: 1.0,
         ..AccountConfig::default()
     };

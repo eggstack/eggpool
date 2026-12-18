@@ -1092,16 +1092,6 @@ pub fn disposition_for(path: &str) -> ReloadDisposition {
     if let Some((_, disposition)) = FIELD_DISPOSITIONS.iter().find(|(known, _)| *known == path) {
         return *disposition;
     }
-    // An account leaf that carries an authorization fact cannot take effect
-    // under a running generation: the attestation is captured in the
-    // published generation, exactly like `deployment.profile`. The `accounts.`
-    // prefix arm below would otherwise classify it `Live`, because a path of
-    // the form `accounts.<provider>/<account>.<field>` carries an account id
-    // and can never match an exact row in the table above. Every other
-    // account leaf stays `Live`.
-    if path.starts_with("accounts.") && path.ends_with(".redistribution_approved") {
-        return ReloadDisposition::RestartRequired;
-    }
     for (prefix, disposition) in [
         ("providers.", ReloadDisposition::Live),
         ("accounts.", ReloadDisposition::Live),
