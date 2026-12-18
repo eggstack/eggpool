@@ -143,61 +143,28 @@ pub(super) async fn authenticate(
         let token = token_candidate.map(str::to_owned);
         let required_scope = crate::identity::required_agent_scope(&path);
         let accounting = state.server.accounting_enabled();
-        let read = state
-            .database
-            .call_with_read_kind(
-                crate::db::ReadKind::CredentialAdmission,
-                move |connection| {
-                    let (access_state, principal) =
-                        crate::identity::access_state_and_principal_with(
-                            connection,
-                            token.as_deref(),
-                            |access_state| !legacy_server_key_allowed(Some(access_state)),
-                        )?;
-                    let may_admit = principal.as_ref().is_some_and(|principal| {
-                        principal.user_id.is_some()
-                            && required_scope.is_none_or(|scope| principal.has_scope(scope))
-                    });
-                    let mut admission_facts = None;
-                    let mut admission_read_failed = false;
-                    if may_admit && let Some(service) = model_policy_service.as_ref() {
-                        let certified =
-                            limiter.certify_global_refusal(fairness_policy, Instant::now());
-                        if certified.is_none() {
-                            match crate::request::admission_facts::read_with_connection(
-                                connection,
-                                service,
-                                routing_policy_service.as_ref(),
-                                principal
-                                    .as_ref()
-                                    .and_then(|principal| principal.user_id.as_deref())
-                                    .unwrap_or_default(),
-                                accounting,
-                            ) {
-                                Ok(facts) => admission_facts = Some(facts),
-                                Err(_) => admission_read_failed = true,
-                            }
-                        }
-                    }
-                    Ok((
-                        access_state,
-                        principal,
-                        admission_facts,
-                        admission_read_failed,
-                    ))
-                },
-            )
-            .await;
+        let read = crate::db::domains::admission::credential_admission(
+            &state.database,
+            token,
+            required_scope,
+            model_policy_service,
+            routing_policy_service,
+            fairness_policy,
+            limiter,
+            accounting,
+            |access_state| !legacy_server_key_allowed(Some(access_state)),
+        )
+        .await;
         match read {
-            Ok((access_state, principal, facts, admission_read_failed)) => {
-                prepublication_facts = facts;
-                if admission_read_failed {
+            Ok(read) => {
+                prepublication_facts = read.admission_facts;
+                if read.admission_read_failed {
                     return policy_snapshot_error_response(
                         surface_for_path(&path),
                         crate::coordinator::EndpointError::Internal,
                     );
                 }
-                (access_state, principal)
+                (read.access_state, read.principal)
             }
             Err(_) => return auth_unavailable(),
         }
