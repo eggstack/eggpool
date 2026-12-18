@@ -1,6 +1,6 @@
 # Public Production Milestone 3 — Port identity and control-plane persistence
 
-Status: blocked
+Status: ready
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
