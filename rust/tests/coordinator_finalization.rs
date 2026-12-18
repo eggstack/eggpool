@@ -1067,13 +1067,22 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_waiting_registration_releases_its_claim_and_keeps_the_durable_attempt() {
+async fn cancelled_waiting_registration_is_redriven_to_convergence() {
     // A caller that stops waiting cannot cancel the accepted completion's
-    // durable convergence, and the abandoned registration must release the
-    // account's active-request count instead of consuming it for the life of
-    // the process.
+    // durable convergence. The supervisor re-drives its own command instead
+    // of dropping its claim and leaving the request pending for startup
+    // reconciliation.
+    struct ReleaseBarrier(Option<Arc<Barrier>>);
+    impl Drop for ReleaseBarrier {
+        fn drop(&mut self) {
+            if let Some(barrier) = self.0.take() {
+                barrier.wait();
+            }
+        }
+    }
     let fixture = fixture().await;
     let barrier = Arc::new(Barrier::new(2));
+    let mut barrier_guard = ReleaseBarrier(Some(Arc::clone(&barrier)));
     let entered = Arc::new(AtomicBool::new(false));
     let supervisor =
         FinalizationSupervisor::with_capacity(DurableFinalizer::new(fixture.database.clone()), 1)
@@ -1130,29 +1139,52 @@ async fn cancelled_waiting_registration_releases_its_claim_and_keeps_the_durable
         waiting_task.await.is_err(),
         "the waiting registration was cancelled"
     );
+    assert!(
+        supervisor.snapshot().waiting_registrations >= 1,
+        "the re-drive stays visible to drain across the handoff gap"
+    );
 
+    // The supervisor keeps owning the cancelled completion and re-enters the
+    // wait queue on its own; the account's active count is not released and
+    // the re-drive counts as a second capacity wait.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.capacity_waits == 2 && snapshot.waiting_registrations == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cancelled completion is re-driven into the wait queue");
     let cancelled = supervisor.snapshot();
     assert_eq!(cancelled.abandoned_registrations, 1);
-    assert_eq!(cancelled.waiting_registrations, 0);
-    // Only the held completion keeps its claim; the cancelled wait released
-    // its own.
-    assert_eq!(fixture.router.active_request_count("account-a"), 1);
+    assert_eq!(cancelled.waiting_registrations, 1);
+    assert_eq!(cancelled.capacity_waits, 2);
+    assert_eq!(fixture.router.active_request_count("account-a"), 2);
+    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
+
+    barrier_guard.0 = None;
+    barrier.wait();
+    held_handle.wait().await.expect("held job completes");
+    supervisor
+        .drain_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("re-driven completion converges");
+
+    assert_eq!(
+        request_status(&fixture, abandoned_request).await,
+        "completed"
+    );
+    assert_eq!(fixture.router.active_request_count("account-a"), 0);
     assert!(
         matches!(
             abandoned_claim.release_active_claim(),
             Ok(ClaimTransition::AlreadyTransitioned)
         ),
-        "the cancelled registration released its claim"
+        "the re-driven completion released its claim once"
     );
-    // The durable request is untouched and stays reconcilable.
-    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
-
-    barrier.wait();
-    held_handle.wait().await.expect("held job completes");
-    supervisor.drain().await;
-    assert_eq!(supervisor.snapshot().active_jobs, 0);
-    assert_eq!(fixture.router.active_request_count("account-a"), 0);
-    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
     fixture.database.close().await.expect("database closes");
 }
 

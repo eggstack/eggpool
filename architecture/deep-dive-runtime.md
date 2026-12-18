@@ -57,7 +57,7 @@ Shutdown starts with quiesce (`ServerRuntimeHandle::request_shutdown`, `rust/src
 
 ## Recovery and diagnostics
 
-Startup reconciliation is a one-shot bounded repair (`rust/src/runtime_lifecycle/recovery.rs:57`, max 1024 passes) of unfinished request, attempt, and reservation rows; it never resurrects routing, quota, health, wire, or supervisor state. `eggpool status` / `GET /api/status` expose the compact health snapshot; `eggpool runtime-status --json` and `GET /api/stats/runtime` expose the bounded redacted topology above. Diagnostics observe; they are never a second runtime authority.
+Startup reconciliation is a one-shot bounded repair (`rust/src/runtime_lifecycle/recovery.rs:57`, max 1024 passes) of unfinished request, attempt, and reservation rows; it never resurrects routing, quota, health, wire, or supervisor state. Within a live process, a cancelled finalization waiter is re-driven by `FinalizationSupervisor` rather than abandoned, and no new scheduler task or reconciliation cadence is added. `eggpool status` / `GET /api/status` expose the compact health snapshot; `eggpool runtime-status --json` and `GET /api/stats/runtime` expose the bounded redacted topology above. Diagnostics observe; they are never a second runtime authority.
 
 ## Invariants
 

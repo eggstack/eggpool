@@ -173,17 +173,27 @@ adapts the response, and converges durable state.
   accepted completion waits for a released slot and re-checks duplicate and
   compatibility under the jobs lock, so a burst above capacity converges on
   the live instance rather than being refused. The waiting command owns its
-  finalization inputs; a cancellation or shutdown before admission releases
-  the selection claim, states that the durable attempt remains for startup
-  reconciliation, and never logs the completion as lost. `SupervisorSnapshot`
+  finalization inputs; if the caller stops waiting (cancellation, disconnect,
+  or shutdown) before admission, the guard re-drives the same command through
+  the supervisor and stays visible in `waiting_registrations` across the
+  handoff, so its durable request still converges and its claim is released
+  exactly once. Only when no runtime context exists does the guard release
+  the selection claim and leave the durable attempt for startup
+  reconciliation; the completion is never logged as lost. `SupervisorSnapshot`
   carries the bounded secret-free counters (`active_jobs`,
   `waiting_registrations`, `capacity_waits`, `abandoned_registrations`,
   `refused_registrations`, `failed_jobs`), and a capacity wave emits one
   structured warning with scalar fields only.
   `DurableFinalizer::finalize_request` vs `finalize_failed_attempt` separate
-  terminal from retry-cleanup convergence. `CrashReconciler::reconcile_once`
-  converges crash leftovers to interrupted/released without replay or
-  double-charge.
+  terminal from retry-cleanup convergence. Every admitted finite or streaming
+  request reaches one terminal state and one settlement/reservation
+  disposition across normal completion, disconnect, cancellation, upstream
+  error/timeout, backpressure, and cancellation racing finalization. A live
+  finalizer write that exhausts its bounded retries records the failure and
+  leaves the durable pending row and active reservation reachable; no accepted
+  command is dropped before admission. `CrashReconciler::reconcile_once`
+  converges those leftovers and crash state at startup to
+  interrupted/released without replay or double-charge.
 - A terminal detail is sanitized once, in `coordinator/finalization.rs`, before
   it is bound into a durable statement: control characters other than newline
   and tab are dropped, the value is capped at 512 characters, and
