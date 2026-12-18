@@ -9,10 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sha2::{Digest, Sha256};
-use thiserror::Error;
-use tokio_rusqlite::rusqlite::{self, OptionalExtension};
-
 use crate::{
     config_reload_policy::ConfigTransition,
     db::{Database, DatabaseError},
@@ -21,6 +17,8 @@ use crate::{
         install_personal_account_files, omit_personal_account_files,
     },
 };
+use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PersonalUpstreamError {
@@ -139,15 +137,7 @@ pub fn personal_env_path(config_path: &Path) -> PathBuf {
 }
 
 pub async fn instance_grant(database: &Database) -> Result<GrantEffect, PersonalUpstreamError> {
-    let effect = database
-        .call(|connection| {
-            connection.query_row(
-                "SELECT effect FROM personal_upstream_grants WHERE scope = 'instance' AND user_id = ''",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-        })
-        .await?;
+    let effect = crate::db::domains::personal_upstream::instance_grant(database).await?;
     Ok(GrantEffect::parse(&effect).unwrap_or(GrantEffect::Deny))
 }
 
@@ -155,24 +145,9 @@ pub async fn effective_grant(
     database: &Database,
     user_id: &str,
 ) -> Result<GrantEffect, PersonalUpstreamError> {
-    let user_id = user_id.to_owned();
-    let stored = database
-        .call(move |connection| {
-            let user: Option<String> = connection
-                .query_row(
-                    "SELECT effect FROM personal_upstream_grants WHERE scope = 'user' AND user_id = ?1",
-                    [&user_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let instance: String = connection.query_row(
-                "SELECT effect FROM personal_upstream_grants WHERE scope = 'instance' AND user_id = ''",
-                [],
-                |row| row.get(0),
-            )?;
-            Ok((user, instance))
-        })
-        .await?;
+    let stored =
+        crate::db::domains::personal_upstream::effective_grant(database, user_id.to_owned())
+            .await?;
     let effect = match stored.0.as_deref().and_then(GrantEffect::parse) {
         Some(GrantEffect::Inherit) | None => {
             GrantEffect::parse(&stored.1).unwrap_or(GrantEffect::Deny)
@@ -189,18 +164,9 @@ pub async fn stored_user_grant(
     database: &Database,
     user_id: &str,
 ) -> Result<GrantEffect, PersonalUpstreamError> {
-    let user_id = user_id.to_owned();
-    let stored = database
-        .call(move |connection| {
-            connection
-                .query_row(
-                    "SELECT effect FROM personal_upstream_grants WHERE scope = 'user' AND user_id = ?1",
-                    [&user_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-        })
-        .await?;
+    let stored =
+        crate::db::domains::personal_upstream::stored_user_grant(database, user_id.to_owned())
+            .await?;
     Ok(stored
         .as_deref()
         .and_then(GrantEffect::parse)
@@ -217,7 +183,21 @@ pub async fn set_instance_grant(
             "instance grant must be allow or deny".into(),
         ));
     }
-    write_grant(database, actor_id, "instance", "", effect, "instance").await
+    match crate::db::domains::personal_upstream::set_instance_grant(
+        database,
+        actor_id.to_owned(),
+        effect.as_str().to_owned(),
+    )
+    .await?
+    {
+        crate::db::domains::personal_upstream::GrantWriteOutcome::Saved => Ok(()),
+        crate::db::domains::personal_upstream::GrantWriteOutcome::AdministratorRequired => {
+            Err(PersonalUpstreamError::AdministratorRequired)
+        }
+        crate::db::domains::personal_upstream::GrantWriteOutcome::UserNotFound => {
+            Err(PersonalUpstreamError::UserNotFound)
+        }
+    }
 }
 
 pub async fn set_user_grant(
@@ -231,83 +211,40 @@ pub async fn set_user_grant(
             "user grant must be allow, deny, or inherit".into(),
         ));
     }
-    write_grant(database, actor_id, "user", user_id, effect, user_id).await
-}
-
-async fn write_grant(
-    database: &Database,
-    actor_id: &str,
-    scope: &str,
-    user_id: &str,
-    effect: GrantEffect,
-    audit_target: &str,
-) -> Result<(), PersonalUpstreamError> {
-    let actor_id = actor_id.to_owned();
-    let scope = scope.to_owned();
-    let user_id = user_id.to_owned();
-    let audit_target = audit_target.to_owned();
-    let effect_text = effect.as_str().to_owned();
-    database
-        .with_transaction(move |connection| {
-            if !actor_is_admin(connection, &actor_id)? {
-                return Ok(Err(PersonalUpstreamError::AdministratorRequired));
-            }
-            if scope == "user" && !user_exists(connection, &user_id)? {
-                return Ok(Err(PersonalUpstreamError::UserNotFound));
-            }
-            connection.execute(
-                "INSERT INTO personal_upstream_grants(scope, user_id, effect, updated_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)
-                 ON CONFLICT(scope, user_id) DO UPDATE SET
-                    effect = excluded.effect,
-                    updated_by = excluded.updated_by,
-                    updated_at = CURRENT_TIMESTAMP",
-                (&scope, &user_id, &effect_text, &actor_id),
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id)
-                 VALUES (?1, 'upstream_grant', 'user', ?2)",
-                (&actor_id, &audit_target),
-            )?;
-            Ok(Ok(()))
-        })
-        .await??;
-    Ok(())
+    match crate::db::domains::personal_upstream::set_user_grant(
+        database,
+        actor_id.to_owned(),
+        user_id.to_owned(),
+        effect.as_str().to_owned(),
+    )
+    .await?
+    {
+        crate::db::domains::personal_upstream::GrantWriteOutcome::Saved => Ok(()),
+        crate::db::domains::personal_upstream::GrantWriteOutcome::AdministratorRequired => {
+            Err(PersonalUpstreamError::AdministratorRequired)
+        }
+        crate::db::domains::personal_upstream::GrantWriteOutcome::UserNotFound => {
+            Err(PersonalUpstreamError::UserNotFound)
+        }
+    }
 }
 
 pub async fn list_bindings(
     database: &Database,
     user_id: Option<&str>,
 ) -> Result<Vec<PersonalBinding>, PersonalUpstreamError> {
-    let user_id = user_id.map(str::to_owned);
-    let rows = database
-        .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT provider_id, account_name, user_id, state
-                 FROM personal_upstream_bindings
-                 WHERE (?1 IS NULL OR user_id = ?1)
-                 ORDER BY provider_id, account_name",
-            )?;
-            let mapped = statement.query_map([&user_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            mapped.collect::<Result<Vec<_>, _>>()
-        })
-        .await?;
+    let rows =
+        crate::db::domains::personal_upstream::list_bindings(database, user_id.map(str::to_owned))
+            .await?;
     Ok(rows
         .into_iter()
-        .map(|(provider_id, account_name, user_id, state)| {
-            let env_var = upstream_env_var(&provider_id, &account_name);
+        .map(|row| {
+            let env_var = upstream_env_var(&row.provider_id, &row.account_name);
             PersonalBinding {
-                provider_id,
-                account_name,
-                user_id,
-                state,
+                provider_id: row.provider_id,
+                account_name: row.account_name,
+                user_id: row.user_id,
+                state: row.state,
                 env_var,
             }
         })
@@ -317,27 +254,12 @@ pub async fn list_bindings(
 pub async fn load_snapshot(
     database: &Database,
 ) -> Result<PersonalUpstreamSnapshot, PersonalUpstreamError> {
-    let rows = database
-        .call(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT provider_id, account_name, user_id, state FROM personal_upstream_bindings",
-            )?;
-            let mapped = statement.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            mapped.collect::<Result<Vec<_>, _>>()
-        })
-        .await?;
+    let rows = crate::db::domains::personal_upstream::load_snapshot(database).await?;
     let mut bindings = BTreeMap::new();
-    for (provider_id, account_name, user_id, state) in rows {
-        let key = (provider_id, account_name);
-        let next = match state.as_str() {
-            "active" => BindingState::Active(user_id),
+    for row in rows {
+        let key = (row.provider_id, row.account_name);
+        let next = match row.state.as_str() {
+            "active" => BindingState::Active(row.user_id),
             "withdrawn" => BindingState::Withdrawn,
             _ => BindingState::Ambiguous,
         };
@@ -571,23 +493,14 @@ async fn authorize(
     user_id: &str,
     require_self_service: bool,
 ) -> Result<(), PersonalUpstreamError> {
-    let actor_id = actor_id.to_owned();
-    let user_id_owned = user_id.to_owned();
-    let (admin, actor_is_user, active) = database
-        .call(move |connection| {
-            Ok((
-                actor_is_admin(connection, &actor_id)?,
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND id = ?2 AND state = 'active')",
-                    (&actor_id, &user_id_owned),
-                    |row| row.get::<_, bool>(0),
-                )?,
-                user_exists(connection, &user_id_owned)?,
-            ))
-        })
-        .await?;
+    let facts = crate::db::domains::personal_upstream::authorization_facts(
+        database,
+        actor_id.to_owned(),
+        user_id.to_owned(),
+    )
+    .await?;
     if require_self_service {
-        if !actor_is_user {
+        if !facts.actor_is_active_user {
             return Err(PersonalUpstreamError::GrantDenied);
         }
         let effect = effective_grant(database, user_id).await?;
@@ -596,32 +509,13 @@ async fn authorize(
         }
         return Ok(());
     }
-    if !admin {
+    if !facts.administrator {
         return Err(PersonalUpstreamError::AdministratorRequired);
     }
-    if !active {
+    if !facts.target_exists {
         return Err(PersonalUpstreamError::UserNotFound);
     }
     Ok(())
-}
-
-fn actor_is_admin(
-    connection: &rusqlite::Connection,
-    actor_id: &str,
-) -> Result<bool, rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-        [actor_id],
-        |row| row.get(0),
-    )
-}
-
-fn user_exists(connection: &rusqlite::Connection, user_id: &str) -> Result<bool, rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)",
-        [user_id],
-        |row| row.get(0),
-    )
 }
 
 async fn name_is_bound(
@@ -629,20 +523,12 @@ async fn name_is_bound(
     provider_id: &str,
     account_name: &str,
 ) -> Result<bool, PersonalUpstreamError> {
-    let provider_id = provider_id.to_owned();
-    let account_name = account_name.to_owned();
-    Ok(database
-        .call(move |connection| {
-            connection.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM personal_upstream_bindings
-                    WHERE account_name = ?1 OR (provider_id = ?2 AND account_name = ?1)
-                 )",
-                (&account_name, &provider_id),
-                |row| row.get(0),
-            )
-        })
-        .await?)
+    Ok(crate::db::domains::personal_upstream::name_is_bound(
+        database,
+        provider_id.to_owned(),
+        account_name.to_owned(),
+    )
+    .await?)
 }
 
 async fn binding_is_active(
@@ -651,21 +537,13 @@ async fn binding_is_active(
     account_name: &str,
     user_id: &str,
 ) -> Result<bool, PersonalUpstreamError> {
-    let provider_id = provider_id.to_owned();
-    let account_name = account_name.to_owned();
-    let user_id = user_id.to_owned();
-    Ok(database
-        .call(move |connection| {
-            connection.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM personal_upstream_bindings
-                    WHERE provider_id = ?1 AND account_name = ?2 AND user_id = ?3 AND state = 'active'
-                 )",
-                (&provider_id, &account_name, &user_id),
-                |row| row.get(0),
-            )
-        })
-        .await?)
+    Ok(crate::db::domains::personal_upstream::binding_is_active(
+        database,
+        provider_id.to_owned(),
+        account_name.to_owned(),
+        user_id.to_owned(),
+    )
+    .await?)
 }
 
 async fn insert_binding(
@@ -677,28 +555,16 @@ async fn insert_binding(
     state: &str,
     action: &str,
 ) -> Result<(), PersonalUpstreamError> {
-    let actor_id = actor_id.to_owned();
-    let user_id = user_id.to_owned();
-    let provider_id = provider_id.to_owned();
-    let account_name = account_name.to_owned();
-    let state = state.to_owned();
-    let action = action.to_owned();
-    database
-        .with_transaction(move |connection| {
-            connection.execute(
-                "INSERT INTO personal_upstream_bindings(
-                    provider_id, account_name, user_id, state, actor_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                (&provider_id, &account_name, &user_id, &state, &actor_id),
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id)
-                 VALUES (?1, ?2, 'account', ?3)",
-                (&actor_id, &action, &account_name),
-            )?;
-            Ok(())
-        })
-        .await?;
+    crate::db::domains::personal_upstream::insert_binding(
+        database,
+        actor_id.to_owned(),
+        user_id.to_owned(),
+        provider_id.to_owned(),
+        account_name.to_owned(),
+        state.to_owned(),
+        action.to_owned(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -708,25 +574,13 @@ async fn withdraw_binding(
     provider_id: &str,
     account_name: &str,
 ) -> Result<(), PersonalUpstreamError> {
-    let actor_id = actor_id.to_owned();
-    let provider_id = provider_id.to_owned();
-    let account_name = account_name.to_owned();
-    database
-        .with_transaction(move |connection| {
-            connection.execute(
-                "UPDATE personal_upstream_bindings
-                 SET state = 'withdrawn', actor_id = ?1, updated_at = CURRENT_TIMESTAMP
-                 WHERE provider_id = ?2 AND account_name = ?3 AND state = 'active'",
-                (&actor_id, &provider_id, &account_name),
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id)
-                 VALUES (?1, 'upstream_remove', 'account', ?2)",
-                (&actor_id, &account_name),
-            )?;
-            Ok(())
-        })
-        .await?;
+    crate::db::domains::personal_upstream::withdraw_binding(
+        database,
+        actor_id.to_owned(),
+        provider_id.to_owned(),
+        account_name.to_owned(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -735,29 +589,11 @@ async fn delete_binding(
     provider_id: &str,
     account_name: &str,
 ) -> Result<(), PersonalUpstreamError> {
-    let provider_id = provider_id.to_owned();
-    let account_name = account_name.to_owned();
-    database
-        .call(move |connection| {
-            connection.execute(
-                "DELETE FROM personal_upstream_bindings WHERE provider_id = ?1 AND account_name = ?2",
-                (&provider_id, &account_name),
-            )?;
-            Ok(())
-        })
-        .await?;
-    Ok(())
-}
-
-pub fn withdraw_user_bindings(
-    connection: &rusqlite::Connection,
-    user_id: &str,
-) -> Result<(), rusqlite::Error> {
-    connection.execute(
-        "UPDATE personal_upstream_bindings
-         SET state = 'withdrawn', updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = ?1 AND state = 'active'",
-        [user_id],
-    )?;
+    crate::db::domains::personal_upstream::delete_binding(
+        database,
+        provider_id.to_owned(),
+        account_name.to_owned(),
+    )
+    .await?;
     Ok(())
 }

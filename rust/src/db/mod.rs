@@ -34,6 +34,7 @@ pub use contract::{
     PersistenceError, SqlitePersistence, SystemClock, TimeError, UtcTimestamp, UtcWindow,
 };
 pub use domains::accounts::AccountRepository;
+pub use domains::request::{Request, RequestRepository};
 pub use migrations::{Migration, MigrationRunner, MigrationState};
 pub use repositories::{
     Account, AccountConfig, AccountModelSupport, CatalogModel, CatalogModelWrite,
@@ -41,9 +42,8 @@ pub use repositories::{
     CatalogRepository, DashboardAccountRow, DashboardCacheSummary, DashboardData,
     DashboardEventRow, DashboardModelRow, DashboardRepository, DashboardRequestRow,
     DashboardRetryRow, DashboardRoutingRow, DashboardSummary, DashboardTimeseriesRow, Model,
-    ModelRepository, Ping, PingRepository, ProviderModelMetadata, ProviderModelWrite, Request,
-    RequestRepository, UsageRollupRepository, UsageSummary, UsageWindowRepository,
-    UsageWindowSnapshot,
+    ModelRepository, Ping, PingRepository, ProviderModelMetadata, ProviderModelWrite,
+    UsageRollupRepository, UsageSummary, UsageWindowRepository, UsageWindowSnapshot,
 };
 pub use schema_manifest::{
     BackendScope, CheckManifest, ColumnManifest, ForeignKeyManifest, IndexManifest, LogicalType,

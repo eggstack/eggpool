@@ -38,7 +38,6 @@ ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "operations/metrics.rs": (4, 1),
     "operations/model_info_facts.rs": (10, 9),
     "operations/terminal.rs": (3, 0),
-    "personal_upstream.rs": (19, 6),
     "public_offering.rs": (6, 11),
     "public_site_content.rs": (19, 19),
     "public_site_docs.rs": (1, 0),
@@ -132,6 +131,40 @@ def test_boundary_guard_fails_on_reintroduced_sql_in_a_ported_module() -> None:
             {
                 relative: (
                     'pub fn query() { let _ = "SELECT * FROM users"; }\n'
+                    "use tokio_rusqlite::Connection;\n"
+                )
+            }
+        )
+        assert offenders == [f"{relative} adds SQL/driver use outside the adapter"]
+
+
+PORTED_M004_MODULES = (
+    "user_budget.rs",
+    "instance_budget.rs",
+    "commercial_plan.rs",
+    "billing/funding_source.rs",
+    "request/admission_facts.rs",
+    "billing/delivery.rs",
+    "billing/ledger.rs",
+    "billing/mod.rs",
+    "billing/payments.rs",
+    "billing/tariff.rs",
+    "coordinator/endpoints.rs",
+    "coordinator/finalization.rs",
+    "coordinator/publication.rs",
+    "coordinator/reconciliation.rs",
+    "personal_upstream.rs",
+)
+
+
+def test_boundary_guard_fails_on_reintroduced_sql_in_m004_ported_modules() -> None:
+    assert len(PORTED_M004_MODULES) == 15
+    assert not (set(PORTED_M004_MODULES) & set(ALLOWED_UNPORTED))
+    for relative in PORTED_M004_MODULES:
+        offenders = _violations(
+            {
+                relative: (
+                    'pub fn query() { let _ = "SELECT * FROM requests"; }\n'
                     "use tokio_rusqlite::Connection;\n"
                 )
             }
