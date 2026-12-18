@@ -57,7 +57,6 @@ ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "public_site_content.rs": (19, 19),
     "public_site_docs.rs": (1, 0),
     "public_stats.rs": (10, 3),
-    "registration.rs": (52, 4),
     "reload.rs": (9, 14),
     "request/admission_facts.rs": (2, 2),
     "runtime.rs": (1, 0),
