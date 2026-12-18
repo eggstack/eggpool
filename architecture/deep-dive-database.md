@@ -6,7 +6,64 @@ The completed control/projection storage investigation, including the schema-54 
 
 ## Ownership
 
-`rust/src/db/` is the five-file persistence boundary: `connection.rs` (serialized `Database` gate, caller-owned transactions), `migrations.rs` (checksum-validated runner), `repositories.rs` (typed account/catalog/model/request/ping/dashboard/usage access), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
+`rust/src/db/` owns persistence: `connection.rs` (the serialized `Database` gate and caller-owned transactions), `migrations.rs` (checksum-validated runner), `repositories.rs` (typed account/catalog/model/request/ping/dashboard/usage access), `contract/` (the backend-neutral persistence contract and SQLite adapter), `schema_manifest.rs` (the logical schema authority and live validator), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
+
+## Shared persistence contract and schema authority (public-production M002)
+
+ADR-0042 is accepted. `rust/src/db/contract/` is the backend-neutral
+persistence boundary used by future domain ports: `error.rs` owns the neutral
+error taxonomy (`closed`, `read-only`, `not found`, `conflict`, `constraint`,
+`busy`, `migration`, `unavailable`, `integrity`, and backend cause),
+`capabilities.rs` declares SQLite maintenance, shared coordination, and the
+database clock, `clock.rs` makes UTC instants and half-open windows explicit,
+and `operation.rs` defines typed operations with concurrency requirements.
+`sqlite.rs` implements the contract over the existing `Database` and
+`AccountRepository`; it adds no second connection, pool, transaction path, or
+schema. Existing `Database` callers remain compatibility wrappers during the
+M003-M005 port, and no new domain SQL or driver import may enter outside
+`rust/src/db/`. `tests/tooling/test_persistence_boundary.py` holds the
+explicit unported-module allowance and fails on a new offender or a higher
+count; M003-M005 shrink that allowance by domain.
+
+`rust/assets/db/schema_manifest.json` is the one logical schema authority for
+the v87 schema: every table, column, logical type, nullability, primary key,
+unique constraint, explicit index, CHECK expression, foreign key, and
+observable trigger effect, tagged with its backend scope (`shared`, `sqlite`
+for the current SQLite trigger mechanisms, or a future `postgresql`). The
+validator in `rust/src/db/schema_manifest.rs` introspects the live SQLite
+schema through `PRAGMA`/sqlite_master and fails closed on table, column,
+logical-type, nullability, key, unique, check, index, foreign-key, or
+trigger-effect drift; `validate_live_schema` also checks the 87-entry
+migration checksum authority and requires manifest head 87. Trigger effects are
+recorded as structured behavioral expectations (for example a conditional
+revision increment or a cache add) plus the dialect-owned mechanism, never as
+copied trigger SQL. The manifest carries no secrets or runtime data.
+
+Logical type mapping is backend-neutral: SQLite `INTEGER` maps to signed
+64-bit `integer` unless an explicit `col IN (0,1)` CHECK maps it to
+`boolean`; `REAL` maps to `real`; `TEXT` maps to `text`, with a
+`*_json` name mapping to `json` parsed in Rust; `TIMESTAMP` maps to UTC
+`timestamp` (`TEXT` UTC instants included); and `BLOB` maps to `blob`.
+PostgreSQL later maps these to `BIGINT`/`INTEGER`, `DOUBLE PRECISION`,
+`TEXT`, `BYTEA`, `BOOLEAN`, `TIMESTAMPTZ`, and `JSONB` or JSON text
+with the same Rust-side parsing; SQLite remains the only live backend in M002.
+
+Every operation that checks then mutates state must be one typed atomic command
+with its locking or constraint requirement declared in `operation.rs`; a caller
+must not split a read and a write across separate contract calls. SQLite's
+single serialized gate is not proof for PostgreSQL: M006 must run the same
+contract suite over independent concurrent sessions. The suite lives in
+`rust/tests/persistence_contract.rs`, is generic over a `ContractFixture`,
+covers logical values, null versus empty string, booleans, UTC boundaries,
+integer bounds, text/blob fidelity, unique/check/foreign-key constraints,
+generated ids, commit/rollback, idempotent conflict, trigger effects, and typed
+account operations, and includes a deliberately broken fixture that must fail.
+
+Future schema evolution under ADR-0042 updates this manifest and adds an
+append-only SQLite migration plus its paired PostgreSQL migration; the
+PostgreSQL baseline is v87. Migrations v1-v87 and `checksums.json` remain
+immutable, and no schema, config leaf, dependency, or runtime behavior changes
+in M002.
 
 ## Connection and gate
 

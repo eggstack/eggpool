@@ -134,6 +134,14 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   parseable but inert; the stored mode drives discovery. Do not add rank,
   window, or capacity columns without their milestone.
 
+- The shared persistence contract lives in `rust/src/db/contract/` and the
+  schema authority is `rust/assets/db/schema_manifest.json` validated by
+  `db::schema_manifest`; domain modules call typed operations, and only
+  `rust/src/db/` adapters may import a driver or embed SQL. `tests/tooling/test_persistence_boundary.py`
+  enforces the shrinking unported-module allowance. Existing `Database`
+  compatibility wrappers stay through the M003-M005 domain ports. Never change
+  schema, migrations, or the trigger-effect manifest without the ADR-0042
+  paired-migration rule.
 - `rust/src/config_reload_policy.rs::classify_transition` is the only
   reload-vs-restart authority. Mutation paths classify before atomic replace;
   server `rehash` reclassifies before publication. Mixed changes are wholly
