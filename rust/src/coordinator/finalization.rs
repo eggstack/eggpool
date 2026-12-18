@@ -817,7 +817,7 @@ impl DurableFinalizer {
                 .or(budget_usage.input_tokens)
                 .and_then(|value| i64::try_from(value).ok())
                 .unwrap_or_default();
-            crate::user_budget::record_attempt_and_maybe_settle(
+            crate::db::domains::user_budget::record_attempt_and_maybe_settle(
                 connection,
                 crate::user_budget::BudgetAttemptSettlement {
                     request_id: identity.db_request_id,
@@ -842,7 +842,7 @@ impl DurableFinalizer {
             // Instance-global settlement folds the same attempt facts and is
             // a no-op when the request never took an instance hold, so
             // rule-free and unattributed requests keep their existing shape.
-            crate::instance_budget::record_attempt_and_maybe_settle(
+            crate::db::domains::instance_budget::record_attempt_and_maybe_settle(
                 connection,
                 crate::user_budget::BudgetAttemptSettlement {
                     request_id: identity.db_request_id,

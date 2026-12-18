@@ -5,7 +5,10 @@
 
 pub mod accounts;
 pub mod admission;
+pub mod commercial_plan;
+pub mod funding_source;
 pub mod identity;
+pub mod instance_budget;
 pub mod lifecycle;
 pub mod model_policy;
 pub mod operator;
@@ -14,3 +17,4 @@ pub mod reload;
 pub mod routing_policy;
 pub mod security_events;
 pub mod session;
+pub mod user_budget;

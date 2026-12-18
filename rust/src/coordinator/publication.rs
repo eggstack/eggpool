@@ -857,7 +857,7 @@ impl PublicationService {
                         }
                     }
                     if attribution.user_id.is_some() {
-                        let (retry_check, retry_hold) = crate::user_budget::check_retry(
+                        let (retry_check, retry_hold) = crate::db::domains::user_budget::check_retry(
                             connection,
                             request_id,
                             projected_tokens,
@@ -873,7 +873,7 @@ impl PublicationService {
                             }
                             crate::user_budget::BudgetCheck::Allowed => {}
                         }
-                        crate::user_budget::extend_reservation(
+                        crate::db::domains::user_budget::extend_reservation(
                             connection,
                             request_id,
                             retry_hold.tokens,
@@ -885,7 +885,7 @@ impl PublicationService {
                     // instance hold skip this path entirely.
                     {
                         let (instance_check, instance_hold) =
-                            crate::instance_budget::check_retry(
+                            crate::db::domains::instance_budget::check_retry(
                                 connection,
                                 request_id,
                                 projected_tokens,
@@ -902,7 +902,7 @@ impl PublicationService {
                             crate::user_budget::BudgetCheck::Allowed => {}
                         }
                         if let Some(hold) = instance_hold {
-                            crate::instance_budget::extend_reservation(
+                            crate::db::domains::instance_budget::extend_reservation(
                                 connection,
                                 request_id,
                                 hold.tokens,
@@ -937,7 +937,7 @@ impl PublicationService {
                 }
 
                 let budget_hold = if let Some(user_id) = attribution.user_id.as_deref() {
-                    let (check, permit, hold) = crate::user_budget::check_initial(
+                    let (check, permit, hold) = crate::db::domains::user_budget::check_initial(
                         connection,
                         user_id,
                         &model_id,
@@ -963,7 +963,7 @@ impl PublicationService {
                 // switch can bypass a shared ceiling. With no matching
                 // instance rule this takes no hold and writes no rows.
                 let instance_hold = {
-                    let (check, permit, hold) = crate::instance_budget::check_initial(
+                    let (check, permit, hold) = crate::db::domains::instance_budget::check_initial(
                         connection,
                         &model_id,
                         projected_tokens,
@@ -1079,7 +1079,7 @@ impl PublicationService {
                 // reservation, whatever source funded it, and still inside the
                 // admission transaction, so a refusal leaves no row.
                 if let Some(user_id) = attribution.user_id.as_deref()
-                    && crate::user_budget::profile_concurrency_exceeded(
+                    && crate::db::domains::user_budget::profile_concurrency_exceeded(
                         connection,
                         user_id,
                         resolved_rate_tier.max_concurrent.map(i64::from),
@@ -1141,7 +1141,7 @@ impl PublicationService {
                 if let (Some(user_id), Some((permit, hold))) =
                     (attribution.user_id.as_deref(), budget_hold.as_ref())
                 {
-                    crate::user_budget::insert_reservation(
+                    crate::db::domains::user_budget::insert_reservation(
                         connection,
                         crate::user_budget::BudgetReservationSpec {
                             request_id,
@@ -1156,7 +1156,7 @@ impl PublicationService {
                     )?;
                 }
                 if let Some((permit, hold)) = instance_hold.as_ref() {
-                    crate::instance_budget::insert_reservation(
+                    crate::db::domains::instance_budget::insert_reservation(
                         connection,
                         crate::instance_budget::InstanceReservationSpec {
                             request_id,

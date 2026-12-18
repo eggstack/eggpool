@@ -32,19 +32,16 @@ DRIVER = re.compile(r"(?<![A-Za-z0-9_])(?:rusqlite|tokio_rusqlite)(?![A-Za-z0-9_
 # higher count fails; porting removes entries in later milestones.
 ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "billing/delivery.rs": (13, 1),
-    "billing/funding_source.rs": (1, 2),
     "billing/ledger.rs": (32, 13),
     "billing/mod.rs": (16, 3),
     "billing/payments.rs": (20, 5),
     "billing/tariff.rs": (9, 4),
     "catalog/reads.rs": (2, 6),
-    "commercial_plan.rs": (24, 15),
     "coordinator/endpoints.rs": (2, 6),
     "coordinator/finalization.rs": (8, 7),
     "coordinator/publication.rs": (13, 7),
     "coordinator/reconciliation.rs": (13, 0),
     "health/repository.rs": (12, 5),
-    "instance_budget.rs": (22, 17),
     "operations/backup.rs": (3, 1),
     "operations/config_mutation.rs": (2, 0),
     "operations/metrics.rs": (4, 1),
@@ -55,11 +52,9 @@ ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "public_site_content.rs": (19, 19),
     "public_site_docs.rs": (1, 0),
     "public_stats.rs": (10, 3),
-    "request/admission_facts.rs": (2, 2),
     "runtime.rs": (1, 0),
     "server/dashboard/tests.rs": (9, 1),
     "server/public_site.rs": (0, 1),
-    "user_budget.rs": (37, 33),
 }
 
 
