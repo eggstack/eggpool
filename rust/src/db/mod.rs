@@ -33,12 +33,13 @@ pub use contract::{
     LockingRequirement, OperationKind, OperationSpec, Persistence, PersistenceCapabilities,
     PersistenceError, SqlitePersistence, SystemClock, TimeError, UtcTimestamp, UtcWindow,
 };
+pub use domains::accounts::AccountRepository;
 pub use migrations::{Migration, MigrationRunner, MigrationState};
 pub use repositories::{
-    Account, AccountConfig, AccountModelSupport, AccountRepository, CatalogModel,
-    CatalogModelWrite, CatalogPersistenceBatch, CatalogPingWrite, CatalogRefreshState,
-    CatalogRefreshWrite, CatalogRepository, DashboardAccountRow, DashboardCacheSummary,
-    DashboardData, DashboardEventRow, DashboardModelRow, DashboardRepository, DashboardRequestRow,
+    Account, AccountConfig, AccountModelSupport, CatalogModel, CatalogModelWrite,
+    CatalogPersistenceBatch, CatalogPingWrite, CatalogRefreshState, CatalogRefreshWrite,
+    CatalogRepository, DashboardAccountRow, DashboardCacheSummary, DashboardData,
+    DashboardEventRow, DashboardModelRow, DashboardRepository, DashboardRequestRow,
     DashboardRetryRow, DashboardRoutingRow, DashboardSummary, DashboardTimeseriesRow, Model,
     ModelRepository, Ping, PingRepository, ProviderModelMetadata, ProviderModelWrite, Request,
     RequestRepository, UsageRollupRepository, UsageSummary, UsageWindowRepository,
