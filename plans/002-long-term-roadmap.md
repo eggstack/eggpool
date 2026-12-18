@@ -127,8 +127,9 @@ users first, paid access later — from the same runtime, without changing the
   slice; Phase 3 (publication bounds) for any paid concurrency guarantee. Hard
   on an accepted decision before any public surface is exposed.
 - Representative work: a profile selector that is inert unless chosen; a
-  fail-closed startup check for profile prerequisites; per-account upstream
-  redistribution attestation; additional limit windows (session-anchored
+  fail-closed startup check for profile prerequisites; the factual enabled-
+  account prerequisite (ADR-0041 retires the per-account attestation);
+  additional limit windows (session-anchored
   five-hour, weekly, monthly) and per-plan limits; an operator-customizable
   public site surface kept separate from the admin dashboard; a billing
   metering/settlement boundary owning its own immutable record.

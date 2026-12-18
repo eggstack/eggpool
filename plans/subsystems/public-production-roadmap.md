@@ -1,0 +1,904 @@
+# Public Production Roadmap
+
+Status: proposed
+
+Long-term references:
+
+- `plans/000-long-term-specification.md#1-product-definition`
+- `plans/000-long-term-specification.md#2-end-state-invariants-normative`
+  (invariants 4, 13, and 14)
+- `plans/000-long-term-specification.md#5-performance-posture`
+- `plans/000-long-term-specification.md#6-non-goals`
+- `plans/001-terminology-and-domain-model.md`
+- `plans/002-long-term-roadmap.md#phase-6--optional-operator-public-deployment-opt-in-profiles`
+
+Related ADRs:
+
+- Accepted: `plans/adrs/ADR-0041-retire-upstream-redistribution-attestation.md`
+  (retire the unverifiable redistribution attestation; keep concrete enabled-
+  account prerequisites).
+- Accepted: `plans/adrs/ADR-0042-shared-persistence-contract-with-interchangeable-backends.md`
+  (one persistence contract and schema authority, SQLite local, PostgreSQL
+  public).
+- Accepted: `plans/adrs/ADR-0043-multi-instance-public-serving-over-shared-postgresql.md`
+  (explicit multi-instance public mode over shared PostgreSQL state; unchanged
+  routing core).
+- Accepted: `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`
+  (deployment profile separation, fail-closed exposure, operator-owned ingress;
+  decision 3 is superseded by ADR-0041).
+- Accepted: `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md`
+  (settlement evidence and operator payment boundary).
+- Accepted: `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md`
+  (SQLite one connection/gate/worker on WAL/NORMAL).
+- Accepted: `plans/adrs/ADR-0039-public-serving-concurrency-is-a-capacity-fact.md`
+  (capacity facts and evidence gate).
+- Accepted: `plans/adrs/ADR-0040-public-serving-concurrency-supports-no-change.md`
+  (no runtime or ceiling change on the measured evidence).
+
+## 1. Purpose and ownership boundary
+
+This subsystem owns the gap between the public-deployment features that already
+exist and a public service that can grow to thousands of concurrent users
+without forking the routing core or abandoning SQLite for local and on-premise
+installations. It owns:
+
+- retirement of the upstream redistribution attestation and the replacement of
+  its prerequisite with a factual enabled-account condition;
+- the backend-neutral persistence contract, the single logical schema authority,
+  the port of embedded SQL to typed repository operations, and the PostgreSQL
+  backend;
+- explicit multi-instance public serving over shared PostgreSQL state, including
+  shared rate/fairness/abuse limits, shared capacity permits, shared
+  health/quota visibility, singleton background-task leadership, and the cluster
+  refusal of node-local personal-upstream mutation;
+- high-concurrency request-convergence correctness and public-scale
+  qualification on SQLite (regression), PostgreSQL, and multi-instance topology;
+- repository-side qualification and closure of the security-hardening, payment-
+  boundary, and presentation milestones that are implemented but not yet closed,
+  without pretending upstream-blocked decisions are resolved.
+
+It consumes, and does not own:
+
+- `rust/src/deployment.rs`, `rust/src/config.rs`, and
+  `rust/src/routing/eligibility.rs` — profile prerequisites, configuration,
+  and account eligibility. Milestone 1 changes the attestation input; routing
+  selection semantics otherwise stay with the routing-selection and
+  routing-policy-capacity owners.
+- `rust/src/db/` and every domain repository — storage mechanics and schema
+  ownership move behind the persistence contract; domain concepts such as
+  budgets, billing settlement, identity, and site content stay with their
+  existing owners.
+- `rust/src/request/`, `rust/src/registration.rs`,
+  `rust/src/web_session.rs`, `rust/src/health/`, `rust/src/quota/`, and
+  `rust/src/model_router.rs` — admission, abuse, health, quota, and affinity
+  logic. This subsystem adds coordination ports and shared implementations; it
+  does not fork the routing algorithm or scoring behavior.
+- `rust/src/coordinator/` and `rust/src/server/` — request lifecycle,
+  finalization, and wire behavior. Milestone 8 repairs convergence in the
+  existing owners; no second coordinator is added.
+- `rust/src/task_supervisor.rs` and background owners — task inventory,
+  leases, and leader ownership; each task's business behavior stays with its
+  owner.
+- `rust/src/personal_upstream.rs` and `rust/src/operations/config_mutation.rs`
+  — personal-upstream grants, bindings, and node-local file writes. Cluster mode
+  refuses node-local mutation; account policy stays with on-prem user access.
+- `public-deployment` M008 and `deployment-capacity` M009 qualification
+  harnesses and evidence — extended by Milestone 9, not replaced.
+
+It must not own: TLS termination, WAF/CDN, load balancer, DNS, or PostgreSQL
+HA/backup operations (operator-owned); payment instruments, cardholder data, or
+an external billing service; a hosted multi-tenant control plane or SSO/IAM;
+provider protocol codecs or provider transport; routing selection policy
+changes; runtime flavour or transport ceiling changes without a separate
+accepted decision after evidence; automatic SQLite-to-PostgreSQL data migration;
+or a new public route, public figure, or disclosure.
+
+## 2. Work classification
+
+### Invariants
+
+- `local` is default and unchanged. Public profiles and cluster mode are inert
+  unless explicitly selected and fully configured; every missing prerequisite
+  fails closed with a diagnostic naming the missing condition.
+- One routing/eligibility/coordinator/wire/billing core serves local, single-node
+  public, and multi-instance public deployments. Only coordination and storage
+  adapters differ.
+- SQLite keeps one connection, one serialized gate, and one worker on
+  WAL/NORMAL. PostgreSQL is explicit and never silently falls back to SQLite.
+- Budgets, prepaid balances, ledger postings, plan allowances, credit grants,
+  settlements, and authorization are strictly transactional in the database; no
+  lease or cache decides a monetary or authorization outcome.
+- No secret appears in configuration files, logs, error bodies, diagnostics, or
+  the database. A PostgreSQL URL is read from a named environment variable.
+- Deployment-wide safety limits are enforced deployment-wide in multi mode;
+  per-node physical limits are labelled per node.
+- Runtime flavour and the 1,024/1,024 transport ceilings stay unchanged unless a
+  fresh comparison under the public multi-instance posture is accepted by a new
+  ADR under the ADR-0039 and ADR-0040 gate.
+- Public HTML stays server-rendered, script-free, and under the public content
+  security policy; no disclosure boundary, route, or stored vocabulary changes.
+
+### Capabilities
+
+- Public profiles start with a concrete enabled-account prerequisite and no
+  unverifiable legal attestation; member personal accounts are eligible when
+  their real gates allow them.
+- An operator can select a PostgreSQL backend for a single-node public instance
+  without changing SQLite local deployments or the routing core.
+- An operator can select multi-instance public serving behind one load balancer
+  and shared PostgreSQL database, with fleet-wide limits, caps, budgets,
+  ledger, sessions, policies, and background-task leadership.
+- A high-concurrency public instance converges every admitted request to a
+  terminal state without stranded reservations, and its measured capacity is
+  evidence-backed.
+
+### Infrastructure
+
+- Backend-neutral typed persistence contract, logical schema manifest, behavior
+  contract suite, paired migration authority, PostgreSQL adapter, migration
+  lock, and SQLite-only maintenance isolation.
+- Coordination ports with local in-memory and PostgreSQL shared implementations,
+  node leases with fencing epochs, leader leases for global tasks, and shared
+  health/quota invalidation.
+- Request-lifecycle convergence fix in the existing coordinator, stream, and
+  reconciliation owners.
+- Qualifiable deployment, task, and lease diagnostics without secrets.
+
+### Polish
+
+- Operator deployment documentation for PostgreSQL, multi-instance topology,
+  backups/HA boundaries, personal-upstream limitation, scaling, and failure
+  behavior.
+- Reproducible qualification procedure and evidence templates; closure records
+  for already-implemented security, billing, and presentation milestones that
+  are not yet closed.
+
+## 3. Non-goals
+
+- No hosted SaaS, multi-organization tenancy, SSO/IAM, or vendor control plane.
+- No payment processor, cardholder data, or merchant-of-record function; the
+  ADR-0014 settlement boundary and operator payment boundary stay in place.
+- No TLS, ACME, WAF, CDN, load-balancer, DNS, or PostgreSQL HA/backup
+  implementation inside EggPool.
+- No Redis/Valkey, message queue, or service discovery as a new deployment
+  dependency for this workstream.
+- No SQL transpiler or SQLite-to-PostgreSQL automatic data conversion.
+- No cross-node streaming take-over or request forwarding; an SSE response stays
+  on the node that admitted it.
+- No transparent distribution of file configuration or secret material across
+  nodes.
+- No runtime flavour or transport ceiling change; no change to the upstream
+  fan-in prerequisite without measured evidence.
+- No rewrite of provider transport, wire codecs, routing selection policy, or
+  public presentation design, except the explicit corrective/closure milestones
+  already scoped to existing plans.
+
+## 4. Current state
+
+Repository baseline for the evidence below is `6f0b158c`.
+
+- **Attestation is self-assertion with a live defect.** `redistribution_approved`
+  is a per-account boolean in `rust/src/config.rs`, required by
+  `rust/src/deployment.rs` through `attested_account_count` for both
+  operator-public profiles and enforced in selection by
+  `rust/src/routing/eligibility.rs`. It is not verified against any upstream
+  contract. The personal-upstream path writes accounts without the flag
+  (`rust/src/operations/config_mutation.rs::personal_account_text` called from
+  `rust/src/personal_upstream.rs`), so on public profiles member-personal
+  accounts are excluded as `redistribution_unattested`. The
+  `public-deployment` M004 records and tests pin the current behavior.
+- **SQLite is the only backend and is embedded throughout the codebase.**
+  `rust/src/db/connection.rs` owns one `tokio_rusqlite` connection behind a
+  serialized gate; 51 source files call `Database` with roughly 840 SQL-bearing
+  lines, 87 immutable migrations, 51 triggers, and SQLite-specific expressions
+  and schema shapes. `rust/assets/db/migrations/checksums.json` and
+  `rust/build.rs` pin the migration inventory.
+- **Public limits and coordination state are process-local.** Admission fairness
+  (`rust/src/request/admission_fairness.rs`; public defaults 120 requests/minute
+  per principal and 180,000/minute globally), token rate
+  (`rust/src/request/token_rate.rs`), raw-body budget
+  (`rust/src/request/resource_budget.rs`, 512 MiB process aggregate and a
+  per-principal share), registration/invitation/login-failure throttles
+  (`rust/src/registration.rs`, `rust/src/web_session.rs`), health and quota
+  state (`rust/src/health/`, `rust/src/quota/`), and advisory affinity
+  (`rust/src/model_router.rs`) live in process memory or per-generation
+  hydrations. Durable health rows exist, but cross-node visibility is not part
+  of a shared refresh contract.
+- **Request concurrency has one unresolved convergence failure.** ADR-0040
+  records that on a virtualized Linux guest at client concurrency 1,024 and
+  1,025, across all tested runtime/ceiling arms and the pristine baseline, 7-35
+  requests remained pending with an active reservation. The transport and
+  runtime evidence supports no change; the pending-request cause is unresolved.
+  `coordinator-lifecycle` M002 made the in-process finalization supervisor
+  lossless and explicitly left attribution of those pending rows unproven.
+- **Billing and budgets serialize behind SQLite today.** The ledger uses
+  append-only postings and a trigger-maintained balance cache
+  (`rust/src/billing/ledger.rs`, migration v75); budgets, settlement, plan
+  periods, and prepaid splits use transactions (`rust/src/user_budget.rs`,
+  `rust/src/instance_budget.rs`, `rust/src/billing/settlement.rs`). Concurrent
+  PostgreSQL sessions will require explicit atomic commands and locking; SQLite's
+  single gate currently masks caller-side check-then-act races.
+- **Background work and personal upstreams assume one node.**
+  `rust/src/task_supervisor.rs` runs catalog refresh, retention cleanup,
+  metrics/security-event flush, SQLite checkpoint/backup, update checks, and
+  billing/top-up delivery per process. `rust/src/personal_upstream.rs` plus
+  `rust/src/operations/config_mutation.rs` mutate one node's config and env
+  files. `routing-policy-capacity` M003's concurrency caps and queue are
+  explicitly process-local/out of cross-process scope.
+- **Existing evidence and closure gaps remain.** `public-deployment` M008 is
+  blocked on representative Linux hardware; `public-deployment` M010 is
+  conditionally closed on a real operator-side billing run and records missing
+  route-level HTTP negative tests; `public-deployment` M061 and
+  `public-deployment` M062, `dashboard` M016, and `on-prem-user-access`
+  M025 are implemented but not closed; the security-hardening roadmap still shows
+  its implemented milestones active without closure records, while
+  `security-hardening` M006 needs a signature-authority ADR and
+  `security-hardening` M008 is blocked on the russh advisory resolution.
+
+## 5. Target architecture
+
+```text
+                     operator-owned LB / TLS
+                              |
+              +---------------+---------------+  N stateless EggPool nodes
+              |               |               |
+       +------v------+ +------v------+ +------v------+
+       | server      | | server      | | server      |
+       | routing /   | | routing /   | | routing /   |
+       | coordinator | | coordinator | | coordinator |  <- one shared core
+       | wire/billing| | wire/billing| | wire/billing|
+       +------+------+ +------+------+ +------+------+
+              |               |               |
+              |   coordination ports (mode selected)
+              |   local in-memory  |  PostgreSQL shared
+              |               |               |
+              +-------+-------+-------+-------+
+                      | typed persistence contract
+                      | one logical schema authority
+             +--------+--------+
+             |                 |
+       +-----v-----+     +-----v------+
+       | SQLite    |     | PostgreSQL |
+       | adapter   |     | adapter    |
+       | local /   |     | single /   |
+       | single    |     | multi      |
+       +-----------+     +------------+
+```
+
+- **Shared core.** Eligibility, selector and provider/model routing, coordinator
+  execution/finalization/reconciliation, wire codecs, billing calculations,
+  authorization, and public surfaces stay one code path. Profiles and cluster
+  mode select storage and coordination implementations; they do not fork
+  routing semantics.
+- **Persistence contract.** Domain modules know typed repository operations, not
+  SQL or driver row types. One logical schema manifest is the single schema
+  authority; SQLite keeps its immutable v1-v87 history and single-gate adapter,
+  and PostgreSQL has a generated baseline plus paired future migrations with a
+  schema parity test. Atomic repository commands own budget, ledger, settlement,
+  idempotency, and permit semantics so PostgreSQL concurrency is not accidental.
+- **Coordination ports.** Single mode keeps today's in-memory limiters/throttles,
+  process-local health/quota caches, and no extra database round trips. Multi
+  mode shares admission fairness, token/request/member-tier limits, raw-body
+  per-principal budget, abuse throttles, capacity permits, health/quota revision
+  visibility, node leases, and background-task leadership through PostgreSQL
+  using database time and fencing. Strict monetary/authorization state stays
+  transactional, never lease-cached.
+- **Operator boundary.** The operator supplies the load balancer/TLS, identical
+  domain configuration and secrets per node, and PostgreSQL HA/backup/PITR. The
+  application does not distribute config files or credentials and refuses
+  node-local personal-upstream mutation in multi mode. Each node keeps the
+  shipped runtime and transport ceiling; the fleet is scaled by adding nodes
+  until evidence supports a different runtime decision.
+
+## 6. Dependency graph
+
+### Hard dependencies
+
+- ADR-0041 acceptance -> `public-production` M001.
+- ADR-0042 acceptance -> `public-production` M002.
+- `public-production` M002 -> `public-production` M003.
+- `public-production` M003 -> `public-production` M004.
+- `public-production` M004 -> `public-production` M005.
+- `public-production` M005 -> `public-production` M006.
+- `public-production` M006 and ADR-0043 acceptance -> `public-production` M007.
+- `public-production` M007 and `public-production` M008 ->
+  `public-production` M009.
+
+### Interface dependencies
+
+- `public-production` M002 defines the repository operation contract consumed
+  by `public-production` M003, `public-production` M004,
+  `public-production` M005, and `public-production` M006.
+- `public-production` M007 consumes the concurrency-cap semantics owned by
+  `routing-policy-capacity` M003 and the membership/limits policy owners; it
+  does not edit that closed-scope plan.
+- `public-production` M008 touches the coordinator, stream, settlement, and
+  reconciliation owners whose repository calls move during
+  `public-production` M004 and `public-production` M005; it may proceed in
+  parallel against the current owners and must be rebased onto the contract.
+- `public-production` M009 extends the harnesses of `public-deployment` M008 and
+  `deployment-capacity` M009.
+- `public-production` M010 consumes the nine security-hardening plans and their
+  current evidence; `public-production` M011 consumes the payment-boundary
+  plan/closure; `public-production` M012 consumes the four implemented
+  presentation milestones.
+
+### Soft dependencies
+
+- `public-production` M008 is soft on `public-production` M006/M007 for
+  multi-instance load testing, but its convergence regression is testable on the
+  current single-node runtime and must not wait for PostgreSQL.
+- `public-production` M010 and `public-production` M011 can proceed in parallel
+  with the persistence chain; they touch different acceptance evidence.
+
+### Operational dependencies
+
+- `public-production` M009 needs a representative Linux host and a PostgreSQL
+  test service; SQLite/mini workloads should also be run on the existing
+  qualification runner. A virtualized host can provide functional evidence but
+  cannot by itself satisfy the representative-hardware capacity gate.
+- `public-production` M010 needs a disposable systemd Linux host for the service
+  unit evidence of `security-hardening` M007; without it that milestone cannot
+  claim a full closure.
+- `public-production` M011's operator qualification procedure requires an
+  operator-provided external billing service for the live run; the repository
+  work itself is not blocked on it.
+- `public-production` M012 needs the implementation commits for its four
+  milestones to be present (they are reported implemented on the working tree at
+  baseline); closure cannot precede a committed tree.
+
+## 7. Milestones
+
+### Milestone 1 — Retire upstream redistribution attestation
+
+Class: invariant
+
+Objective: remove `redistribution_approved` from startup prerequisites and
+routing eligibility, require at least one enabled upstream account, update
+documentation/guards/tests to state operator responsibility, tolerate the key
+for one release with a bounded notice, and make member personal accounts
+eligible under their real gates.
+
+Dependencies: ADR-0041 acceptance (hard).
+
+Deliverable boundary: configuration, deployment prerequisite, eligibility,
+console count/filter, reload-policy entry, tests, tooling guard, and docs. No
+schema change, no new legal/attestation replacement, and no change to other
+account/budget/health gates.
+
+User or operator value: a public operator is not blocked by a boolean the code
+cannot verify, existing configurations do not break on upgrade, and member
+personal accounts are not silently excluded.
+
+Exit conditions: both public profiles start with an enabled unattested account
+and refuse with zero enabled accounts; no `redistribution_unattested` path
+remains; personal-account eligibility works under a public profile; the retired
+key is inert with one bounded notice during the tolerance release and documented
+for rejection next release; all guards and tests pass; ADR-0041's canonical text
+amendments are applied on acceptance without rewriting historical records.
+
+Deferred work: the next-release removal of tolerant parsing follows the notice
+boundary; any future operator-authored compliance note is not a runtime gate.
+
+### Milestone 2 — Shared persistence contract and schema authority
+
+Class: infrastructure
+
+Objective: define the backend-neutral typed persistence contract, the single
+logical schema manifest with parity validation, the backend-capability and
+clock/time rules, and the dual-backend behavioral contract test harness, with
+SQLite behavior and schema v87 unchanged.
+
+Dependencies: ADR-0042 acceptance (hard).
+
+Deliverable boundary: `rust/src/db/` contract and SQLite adapter boundary,
+schema manifest and validator, contract-test fixtures, migration authority
+rules, documentation. No domain porting, no PostgreSQL dependency yet, no new
+operator config leaf.
+
+User or operator value: future storage work has one owner and one schema truth;
+no local behavior changes.
+
+Exit conditions: contract and SQLite adapter wrap existing behavior without
+changing tests or the database file; schema manifest matches live SQLite head
+and fails on deliberate drift; the contract test harness runs and covers logical
+types, constraints, transactions, idempotency, time, generated ids, and
+trigger effects; existing migration checksums stay immutable; architecture docs
+state the no-raw-SQL rule and concurrency requirements for later ports.
+
+Deferred work: domain porting, PostgreSQL driver/adapter, operator backend
+configuration, cluster coordination tables.
+
+### Milestone 3 — Port identity and control-plane persistence
+
+Class: infrastructure
+
+Objective: move identity, sessions, registration, access policy, security
+events, operator/control-plane, and lifecycle persistence behind typed
+repository operations, removing raw SQL and rusqlite types from those owners
+while preserving SQLite behavior.
+
+Dependencies: `public-production` M002 (hard).
+
+Deliverable boundary: the identity/security/control-plane slice of
+`rust/src/db/repositories.rs` and the owned modules listed in the plan; typed
+operations for credentials, sessions, registration/invitation/recovery tokens,
+policy profiles, routing policy, audit/security events, generation/process state,
+and operator administration. Existing in-memory throttles are not moved to the
+database here; they are given ports in Milestone 7.
+
+User or operator value: no change to auth, console, or CLI behavior; the
+persistence contract is proven on high-churn security reads/writes.
+
+Exit conditions: no SQL or rusqlite type remains in the owned modules; all
+owned repository operations are typed and tested through the contract; session,
+login, registration, invitation, policy, audit, and admin tests are unchanged
+and green; migration/schema unchanged; contract tests cover the owned atomic
+operations.
+
+Deferred work: money/budget/coordinator persistence (Milestone 4), telemetry/
+catalog/health/dashboard reads (Milestone 5), shared throttles (Milestone 7).
+
+### Milestone 4 — Port money, budget, and admission persistence
+
+Class: invariant
+
+Objective: move budget rules/holds/usage, instance budgets, commercial plans,
+personal-upstream grants/bindings, billing tariffs/payments/delivery/ledger/
+settlement, routing-policy/quota snapshot reads used by admission, and the
+coordinator's admission/publication/finalization/reconciliation writes behind
+typed atomic repository operations with explicit concurrency semantics.
+
+Dependencies: `public-production` M003 (hard).
+
+Deliverable boundary: the money/admission slice of repositories and the
+coordinator/request/billing/budget modules listed in the plan. Each
+check-then-act operation becomes one atomic command with named locking/unique-
+constraint semantics for PostgreSQL; SQLite continues inside its single gate.
+
+User or operator value: no balance, budget, plan, settlement, or request status
+changes on SQLite, while the path is ready for safe PostgreSQL concurrency.
+
+Exit conditions: no raw SQL outside the persistence adapter in the owned
+modules; every financial/admission mutation is a typed atomic operation;
+idempotency for credit grants, ledger postings, settlement, and top-up delivery
+is enforced and tested; double-spend/concurrent-session tests are authored
+against the contract (full PostgreSQL execution in Milestone 6); SQLite suite
+and migration unchanged; no secret/prompt/body persistence introduced.
+
+Deferred work: actual PostgreSQL concurrency run (Milestone 6), shared quotas/
+permits (Milestone 7), qualification under load (Milestone 9).
+
+### Milestone 5 — Port public, telemetry, health, and read-model persistence
+
+Class: infrastructure
+
+Objective: move public-site content, public offering, public statistics/read
+models, model-info facts, metrics/retention/integrations/backup calls, task
+supervisor persistence, catalog reads/cache/refresh, health repository, runtime
+and dashboard read-model SQL behind typed repository operations, preserving all
+public outputs, disclosure boundaries, and analytics semantics.
+
+Dependencies: `public-production` M004 (hard).
+
+Deliverable boundary: the telemetry/public/dashboard slice of repositories and
+the listed owner modules; dialect-neutral time-window operations replacing
+SQLite date expressions in shared paths; SQLite maintenance operations exposed
+through backend capability calls.
+
+User or operator value: no public byte, figure, disclosure boundary, route, or
+retention outcome changes; read models become backend-neutral.
+
+Exit conditions: no raw SQL outside the adapter in owned modules; public site,
+stats, directory/model/comparison, dashboard, catalog, health, retention, and
+backup behavior tests remain green; time-window and aggregation contract tests
+pass; no caching of prohibited pricing projections or new disclosure; schema/
+migration unchanged.
+
+Deferred work: PostgreSQL adapter implementation (Milestone 6), shared health/
+quota refresh and task leases (Milestone 7), performance qualification
+(Milestone 9).
+
+### Milestone 6 — PostgreSQL backend for single-node public deployments
+
+Class: capability
+
+Objective: implement the PostgreSQL adapter, generated schema baseline, paired
+migration/checksum authority, connection pool, backend configuration
+(`[database].backend`, named environment URL), no-default typed rejection,
+SQLite-only maintenance isolation, and dual-backend contract/concurrency tests
+for a single server process.
+
+Dependencies: `public-production` M005 (hard); ADR-0042 acceptance.
+
+Deliverable boundary: PostgreSQL driver/TLS dependencies and feature wiring,
+adapter and migrations, config/reload rows, backend-specific maintenance guards,
+contract/concurrency tests, CI/test service instructions, and operator
+documentation for single-node PostgreSQL.
+
+User or operator value: an operator can run a single-node public instance on
+PostgreSQL without changing the routing core; SQLite local deployments are
+unchanged.
+
+Exit conditions: fresh PostgreSQL database migrates from empty to head under an
+advisory lock with checksum validation; schema parity passes; the full
+dual-backend contract and concurrency suite proves budgets/ledger/settlement/
+credits cannot double-spend or duplicate; config validation/refusal and no
+default build behavior are tested; SQLite-specific backup/checkpoint/restore
+paths refuse clearly under PostgreSQL; schema version and pool diagnostics are
+secret-free; default and no-default checks, strict Clippy, serial suites, locked
+release build, cargo deny, and tooling suite pass. Multi-instance mode is not
+part of this milestone.
+
+Deferred work: multi-instance coordination (Milestone 7), scale measurements
+(Milestone 9), data import from SQLite.
+
+### Milestone 7 — Multi-instance public serving over PostgreSQL
+
+Class: capability
+
+Objective: add explicit `[cluster].mode = "multi"`, shared implementations for
+all deployment-wide admission/abuse/capacity/health/quota coordination ports,
+node and leader leases with fencing, singleton background-task ownership,
+node-local buffer flushing, and cluster refusal of personal-upstream file
+mutation, with one unchanged routing core and single mode unchanged.
+
+Dependencies: `public-production` M006 and ADR-0043 acceptance (hard).
+
+Deliverable boundary: cluster configuration/reload/validation, coordination
+schema tables (PostgreSQL-only if declared in the manifest), shared port
+implementations, task classification and leadership, multi-process test
+harness, diagnostics, and operator docs. No runtime or ceiling change and no
+new coordination service.
+
+User or operator value: a public deployment can add nodes behind its load
+balancer while preserving fleet-wide budgets, ledger, limits, caps, sessions,
+policies, and background work; local SQLite remains single-node and unchanged.
+
+Exit conditions: multi with SQLite or local/inherit fails startup; multi-process
+tests show fleet-wide fairness/token/member/body/throttle limits, capacity
+permits, single task leaders with failover/fencing, shared health/quota
+visibility, cross-node sessions/admin forms, and strict budget/ledger/settlement
+atomicity; personal-upstream mutation is refused; database outage fails closed
+without SQLite fallback; node failure expires leases and reconciles pending
+state idempotently; single-node SQLite/PostgreSQL paths stay unchanged and all
+gates pass.
+
+Deferred work: full scale qualification (Milestone 9), any future runtime/ceiling
+decision, HA/backup implementation (operator-owned).
+
+### Milestone 8 — Pending-request convergence at high concurrency
+
+Class: invariant
+
+Objective: reproduce and fix the unresolved ADR-0040 finding in which admitted
+requests remain pending with active reservations at high client concurrency,
+covering finite and streaming paths, client cancellation/disconnect, upstream
+timeout, backpressure, finalization pressure, and database failure/restart;
+ensure every admitted request reaches a terminal state or is durably reconciled
+without stranded reservations or lost/duplicated settlement.
+
+Dependencies: none hard; interface with the persistence porting chain; soft on
+`public-production` M006/M007 for multi-instance load runs.
+
+Deliverable boundary: diagnosis, root-cause fix in the owning coordinator/
+stream/finalization/reconciliation modules, deterministic regression tests, and
+secret-free bounded diagnostics. No transport ceiling or runtime flavour change;
+no budget semantics change; no schema change unless separately justified and
+approved.
+
+User or operator value: high-concurrency clients get complete responses and
+operators do not accumulate stuck pending rows or permanently held allowances.
+
+Exit conditions: root cause is explained and documented with before/after
+evidence; deterministic tests reproduce the failure path on baseline and pass on
+the fix using observable fixture boundaries and bounded timeouts (no fixed
+sleeps); concurrency 1,024/1,025 scenarios converge or record a bounded
+terminal/retry outcome; no request remains pending with an active reservation
+after the bounded reconciliation boundary; settlement is idempotent and never
+lost or double-debited; full serial suite and tooling pass.
+
+Deferred work: multi-instance qualification under load (Milestone 9); runtime/
+ceiling changes only through a separate evidence-gated ADR.
+
+### Milestone 9 — Public-scale qualification on PostgreSQL and multi-instance
+
+Class: infrastructure
+
+Objective: extend the paced-stream and SQLite qualification harness to a public
+posture on single-node PostgreSQL and a multi-node PostgreSQL cluster, measure
+capacity, latency, failures, database contention/pool wait, shared-limit
+overhead, lease behavior, and settlement correctness, and record evidence
+without changing production ceilings or runtime automatically.
+
+Dependencies: `public-production` M007 and `public-production` M008 (hard);
+representative Linux hardware and PostgreSQL service (operational).
+
+Deliverable boundary: qualification runner extensions, workload/profile matrix,
+machine-readable + narrative evidence artifact set, failure/layer analysis, and
+operator deployment capacity notes. Any capacity claim remains evidence-scoped;
+production runtime/ceilings stay as shipped.
+
+User or operator value: an operator knows the measured per-node and fleet
+behavior, the binding limits, failure modes, and prerequisites before promising
+public scale.
+
+Exit conditions: runs cover SQLite regression, single-node PostgreSQL, and
+multi-node PostgreSQL at 64/256/1024 client concurrency per node and aggregate
+load across nodes, with finite and open-stream workloads, shared limits/caps
+enabled, auth/budget/plan/settlement active, and failure/lease scenarios;
+evidence shows correctness (no double-spend/lost settlement, no stranded
+reservations, one task leader) and records where throughput/latency/fail over
+behavior degrades; all artifacts are reproducible from a recorded commit/config
+and contain no secrets or raw prompts; no published guarantee exceeds measured
+evidence; full test/tooling gates pass.
+
+Deferred work: any runtime flavour, transport ceiling, fan-in, or capacity
+default change requires a new accepted ADR comparing baseline and candidate
+under ADR-0039/ADR-0040; representative hardware qualification of
+`public-deployment` M008 can consume the same runner.
+
+### Milestone 10 — Security hardening closure and decision gates
+
+Class: invariant
+
+Objective: verify the implemented security-hardening work
+(`security-hardening` M001, `security-hardening` M002,
+`security-hardening` M003, `security-hardening` M004,
+`security-hardening` M005, `security-hardening` M007, and
+`security-hardening` M009) against its acceptance criteria, close what truly
+passes with records and registry updates, and record crisp decision inputs for
+the still-blocked `security-hardening` M006 (signature authority) and
+`security-hardening` M008 (russh advisory) without bypassing either blocker.
+
+Dependencies: none hard; operational systemd host for the service-unit evidence
+of `security-hardening` M007.
+
+Deliverable boundary: verification evidence, corrective plans if defects are
+found, closure records for passing milestones, and a blocker/decision brief for
+M006/M008. No new security feature beyond fixes required to pass an existing
+acceptance criterion; no advisory exception removal without an actual fix.
+
+User or operator value: security posture is honestly recorded and not left in
+limbo; release decisions have current evidence and explicit remaining blockers.
+
+Exit conditions: every implemented milestone either has a closure record backed
+by executed checks or a documented open finding/corrective plan; no milestone is
+closed on compilation alone or with an unresolved high/critical finding;
+M006/M008 remain blocked or unblock only through an accepted decision/upstream
+fix; plans/roadmaps/registry agree; no historical closure is rewritten.
+
+Deferred work: signature-authority implementation after its ADR; russh
+resolution after Eggress release, patched vendoring decision, or no-SSH
+decision; any new security milestone registered separately.
+
+### Milestone 11 — Payment-boundary qualification evidence
+
+Class: invariant
+
+Objective: close the repository-side evidence gaps recorded by
+`public-deployment` M010: add route-level HTTP negative tests for missing or
+wrong bearer credentials, oversized body, unknown fields, absent-config route
+behavior, and secret non-leak; add a reproducible operator-side qualification
+procedure/evidence template for checkout acceptance/expiry, authenticated credit
+confirmation plus replay/conflict 409, consented top-up ask/confirmation, and
+reconciliation. The external live operator run remains external.
+
+Dependencies: none hard; the real operator-side billing-service run remains the
+closure condition of `public-deployment` M010 (operational/external).
+
+Deliverable boundary: route-level tests and any fixes required by them, a
+sanitized operator runbook/evidence template, and closure evidence for this
+milestone. No processor SDK, payment instrument, new route, new field, or change
+to the ADR-0014 settlement contract.
+
+User or operator value: the authenticated grant fence and body/unknown-field
+limits are proven over HTTP, and an operator can collect the exact evidence
+needed to finish the payment-boundary qualification.
+
+Exit conditions: route-level tests exercise the real router/middleware/body
+limit for all listed negative cases and assert category-only errors with no
+secret echo; existing payment/ledger/settlement tests stay green; the operator
+procedure records exact redacted observations for checkout, credits, replay/
+conflict, consent, top-up, and balance/posting snapshots; local verification
+passes; this milestone does not claim the external live run occurred.
+
+Deferred work: the real operator service run and the eventual disposition of
+`public-deployment` M010 remain outside this plan; no cardholder data or
+processor credential enters the repository.
+
+### Milestone 12 — Public presentation milestone closure
+
+Class: polish
+
+Objective: verify and close the already-implemented presentation corrective
+milestones `public-deployment` M061, `public-deployment` M062,
+`dashboard` M016, and `on-prem-user-access` M025 with proper closure records,
+roadmap/plan status updates, and registry updates, without redesign or new
+features.
+
+Dependencies: none hard; implementation commits must be present on the branch;
+closure order follows their implementation dependencies.
+
+Deliverable boundary: acceptance verification with existing tests/guards and
+required rendered/browser evidence, closure records, plan status
+`implemented`, roadmap status/table updates, registry recently-closed updates.
+No stylesheet, renderer, route, schema, config, or presentation redesign beyond
+fixing a defect that blocks an existing acceptance criterion (which should be
+registered as corrective work if non-trivial).
+
+User or operator value: the shipped public and console presentation fixes are
+recorded as closed with reproducible evidence rather than lingering as
+implemented-but-open work.
+
+Exit conditions: each of the four milestones has verified acceptance evidence;
+no unresolved high/critical finding or open corrective plan; closure records
+and registry updates are consistent; dependent closures respect order; all
+focused/tooling/full gates pass as required by each plan; historical records are
+not rewritten.
+
+Deferred work: future presentation improvements are new milestones, not part of
+this closure.
+
+## 8. Cross-cutting requirements
+
+- **Storage and migration:** SQLite v1-v87 migrations remain immutable and
+  checksummed; schema manifest and parity test are the single authority. A
+  schema change ships the manifest plus paired SQLite and PostgreSQL migrations
+  when both backends own the table; backend-specific tables are declared. No
+  automatic downgrade, dual write, or backend fallback.
+- **Protocol and compatibility:** public API routes, status codes, headers,
+  figures, CSP, and stored vocabularies are unchanged except where a milestone
+  explicitly names a typed refusal internal to an admin/member path (cluster
+  personal-upstream refusal). Wire codecs and provider transport are untouched.
+- **Security and auth:** no secret in config/log/error/DB beyond existing hashed
+  credential state; PostgreSQL URLs come from the environment; shared throttles,
+  sessions, CSRF, admin fences, and scope checks apply across nodes; member
+  personal-upstream file mutation is refused in multi mode; existing public
+  disclosure boundaries remain.
+- **Concurrency, cancellation, recovery:** strict transactional commands own
+  money/budgets/settlement; database-time leases with fencing own shared permits
+  and singleton tasks; node crash releases leases/capacity and reconciliation is
+  idempotent; tests synchronize on observable fixture/lease boundaries with
+  bounded timeouts, never fixed sleeps; no transaction is held across a
+  streaming response; request convergence invariant holds under disconnect,
+  timeout, backpressure, and database failure.
+- **Observability:** secret-free startup/health diagnostics report backend,
+  cluster mode, node identity, schema version, lease leadership and database
+  reachability; no prompts, bodies, credentials, cache keys, or per-user content
+  enter logs or metrics.
+- **Performance:** SQLite local path and runtime/ceilings stay unchanged;
+  PostgreSQL/shared-coordination overhead is measured in Milestone 9; no
+  unmeasured guarantee is published; hot rows and pool limits are explicit
+  design/qualification items.
+- **Documentation and operations:** operator docs cover PostgreSQL config and
+  env credential, schema migration/backup/PITR boundaries, multi-node topology
+  and load balancing, shared limits/permit semantics (including partition
+  overlap), task leader behavior, config/secret replication duty, personal-
+  upstream limitation, and capacity evidence boundaries. Architecture deep
+  dives change with code.
+
+## 9. Verification strategy
+
+- **Rust unit/contract tests:** backend-neutral contract suite runs against
+  SQLite for every port; dual-backend suite runs against PostgreSQL after
+  Milestone 6; concurrency tests use separate connections/processes and
+  synchronize on database/fixture state, not fixed sleeps. All Rust suites run
+  serial with `--test-threads=1`.
+- **Schema/migration tests:** manifest introspection on both backends, parity
+  failure injection, immutable checksum inventory, fresh migrate, idempotent
+  re-run, version-ahead refusal, concurrent migrator lock.
+- **Integration tests:** existing SQLite/local suites remain regression gates;
+  multi-process PostgreSQL cluster tests cover budgets/ledger/settlement,
+  fairness/throttles/member limits/raw-body budget, capacity permits, health/
+  quota visibility, task leadership/fencing, sessions/CSRF/admin forms, node
+  kill/lease expiry, DB outage fail-closed behavior, and personal-upstream
+  refusal.
+- **Request convergence:** deterministic fault-injection tests at lifecycle
+  boundaries plus the high-concurrency reproduction with bounded reconciliation
+  and no fixed sleeps.
+- **Qualification:** loopback and paced-stream harness extended to PostgreSQL
+  single-node and multi-node workloads, with machine-readable artifacts,
+  failure/layer attribution, and correctness assertions during load; existing
+  SQLite qualification regression included. Runner tests cover report shape and
+  no-secret assertions.
+- **Tooling/planning gates:** `cargo fmt`, strict Clippy default and
+  no-default, `cargo check --no-default-features`, full serial test suite,
+  locked release build and `cargo deny` when dependencies change, ruff,
+  pyright, pytest tooling suite, release-doc validator where docs change, and
+  `git diff --check`.
+
+## 10. Risks and decision points
+
+- **ADR-0041/0042/0043 are proposed.** Milestones 1-7 that depend on them stay
+  blocked until accepted; ready milestones 8-12 are independent repository work.
+  If a decision is rejected or materially changed, the roadmap and affected
+  plans must be revised rather than implemented around them.
+- **Porting 51 files is large and risky.** Domain slices must be horizontal:
+  ported modules, contract tests, and SQLite regression together; never a
+  big-bang cutover. If a slice reveals behavior that cannot be expressed without
+  losing semantics, stop and revise the contract rather than hiding dialect
+  logic in domain code.
+- **SQLite serialization masks races.** Passing SQLite concurrency tests is not
+  proof of PostgreSQL correctness. Milestone 4 must declare locking/atomic
+  primitives per operation, and Milestone 6 must exercise concurrent PostgreSQL
+  sessions; finding a race stops the backend milestone for a contract fix.
+- **Schema drift between dialects.** Parity introspection and paired migration
+  checks are mandatory; backend-specific tables must be explicit, and triggers
+  must be verified by observable behavior, not SQL text equality.
+- **PostgreSQL becomes a shared single point of failure.** HA/backup/PITR,
+  connection capacity, TLS, and failover are operator-owned; EggPool fails
+  closed and never falls back to SQLite. Documentation must be explicit.
+- **Coordination contention and correctness.** Shared global counters and
+  capacity permits may become hot rows; Milestone 9 measures them. Lease expiry
+  during partition has a documented bounded overlap for capacity permits, while
+  monetary/auth state never uses leases. If the trade-off is unacceptable,
+  revise ADR-0043 before shipping.
+- **Hidden process-local state.** Milestone 7 must inventory every stateful
+  limiter/throttle/cache/task; a missed bound silently multiplies with node
+  count. The integration matrix should fail when a safety limit is node-local.
+- **Personal-upstream and config divergence.** Cluster mode refuses member
+  self-service writes and documents operator replication of config/secrets. A
+  fleet with divergent configs can behave inconsistently; that is an operator
+  deployment error with explicit startup/ops guidance, not something config
+  storage solutions here should hide.
+- **Provider upstream capacity.** Adding nodes multiplies EggPool concurrency but
+  not the upstream account's quota or the operator's network budget. Shared
+  per-account/provider caps prevent overrun; the operator still sizes upstream
+  fan-in and quotas for the fleet.
+- **Security blockers remain open.** `security-hardening` M006 needs a
+  signature-authority ADR and key custody; `security-hardening` M008 needs an
+  Eggress update permitting `russh >=0.65`, an accepted vendoring decision, or
+  an accepted no-default-SSH decision; the deny exceptions must not be bypassed.
+  These are not solved by this roadmap and must stay visible in releases.
+- **Qualification hardware.** `public-deployment` M008 and
+  `public-production` M009 need representative Linux hardware; a virtualized
+  developer host supplies functional evidence only. No ceiling claim is made
+  from an inadequate host.
+- **Payment external condition.** The live operator billing run remains external
+  to the repository; tests and procedures reduce risk but cannot substitute.
+
+## 11. Completion definition
+
+This roadmap closes only when:
+
+- ADR-0041, ADR-0042, and ADR-0043 are accepted and their canonical amendments
+  applied (or the affected milestones are revised/withdrawn by a later decision);
+- public profiles require concrete enabled-account facts and no unverifiable
+  attestation; personal accounts follow the same real gates;
+- the shared persistence contract and schema authority are in force, raw SQL
+  lives only in backend adapters, a PostgreSQL backend runs a single-node public
+  instance with dual-backend contract/concurrency and schema-parity evidence,
+  and SQLite local behavior/schema are unchanged;
+- explicit multi-instance public serving works across nodes with shared limits,
+  capacity, health/quota visibility, singleton task leadership, strict monetary
+  atomicity, and cluster-safe refusal of node-local personal-upstream mutation,
+  with no runtime/ceiling change without its own accepted decision;
+- high-concurrency pending-request convergence is fixed and regression-tested;
+- Milestone 9 qualification evidence records measured per-node and fleet
+  behavior and limits on representative hardware, with no unsupported guarantee;
+- the security-hardening implemented milestones are honestly closed or have
+  corrective plans, and the blocked M006/M008 decisions remain visible and
+  unwaived;
+- payment-boundary repository evidence and operator procedure are complete, and
+  presentation milestones are closed;
+- all default/no-default checks, strict Clippy, serial tests, tooling guards,
+  dependency policy, release-doc validation where applicable, and closure
+  records are complete.
+
+## 12. Milestone status
+
+| Milestone | Status | Implementation plan | Closure record | Blockers |
+|---|---|---|---|---|
+| public-production M001 — retire upstream redistribution attestation | blocked | [001](implementation/public-production/001-retire-upstream-redistribution-attestation.md) | — | ADR-0041 acceptance |
+| public-production M002 — shared persistence contract and schema authority | blocked | [002](implementation/public-production/002-shared-persistence-contract-and-schema-authority.md) | — | ADR-0042 acceptance |
+| public-production M003 — port identity and control-plane persistence | blocked | [003](implementation/public-production/003-port-identity-and-control-plane-persistence.md) | — | Hard: public-production M002 |
+| public-production M004 — port money, budget, and admission persistence | blocked | [004](implementation/public-production/004-port-money-budget-and-admission-persistence.md) | — | Hard: public-production M003 |
+| public-production M005 — port public, telemetry, health, and read-model persistence | blocked | [005](implementation/public-production/005-port-public-telemetry-health-and-read-model-persistence.md) | — | Hard: public-production M004 |
+| public-production M006 — PostgreSQL backend for single-node public deployments | blocked | [006](implementation/public-production/006-postgresql-backend-for-single-node-public-deployments.md) | — | Hard: public-production M005 and ADR-0042 acceptance |
+| public-production M007 — multi-instance public serving over PostgreSQL | blocked | [007](implementation/public-production/007-multi-instance-public-serving-over-postgresql.md) | — | Hard: public-production M006 and ADR-0043 acceptance |
+| public-production M008 — pending-request convergence at high concurrency | ready | [008](implementation/public-production/008-pending-request-convergence-at-high-concurrency.md) | — | None hard; interface with persistence porting |
+| public-production M009 — public-scale qualification on PostgreSQL and multi-instance | blocked | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | — | Hard: public-production M007 and public-production M008; operational representative Linux hardware and PostgreSQL service |
+| public-production M010 — security hardening closure and decision gates | ready | [010](implementation/public-production/010-security-hardening-closure-and-decision-gates.md) | — | None hard; operational systemd host for security-hardening M007 evidence; security-hardening M006/M008 remain blocked |
+| public-production M011 — payment-boundary qualification evidence | ready | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | — | None hard; external operator live run remains the condition of public-deployment M010 |
+| public-production M012 — public presentation milestone closure | ready | [012](implementation/public-production/012-public-presentation-milestone-closure.md) | — | None hard; depends on implementation commits being present |

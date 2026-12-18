@@ -20,11 +20,11 @@ this document is normative.
   access) are opt-in, additive, and inert unless selected and fully configured.
   See accepted
   `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md`.
-- **Upstream redistribution approval** — an operator attestation that one
-  provider account's upstream terms explicitly permit the intended
-  redistribution to downstream users. Required before a public deployment
-  profile may select that account; absent it, the account stays eligible for
-  `local` self-use only.
+- **Enabled upstream account prerequisite** — the factual requirement that an
+  operator-public deployment has at least one enabled upstream account under
+  `[[providers.<id>.accounts]]`. Confirming and maintaining upstream terms
+  compliance is the operator's responsibility; EggPool does not verify it, and
+  the retired per-account redistribution attestation is not a domain fact.
 - **Plan** — a commercial offer: price and billing interval plus the policy
   profile and limit values a subscriber receives. Operators may call this a
   "tier"; the domain term is plan. A plan carries no payment instrument and is
