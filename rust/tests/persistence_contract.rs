@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -7,17 +7,28 @@ use std::time::Duration;
 
 use eggpool::{
     Config,
+    accounts::{AccountRegistry, CredentialStore},
+    billing::{BillingError, ledger, payments, tariff},
+    catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
+    coordinator::{
+        DurableFinalizer, FinalizationData, FinalizationOutcome, PublicationInput,
+        PublicationOutcome, PublicationService,
+    },
     db::{
-        AccountConfig, AccountOperation, BackendKind, ConcurrencyRequirement, Database,
+        Account, AccountConfig, AccountOperation, BackendKind, ConcurrencyRequirement, Database,
         DatabaseConfig, FixedClock, LockingRequirement, MigrationRunner, OperationKind,
         OperationSpec, Persistence, PersistenceCapabilities, PersistenceError, SqlitePersistence,
         UtcTimestamp, UtcWindow,
     },
     email::{EmailError, MailFuture, Mailer, OutboundMessage},
-    identity::{self, IdentityError},
+    health::HealthManager,
+    identity::{self, AuthenticatedPrincipal, IdentityError, PrincipalKind},
     model_policy::{ModelPolicyService, ProfileRateTier},
+    personal_upstream::{self, GrantEffect},
+    quota::{AccountQuota, QuotaEstimator},
     registration::{RegisterOutcome, RegistrationError, RegistrationService, RegistrationThrottle},
     reload::ReloadResultCategory,
+    routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter, SelectionClaim},
     runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
     web_session,
 };
@@ -85,6 +96,76 @@ struct ReloadAtomicityObservation {
     persisted_accounts_unchanged: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DoublePostingObservation {
+    first_applied: bool,
+    replayed: bool,
+    posting_count: i64,
+    balance_microdollars: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConflictingReplayObservation {
+    conflict_refused: bool,
+    balance_unchanged: bool,
+    posting_count_unchanged: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InsufficientFundsObservation {
+    floor_refused: bool,
+    balance_microdollars: i64,
+    posting_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShortfallObservation {
+    finalized: bool,
+    split_settled: bool,
+    shortfall_microdollars: i64,
+    balance_nonnegative: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlanPeriodUniquenessObservation {
+    second_period_refused: bool,
+    posting_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HoldReleaseObservation {
+    split_state: String,
+    balance_unchanged: bool,
+    posting_count_unchanged: bool,
+    posting_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettlementReplayObservation {
+    first_transitioned: bool,
+    replay_not_transitioned: bool,
+    settlement_count: i64,
+    posting_count: i64,
+    balance_unchanged_after_replay: bool,
+    split_settled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReservationReleaseObservation {
+    transitioned: bool,
+    reservation_status: String,
+    request_still_pending: bool,
+    attempt_completed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PersonalGrantUniquenessObservation {
+    first_saved: bool,
+    second_saved: bool,
+    stored_deny: bool,
+    grant_rows: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct AccountObservation {
     enabled_id: i64,
@@ -143,6 +224,15 @@ enum ContractCase {
     ModelPolicyRevision,
     AuditAtomicity,
     ReloadUpdateAtomicity,
+    DoublePosting,
+    ConflictingReplay,
+    InsufficientFunds,
+    ShortfallDurability,
+    PlanPeriodUniqueness,
+    HoldRelease,
+    SettlementReplay,
+    ReservationRelease,
+    PersonalGrantUniqueness,
     Capabilities,
     DatabaseClock,
 }
@@ -165,6 +255,15 @@ impl ContractCase {
         Self::ModelPolicyRevision,
         Self::AuditAtomicity,
         Self::ReloadUpdateAtomicity,
+        Self::DoublePosting,
+        Self::ConflictingReplay,
+        Self::InsufficientFunds,
+        Self::ShortfallDurability,
+        Self::PlanPeriodUniqueness,
+        Self::HoldRelease,
+        Self::SettlementReplay,
+        Self::ReservationRelease,
+        Self::PersonalGrantUniqueness,
         Self::Capabilities,
         Self::DatabaseClock,
     ];
@@ -214,6 +313,28 @@ trait ContractFixture: Send + Sync {
     fn reload_update_atomicity(
         &self,
     ) -> BoxFuture<'_, Result<ReloadAtomicityObservation, PersistenceError>>;
+    fn double_posting(&self) -> BoxFuture<'_, Result<DoublePostingObservation, PersistenceError>>;
+    fn conflicting_replay(
+        &self,
+    ) -> BoxFuture<'_, Result<ConflictingReplayObservation, PersistenceError>>;
+    fn insufficient_funds(
+        &self,
+    ) -> BoxFuture<'_, Result<InsufficientFundsObservation, PersistenceError>>;
+    fn shortfall_durability(&self)
+    -> BoxFuture<'_, Result<ShortfallObservation, PersistenceError>>;
+    fn plan_period_uniqueness(
+        &self,
+    ) -> BoxFuture<'_, Result<PlanPeriodUniquenessObservation, PersistenceError>>;
+    fn hold_release(&self) -> BoxFuture<'_, Result<HoldReleaseObservation, PersistenceError>>;
+    fn settlement_replay(
+        &self,
+    ) -> BoxFuture<'_, Result<SettlementReplayObservation, PersistenceError>>;
+    fn reservation_release(
+        &self,
+    ) -> BoxFuture<'_, Result<ReservationReleaseObservation, PersistenceError>>;
+    fn personal_grant_uniqueness(
+        &self,
+    ) -> BoxFuture<'_, Result<PersonalGrantUniquenessObservation, PersistenceError>>;
     fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>>;
 }
 
@@ -333,6 +454,7 @@ fn load_probe_row(connection: &Connection, key: &str) -> Result<Option<LogicalVa
     Ok(Some(value))
 }
 
+// SQLite serializes writers behind one gate; these assertions prove operation outcomes, not PostgreSQL concurrency. M006 must rerun concurrency-shaped checks with separate PostgreSQL sessions.
 struct SqliteFixture {
     database: Database,
     persistence: SqlitePersistence,
@@ -378,6 +500,200 @@ impl SqliteFixture {
             .await
             .map_err(PersistenceError::from_database_error)
     }
+}
+
+fn contract_credit_grant(
+    account_id: &str,
+    reference: &str,
+    amount_microdollars: i64,
+) -> payments::CreditGrantPayload {
+    payments::CreditGrantPayload {
+        reference: reference.to_owned(),
+        account_id: account_id.to_owned(),
+        amount_microdollars,
+        purpose: "topup".to_owned(),
+        plan_id: None,
+        period_start: None,
+        period_end: None,
+    }
+}
+
+async fn seed_contract_user(database: &Database, user_id: &str, role: &str) {
+    let user_id = user_id.to_owned();
+    let role = role.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO users (id, username, normalized_username, role, password_hash, state) \
+                 VALUES (?1, ?1, ?1, ?2, 'contract-hash', 'active')",
+                params![user_id, role],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("contract user inserts");
+}
+
+async fn fund_contract_user(database: &Database, user_id: &str) {
+    seed_contract_user(database, user_id, "member").await;
+    let outcome = payments::apply_credit_grant(
+        database,
+        contract_credit_grant(user_id, "contract-opening-credit", 1_000_000),
+        50_000_000,
+    )
+    .await
+    .expect("contract opening credit applies");
+    assert!(matches!(
+        outcome,
+        payments::GrantOutcome::Applied {
+            credited_microdollars: 1_000_000,
+            ..
+        }
+    ));
+}
+
+async fn install_contract_tariff(database: &Database) {
+    tariff::set_path(
+        database,
+        tariff::TariffPrice {
+            provider_id: "contract-provider".to_owned(),
+            model_id: "contract-model".to_owned(),
+            input_price: 1_000_000,
+            output_price: 1_000_000,
+            cache_read_price: 0,
+            cache_write_price: 0,
+            free: false,
+        },
+        "contract-admin",
+    )
+    .await
+    .expect("contract tariff installs");
+}
+
+struct CoordinatorContractFixture {
+    router: RoutingRouter,
+}
+
+async fn coordinator_contract_fixture(database: &Database) -> CoordinatorContractFixture {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id) \
+                 VALUES (1, 'contract-account', 'UNUSED', 1, 'contract-provider')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO models (model_id, protocol, provider_id, resolution_status) \
+                 VALUES ('contract-model', 'openai', 'contract-provider', 'resolved')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("coordinator contract rows insert");
+
+    let mut config = Config::default();
+    let mut provider = eggpool::config::ProviderConfig {
+        id: "contract-provider".into(),
+        base_url: "https://provider.invalid/v1".into(),
+        protocols: vec!["openai".into()],
+        auth: eggpool::config::ProviderAuthConfig {
+            mode: "none".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider.accounts.push(eggpool::config::AccountConfig {
+        name: "contract-account".into(),
+        ..Default::default()
+    });
+    config
+        .providers
+        .insert("contract-provider".into(), provider);
+    config
+        .validate()
+        .expect("coordinator contract config validates");
+    let registry = AccountRegistry::from_config(
+        &config,
+        &[Account {
+            id: 1,
+            name: "contract-account".into(),
+            api_key_env: "UNUSED".into(),
+            enabled: true,
+            weight: 1.0,
+            provider_id: "contract-provider".into(),
+        }],
+        &CredentialStore::default(),
+    )
+    .expect("coordinator contract registry builds");
+    let mut catalog = ModelCatalogCache::default();
+    catalog.set_account_provider("contract-account", "contract-provider");
+    let mut model = ModelInput::new("contract-model");
+    model.protocol = Some("openai".into());
+    model.protocol_source = Some("contract".into());
+    model.resolution_status = ProtocolResolutionStatus::Resolved;
+    catalog
+        .update_from_account(
+            "contract-account",
+            "contract-provider",
+            &[model],
+            true,
+            true,
+        )
+        .expect("coordinator contract catalog model");
+    let estimator = QuotaEstimator::new([AccountQuota::new("contract-account")]);
+    let health = HealthManager::new();
+    health.register_account(1, "contract-account");
+    CoordinatorContractFixture {
+        router: RoutingRouter::new(
+            registry,
+            catalog,
+            estimator,
+            Some(health),
+            EligibilityPolicy::default(),
+        ),
+    }
+}
+
+fn contract_member_attribution(user_id: &str) -> eggpool::identity::RequestAttribution {
+    AuthenticatedPrincipal {
+        user_id: Some(user_id.to_owned()),
+        credential_id: None,
+        role: Some("member".to_owned()),
+        scopes: vec!["inference".to_owned()],
+        auth_epoch: Some(1),
+        kind: PrincipalKind::BrowserSession,
+    }
+    .request_attribution()
+}
+
+async fn publish_contract_request(
+    database: &Database,
+    fixture: &CoordinatorContractFixture,
+    proxy_request_id: &str,
+    user_id: &str,
+    accounting: bool,
+) -> eggpool::coordinator::PublishedAttempt {
+    let mut facts = RoutingRequestFacts::new("contract-model");
+    facts.requested_protocol = Some("openai".to_owned());
+    facts.client_protocol = Some("openai".to_owned());
+    facts.projected_tokens = 42;
+    let claim: SelectionClaim = fixture
+        .router
+        .select_and_claim(&facts, &BTreeSet::new())
+        .await
+        .expect("contract coordinator claim selects")
+        .expect("contract coordinator candidate exists");
+    let input = PublicationInput::new(proxy_request_id, "openai", "openai", false, 1);
+    let outcome = PublicationService::new(database.clone())
+        .with_accounting(accounting, None)
+        .publish_attributed(claim, input, Some(contract_member_attribution(user_id)))
+        .await
+        .expect("contract coordinator publication succeeds");
+    let PublicationOutcome::Published(published) = outcome else {
+        panic!("contract coordinator request is newly published");
+    };
+    *published
 }
 
 impl ContractFixture for SqliteFixture {
@@ -974,6 +1290,471 @@ impl ContractFixture for SqliteFixture {
         })
     }
 
+    fn double_posting(&self) -> BoxFuture<'_, Result<DoublePostingObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-double-posting";
+            seed_contract_user(&self.database, user_id, "member").await;
+            let first = payments::apply_credit_grant(
+                &self.database,
+                contract_credit_grant(user_id, "contract-double-reference", 1_000_000),
+                50_000_000,
+            )
+            .await;
+            let replay = payments::apply_credit_grant(
+                &self.database,
+                contract_credit_grant(user_id, "contract-double-reference", 1_000_000),
+                50_000_000,
+            )
+            .await;
+            let balance = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("double-posting balance reads");
+            let history = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("double-posting history reads");
+            Ok(DoublePostingObservation {
+                first_applied: matches!(first, Ok(payments::GrantOutcome::Applied { .. })),
+                replayed: matches!(replay, Ok(payments::GrantOutcome::Replayed)),
+                posting_count: i64::try_from(history.len()).unwrap_or(i64::MAX),
+                balance_microdollars: balance.prepaid_microdollars,
+            })
+        })
+    }
+
+    fn conflicting_replay(
+        &self,
+    ) -> BoxFuture<'_, Result<ConflictingReplayObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-conflicting-replay";
+            seed_contract_user(&self.database, user_id, "member").await;
+            payments::apply_credit_grant(
+                &self.database,
+                contract_credit_grant(user_id, "contract-conflict-reference", 1_000_000),
+                50_000_000,
+            )
+            .await
+            .expect("conflicting-replay seed grant applies");
+            let balance_before = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("pre-conflict balance reads");
+            let history_before = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("pre-conflict history reads");
+            let conflict = payments::apply_credit_grant(
+                &self.database,
+                contract_credit_grant(user_id, "contract-conflict-reference", 2_000_000),
+                50_000_000,
+            )
+            .await;
+            let balance_after = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("post-conflict balance reads");
+            let history_after = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("post-conflict history reads");
+            Ok(ConflictingReplayObservation {
+                conflict_refused: matches!(conflict, Err(BillingError::GrantConflict)),
+                balance_unchanged: balance_before == balance_after,
+                posting_count_unchanged: history_before.len() == history_after.len(),
+            })
+        })
+    }
+
+    fn insufficient_funds(
+        &self,
+    ) -> BoxFuture<'_, Result<InsufficientFundsObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-insufficient-funds";
+            seed_contract_user(&self.database, user_id, "member").await;
+            let result = ledger::apply_adjustment(
+                &self.database,
+                user_id,
+                ledger::Bucket::Prepaid,
+                -1_000_000,
+                "contract-admin",
+                "contract floor check",
+            )
+            .await;
+            let balance = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("insufficient-funds balance reads");
+            let history = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("insufficient-funds history reads");
+            Ok(InsufficientFundsObservation {
+                floor_refused: matches!(result, Err(BillingError::BalanceFloor)),
+                balance_microdollars: balance.prepaid_microdollars,
+                posting_count: i64::try_from(history.len()).unwrap_or(i64::MAX),
+            })
+        })
+    }
+
+    fn shortfall_durability(
+        &self,
+    ) -> BoxFuture<'_, Result<ShortfallObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-shortfall-user";
+            fund_contract_user(&self.database, user_id).await;
+            install_contract_tariff(&self.database).await;
+            let fixture = coordinator_contract_fixture(&self.database).await;
+            let published = publish_contract_request(
+                &self.database,
+                &fixture,
+                "contract-shortfall-request",
+                user_id,
+                true,
+            )
+            .await;
+            let identity = published.identity.clone();
+            let result = DurableFinalizer::new(self.database.clone())
+                .with_accounting(true, None)
+                .with_settlement_enabled(true)
+                .finalize_request(
+                    &identity,
+                    FinalizationData {
+                        outcome: FinalizationOutcome::Completed,
+                        input_tokens: 10_000_000,
+                        output_tokens: 10_000_000,
+                        input_tokens_reported: Some(10_000_000),
+                        output_tokens_reported: Some(10_000_000),
+                        total_tokens_reported: Some(20_000_000),
+                        cost_microdollars: 20_000_000,
+                        release_reason: Some("contract completion".to_owned()),
+                        ..FinalizationData::default()
+                    },
+                    Some(published.claim),
+                )
+                .await
+                .expect("shortfall finalization succeeds");
+            let proxy_request_id = "contract-shortfall-request".to_owned();
+            let (state, shortfall) = self
+                .database
+                .call(move |connection| {
+                    connection.query_row(
+                        "SELECT split.state, split.shortfall_microdollars
+                         FROM billing_reservation_splits AS split
+                         JOIN requests AS request ON request.id = split.request_id
+                         WHERE request.proxy_request_id = ?1",
+                        [proxy_request_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            let balance = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("shortfall balance reads");
+            Ok(ShortfallObservation {
+                finalized: result.request_transitioned && result.attempt_transitioned,
+                split_settled: state == "settled",
+                shortfall_microdollars: shortfall,
+                balance_nonnegative: balance.plan_microdollars >= 0
+                    && balance.prepaid_microdollars >= 0,
+            })
+        })
+    }
+
+    fn plan_period_uniqueness(
+        &self,
+    ) -> BoxFuture<'_, Result<PlanPeriodUniquenessObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-plan-period-user";
+            seed_contract_user(&self.database, user_id, "member").await;
+            self.database
+                .call(|connection| {
+                    connection.execute(
+                        "INSERT INTO commercial_plans (id, name, price_microdollars, grant_microdollars)
+                         VALUES ('contract-plan', 'Contract Plan', 1_000_000, 1_000_000)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            ledger::open_plan_period(
+                &self.database,
+                ledger::PlanGrantRequest {
+                    account_id: user_id,
+                    plan_id: "contract-plan",
+                    actor: "contract-admin",
+                    period_start: "2020-01-01 00:00:00",
+                    period_end: "2999-01-01 00:00:00",
+                    rail_reference: None,
+                },
+            )
+            .await
+            .expect("first plan period opens");
+            let second = ledger::open_plan_period(
+                &self.database,
+                ledger::PlanGrantRequest {
+                    account_id: user_id,
+                    plan_id: "contract-plan",
+                    actor: "contract-admin",
+                    period_start: "2020-02-01 00:00:00",
+                    period_end: "2999-01-01 00:00:00",
+                    rail_reference: None,
+                },
+            )
+            .await;
+            let history = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("plan-period history reads");
+            Ok(PlanPeriodUniquenessObservation {
+                second_period_refused: matches!(second, Err(BillingError::PeriodAlreadyOpen)),
+                posting_count: i64::try_from(history.len()).unwrap_or(i64::MAX),
+            })
+        })
+    }
+
+    fn hold_release(&self) -> BoxFuture<'_, Result<HoldReleaseObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-hold-release-user";
+            fund_contract_user(&self.database, user_id).await;
+            install_contract_tariff(&self.database).await;
+            let fixture = coordinator_contract_fixture(&self.database).await;
+            let published = publish_contract_request(
+                &self.database,
+                &fixture,
+                "contract-hold-release-request",
+                user_id,
+                true,
+            )
+            .await;
+            let before = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("pre-release balance reads");
+            let history_before = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("pre-release history reads");
+            let identity = published.identity.clone();
+            DurableFinalizer::new(self.database.clone())
+                .with_accounting(true, None)
+                .with_settlement_enabled(true)
+                .finalize_request(
+                    &identity,
+                    FinalizationData {
+                        outcome: FinalizationOutcome::Interrupted,
+                        release_reason: Some("contract hold release".to_owned()),
+                        ..FinalizationData::default()
+                    },
+                    Some(published.claim),
+                )
+                .await
+                .expect("unbillable request releases its split");
+            let proxy_request_id = "contract-hold-release-request".to_owned();
+            let split_state = self
+                .database
+                .call(move |connection| {
+                    connection.query_row(
+                        "SELECT split.state
+                         FROM billing_reservation_splits AS split
+                         JOIN requests AS request ON request.id = split.request_id
+                         WHERE request.proxy_request_id = ?1",
+                        [proxy_request_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            let after = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("post-release balance reads");
+            let history_after = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("post-release history reads");
+            Ok(HoldReleaseObservation {
+                split_state,
+                balance_unchanged: before == after,
+                posting_count_unchanged: history_before.len() == history_after.len(),
+                posting_count: i64::try_from(history_after.len()).unwrap_or(i64::MAX),
+            })
+        })
+    }
+
+    fn settlement_replay(
+        &self,
+    ) -> BoxFuture<'_, Result<SettlementReplayObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-settlement-replay-user";
+            fund_contract_user(&self.database, user_id).await;
+            install_contract_tariff(&self.database).await;
+            let fixture = coordinator_contract_fixture(&self.database).await;
+            let published = publish_contract_request(
+                &self.database,
+                &fixture,
+                "contract-settlement-replay-request",
+                user_id,
+                true,
+            )
+            .await;
+            let identity = published.identity.clone();
+            let data = FinalizationData {
+                outcome: FinalizationOutcome::Completed,
+                input_tokens: 1,
+                output_tokens: 1,
+                input_tokens_reported: Some(1),
+                output_tokens_reported: Some(1),
+                total_tokens_reported: Some(2),
+                cost_microdollars: 2,
+                release_reason: Some("contract settlement replay".to_owned()),
+                ..FinalizationData::default()
+            };
+            let finalizer = DurableFinalizer::new(self.database.clone())
+                .with_accounting(true, None)
+                .with_settlement_enabled(true);
+            let first = finalizer
+                .finalize_request(&identity, data.clone(), Some(published.claim))
+                .await
+                .expect("first settlement finalization succeeds");
+            let balance_after_first = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("first settlement balance reads");
+            let second = finalizer
+                .finalize_request(&identity, data, None)
+                .await
+                .expect("settlement replay converges");
+            let balance_after_second = ledger::member_balance(&self.database, user_id)
+                .await
+                .expect("replayed settlement balance reads");
+            let history = ledger::posting_history(&self.database, user_id, 20)
+                .await
+                .expect("settlement history reads");
+            let settlement_count = self
+                .scalar_i64("SELECT COUNT(*) FROM billing_settlements")
+                .await?;
+            let proxy_request_id = "contract-settlement-replay-request".to_owned();
+            let split_settled = self
+                .database
+                .call(move |connection| {
+                    connection.query_row(
+                        "SELECT split.state = 'settled'
+                         FROM billing_reservation_splits AS split
+                         JOIN requests AS request ON request.id = split.request_id
+                         WHERE request.proxy_request_id = ?1",
+                        [proxy_request_id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            Ok(SettlementReplayObservation {
+                first_transitioned: first.request_transitioned,
+                replay_not_transitioned: !second.request_transitioned,
+                settlement_count,
+                posting_count: i64::try_from(history.len()).unwrap_or(i64::MAX),
+                balance_unchanged_after_replay: balance_after_first == balance_after_second,
+                split_settled,
+            })
+        })
+    }
+
+    fn reservation_release(
+        &self,
+    ) -> BoxFuture<'_, Result<ReservationReleaseObservation, PersistenceError>> {
+        Box::pin(async move {
+            let user_id = "contract-reservation-release-user";
+            seed_contract_user(&self.database, user_id, "member").await;
+            let fixture = coordinator_contract_fixture(&self.database).await;
+            let published = publish_contract_request(
+                &self.database,
+                &fixture,
+                "contract-reservation-release-request",
+                user_id,
+                false,
+            )
+            .await;
+            let identity = published.identity.clone();
+            let result = DurableFinalizer::new(self.database.clone())
+                .finalize_failed_attempt(
+                    &identity,
+                    FinalizationData {
+                        outcome: FinalizationOutcome::UpstreamError,
+                        release_reason: Some("contract failed attempt".to_owned()),
+                        ..FinalizationData::default()
+                    },
+                    Some(published.claim),
+                )
+                .await
+                .expect("failed-attempt reservation release succeeds");
+            let proxy_request_id = "contract-reservation-release-request".to_owned();
+            let (reservation_status, request_pending, attempt_completed) = self
+                .database
+                .call(move |connection| {
+                    connection.query_row(
+                        "SELECT reservation.status, request.status = 'pending',
+                                attempt.completed_at IS NOT NULL
+                         FROM requests AS request
+                         JOIN reservations AS reservation ON reservation.request_id = request.id
+                         JOIN request_attempts AS attempt ON attempt.request_id = request.id
+                         WHERE request.proxy_request_id = ?1",
+                        [proxy_request_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, bool>(1)?,
+                                row.get::<_, bool>(2)?,
+                            ))
+                        },
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            Ok(ReservationReleaseObservation {
+                transitioned: result.reservation_transitioned,
+                reservation_status,
+                request_still_pending: request_pending,
+                attempt_completed,
+            })
+        })
+    }
+
+    fn personal_grant_uniqueness(
+        &self,
+    ) -> BoxFuture<'_, Result<PersonalGrantUniquenessObservation, PersistenceError>> {
+        Box::pin(async move {
+            let admin_id = "contract-grant-admin";
+            let user_id = "contract-grant-member";
+            seed_contract_user(&self.database, admin_id, "admin").await;
+            seed_contract_user(&self.database, user_id, "member").await;
+            let first = personal_upstream::set_user_grant(
+                &self.database,
+                admin_id,
+                user_id,
+                GrantEffect::Allow,
+            )
+            .await;
+            let second = personal_upstream::set_user_grant(
+                &self.database,
+                admin_id,
+                user_id,
+                GrantEffect::Deny,
+            )
+            .await;
+            let stored = personal_upstream::stored_user_grant(&self.database, user_id)
+                .await
+                .expect("stored personal grant reads");
+            let count_user_id = user_id.to_owned();
+            let grant_rows = self
+                .database
+                .call(move |connection| {
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM personal_upstream_grants
+                         WHERE scope = 'user' AND user_id = ?1",
+                        [count_user_id],
+                        |row| row.get(0),
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            Ok(PersonalGrantUniquenessObservation {
+                first_saved: first.is_ok(),
+                second_saved: second.is_ok(),
+                stored_deny: stored == GrantEffect::Deny,
+                grant_rows,
+            })
+        })
+    }
+
     fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>> {
         self.persistence.database_now()
     }
@@ -1187,18 +1968,110 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
                 eggpool::db::domains::operator::OperatorOperation::ALL,
                 eggpool::db::domains::operator::operator_operation_spec,
             );
-            append_operation_specs(
-                &mut specs,
-                "admission.",
-                eggpool::db::domains::admission::AdmissionOperation::ALL,
-                eggpool::db::domains::admission::admission_operation_spec,
-            );
             specs.extend(
                 eggpool::db::AccountOperation::ALL
                     .iter()
                     .copied()
                     .map(|operation| ("accounts.", fixture.account_operation_spec(operation))),
             );
+
+            let m004_start = specs.len();
+            append_operation_specs(
+                &mut specs,
+                "user_budget.",
+                eggpool::db::domains::user_budget::UserBudgetOperation::ALL,
+                eggpool::db::domains::user_budget::user_budget_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "instance_budget.",
+                eggpool::db::domains::instance_budget::InstanceBudgetOperation::ALL,
+                eggpool::db::domains::instance_budget::instance_budget_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "commercial_plan.",
+                eggpool::db::domains::commercial_plan::CommercialPlanOperation::ALL,
+                eggpool::db::domains::commercial_plan::commercial_plan_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "funding_source.",
+                eggpool::db::domains::funding_source::FundingSourceOperation::ALL,
+                eggpool::db::domains::funding_source::funding_source_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "billing_tariff.",
+                eggpool::db::domains::billing_tariff::BillingTariffOperation::ALL,
+                eggpool::db::domains::billing_tariff::billing_tariff_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "billing_ledger.",
+                eggpool::db::domains::billing_ledger::BillingLedgerOperation::ALL,
+                eggpool::db::domains::billing_ledger::billing_ledger_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "billing_payments.",
+                eggpool::db::domains::billing_payments::BillingPaymentsOperation::ALL,
+                eggpool::db::domains::billing_payments::billing_payments_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "billing_delivery.",
+                eggpool::db::domains::billing_delivery::BillingDeliveryOperation::ALL,
+                eggpool::db::domains::billing_delivery::billing_delivery_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "personal_upstream.",
+                eggpool::db::domains::personal_upstream::PersonalUpstreamOperation::ALL,
+                eggpool::db::domains::personal_upstream::personal_upstream_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "request.",
+                eggpool::db::domains::request::RequestOperation::ALL,
+                eggpool::db::domains::request::request_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "coordinator_endpoints.",
+                eggpool::db::domains::coordinator_endpoints::CoordinatorEndpointOperation::ALL,
+                eggpool::db::domains::coordinator_endpoints::coordinator_endpoint_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "coordinator_publication.",
+                eggpool::db::domains::coordinator_publication::CoordinatorPublicationOperation::ALL,
+                eggpool::db::domains::coordinator_publication::coordinator_publication_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "coordinator_finalization.",
+                eggpool::db::domains::coordinator_finalization::CoordinatorFinalizationOperation::ALL,
+                eggpool::db::domains::coordinator_finalization::coordinator_finalization_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "coordinator_reconciliation.",
+                eggpool::db::domains::coordinator_reconciliation::CoordinatorReconciliationOperation::ALL,
+                eggpool::db::domains::coordinator_reconciliation::coordinator_reconciliation_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "admission.",
+                eggpool::db::domains::admission::AdmissionOperation::ALL,
+                eggpool::db::domains::admission::admission_operation_spec,
+            );
+            if specs.len() - m004_start != 102 {
+                return Err(format!(
+                    "M004 operation catalog had {} operations; expected 102",
+                    specs.len() - m004_start
+                ));
+            }
 
             let mut names = HashSet::new();
             for (prefix, spec) in &specs {
@@ -1269,6 +2142,29 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
                 "reload.apply",
                 "reload.restore",
                 "accounts.sync_from_config",
+                "user_budget.insert_reservation",
+                "user_budget.settle_attempt",
+                "instance_budget.insert_reservation",
+                "instance_budget.settle_attempt",
+                "commercial_plan.assign",
+                "funding_source.read_funding_facts",
+                "billing_tariff.set_path",
+                "billing_ledger.insert_posting",
+                "billing_ledger.write_split",
+                "billing_ledger.settle_usage",
+                "billing_ledger.release_split",
+                "billing_ledger.open_plan_period",
+                "billing_ledger.apply_adjustment",
+                "billing_payments.apply_credit_grant",
+                "billing_payments.maybe_enqueue_topup",
+                "billing_delivery.record_result",
+                "personal_upstream.set_user_grant",
+                "personal_upstream.insert_binding",
+                "request.complete",
+                "coordinator_publication.publish",
+                "coordinator_finalization.finalize",
+                "coordinator_reconciliation.fix_bounded",
+                "admission.facts_read",
             ];
             for required in critical {
                 if !names.contains(required) {
@@ -1362,6 +2258,142 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
             {
                 return Err(format!(
                     "reload atomicity observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::DoublePosting => {
+            let observation = fixture
+                .double_posting()
+                .await
+                .map_err(|error| format!("double-posting contract failed: {error}"))?;
+            if !observation.first_applied
+                || !observation.replayed
+                || observation.posting_count != 1
+                || observation.balance_microdollars != 1_000_000
+            {
+                return Err(format!(
+                    "double-posting observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::ConflictingReplay => {
+            let observation = fixture
+                .conflicting_replay()
+                .await
+                .map_err(|error| format!("conflicting-replay contract failed: {error}"))?;
+            if !observation.conflict_refused
+                || !observation.balance_unchanged
+                || !observation.posting_count_unchanged
+            {
+                return Err(format!(
+                    "conflicting-replay observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::InsufficientFunds => {
+            let observation = fixture
+                .insufficient_funds()
+                .await
+                .map_err(|error| format!("insufficient-funds contract failed: {error}"))?;
+            if !observation.floor_refused
+                || observation.balance_microdollars != 0
+                || observation.posting_count != 0
+            {
+                return Err(format!(
+                    "insufficient-funds observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::ShortfallDurability => {
+            let observation = fixture
+                .shortfall_durability()
+                .await
+                .map_err(|error| format!("shortfall contract failed: {error}"))?;
+            if !observation.finalized
+                || !observation.split_settled
+                || observation.shortfall_microdollars <= 0
+                || !observation.balance_nonnegative
+            {
+                return Err(format!("shortfall observation mismatch: {observation:?}"));
+            }
+            Ok(())
+        }
+        ContractCase::PlanPeriodUniqueness => {
+            let observation = fixture
+                .plan_period_uniqueness()
+                .await
+                .map_err(|error| format!("plan-period contract failed: {error}"))?;
+            if !observation.second_period_refused || observation.posting_count != 1 {
+                return Err(format!("plan-period observation mismatch: {observation:?}"));
+            }
+            Ok(())
+        }
+        ContractCase::HoldRelease => {
+            let observation = fixture
+                .hold_release()
+                .await
+                .map_err(|error| format!("hold-release contract failed: {error}"))?;
+            if observation.split_state != "released"
+                || !observation.balance_unchanged
+                || !observation.posting_count_unchanged
+                || observation.posting_count != 1
+            {
+                return Err(format!(
+                    "hold-release observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::SettlementReplay => {
+            let observation = fixture
+                .settlement_replay()
+                .await
+                .map_err(|error| format!("settlement-replay contract failed: {error}"))?;
+            if !observation.first_transitioned
+                || !observation.replay_not_transitioned
+                || observation.settlement_count != 1
+                || observation.posting_count != 2
+                || !observation.balance_unchanged_after_replay
+                || !observation.split_settled
+            {
+                return Err(format!(
+                    "settlement-replay observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::ReservationRelease => {
+            let observation = fixture
+                .reservation_release()
+                .await
+                .map_err(|error| format!("reservation-release contract failed: {error}"))?;
+            if !observation.transitioned
+                || observation.reservation_status != "released"
+                || !observation.request_still_pending
+                || !observation.attempt_completed
+            {
+                return Err(format!(
+                    "reservation-release observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::PersonalGrantUniqueness => {
+            let observation = fixture
+                .personal_grant_uniqueness()
+                .await
+                .map_err(|error| format!("personal-grant contract failed: {error}"))?;
+            if !observation.first_saved
+                || !observation.second_saved
+                || !observation.stored_deny
+                || observation.grant_rows != 1
+            {
+                return Err(format!(
+                    "personal-grant observation mismatch: {observation:?}"
                 ));
             }
             Ok(())
@@ -1557,6 +2589,63 @@ impl ContractFixture for BrokenFixture {
         self.inner.reload_update_atomicity()
     }
 
+    fn double_posting(&self) -> BoxFuture<'_, Result<DoublePostingObservation, PersistenceError>> {
+        Box::pin(async {
+            Ok(DoublePostingObservation {
+                first_applied: false,
+                replayed: false,
+                posting_count: 0,
+                balance_microdollars: 0,
+            })
+        })
+    }
+
+    fn conflicting_replay(
+        &self,
+    ) -> BoxFuture<'_, Result<ConflictingReplayObservation, PersistenceError>> {
+        self.inner.conflicting_replay()
+    }
+
+    fn insufficient_funds(
+        &self,
+    ) -> BoxFuture<'_, Result<InsufficientFundsObservation, PersistenceError>> {
+        self.inner.insufficient_funds()
+    }
+
+    fn shortfall_durability(
+        &self,
+    ) -> BoxFuture<'_, Result<ShortfallObservation, PersistenceError>> {
+        self.inner.shortfall_durability()
+    }
+
+    fn plan_period_uniqueness(
+        &self,
+    ) -> BoxFuture<'_, Result<PlanPeriodUniquenessObservation, PersistenceError>> {
+        self.inner.plan_period_uniqueness()
+    }
+
+    fn hold_release(&self) -> BoxFuture<'_, Result<HoldReleaseObservation, PersistenceError>> {
+        self.inner.hold_release()
+    }
+
+    fn settlement_replay(
+        &self,
+    ) -> BoxFuture<'_, Result<SettlementReplayObservation, PersistenceError>> {
+        self.inner.settlement_replay()
+    }
+
+    fn reservation_release(
+        &self,
+    ) -> BoxFuture<'_, Result<ReservationReleaseObservation, PersistenceError>> {
+        self.inner.reservation_release()
+    }
+
+    fn personal_grant_uniqueness(
+        &self,
+    ) -> BoxFuture<'_, Result<PersonalGrantUniquenessObservation, PersistenceError>> {
+        self.inner.personal_grant_uniqueness()
+    }
+
     fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>> {
         self.inner.database_now()
     }
@@ -1571,6 +2660,20 @@ async fn deliberately_broken_fixture_fails_the_reused_suite() {
         .await
         .expect_err("broken adapter must fail the logical round-trip case");
     assert!(error.contains("round trip mismatch"), "{error}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deliberately_broken_fixture_fails_new_financial_contract_case() {
+    let broken = BrokenFixture {
+        inner: SqliteFixture::new().await,
+    };
+    let error = run_case(&broken, ContractCase::DoublePosting)
+        .await
+        .expect_err("broken adapter must fail the double-posting case");
+    assert!(
+        error.contains("double-posting observation mismatch"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
