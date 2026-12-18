@@ -15,6 +15,7 @@ SERVER = RUST_SRC / "server"
 SERVER_MOD = SERVER / "mod.rs"
 MIDDLEWARE = SERVER / "middleware.rs"
 REGISTRATION_MODULE = RUST_SRC / "registration.rs"
+REGISTRATION_PERSISTENCE = RUST_SRC / "db" / "domains" / "registration.rs"
 MIGRATION = ROOT / "rust" / "assets" / "db" / "migrations" / "0072_registration.sql"
 INVITATION_MIGRATION = (
     ROOT / "rust" / "assets" / "db" / "migrations" / "0081_member_invitations.sql"
@@ -353,9 +354,9 @@ def test_registration_audit_actor_is_owned_by_registration_module() -> None:
     constant_users = {
         path for path in rust_files if re.search(r"\bREGISTRATION_ACTOR\b", _read(path))
     }
-    assert constant_users == {REGISTRATION_MODULE}, (
-        "REGISTRATION_ACTOR must be referenced only by "
-        f"{REGISTRATION_MODULE.relative_to(ROOT)}; found "
+    assert constant_users == {REGISTRATION_MODULE, REGISTRATION_PERSISTENCE}, (
+        "REGISTRATION_ACTOR must be referenced only by its owner and its "
+        f"typed persistence module; found "
         f"{sorted(path.relative_to(ROOT).as_posix() for path in constant_users)}"
     )
 

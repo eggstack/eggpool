@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST_SRC = ROOT / "rust" / "src"
-IDENTITY = RUST_SRC / "identity.rs"
+IDENTITY = RUST_SRC / "db" / "domains" / "identity.rs"
 MEMBER_SURFACE = RUST_SRC / "server" / "member_surface.rs"
 BRANDING = RUST_SRC / "public_site.rs"
 

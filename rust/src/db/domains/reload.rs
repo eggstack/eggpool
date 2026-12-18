@@ -20,6 +20,15 @@ pub enum ReloadOperation {
     RestoreReload,
 }
 
+impl ReloadOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::LoadAuthRows,
+        Self::ValidateSnapshot,
+        Self::ApplyReload,
+        Self::RestoreReload,
+    ];
+}
+
 /// The declared atomic contract for every reload persistence operation.
 pub const fn reload_operation_spec(operation: ReloadOperation) -> OperationSpec {
     match operation {

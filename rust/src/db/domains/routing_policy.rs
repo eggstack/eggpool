@@ -24,6 +24,19 @@ pub enum RoutingPolicyOperation {
     RecentAudit,
 }
 
+impl RoutingPolicyOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::ReadRevision,
+        Self::LoadRows,
+        Self::SetExposureMode,
+        Self::SetModelPolicy,
+        Self::RemoveModelPolicy,
+        Self::SetMetadata,
+        Self::RemoveMetadata,
+        Self::RecentAudit,
+    ];
+}
+
 /// The declared atomic contract for every routing policy operation.
 pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) -> OperationSpec {
     match operation {

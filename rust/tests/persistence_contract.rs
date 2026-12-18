@@ -1,12 +1,27 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use eggpool::db::{
-    AccountConfig, AccountOperation, BackendKind, ConcurrencyRequirement, Database, DatabaseConfig,
-    FixedClock, LockingRequirement, MigrationRunner, OperationKind, Persistence,
-    PersistenceCapabilities, PersistenceError, SqlitePersistence, UtcTimestamp, UtcWindow,
+use eggpool::{
+    Config,
+    db::{
+        AccountConfig, AccountOperation, BackendKind, ConcurrencyRequirement, Database,
+        DatabaseConfig, FixedClock, LockingRequirement, MigrationRunner, OperationKind,
+        OperationSpec, Persistence, PersistenceCapabilities, PersistenceError, SqlitePersistence,
+        UtcTimestamp, UtcWindow,
+    },
+    email::{EmailError, MailFuture, Mailer, OutboundMessage},
+    identity::{self, IdentityError},
+    model_policy::{ModelPolicyService, ProfileRateTier},
+    registration::{RegisterOutcome, RegistrationError, RegistrationService, RegistrationThrottle},
+    reload::ReloadResultCategory,
+    runtime_lifecycle::{ProcessRuntime, RuntimeGenerationFactory, RuntimeManager},
+    web_session,
 };
+use tokio::sync::mpsc;
 use tokio_rusqlite::rusqlite::{Connection, Error as SqliteError, OptionalExtension, params};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -29,6 +44,47 @@ struct TriggerObservation {
     after: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdentityConstraintObservation {
+    duplicate_refused: bool,
+    users_after: i64,
+    admin_audit_delta: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TokenConsumptionObservation {
+    first_attempt_succeeded: bool,
+    replay_rejected: bool,
+    users_after: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionRevocationObservation {
+    issued_session_authenticated: bool,
+    revoked_session_rejected: bool,
+    user_revocation_rejected_session: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelPolicyObservation {
+    revision_advanced: bool,
+    stored_change_reflected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuditAtomicityObservation {
+    mutation_failed: bool,
+    target_state_unchanged: bool,
+    admin_audit_unchanged: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReloadAtomicityObservation {
+    update_aborted: bool,
+    generation_unchanged: bool,
+    persisted_accounts_unchanged: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct AccountObservation {
     enabled_id: i64,
@@ -45,6 +101,30 @@ struct AccountObservation {
     specs_declare_atomic_commands: bool,
 }
 
+struct ContractMailer {
+    sender: mpsc::UnboundedSender<OutboundMessage>,
+}
+
+impl Mailer for ContractMailer {
+    fn send<'a>(&'a self, message: &'a OutboundMessage) -> MailFuture<'a> {
+        Box::pin(async move {
+            self.sender
+                .send(message.clone())
+                .map_err(|_| EmailError::Delivery)
+        })
+    }
+}
+
+fn contract_token_from_message(message: &OutboundMessage) -> Option<String> {
+    let body = message.body();
+    let start = body.find("token=")? + "token=".len();
+    let token = body[start..]
+        .chars()
+        .take_while(char::is_ascii_hexdigit)
+        .collect::<String>();
+    (token.len() == 64).then_some(token)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContractCase {
     LogicalRoundTrips,
@@ -56,6 +136,13 @@ enum ContractCase {
     GeneratedId,
     TriggerEffect,
     AccountContract,
+    OwnedOperationContracts,
+    UniqueIdentityConstraints,
+    SingleUseTokenConsumption,
+    SessionRevocation,
+    ModelPolicyRevision,
+    AuditAtomicity,
+    ReloadUpdateAtomicity,
     Capabilities,
     DatabaseClock,
 }
@@ -71,6 +158,13 @@ impl ContractCase {
         Self::GeneratedId,
         Self::TriggerEffect,
         Self::AccountContract,
+        Self::OwnedOperationContracts,
+        Self::UniqueIdentityConstraints,
+        Self::SingleUseTokenConsumption,
+        Self::SessionRevocation,
+        Self::ModelPolicyRevision,
+        Self::AuditAtomicity,
+        Self::ReloadUpdateAtomicity,
         Self::Capabilities,
         Self::DatabaseClock,
     ];
@@ -102,6 +196,24 @@ trait ContractFixture: Send + Sync {
     fn generated_id(&self) -> BoxFuture<'_, Result<i64, PersistenceError>>;
     fn trigger_revision_bump(&self) -> BoxFuture<'_, Result<TriggerObservation, PersistenceError>>;
     fn account_contract(&self) -> BoxFuture<'_, Result<AccountObservation, PersistenceError>>;
+    fn account_operation_spec(&self, operation: AccountOperation) -> OperationSpec;
+    fn unique_identity_constraints(
+        &self,
+    ) -> BoxFuture<'_, Result<IdentityConstraintObservation, PersistenceError>>;
+    fn single_use_token_consumption(
+        &self,
+    ) -> BoxFuture<'_, Result<TokenConsumptionObservation, PersistenceError>>;
+    fn session_revocation(
+        &self,
+    ) -> BoxFuture<'_, Result<SessionRevocationObservation, PersistenceError>>;
+    fn model_policy_revision(
+        &self,
+    ) -> BoxFuture<'_, Result<ModelPolicyObservation, PersistenceError>>;
+    fn audit_atomicity(&self)
+    -> BoxFuture<'_, Result<AuditAtomicityObservation, PersistenceError>>;
+    fn reload_update_atomicity(
+        &self,
+    ) -> BoxFuture<'_, Result<ReloadAtomicityObservation, PersistenceError>>;
     fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>>;
 }
 
@@ -256,6 +368,13 @@ impl SqliteFixture {
     async fn load_probe(&self, key: String) -> Result<Option<LogicalValue>, PersistenceError> {
         self.database
             .call(move |connection| load_probe_row(connection, &key))
+            .await
+            .map_err(PersistenceError::from_database_error)
+    }
+
+    async fn scalar_i64(&self, sql: &'static str) -> Result<i64, PersistenceError> {
+        self.database
+            .call(move |connection| connection.query_row(sql, [], |row| row.get(0)))
             .await
             .map_err(PersistenceError::from_database_error)
     }
@@ -500,9 +619,378 @@ impl ContractFixture for SqliteFixture {
         })
     }
 
+    fn account_operation_spec(&self, operation: AccountOperation) -> OperationSpec {
+        self.persistence.account_operations().spec(operation)
+    }
+
+    fn unique_identity_constraints(
+        &self,
+    ) -> BoxFuture<'_, Result<IdentityConstraintObservation, PersistenceError>> {
+        Box::pin(async move {
+            let (admin, _) = identity::bootstrap_admin(
+                &self.database,
+                "contract-admin",
+                "Contract strong administrator password 123",
+            )
+            .await
+            .expect("identity fixture administrator bootstraps");
+            let before_audit = self
+                .scalar_i64("SELECT COUNT(*) FROM user_admin_audit")
+                .await?;
+            let duplicate = identity::create_member(
+                &self.database,
+                &admin.id,
+                "contract-admin",
+                "Contract duplicate member password 123",
+            )
+            .await;
+            let users_after = i64::try_from(
+                identity::list_users(&self.database)
+                    .await
+                    .expect("identity fixture users list")
+                    .len(),
+            )
+            .unwrap_or(i64::MAX);
+            let after_audit = self
+                .scalar_i64("SELECT COUNT(*) FROM user_admin_audit")
+                .await?;
+            Ok(IdentityConstraintObservation {
+                duplicate_refused: matches!(duplicate, Err(IdentityError::UsernameConflict)),
+                users_after,
+                admin_audit_delta: after_audit - before_audit,
+            })
+        })
+    }
+
+    fn single_use_token_consumption(
+        &self,
+    ) -> BoxFuture<'_, Result<TokenConsumptionObservation, PersistenceError>> {
+        Box::pin(async move {
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            let service = RegistrationService::new(
+                self.database.clone(),
+                Some(Arc::new(ContractMailer { sender })),
+                "https://contract.example.test",
+                true,
+                Arc::new(RegistrationThrottle::new()),
+            );
+            let registration = service
+                .register(
+                    "contract-member",
+                    "contract-member@example.test",
+                    "Contract registration password 123",
+                )
+                .await;
+            let token = if matches!(registration, Ok(RegisterOutcome::Pending)) {
+                match tokio::time::timeout(Duration::from_secs(5), receiver.recv()).await {
+                    Ok(Some(message)) => contract_token_from_message(&message),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let (first_attempt_succeeded, replay_rejected) = if let Some(token) = token {
+                let first_attempt_succeeded = service.verify(&token).await.is_ok();
+                let replay_rejected = matches!(
+                    service.verify(&token).await,
+                    Err(RegistrationError::TokenInvalid)
+                );
+                (first_attempt_succeeded, replay_rejected)
+            } else {
+                (false, false)
+            };
+            let users_after = i64::try_from(
+                identity::list_users(&self.database)
+                    .await
+                    .expect("registration fixture users list")
+                    .len(),
+            )
+            .unwrap_or(i64::MAX);
+            Ok(TokenConsumptionObservation {
+                first_attempt_succeeded,
+                replay_rejected,
+                users_after,
+            })
+        })
+    }
+
+    fn session_revocation(
+        &self,
+    ) -> BoxFuture<'_, Result<SessionRevocationObservation, PersistenceError>> {
+        Box::pin(async move {
+            let (user, _) = identity::bootstrap_admin(
+                &self.database,
+                "session-contract-admin",
+                "Contract strong session administrator password 123",
+            )
+            .await
+            .expect("session fixture administrator bootstraps");
+            let issued = web_session::issue(&self.database, &user.id)
+                .await
+                .expect("browser session issues");
+            let issued_session_authenticated =
+                web_session::authenticate(&self.database, &issued.session_token)
+                    .await
+                    .expect("issued browser session authenticates")
+                    .is_some();
+            web_session::revoke(&self.database, &issued.session_token)
+                .await
+                .expect("individual session revokes");
+            let revoked_session_rejected =
+                web_session::authenticate(&self.database, &issued.session_token)
+                    .await
+                    .expect("revoked session read succeeds")
+                    .is_none();
+
+            let user_revoked = web_session::issue(&self.database, &user.id)
+                .await
+                .expect("second browser session issues");
+            web_session::revoke_user_sessions(&self.database, &user.id)
+                .await
+                .expect("user-wide session revocation succeeds");
+            let user_revocation_rejected_session =
+                web_session::authenticate(&self.database, &user_revoked.session_token)
+                    .await
+                    .expect("user-revoked session read succeeds")
+                    .is_none();
+            Ok(SessionRevocationObservation {
+                issued_session_authenticated,
+                revoked_session_rejected,
+                user_revocation_rejected_session,
+            })
+        })
+    }
+
+    fn model_policy_revision(
+        &self,
+    ) -> BoxFuture<'_, Result<ModelPolicyObservation, PersistenceError>> {
+        Box::pin(async move {
+            let (admin, _) = identity::bootstrap_admin(
+                &self.database,
+                "policy-contract-admin",
+                "Contract strong policy administrator password 123",
+            )
+            .await
+            .expect("policy fixture administrator bootstraps");
+            let member = identity::create_member(
+                &self.database,
+                &admin.id,
+                "policy-contract-member",
+                "Contract policy member password 123",
+            )
+            .await
+            .expect("policy fixture member creates");
+            let policy = ModelPolicyService::new(self.database.clone());
+            policy
+                .create_profile(
+                    "contract-profile",
+                    "Contract profile",
+                    "deny",
+                    ProfileRateTier::default(),
+                    &admin.id,
+                )
+                .await
+                .expect("policy fixture profile creates");
+            policy
+                .assign_profile(&member.id, "contract-profile", &admin.id)
+                .await
+                .expect("policy fixture profile assigns");
+            let before = policy
+                .snapshot(&member.id)
+                .await
+                .expect("initial policy snapshot loads");
+            policy
+                .set_profile_rule("contract-profile", "contract-model", "allow", &admin.id)
+                .await
+                .expect("profile rule mutation succeeds");
+            let after = policy
+                .snapshot(&member.id)
+                .await
+                .expect("updated policy snapshot loads");
+            Ok(ModelPolicyObservation {
+                revision_advanced: after.revision() > before.revision(),
+                stored_change_reflected: after.allows("contract-model", None),
+            })
+        })
+    }
+
+    fn audit_atomicity(
+        &self,
+    ) -> BoxFuture<'_, Result<AuditAtomicityObservation, PersistenceError>> {
+        Box::pin(async move {
+            let (admin, _) = identity::bootstrap_admin(
+                &self.database,
+                "audit-contract-admin",
+                "Contract strong audit administrator password 123",
+            )
+            .await
+            .expect("audit fixture administrator bootstraps");
+            let member = identity::create_member(
+                &self.database,
+                &admin.id,
+                "audit-contract-member",
+                "Contract audit member password 123",
+            )
+            .await
+            .expect("audit fixture member creates");
+            let audit_before = self
+                .scalar_i64("SELECT COUNT(*) FROM user_admin_audit")
+                .await?;
+            self.database
+                .call(|connection| {
+                    connection.execute_batch(
+                        r#"CREATE TRIGGER contract_reject_disable_audit
+                           BEFORE INSERT ON user_admin_audit
+                           WHEN NEW.action = 'disable_user'
+                           BEGIN
+                             SELECT RAISE(ABORT, 'injected audit write failure');
+                           END;"#,
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            let mutation =
+                identity::set_user_enabled(&self.database, &admin.id, &member.id, false).await;
+            let member_id = member.id.clone();
+            let target_state = self
+                .database
+                .call(move |connection| {
+                    connection.query_row(
+                        "SELECT state FROM users WHERE id = ?1",
+                        [&member_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            let audit_after = self
+                .scalar_i64("SELECT COUNT(*) FROM user_admin_audit")
+                .await?;
+            Ok(AuditAtomicityObservation {
+                mutation_failed: mutation.is_err(),
+                target_state_unchanged: target_state == "active",
+                admin_audit_unchanged: audit_after == audit_before,
+            })
+        })
+    }
+
+    fn reload_update_atomicity(
+        &self,
+    ) -> BoxFuture<'_, Result<ReloadAtomicityObservation, PersistenceError>> {
+        Box::pin(async move {
+            let mut old_config = Config::default();
+            old_config.providers.insert(
+                "contract-provider".to_owned(),
+                eggpool::config::ProviderConfig {
+                    id: "contract-provider".to_owned(),
+                    base_url: "https://provider.example.test".to_owned(),
+                    accounts: vec![eggpool::config::AccountConfig {
+                        name: "contract-one".to_owned(),
+                        api_key: Some("contract-key-one".to_owned().into()),
+                        ..eggpool::config::AccountConfig::default()
+                    }],
+                    ..eggpool::config::ProviderConfig::default()
+                },
+            );
+            eggpool::db::AccountRepository::new(&self.database)
+                .sync_from_config(vec![AccountConfig {
+                    name: "contract-one".to_owned(),
+                    api_key_env: "CONTRACT_ACCOUNT_ONE".to_owned(),
+                    enabled: true,
+                    weight: 1.0,
+                    provider_id: "contract-provider".to_owned(),
+                }])
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            let process = ProcessRuntime::new(self.database.clone())
+                .expect("reload fixture process runtime builds");
+            let initial = RuntimeGenerationFactory::prepare(
+                &process,
+                old_config.clone(),
+                "contract-initial".to_owned(),
+                1,
+            )
+            .await
+            .expect("reload fixture initial generation prepares");
+            let manager =
+                RuntimeManager::new(initial.transfer().expect("initial generation transfers"));
+            let reload = process.reload_service(manager.clone());
+            let accounts = eggpool::db::AccountRepository::new(&self.database)
+                .list_all()
+                .await
+                .map_err(PersistenceError::from_database_error)?
+                .into_iter()
+                .map(|account| account.name)
+                .collect::<Vec<_>>();
+            let providers_before = self.scalar_i64("SELECT COUNT(*) FROM providers").await?;
+            self.database
+                .call(|connection| {
+                    connection.execute_batch(
+                        r#"CREATE TRIGGER contract_reject_reload_account
+                           BEFORE INSERT ON accounts
+                           WHEN NEW.name = 'contract-two'
+                           BEGIN
+                             SELECT RAISE(ABORT, 'injected reload write failure');
+                           END;"#,
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            let mut candidate = old_config;
+            candidate
+                .providers
+                .get_mut("contract-provider")
+                .expect("configured provider exists")
+                .accounts
+                .push(eggpool::config::AccountConfig {
+                    name: "contract-two".to_owned(),
+                    api_key: Some("contract-key-two".to_owned().into()),
+                    ..eggpool::config::AccountConfig::default()
+                });
+            let result = reload
+                .reload_bytes(
+                    "contract.toml",
+                    toml::to_string(&candidate)
+                        .expect("reload config serializes")
+                        .into_bytes(),
+                    None,
+                )
+                .await;
+            let after_accounts = eggpool::db::AccountRepository::new(&self.database)
+                .list_all()
+                .await
+                .map_err(PersistenceError::from_database_error)?
+                .into_iter()
+                .map(|account| account.name)
+                .collect::<Vec<_>>();
+            let providers_after = self.scalar_i64("SELECT COUNT(*) FROM providers").await?;
+            Ok(ReloadAtomicityObservation {
+                update_aborted: result.category == ReloadResultCategory::Aborted,
+                generation_unchanged: result.active_generation_id == 1
+                    && manager.active_slot().generation_id() == 1,
+                persisted_accounts_unchanged: after_accounts == accounts
+                    && providers_after == providers_before,
+            })
+        })
+    }
+
     fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>> {
         self.persistence.database_now()
     }
+}
+
+fn append_operation_specs<T: Copy>(
+    specs: &mut Vec<(&'static str, OperationSpec)>,
+    prefix: &'static str,
+    operations: &[T],
+    operation_spec: fn(T) -> OperationSpec,
+) {
+    specs.extend(
+        operations
+            .iter()
+            .copied()
+            .map(|operation| (prefix, operation_spec(operation))),
+    );
 }
 
 async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result<(), String> {
@@ -639,6 +1127,242 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
                 || !observation.specs_declare_atomic_commands
             {
                 return Err(format!("account observation mismatch: {observation:?}"));
+            }
+            Ok(())
+        }
+        ContractCase::OwnedOperationContracts => {
+            let mut specs = Vec::new();
+            append_operation_specs(
+                &mut specs,
+                "identity.",
+                eggpool::db::domains::identity::IdentityOperation::ALL,
+                eggpool::db::domains::identity::identity_operation_spec,
+            );
+            // Session operation IDs retain their established web_sessions.* namespace.
+            append_operation_specs(
+                &mut specs,
+                "web_sessions.",
+                eggpool::db::domains::session::SessionOperation::ALL,
+                eggpool::db::domains::session::session_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "registration.",
+                eggpool::db::domains::registration::RegistrationOperation::ALL,
+                eggpool::db::domains::registration::registration_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "model_policy.",
+                eggpool::db::domains::model_policy::ModelPolicyOperation::ALL,
+                eggpool::db::domains::model_policy::model_policy_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "routing_policy.",
+                eggpool::db::domains::routing_policy::RoutingPolicyOperation::ALL,
+                eggpool::db::domains::routing_policy::routing_policy_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "security_events.",
+                eggpool::db::domains::security_events::SecurityEventOperation::ALL,
+                eggpool::db::domains::security_events::security_event_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "lifecycle.",
+                eggpool::db::domains::lifecycle::LifecycleOperation::ALL,
+                eggpool::db::domains::lifecycle::lifecycle_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "reload.",
+                eggpool::db::domains::reload::ReloadOperation::ALL,
+                eggpool::db::domains::reload::reload_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "operator.",
+                eggpool::db::domains::operator::OperatorOperation::ALL,
+                eggpool::db::domains::operator::operator_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "admission.",
+                eggpool::db::domains::admission::AdmissionOperation::ALL,
+                eggpool::db::domains::admission::admission_operation_spec,
+            );
+            specs.extend(
+                eggpool::db::AccountOperation::ALL
+                    .iter()
+                    .copied()
+                    .map(|operation| ("accounts.", fixture.account_operation_spec(operation))),
+            );
+
+            let mut names = HashSet::new();
+            for (prefix, spec) in &specs {
+                if spec.name.trim().is_empty() {
+                    return Err("owned operation name was empty".to_owned());
+                }
+                if !spec.name.starts_with(prefix) {
+                    return Err(format!(
+                        "owned operation {} did not start with domain prefix {prefix}",
+                        spec.name
+                    ));
+                }
+                if !names.insert(spec.name) {
+                    return Err(format!(
+                        "owned operation name was duplicated: {}",
+                        spec.name
+                    ));
+                }
+                match (spec.kind, spec.concurrency) {
+                    (OperationKind::Read, ConcurrencyRequirement::SnapshotRead) => {}
+                    (OperationKind::Read, _) => {
+                        return Err(format!(
+                            "read operation {} did not declare SnapshotRead",
+                            spec.name
+                        ));
+                    }
+                    (
+                        OperationKind::Write | OperationKind::Command,
+                        ConcurrencyRequirement::AtomicCommand {
+                            locking: _,
+                            constraints,
+                        },
+                    ) => {
+                        if constraints.is_empty()
+                            || constraints
+                                .iter()
+                                .any(|constraint| constraint.trim().is_empty())
+                        {
+                            return Err(format!(
+                                "command operation {} had an empty locking constraint",
+                                spec.name
+                            ));
+                        }
+                    }
+                    (OperationKind::Write | OperationKind::Command, _) => {
+                        return Err(format!(
+                            "command operation {} did not declare AtomicCommand",
+                            spec.name
+                        ));
+                    }
+                }
+            }
+            let critical = [
+                "registration.verify",
+                "registration.accept_invitation",
+                "web_sessions.issue",
+                "web_sessions.revoke",
+                "web_sessions.revoke_user_sessions",
+                "identity.bootstrap_admin",
+                "identity.create_member",
+                "identity.revoke_user_api_tokens",
+                "model_policy.rebuild_snapshot",
+                "model_policy.update_profile",
+                "model_policy.set_profile_rule",
+                "routing_policy.set_model_policy",
+                "security_events.flush",
+                "lifecycle.record_crash_recovery",
+                "reload.apply",
+                "reload.restore",
+                "accounts.sync_from_config",
+            ];
+            for required in critical {
+                if !names.contains(required) {
+                    return Err(format!(
+                        "critical operation was missing from catalog: {required}"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        ContractCase::UniqueIdentityConstraints => {
+            let observation = fixture
+                .unique_identity_constraints()
+                .await
+                .map_err(|error| format!("identity constraint contract failed: {error}"))?;
+            if !observation.duplicate_refused
+                || observation.users_after != 1
+                || observation.admin_audit_delta != 0
+            {
+                return Err(format!(
+                    "identity uniqueness observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::SingleUseTokenConsumption => {
+            let observation = fixture
+                .single_use_token_consumption()
+                .await
+                .map_err(|error| format!("single-use token contract failed: {error}"))?;
+            if !observation.first_attempt_succeeded
+                || !observation.replay_rejected
+                || observation.users_after != 1
+            {
+                return Err(format!(
+                    "token consumption observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::SessionRevocation => {
+            let observation = fixture
+                .session_revocation()
+                .await
+                .map_err(|error| format!("session revocation contract failed: {error}"))?;
+            if !observation.issued_session_authenticated
+                || !observation.revoked_session_rejected
+                || !observation.user_revocation_rejected_session
+            {
+                return Err(format!(
+                    "session revocation observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::ModelPolicyRevision => {
+            let observation = fixture
+                .model_policy_revision()
+                .await
+                .map_err(|error| format!("model policy revision contract failed: {error}"))?;
+            if !observation.revision_advanced || !observation.stored_change_reflected {
+                return Err(format!(
+                    "model policy observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::AuditAtomicity => {
+            let observation = fixture
+                .audit_atomicity()
+                .await
+                .map_err(|error| format!("audit atomicity contract failed: {error}"))?;
+            if !observation.mutation_failed
+                || !observation.target_state_unchanged
+                || !observation.admin_audit_unchanged
+            {
+                return Err(format!(
+                    "audit atomicity observation mismatch: {observation:?}"
+                ));
+            }
+            Ok(())
+        }
+        ContractCase::ReloadUpdateAtomicity => {
+            let observation = fixture
+                .reload_update_atomicity()
+                .await
+                .map_err(|error| format!("reload atomicity contract failed: {error}"))?;
+            if !observation.update_aborted
+                || !observation.generation_unchanged
+                || !observation.persisted_accounts_unchanged
+            {
+                return Err(format!(
+                    "reload atomicity observation mismatch: {observation:?}"
+                ));
             }
             Ok(())
         }
@@ -787,6 +1511,52 @@ impl ContractFixture for BrokenFixture {
         self.inner.account_contract()
     }
 
+    fn account_operation_spec(&self, operation: AccountOperation) -> OperationSpec {
+        self.inner.account_operation_spec(operation)
+    }
+
+    fn unique_identity_constraints(
+        &self,
+    ) -> BoxFuture<'_, Result<IdentityConstraintObservation, PersistenceError>> {
+        self.inner.unique_identity_constraints()
+    }
+
+    fn single_use_token_consumption(
+        &self,
+    ) -> BoxFuture<'_, Result<TokenConsumptionObservation, PersistenceError>> {
+        self.inner.single_use_token_consumption()
+    }
+
+    fn session_revocation(
+        &self,
+    ) -> BoxFuture<'_, Result<SessionRevocationObservation, PersistenceError>> {
+        Box::pin(async {
+            Ok(SessionRevocationObservation {
+                issued_session_authenticated: true,
+                revoked_session_rejected: false,
+                user_revocation_rejected_session: false,
+            })
+        })
+    }
+
+    fn model_policy_revision(
+        &self,
+    ) -> BoxFuture<'_, Result<ModelPolicyObservation, PersistenceError>> {
+        self.inner.model_policy_revision()
+    }
+
+    fn audit_atomicity(
+        &self,
+    ) -> BoxFuture<'_, Result<AuditAtomicityObservation, PersistenceError>> {
+        self.inner.audit_atomicity()
+    }
+
+    fn reload_update_atomicity(
+        &self,
+    ) -> BoxFuture<'_, Result<ReloadAtomicityObservation, PersistenceError>> {
+        self.inner.reload_update_atomicity()
+    }
+
     fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>> {
         self.inner.database_now()
     }
@@ -801,4 +1571,18 @@ async fn deliberately_broken_fixture_fails_the_reused_suite() {
         .await
         .expect_err("broken adapter must fail the logical round-trip case");
     assert!(error.contains("round trip mismatch"), "{error}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deliberately_broken_fixture_fails_new_session_contract_case() {
+    let broken = BrokenFixture {
+        inner: SqliteFixture::new().await,
+    };
+    let error = run_case(&broken, ContractCase::SessionRevocation)
+        .await
+        .expect_err("broken adapter must fail the session revocation case");
+    assert!(
+        error.contains("session revocation observation mismatch"),
+        "{error}"
+    );
 }

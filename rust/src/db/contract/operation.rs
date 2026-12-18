@@ -58,6 +58,15 @@ pub enum AccountOperation {
     SyncFromConfig,
 }
 
+impl AccountOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::GetByName,
+        Self::ListEnabled,
+        Self::ListAll,
+        Self::SyncFromConfig,
+    ];
+}
+
 /// Typed account persistence operations.
 pub trait AccountOperations: Send + Sync {
     fn spec(&self, operation: AccountOperation) -> OperationSpec {

@@ -38,6 +38,31 @@ pub enum ModelPolicyOperation {
     SetInstanceDenial,
 }
 
+impl ModelPolicyOperation {
+    pub const ALL: &'static [Self] = &[
+        Self::ReadRevision,
+        Self::ListProfiles,
+        Self::ListProfileAssignments,
+        Self::ListUserOverrides,
+        Self::ListProfileRules,
+        Self::DefaultMemberProfile,
+        Self::PrepaidProfile,
+        Self::RebuildSnapshot,
+        Self::CreateProfile,
+        Self::SetPrepaidProfile,
+        Self::SetDefaultMemberProfile,
+        Self::RemoveProfileRule,
+        Self::UpdateProfile,
+        Self::DeleteProfile,
+        Self::SetProfileRule,
+        Self::SetProfilePreference,
+        Self::AssignProfile,
+        Self::SetUserOverride,
+        Self::RemoveUserOverride,
+        Self::SetInstanceDenial,
+    ];
+}
+
 /// The declared consistency and concurrency contract for model-policy SQL.
 pub const fn model_policy_operation_spec(operation: ModelPolicyOperation) -> OperationSpec {
     match operation {
