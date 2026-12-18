@@ -5,6 +5,7 @@
 
 mod connection;
 pub mod contract;
+pub mod domains;
 pub(crate) mod hot_statements;
 pub mod migrations;
 #[cfg(feature = "qualification-db-diagnostics")]
