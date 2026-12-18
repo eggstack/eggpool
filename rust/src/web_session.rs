@@ -9,19 +9,13 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio_rusqlite::rusqlite::OptionalExtension;
 
 use crate::db::Database;
+use crate::db::domains::session;
+pub use crate::db::domains::session::Principal;
+pub(crate) use crate::db::domains::session::{SESSION_IDLE_WINDOW, SessionFence};
 
 const SESSION_PREFIX: &str = "eps1_";
-
-/// The idle window a browser session must be used within.
-///
-/// Authentication, the session fence check, and retention all compare
-/// `last_used_at` against this one SQLite modifier, so a row retention
-/// deletes and a row authentication rejects cannot drift apart.
-pub(crate) const SESSION_IDLE_WINDOW: &str = "-12 hours";
-const SESSION_REFRESH_WINDOW: &str = "-15 minutes";
 
 const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const LOGIN_USERNAME_LIMIT: u8 = 10;
@@ -31,18 +25,6 @@ const LOGIN_BUCKET_LIMIT: usize = 2048;
 
 static LOGIN_FAILURES: OnceLock<std::sync::Mutex<HashMap<String, LoginBucket>>> = OnceLock::new();
 
-type SessionRow = (
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    String,
-    String,
-    i64,
-);
-
 #[derive(Debug, Error)]
 pub enum WebSessionError {
     #[error("session entropy unavailable")]
@@ -51,89 +33,6 @@ pub enum WebSessionError {
     Worker,
     #[error(transparent)]
     Database(#[from] crate::db::DatabaseError),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Principal {
-    pub session_id: String,
-    pub user_id: String,
-    pub username: String,
-    pub role: String,
-    pub must_change_password: bool,
-    pub auth_epoch: i64,
-    csrf_digest: String,
-}
-
-/// Transaction-time fence for browser-originated mutations. It binds a
-/// mutation to the exact session and privilege snapshot admitted by
-/// middleware, so revocation, password reset, role change, or disablement
-/// before commit makes the write fail closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionFence {
-    session_id: String,
-    user_id: String,
-    role: String,
-    auth_epoch: i64,
-    must_change_password: bool,
-}
-
-impl SessionFence {
-    pub(crate) fn from_principal(principal: &Principal) -> Self {
-        Self {
-            session_id: principal.session_id.clone(),
-            user_id: principal.user_id.clone(),
-            role: principal.role.clone(),
-            auth_epoch: principal.auth_epoch,
-            must_change_password: principal.must_change_password,
-        }
-    }
-
-    pub(crate) fn validates_actor(
-        &self,
-        connection: &tokio_rusqlite::rusqlite::Connection,
-        actor_id: &str,
-        require_admin: bool,
-    ) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
-        if self.must_change_password
-            || actor_id != self.user_id
-            || (require_admin && self.role != "admin")
-        {
-            return Ok(false);
-        }
-        self.validates_current_session(connection, actor_id)
-    }
-
-    pub(crate) fn validates_current_session(
-        &self,
-        connection: &tokio_rusqlite::rusqlite::Connection,
-        actor_id: &str,
-    ) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
-        if actor_id != self.user_id {
-            return Ok(false);
-        }
-        connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM web_sessions s \
-             JOIN users u ON u.id = s.user_id \
-             WHERE s.id = ?1 AND s.user_id = ?2 AND s.revoked_at IS NULL \
-             AND s.expires_at > CURRENT_TIMESTAMP \
-             AND s.last_used_at > datetime('now', ?6) \
-             AND u.state = 'active' AND u.role = ?3 \
-             AND u.must_change_password = ?4 AND u.auth_epoch = ?5)",
-            (
-                &self.session_id,
-                &self.user_id,
-                &self.role,
-                i64::from(self.must_change_password),
-                self.auth_epoch,
-                SESSION_IDLE_WINDOW,
-            ),
-            |row| row.get(0),
-        )
-    }
-
-    pub(crate) fn user_id(&self) -> &str {
-        &self.user_id
-    }
 }
 
 pub struct IssuedSession {
@@ -155,22 +54,15 @@ pub async fn issue(database: &Database, user_id: &str) -> Result<IssuedSession, 
     let token_digest = digest(&session_token);
     let csrf_token = random_hex(32)?;
     let csrf_digest = digest(&csrf_token);
-    let id_for_db = id.clone();
-    let selector_for_db = selector.clone();
-    let user_id = user_id.to_owned();
-    database
-        .with_transaction(move |connection| {
-            connection.execute(
-                "INSERT INTO web_sessions(id, user_id, selector, digest, csrf_digest, expires_at) \
-                 SELECT ?1, id, ?2, ?3, ?4, datetime('now', '+7 days') FROM users WHERE id = ?5 AND state = 'active'",
-                (&id_for_db, &selector_for_db, &token_digest, &csrf_digest, &user_id),
-            )?;
-            if connection.changes() != 1 {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-            }
-            Ok(())
-        })
-        .await?;
+    session::issue_session(
+        database,
+        &id,
+        user_id,
+        &selector,
+        &token_digest,
+        &csrf_digest,
+    )
+    .await?;
     Ok(IssuedSession {
         session_token,
         csrf_token,
@@ -186,85 +78,26 @@ pub async fn authenticate(
     };
     let selector = selector.to_owned();
     let expected = digest(session_token);
-    let read_selector = selector.clone();
-    let authenticated = database
-        .call_with_read_kind(crate::db::ReadKind::Session, move |connection| {
-            let row: Option<SessionRow> = connection
-                .query_row(
-                    "SELECT s.id, u.id, u.username, u.role, u.must_change_password, u.auth_epoch, \
-                        s.digest, s.csrf_digest, \
-                        CASE WHEN s.last_used_at < datetime('now', ?3) THEN 1 ELSE 0 END \
-                 FROM web_sessions s JOIN users u ON u.id = s.user_id \
-                 WHERE s.selector = ?1 AND s.revoked_at IS NULL \
-                 AND s.expires_at > CURRENT_TIMESTAMP \
-                 AND s.last_used_at > datetime('now', ?2) AND u.state = 'active'",
-                    tokio_rusqlite::rusqlite::params![
-                        read_selector,
-                        SESSION_IDLE_WINDOW,
-                        SESSION_REFRESH_WINDOW
-                    ],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                            row.get(7)?,
-                            row.get(8)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((
-                session_id,
-                user_id,
-                username,
-                role,
-                must_change_password,
-                auth_epoch,
-                stored,
-                csrf_digest,
-                refresh_due,
-            )) = row
-            else {
-                return Ok((None, false));
-            };
-            if !constant_time_equal(stored.as_bytes(), expected.as_bytes()) {
-                return Ok((None, false));
-            }
-            Ok((
-                Some(Principal {
-                    session_id,
-                    user_id,
-                    username,
-                    role,
-                    must_change_password: must_change_password != 0,
-                    auth_epoch,
-                    csrf_digest,
-                }),
-                refresh_due != 0,
-            ))
-        })
-        .await
-        .map_err(WebSessionError::Database)?;
-    let (principal, refresh_due) = authenticated;
-    if refresh_due && principal.is_some() {
-        database
-            .call(move |connection| {
-                connection.execute(
-                    "UPDATE web_sessions SET last_used_at = CURRENT_TIMESTAMP \
-                     WHERE selector = ?1 AND last_used_at < datetime('now', ?2)",
-                    tokio_rusqlite::rusqlite::params![selector, SESSION_REFRESH_WINDOW],
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(WebSessionError::Database)?;
+    let stored = session::load_session_for_auth(database, selector.clone()).await?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    if !constant_time_equal(stored.stored_digest.as_bytes(), expected.as_bytes()) {
+        return Ok(None);
     }
-    Ok(principal)
+    let principal = Principal {
+        session_id: stored.session_id,
+        user_id: stored.user_id,
+        username: stored.username,
+        role: stored.role,
+        must_change_password: stored.must_change_password,
+        auth_epoch: stored.auth_epoch,
+        csrf_digest: stored.csrf_digest,
+    };
+    if stored.refresh_due {
+        session::refresh_last_used(database, selector).await?;
+    }
+    Ok(Some(principal))
 }
 
 pub fn verify_csrf(principal: &Principal, csrf_token: &str) -> bool {
@@ -278,22 +111,10 @@ pub async fn revoke(database: &Database, session_token: &str) -> Result<(), WebS
     };
     let selector = selector.to_owned();
     let expected = digest(session_token);
-    database
-        .with_transaction(move |connection| {
-            let stored: Option<String> = connection.query_row(
-                "SELECT digest FROM web_sessions WHERE selector = ?1 AND revoked_at IS NULL",
-                [&selector],
-                |row| row.get(0),
-            ).optional()?;
-            if stored.as_deref().is_some_and(|stored| constant_time_equal(stored.as_bytes(), expected.as_bytes())) {
-                connection.execute(
-                    "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND revoked_at IS NULL",
-                    [&selector],
-                )?;
-            }
-            Ok(())
-        })
-        .await?;
+    session::revoke_session(database, selector, move |stored| {
+        constant_time_equal(stored.as_bytes(), expected.as_bytes())
+    })
+    .await?;
     Ok(())
 }
 
@@ -301,16 +122,7 @@ pub async fn revoke_user_sessions(
     database: &Database,
     user_id: &str,
 ) -> Result<(), WebSessionError> {
-    let user_id = user_id.to_owned();
-    database
-        .with_transaction(move |connection| {
-            connection.execute(
-                "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
-                [&user_id],
-            )?;
-            Ok(())
-        })
-        .await?;
+    session::revoke_user_sessions(database, user_id).await?;
     Ok(())
 }
 
@@ -594,15 +406,7 @@ mod tests {
             .run()
             .await
             .expect("schema migrates");
-        database
-            .call(|connection| {
-                connection.execute(
-                    "INSERT INTO users(id, username, normalized_username, role, password_hash) \
-                     VALUES ('session-read-only', 'session-read-only', 'session-read-only', 'admin', 'test-hash')",
-                    [],
-                )?;
-                Ok(())
-            })
+        crate::db::domains::session::insert_session_probe_user(&database, "session-read-only")
             .await
             .expect("the session user inserts");
         let issued = super::issue(&database, "session-read-only")

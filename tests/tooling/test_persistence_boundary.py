@@ -44,7 +44,6 @@ ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "coordinator/publication.rs": (13, 7),
     "coordinator/reconciliation.rs": (13, 0),
     "health/repository.rs": (12, 5),
-    "identity.rs": (66, 18),
     "instance_budget.rs": (22, 17),
     "model_policy.rs": (51, 15),
     "operations/backup.rs": (3, 1),
@@ -67,7 +66,6 @@ ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
     "server/dashboard/tests.rs": (9, 1),
     "server/public_site.rs": (0, 1),
     "user_budget.rs": (37, 33),
-    "web_session.rs": (8, 8),
 }
 
 
