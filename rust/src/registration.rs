@@ -23,8 +23,11 @@ use std::time::{Duration, Instant};
 use getrandom::fill as fill_random;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
+use crate::db::domains::registration as registration_db;
+use crate::db::domains::registration::{
+    InvitationAcceptOutcome, InvitationIssueOutcome, LocalOutcome,
+};
 use crate::db::{Database, DatabaseError};
 use crate::email::{Mailer, OutboundMessage};
 use crate::identity::{IdentityError, UserSummary};
@@ -412,23 +415,9 @@ impl RegistrationService {
     }
 
     async fn stored_verification(&self) -> Result<Option<bool>, RegistrationError> {
-        let value = self
-            .database
-            .call(|connection| {
-                // A missing singleton row is the inherit marker. A read failure
-                // is not: silently inheriting the baseline would turn an
-                // unreadable override into a policy change.
-                connection
-                    .query_row(
-                        "SELECT registration_verification_required FROM policy_state \
-                         WHERE singleton = 1",
-                        [],
-                        |row| row.get::<_, Option<i64>>(0),
-                    )
-                    .optional()
-            })
-            .await?;
-        Ok(value.flatten().map(|value| value != 0))
+        registration_db::stored_verification(&self.database)
+            .await
+            .map_err(Into::into)
     }
 
     /// Persist the verification override. None stores the inherit marker.
@@ -438,38 +427,14 @@ impl RegistrationService {
         actor_id: &str,
     ) -> Result<(), RegistrationError> {
         let stored = value.map(i64::from);
-        let actor_id = actor_id.to_owned();
-        self.database
-            .with_transaction(move |connection| {
-                connection.execute(
-                    "UPDATE policy_state SET registration_verification_required = ?1 \
-                     WHERE singleton = 1",
-                    [stored],
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'registration_settings', 'instance', 'singleton')",
-                    [&actor_id],
-                )?;
-                Ok(())
-            })
+        registration_db::set_verification_override(&self.database, stored, actor_id.to_owned())
             .await?;
         Ok(())
     }
 
     /// Count pending registrations that have not expired.
     pub async fn pending_count(&self) -> Result<i64, RegistrationError> {
-        Ok(self
-            .database
-            .call(|connection| {
-                connection.query_row(
-                    "SELECT COUNT(*) FROM pending_registrations \
-                     WHERE consumed_at IS NULL AND expires_at > datetime('now')",
-                    [],
-                    |row| row.get(0),
-                )
-            })
-            .await?)
+        Ok(registration_db::pending_count(&self.database).await?)
     }
 
     /// Issue an address-bound invitation and synchronously deliver its link.
@@ -508,62 +473,21 @@ impl RegistrationService {
             .map(str::to_owned);
         let ttl_modifier = format!("+{} seconds", ttl.as_secs());
         let actor = actor.to_owned();
-        let insert_id = id.clone();
-        let outcome = self
-            .database
-            .with_transaction(move |connection| {
-                let address_taken: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
-                    [&normalized_address],
-                    |row| row.get(0),
-                )?;
-                if address_taken {
-                    return Ok(InvitationIssueOutcome::AddressTaken);
-                }
-                let live_invitation: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM member_invitations \
-                     WHERE normalized_address = ?1 AND consumed_at IS NULL AND revoked_at IS NULL \
-                       AND expires_at > datetime('now'))",
-                    [&normalized_address],
-                    |row| row.get(0),
-                )?;
-                if live_invitation {
-                    return Ok(InvitationIssueOutcome::AlreadyActive);
-                }
-                if let Some(profile_id) = profile_id.as_deref() {
-                    let exists: bool = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
-                        [profile_id],
-                        |row| row.get(0),
-                    )?;
-                    if !exists {
-                        return Ok(InvitationIssueOutcome::ProfileUnavailable);
-                    }
-                }
-                connection.execute(
-                    "INSERT INTO member_invitations(\
-                         id, selector, digest, address, normalized_address, profile_id, invited_by, \
-                         created_at, expires_at\
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'), datetime('now', ?8))",
-                    params![
-                        &insert_id,
-                        &selector,
-                        &digest,
-                        &address,
-                        &normalized_address,
-                        &profile_id,
-                        &actor,
-                        &ttl_modifier,
-                    ],
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'issue_invitation', 'invitation', ?2)",
-                    params![&actor, &insert_id],
-                )?;
-                Ok(InvitationIssueOutcome::Issued)
-            })
-            .await?;
+        let outcome = registration_db::issue_invitation(
+            &self.database,
+            registration_db::InvitationIssue {
+                id: id.clone(),
+                selector,
+                digest,
+                address,
+                normalized_address,
+                profile_id,
+                actor,
+                ttl_modifier,
+            },
+        )
+        .await?;
+
         match outcome {
             InvitationIssueOutcome::AddressTaken => return Err(RegistrationError::EmailTaken),
             InvitationIssueOutcome::AlreadyActive => {
@@ -583,17 +507,9 @@ impl RegistrationService {
         if let Err(error) = mailer.send(&message).await {
             self.delivery_failures.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(category = %error, "invitation email delivery failed");
-            let delete_id = id.clone();
-            let deleted = self
-                .database
-                .with_transaction(move |connection| {
-                    connection.execute(
-                        "DELETE FROM member_invitations WHERE id = ?1 \
-                         AND consumed_at IS NULL AND revoked_at IS NULL",
-                        [&delete_id],
-                    )
-                })
-                .await?;
+            let deleted =
+                registration_db::delete_issued_invitation(&self.database, id.clone()).await?;
+
             if deleted != 1 {
                 return Err(RegistrationError::Database);
             }
@@ -604,33 +520,7 @@ impl RegistrationService {
 
     /// List the recent invitation records for the operator page.
     pub async fn list_invitations(&self) -> Result<Vec<InvitationSummary>, RegistrationError> {
-        Ok(self
-            .database
-            .call(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT i.id, i.address, COALESCE(u.username, i.invited_by), i.created_at, \
-                     i.expires_at, CASE \
-                       WHEN i.consumed_at IS NOT NULL THEN 'accepted' \
-                       WHEN i.revoked_at IS NOT NULL THEN 'revoked' \
-                       WHEN i.expires_at <= datetime('now') THEN 'expired' \
-                       ELSE 'outstanding' END \
-                     FROM member_invitations i LEFT JOIN users u ON u.id = i.invited_by \
-                     WHERE i.expires_at > datetime('now') OR i.created_at >= datetime('now', '-30 days') \
-                     ORDER BY i.created_at DESC LIMIT 100",
-                )?;
-                let rows = statement.query_map([], |row| {
-                    Ok(InvitationSummary {
-                        id: row.get(0)?,
-                        address: row.get(1)?,
-                        invited_by: row.get(2)?,
-                        created_at: row.get(3)?,
-                        expires_at: row.get(4)?,
-                        state: row.get(5)?,
-                    })
-                })?;
-                rows.collect::<Result<Vec<_>, _>>()
-            })
-            .await?)
+        Ok(registration_db::list_invitations(&self.database).await?)
     }
 
     /// Resolve a currently usable token for the acceptance form. No credential
@@ -644,29 +534,7 @@ impl RegistrationService {
             return Err(RegistrationError::TokenInvalid);
         }
         let (selector, digest) = split_token(raw_token);
-        self.database
-            .call(move |connection| {
-                connection
-                    .query_row(
-                        "SELECT i.address, COALESCE(selected.name, default_profile.name) \
-                         FROM member_invitations i \
-                         LEFT JOIN policy_profiles selected ON selected.id = i.profile_id \
-                         LEFT JOIN policy_state ps ON ps.singleton = 1 \
-                         LEFT JOIN policy_profiles default_profile \
-                           ON default_profile.id = ps.default_member_profile_id \
-                         WHERE i.selector = ?1 AND i.digest = ?2 \
-                           AND i.consumed_at IS NULL AND i.revoked_at IS NULL \
-                           AND i.expires_at > datetime('now')",
-                        params![selector, digest],
-                        |row| {
-                            Ok(InvitationPreview {
-                                address: row.get(0)?,
-                                profile_name: row.get(1)?,
-                            })
-                        },
-                    )
-                    .optional()
-            })
+        registration_db::invitation_preview(&self.database, selector, digest)
             .await?
             .ok_or(RegistrationError::TokenInvalid)
     }
@@ -675,25 +543,9 @@ impl RegistrationService {
     pub async fn revoke(&self, actor: &str, invitation_id: &str) -> Result<(), RegistrationError> {
         let actor = actor.to_owned();
         let invitation_id = invitation_id.to_owned();
-        let revoked = self
-            .database
-            .with_transaction(move |connection| {
-                let changed = connection.execute(
-                    "UPDATE member_invitations SET revoked_at = datetime('now'), revoked_by = ?1 \
-                     WHERE id = ?2 AND consumed_at IS NULL AND revoked_at IS NULL \
-                       AND expires_at > datetime('now')",
-                    params![&actor, &invitation_id],
-                )?;
-                if changed == 1 {
-                    connection.execute(
-                        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                         VALUES (?1, 'revoke_invitation', 'invitation', ?2)",
-                        params![&actor, &invitation_id],
-                    )?;
-                }
-                Ok(changed == 1)
-            })
-            .await?;
+        let revoked =
+            registration_db::revoke_invitation(&self.database, actor, invitation_id).await?;
+
         if revoked {
             Ok(())
         } else {
@@ -741,119 +593,21 @@ impl RegistrationService {
         let (selector, digest) = split_token(raw_token);
         let pending_id = random_hex(16)?;
         let user_id = random_hex(16)?;
-        let outcome = self
-            .database
-            .with_transaction(move |connection| {
-                let invitation = connection
-                    .query_row(
-                        "SELECT id, address, normalized_address, profile_id \
-                         FROM member_invitations WHERE selector = ?1 AND digest = ?2 \
-                           AND consumed_at IS NULL AND revoked_at IS NULL \
-                           AND expires_at > datetime('now')",
-                        params![selector, digest],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, Option<String>>(3)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let Some((stored_invitation_id, address, normalized_address, profile_id)) = invitation
-                else {
-                    return Ok(InvitationAcceptOutcome::Invalid);
-                };
-                if submitted_address
-                    .as_deref()
-                    .is_some_and(|submitted| submitted != normalized_address)
-                {
-                    return Ok(InvitationAcceptOutcome::Invalid);
-                }
-                let address_taken: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
-                    [&normalized_address],
-                    |row| row.get(0),
-                )?;
-                if address_taken {
-                    return Ok(InvitationAcceptOutcome::AddressTaken);
-                }
-                let username_taken: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1) \
-                     OR EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_username = ?1)",
-                    [&normalized_username],
-                    |row| row.get(0),
-                )?;
-                if username_taken {
-                    return Ok(InvitationAcceptOutcome::UsernameTaken);
-                }
-                if let Some(profile_id) = profile_id.as_deref() {
-                    let exists: bool = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
-                        [profile_id],
-                        |row| row.get(0),
-                    )?;
-                    if !exists {
-                        return Ok(InvitationAcceptOutcome::Invalid);
-                    }
-                }
-                // Claim the credential before any writes. If a later insert
-                // fails, the surrounding transaction rolls this update back.
-                let consumed = connection.execute(
-                    "UPDATE member_invitations SET consumed_at = datetime('now'), consumed_user_id = ?1 \
-                     WHERE id = ?2 AND consumed_at IS NULL AND revoked_at IS NULL \
-                       AND expires_at > datetime('now')",
-                    params![&user_id, &stored_invitation_id],
-                )?;
-                if consumed != 1 {
-                    return Ok(InvitationAcceptOutcome::Invalid);
-                }
-                connection.execute(
-                    "INSERT INTO pending_registrations(\
-                         id, username, normalized_username, email, normalized_email, password_hash, \
-                         created_at, expires_at\
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), datetime('now', ?7))",
-                    params![
-                        &pending_id,
-                        &username,
-                        &normalized_username,
-                        &address,
-                        &normalized_address,
-                        &password_hash,
-                        format!("+{PENDING_TTL_HOURS} hours"),
-                    ],
-                )?;
-                create_member_row(
-                    connection,
-                    &user_id,
-                    &username,
-                    &normalized_username,
-                    &password_hash,
-                    profile_id.as_deref(),
-                )?;
-                let consumed_pending = connection.execute(
-                    "UPDATE pending_registrations SET consumed_at = datetime('now'), \
-                     consumed_user_id = ?1 WHERE id = ?2 AND consumed_at IS NULL",
-                    params![&user_id, &pending_id],
-                )?;
-                if consumed_pending != 1 {
-                    return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-                }
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'accept_invitation', 'invitation', ?2)",
-                    params![REGISTRATION_ACTOR, &stored_invitation_id],
-                )?;
-                Ok(InvitationAcceptOutcome::Accepted(UserSummary {
-                    id: user_id,
-                    username,
-                    role: "member".to_owned(),
-                    state: "active".to_owned(),
-                    must_change_password: false,
-                }))
-            })
-            .await?;
+        let outcome = registration_db::accept_invitation(
+            &self.database,
+            registration_db::InvitationAcceptance {
+                selector,
+                digest,
+                username,
+                normalized_username,
+                password_hash,
+                pending_id,
+                user_id,
+                submitted_address,
+            },
+        )
+        .await?;
+
         match outcome {
             InvitationAcceptOutcome::Accepted(user) => Ok(user),
             InvitationAcceptOutcome::UsernameTaken => Err(RegistrationError::UsernameTaken),
@@ -920,86 +674,24 @@ impl RegistrationService {
         let created_normalized = normalized_username.clone();
         let created_hash = password_hash.clone();
 
-        let outcome = self
-            .database
-            .with_transaction(move |connection| {
-                let username_taken: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1) \
-                     OR EXISTS(SELECT 1 FROM pending_registrations \
-                               WHERE normalized_username = ?1 AND consumed_at IS NULL)",
-                    [&insert_normalized_username],
-                    |row| row.get(0),
-                )?;
-                if username_taken {
-                    return Ok(LocalOutcome::UsernameTaken);
-                }
-                let email_taken: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pending_registrations \
-                               WHERE normalized_email = ?1 AND consumed_at IS NULL) \
-                     OR EXISTS(SELECT 1 FROM pending_registrations \
-                               WHERE normalized_email = ?1 AND consumed_at IS NOT NULL)",
-                    [&insert_normalized_email],
-                    |row| row.get(0),
-                )?;
-                if email_taken {
-                    return Ok(LocalOutcome::EmailTaken);
-                }
-                connection.execute(
-                    "INSERT INTO pending_registrations(id, username, normalized_username, email, \
-                     normalized_email, password_hash, created_at, expires_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), \
-                             datetime('now', ?7))",
-                    (
-                        &insert_id,
-                        &insert_username,
-                        &insert_normalized_username,
-                        &insert_email,
-                        &insert_normalized_email,
-                        &insert_hash,
-                        format!("+{PENDING_TTL_HOURS} hours"),
-                    ),
-                )?;
-                if let Some((token_id, selector, digest)) = token_row {
-                    connection.execute(
-                        "INSERT INTO email_tokens(id, selector, digest, purpose, \
-                         pending_registration_id, created_at, expires_at) \
-                         VALUES (?1, ?2, ?3, 'verify', ?4, datetime('now'), \
-                                 datetime('now', ?5))",
-                        (
-                            &token_id,
-                            &selector,
-                            &digest,
-                            &insert_id,
-                            format!("+{PENDING_TTL_HOURS} hours"),
-                        ),
-                    )?;
-                }
-                if !create_now {
-                    return Ok(LocalOutcome::Pending);
-                }
-                let user_id = create_member_row(
-                    connection,
-                    &created_user_id,
-                    &created_username,
-                    &created_normalized,
-                    &created_hash,
-                    None,
-                )?;
-                connection.execute(
-                    "UPDATE pending_registrations \
-                     SET consumed_at = datetime('now'), consumed_user_id = ?1 \
-                     WHERE id = ?2 AND consumed_at IS NULL",
-                    (&user_id, &insert_id),
-                )?;
-                Ok(LocalOutcome::Created(UserSummary {
-                    id: user_id,
-                    username: created_username.clone(),
-                    role: "member".to_owned(),
-                    state: "active".to_owned(),
-                    must_change_password: false,
-                }))
-            })
-            .await?;
+        let outcome = registration_db::register(
+            &self.database,
+            registration_db::LocalRegistration {
+                insert_id,
+                username: insert_username,
+                normalized_username: insert_normalized_username,
+                email: insert_email,
+                normalized_email: insert_normalized_email,
+                password_hash: insert_hash,
+                token_row,
+                create_now,
+                created_user_id,
+                created_username,
+                created_normalized_username: created_normalized,
+                created_password_hash: created_hash,
+            },
+        )
+        .await?;
 
         match outcome {
             LocalOutcome::UsernameTaken => Err(RegistrationError::UsernameTaken),
@@ -1024,25 +716,12 @@ impl RegistrationService {
         normalized_username: &str,
         normalized_email: &str,
     ) -> Result<Option<RegistrationError>, RegistrationError> {
-        let username = normalized_username.to_owned();
-        let email = normalized_email.to_owned();
-        let value = self
-            .database
-            .call(move |connection| {
-                connection.query_row(
-                    "SELECT CASE
-                        WHEN EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1)
-                          OR EXISTS(SELECT 1 FROM pending_registrations
-                                    WHERE normalized_username = ?1 AND consumed_at IS NULL)
-                        THEN 1
-                        WHEN EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?2)
-                        THEN 2
-                        ELSE 0 END",
-                    (&username, &email),
-                    |row| row.get::<_, i64>(0),
-                )
-            })
-            .await?;
+        let value = registration_db::taken(
+            &self.database,
+            normalized_username.to_owned(),
+            normalized_email.to_owned(),
+        )
+        .await?;
         Ok(match value {
             1 => Some(RegistrationError::UsernameTaken),
             2 => Some(RegistrationError::EmailTaken),
@@ -1055,84 +734,8 @@ impl RegistrationService {
         let (selector, digest) = split_token(raw_token);
         let user_id = random_hex(16)?;
         let pending_id = random_hex(16)?;
-        let outcome = self
-            .database
-            .with_transaction(move |connection| {
-                // Resolve and validate before spending anything: a conflict
-                // discovered after the token was consumed would burn the only
-                // link the visitor has, and the conflict is not their fault.
-                let pending = connection
-                    .query_row(
-                        "SELECT p.id, p.username, p.normalized_username, p.password_hash, t.id \
-                         FROM email_tokens t JOIN pending_registrations p \
-                           ON p.id = t.pending_registration_id \
-                         WHERE t.selector = ?1 AND t.digest = ?2 AND t.purpose = 'verify' \
-                           AND t.consumed_at IS NULL AND t.expires_at > datetime('now') \
-                           AND p.consumed_at IS NULL AND p.expires_at > datetime('now')",
-                        (&selector, &digest),
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                            ))
-                        },
-                    )
-                    .ok();
-                let Some((
-                    pending_id_stored,
-                    username,
-                    normalized_username,
-                    password_hash,
-                    token_id,
-                )) = pending
-                else {
-                    return Ok(LocalOutcome::TokenInvalid);
-                };
-                let taken: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1)",
-                    [&normalized_username],
-                    |row| row.get(0),
-                )?;
-                if taken {
-                    // Nothing was spent: the token stays redeemable once the
-                    // name is free, and no partial user exists.
-                    return Ok(LocalOutcome::UsernameTaken);
-                }
-                // Single use is still enforced: this guarded update is the
-                // spend, and the whole closure is one write transaction.
-                let consumed = connection.execute(
-                    "UPDATE email_tokens SET consumed_at = datetime('now') \
-                     WHERE id = ?1 AND consumed_at IS NULL AND expires_at > datetime('now')",
-                    [&token_id],
-                )?;
-                if consumed != 1 {
-                    return Ok(LocalOutcome::TokenInvalid);
-                }
-                let user_id = create_member_row(
-                    connection,
-                    &user_id,
-                    &username,
-                    &normalized_username,
-                    &password_hash,
-                    None,
-                )?;
-                connection.execute(
-                    "UPDATE pending_registrations SET consumed_at = datetime('now'), \
-                     consumed_user_id = ?1 WHERE id = ?2 AND consumed_at IS NULL",
-                    (&user_id, &pending_id_stored),
-                )?;
-                Ok(LocalOutcome::Created(UserSummary {
-                    id: user_id,
-                    username,
-                    role: "member".to_owned(),
-                    state: "active".to_owned(),
-                    must_change_password: false,
-                }))
-            })
-            .await?;
+        let outcome = registration_db::verify(&self.database, selector, digest, user_id).await?;
+
         let _ = pending_id;
         match outcome {
             LocalOutcome::Created(user) => Ok(user),
@@ -1151,53 +754,15 @@ impl RegistrationService {
         let token_id = random_hex(16)?;
         let token_selector = token.selector().to_owned();
         let token_digest = token.digest().to_owned();
-        let cooldown = RESEND_COOLDOWN_SECONDS;
-        let deliver = self
-            .database
-            .with_transaction(move |connection| {
-                let pending = connection
-                    .query_row(
-                        "SELECT id, email FROM pending_registrations \
-                         WHERE normalized_email = ?1 AND consumed_at IS NULL \
-                           AND expires_at > datetime('now')",
-                        [&normalized_email],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                    )
-                    .ok();
-                let Some((pending_id, stored_email)) = pending else {
-                    return Ok(None);
-                };
-                let recent: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM email_tokens \
-                     WHERE pending_registration_id = ?1 AND purpose = 'verify' \
-                       AND created_at > datetime('now', ?2))",
-                    (&pending_id, format!("-{cooldown} seconds")),
-                    |row| row.get(0),
-                )?;
-                if recent {
-                    return Ok(None);
-                }
-                connection.execute(
-                    "UPDATE email_tokens SET consumed_at = datetime('now') \
-                     WHERE pending_registration_id = ?1 AND purpose = 'verify' \
-                       AND consumed_at IS NULL",
-                    [&pending_id],
-                )?;
-                connection.execute(
-                    "INSERT INTO email_tokens(id, selector, digest, purpose, \
-                     pending_registration_id, created_at, expires_at) \
-                     VALUES (?1, ?2, ?3, 'verify', ?4, datetime('now'), datetime('now', ?5))",
-                    (
-                        &token_id,
-                        &token_selector,
-                        &token_digest,
-                        &pending_id,
-                        format!("+{PENDING_TTL_HOURS} hours"),
-                    ),
-                )?;
-                Ok(Some(stored_email))
-            })
-            .await?;
+        let deliver = registration_db::resend(
+            &self.database,
+            normalized_email,
+            token_id,
+            token_selector,
+            token_digest,
+        )
+        .await?;
+
         if let Some(address) = deliver {
             self.send_verification(&address, &token);
         }
@@ -1225,54 +790,15 @@ impl RegistrationService {
         let token_id = random_hex(16)?;
         let token_selector = token.selector().to_owned();
         let token_digest = token.digest().to_owned();
-        let deliver = self
-            .database
-            .with_transaction(move |connection| {
-                let member = connection
-                    .query_row(
-                        "SELECT u.id, p.email FROM pending_registrations p \
-                         JOIN users u ON u.id = p.consumed_user_id \
-                         WHERE p.normalized_email = ?1 AND u.state = 'active' \
-                         ORDER BY p.created_at DESC LIMIT 1",
-                        [&normalized_email],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                    )
-                    .ok();
-                let Some((user_id, stored_email)) = member else {
-                    return Ok(None);
-                };
-                // One recovery mail per member per cooldown, independent of the
-                // per-peer budget.
-                let recent: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM email_tokens \
-                     WHERE user_id = ?1 AND purpose = 'recover' \
-                       AND created_at > datetime('now', ?2))",
-                    (&user_id, format!("-{RECOVERY_COOLDOWN_SECONDS} seconds")),
-                    |row| row.get(0),
-                )?;
-                if recent {
-                    return Ok(None);
-                }
-                connection.execute(
-                    "UPDATE email_tokens SET consumed_at = datetime('now') \
-                     WHERE user_id = ?1 AND purpose = 'recover' AND consumed_at IS NULL",
-                    [&user_id],
-                )?;
-                connection.execute(
-                    "INSERT INTO email_tokens(id, selector, digest, purpose, user_id, \
-                     created_at, expires_at) \
-                     VALUES (?1, ?2, ?3, 'recover', ?4, datetime('now'), datetime('now', ?5))",
-                    (
-                        &token_id,
-                        &token_selector,
-                        &token_digest,
-                        &user_id,
-                        format!("+{RECOVERY_TTL_MINUTES} minutes"),
-                    ),
-                )?;
-                Ok(Some(stored_email))
-            })
-            .await?;
+        let deliver = registration_db::recover(
+            &self.database,
+            normalized_email,
+            token_id,
+            token_selector,
+            token_digest,
+        )
+        .await?;
+
         if let Some(address) = deliver {
             self.send_recovery(&address, &token);
         }
@@ -1296,72 +822,21 @@ impl RegistrationService {
         {
             let lookup_selector = selector.clone();
             let lookup_digest = digest.clone();
-            let known = self
-                .database
-                .call(move |connection| {
-                    connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM email_tokens
-                           WHERE selector = ?1 AND digest = ?2 AND purpose = 'recover'
-                             AND consumed_at IS NULL AND expires_at > datetime('now'))",
-                        (&lookup_selector, &lookup_digest),
-                        |row| row.get::<_, bool>(0),
-                    )
-                })
-                .await?;
+            let known = registration_db::recovery_token_exists(
+                &self.database,
+                lookup_selector,
+                lookup_digest,
+            )
+            .await?;
             if !known {
                 return Err(RegistrationError::TokenInvalid);
             }
         }
         let password_hash = crate::identity::hash_password(password).await?;
-        let changed = self
-            .database
-            .with_transaction(move |connection| {
-                let consumed = connection.execute(
-                    "UPDATE email_tokens SET consumed_at = datetime('now') \
-                     WHERE selector = ?1 AND digest = ?2 AND purpose = 'recover' \
-                       AND consumed_at IS NULL AND expires_at > datetime('now')",
-                    (&selector, &digest),
-                )?;
-                if consumed != 1 {
-                    return Ok(false);
-                }
-                let user_id: Option<String> = connection
-                    .query_row(
-                        "SELECT user_id FROM email_tokens WHERE selector = ?1",
-                        [&selector],
-                        |row| row.get::<_, Option<String>>(0),
-                    )
-                    .unwrap_or(None);
-                let Some(user_id) = user_id else {
-                    return Ok(false);
-                };
-                let updated = connection.execute(
-                    "UPDATE users SET password_hash = ?1, must_change_password = 0, \
-                     auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP \
-                     WHERE id = ?2 AND state = 'active'",
-                    (&password_hash, &user_id),
-                )?;
-                if updated != 1 {
-                    return Ok(false);
-                }
-                connection.execute(
-                    "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP \
-                     WHERE user_id = ?1 AND revoked_at IS NULL",
-                    [&user_id],
-                )?;
-                connection.execute(
-                    "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP \
-                     WHERE user_id = ?1 AND revoked_at IS NULL",
-                    [&user_id],
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'reset_password', 'user', ?2)",
-                    (REGISTRATION_ACTOR, &user_id),
-                )?;
-                Ok(true)
-            })
-            .await?;
+        let changed =
+            registration_db::complete_recovery(&self.database, selector, digest, password_hash)
+                .await?;
+
         if changed {
             Ok(())
         } else {
@@ -1418,86 +893,6 @@ impl RegistrationService {
             }
         });
     }
-}
-
-/// Why a local transaction ended, carried out of the closure.
-enum LocalOutcome {
-    Pending,
-    Created(UserSummary),
-    UsernameTaken,
-    EmailTaken,
-    TokenInvalid,
-}
-
-enum InvitationIssueOutcome {
-    AddressTaken,
-    AlreadyActive,
-    ProfileUnavailable,
-    Issued,
-}
-
-enum InvitationAcceptOutcome {
-    Invalid,
-    AddressTaken,
-    UsernameTaken,
-    Accepted(UserSummary),
-}
-
-/// Create one active member with the default profile.
-///
-/// This is the non-administrator creation path. It is not the administrator
-/// helper: there is no fence to satisfy because the caller is the public path,
-/// which cannot choose a role, a state, or a profile. The audit actor is the
-/// reserved literal.
-fn create_member_row(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    user_id: &str,
-    username: &str,
-    normalized_username: &str,
-    password_hash: &str,
-    selected_profile_id: Option<&str>,
-) -> Result<String, tokio_rusqlite::rusqlite::Error> {
-    let transition = crate::identity::transition_to_managed(connection)?;
-    if transition == crate::identity::ManagedTransition::Changed {
-        connection.execute(
-            "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-             VALUES (?1, 'enable_managed', 'instance', 'singleton')",
-            [REGISTRATION_ACTOR],
-        )?;
-    }
-    connection.execute(
-        "INSERT INTO users(id, username, normalized_username, role, password_hash, \
-         must_change_password) VALUES (?1, ?2, ?3, 'member', ?4, 0)",
-        (user_id, username, normalized_username, password_hash),
-    )?;
-    connection.execute(
-        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-         VALUES (?1, 'create_user', 'user', ?2)",
-        (REGISTRATION_ACTOR, user_id),
-    )?;
-    let profile_id: Option<String> = match selected_profile_id {
-        Some(profile_id) => Some(profile_id.to_owned()),
-        None => connection
-            .query_row(
-                "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(None),
-    };
-    if let Some(profile_id) = profile_id {
-        connection.execute(
-            "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by) \
-             VALUES (?1, ?2, ?3)",
-            (user_id, &profile_id, REGISTRATION_ACTOR),
-        )?;
-        connection.execute(
-            "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-             VALUES (?1, 'assign_profile', 'user', ?2)",
-            (REGISTRATION_ACTOR, user_id),
-        )?;
-    }
-    Ok(user_id.to_owned())
 }
 
 fn random_hex(length: usize) -> Result<String, RegistrationError> {
