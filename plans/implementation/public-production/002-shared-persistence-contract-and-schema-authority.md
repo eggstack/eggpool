@@ -1,6 +1,6 @@
 # Public Production Milestone 2 — Shared persistence contract and schema authority
 
-Status: blocked
+Status: active
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
@@ -18,7 +18,7 @@ Long-term requirements:
 
 Applicable ADRs:
 
-- Proposed: `plans/adrs/ADR-0042-shared-persistence-contract-with-interchangeable-backends.md` — acceptance is the blocking gate.
+- Accepted: `plans/adrs/ADR-0042-shared-persistence-contract-with-interchangeable-backends.md` — accepted; M001 promoted this plan to ready.
 - Accepted: `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` — SQLite topology preserved.
 - Accepted: `plans/adrs/ADR-0039-public-serving-concurrency-is-a-capacity-fact.md` and `plans/adrs/ADR-0040-public-serving-concurrency-supports-no-change.md` — runtime/ceiling gate unchanged.
 
@@ -28,9 +28,9 @@ Primary class: infrastructure
 
 Create the backend-neutral persistence boundary that future backend work and domain ports use: typed repository operations, explicit transaction/command ownership, a single machine-checked logical schema authority, backend capability and time rules, and a contract-test harness that will run against both SQLite and PostgreSQL. Keep SQLite's current database, schema v87, single connection/gate/worker, and all existing behavior unchanged. No PostgreSQL dependency or operator-facing config changes are delivered by this milestone.
 
-## 2. Why this milestone is blocked
+## 2. Why this milestone was blocked
 
-ADR-0042 is proposed and establishes the shared persistence contract, logical schema authority, dialect rules, and build/config direction. The contract shape is a durable architecture decision, so implementation waits for acceptance. After acceptance the work is ready: the current boundary is `rust/src/db/`, the migration inventory and checksum mechanism exist, and this milestone intentionally changes only internal ownership while preserving SQLite behavior.
+ADR-0042 was proposed when this plan was written; acceptance was the blocking gate. ADR-0042 is accepted and M001 promoted this plan to ready. The current boundary is `rust/src/db/`, the migration inventory and checksum mechanism exist, and this milestone changes only internal ownership while preserving SQLite behavior.
 
 ## 3. Current implementation evidence
 

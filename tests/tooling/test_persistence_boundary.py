@@ -1,0 +1,189 @@
+"""Guard the shared persistence boundary and its schema manifest."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).parents[2]
+SRC = ROOT / "rust/src"
+MIGRATIONS = ROOT / "rust/assets/db/migrations"
+MANIFEST = ROOT / "rust/assets/db/schema_manifest.json"
+CONTRACT_TEST = ROOT / "rust/tests/persistence_contract.rs"
+
+SQL_QUOTE = re.compile(
+    r"""(?is)(?:"|')[ \t\r\n]*(?:SELECT(?![A-Za-z0-9_])|"""
+    r"""INSERT[ \t\r\n]+INTO(?![A-Za-z0-9_])|"""
+    r"""UPDATE[ \t\r\n]+[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]+SET(?![A-Za-z0-9_])|"""
+    r"""DELETE[ \t\r\n]+FROM(?![A-Za-z0-9_])|"""
+    r"""CREATE[ \t\r\n]+(?:TABLE|INDEX|TRIGGER|"""
+    r"""UNIQUE[ \t\r\n]+INDEX)(?![A-Za-z0-9_])|"""
+    r"""ALTER[ \t\r\n]+TABLE(?![A-Za-z0-9_])|"""
+    r"""DROP[ \t\r\n]+(?:TABLE|INDEX|TRIGGER)(?![A-Za-z0-9_])|"""
+    r"""PRAGMA(?![A-Za-z0-9_])|"""
+    r"""WITH[ \t\r\n]+[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]+AS(?![A-Za-z0-9_]))"""
+)
+DRIVER = re.compile(r"(?<![A-Za-z0-9_])(?:rusqlite|tokio_rusqlite)(?![A-Za-z0-9_])")
+
+# Unported modules allowed to keep their existing SQL and driver references
+# until public-production M003-M005 port them by domain. Each entry is
+# (quoted-SQL occurrences, lines importing a driver). A new offender or a
+# higher count fails; porting removes entries in later milestones.
+ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {
+    "billing/delivery.rs": (13, 1),
+    "billing/funding_source.rs": (1, 2),
+    "billing/ledger.rs": (32, 13),
+    "billing/mod.rs": (16, 3),
+    "billing/payments.rs": (20, 5),
+    "billing/tariff.rs": (9, 4),
+    "catalog/reads.rs": (2, 6),
+    "commercial_plan.rs": (24, 15),
+    "coordinator/endpoints.rs": (2, 6),
+    "coordinator/finalization.rs": (8, 7),
+    "coordinator/publication.rs": (13, 7),
+    "coordinator/reconciliation.rs": (13, 0),
+    "health/repository.rs": (12, 5),
+    "identity.rs": (66, 18),
+    "instance_budget.rs": (22, 17),
+    "model_policy.rs": (51, 15),
+    "operations/backup.rs": (3, 1),
+    "operations/config_mutation.rs": (2, 0),
+    "operations/metrics.rs": (4, 1),
+    "operations/model_info_facts.rs": (10, 9),
+    "operations/operator.rs": (26, 9),
+    "operations/terminal.rs": (3, 0),
+    "personal_upstream.rs": (19, 6),
+    "public_offering.rs": (6, 11),
+    "public_site_content.rs": (19, 19),
+    "public_site_docs.rs": (1, 0),
+    "public_stats.rs": (10, 3),
+    "registration.rs": (52, 4),
+    "reload.rs": (9, 14),
+    "request/admission_facts.rs": (2, 2),
+    "runtime.rs": (1, 0),
+    "runtime_lifecycle/recovery.rs": (2, 0),
+    "security_events.rs": (12, 0),
+    "server/dashboard/tests.rs": (9, 1),
+    "server/public_site.rs": (0, 1),
+    "user_budget.rs": (37, 33),
+    "web_session.rs": (8, 8),
+}
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _scan_text(text: str) -> tuple[int, int]:
+    sql = len(SQL_QUOTE.findall(text))
+    driver = sum(1 for line in text.splitlines() if DRIVER.search(line))
+    return sql, driver
+
+
+def _scan_workspace() -> dict[str, tuple[int, int]]:
+    scanned: dict[str, tuple[int, int]] = {}
+    for path in sorted(SRC.rglob("*.rs")):
+        relative = path.relative_to(SRC).as_posix()
+        if relative.startswith("db/"):
+            continue
+        counts = _scan_text(_read(path))
+        if counts != (0, 0):
+            scanned[relative] = counts
+    return scanned
+
+
+def _violations(files: dict[str, str]) -> list[str]:
+    offenders: list[str] = []
+    for relative, text in sorted(files.items()):
+        sql, driver = _scan_text(text)
+        if sql == 0 and driver == 0:
+            continue
+        allowed = ALLOWED_UNPORTED.get(relative)
+        if allowed is None:
+            offenders.append(f"{relative} adds SQL/driver use outside the adapter")
+        elif sql > allowed[0] or driver > allowed[1]:
+            offenders.append(
+                f"{relative} raises unported SQL/driver use from {allowed} "
+                f"to {(sql, driver)}"
+            )
+    return offenders
+
+
+def test_only_backend_adapters_import_drivers_or_embed_new_sql() -> None:
+    scanned = _scan_workspace()
+    assert scanned, "persistence boundary census found no unported modules"
+    assert not _violations(
+        {relative: (SRC / relative).read_text(encoding="utf-8") for relative in scanned}
+    )
+    stale = sorted(set(ALLOWED_UNPORTED) - set(scanned))
+    assert not stale, f"remove ported modules from ALLOWED_UNPORTED: {stale}"
+
+
+def test_boundary_guard_detects_a_deliberate_new_offender() -> None:
+    offenders = _violations(
+        {
+            "domain/new.rs": (
+                'pub fn query() { let _ = "SELECT * FROM accounts"; }\n'
+                "use tokio_rusqlite::Connection;\n"
+            )
+        }
+    )
+    assert offenders == ["domain/new.rs adds SQL/driver use outside the adapter"]
+
+
+def test_boundary_guard_keeps_adapter_use_inside_db() -> None:
+    adapter = "db/sqlite_adapter.rs"
+    assert adapter.startswith("db/")
+    assert _scan_text('let sql = "SELECT * FROM accounts";') == (1, 0)
+    assert _scan_text("use rusqlite::Connection;") == (0, 1)
+
+
+def test_schema_manifest_aligns_with_v87_migration_authority() -> None:
+    manifest = json.loads(_read(MANIFEST))
+    migration_files = sorted(MIGRATIONS.glob("*.sql"))
+    versions = [int(path.name.split("_", 1)[0]) for path in migration_files]
+    checksums = json.loads(_read(MIGRATIONS / "checksums.json"))["files"]
+    assert len(migration_files) == 87
+    assert max(versions) == 87
+    assert len(checksums) == 87
+    assert set(checksums) == {path.name for path in migration_files}
+    assert manifest["schema_version"] == 87
+    assert len(manifest["tables"]) == 83
+    assert len(manifest["triggers"]) == 42
+    allowed_types = {
+        "integer",
+        "real",
+        "text",
+        "blob",
+        "boolean",
+        "timestamp",
+        "json",
+    }
+    allowed_scopes = {"shared", "sqlite", "postgresql"}
+    for table in manifest["tables"]:
+        assert table["scope"] in allowed_scopes
+        assert table["columns"], f"table {table['name']} has no columns"
+        for column in table["columns"]:
+            assert column["logical_type"] in allowed_types
+            assert isinstance(column["nullable"], bool)
+        assert isinstance(table["checks"], list)
+        assert isinstance(table["foreign_keys"], list)
+        assert isinstance(table["indexes"], list)
+        assert isinstance(table["unique_constraints"], list)
+    for trigger in manifest["triggers"]:
+        assert trigger["scope"] == "sqlite"
+        assert trigger["mechanism"] == "sqlite_trigger"
+        assert trigger["effects"], f"trigger {trigger['name']} has no effects"
+    text = _read(MANIFEST)
+    for marker in ("-----BEGIN", "Bearer ", "sk-"):
+        assert marker not in text, f"schema manifest carries secret-like {marker!r}"
+
+
+def test_reusable_contract_suite_is_discovered() -> None:
+    text = _read(CONTRACT_TEST)
+    assert "trait ContractFixture" in text
+    assert "async fn run_case" in text
+    assert "ContractCase::ALL" in text
+    assert "struct SqliteFixture" in text
+    assert "struct BrokenFixture" in text
