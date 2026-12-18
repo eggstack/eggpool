@@ -45,10 +45,11 @@ by operator configuration. The `local` profile described above is canonical,
 is the default, and is the only profile with a qualified operating envelope. An
 operator MAY additionally select an opt-in public-facing profile — serving
 invited users, or paid access — that reaches downstream users beyond the local
-administrative domain. A public profile MUST serve only upstream accounts whose
-terms explicitly permit the intended redistribution and for which the operator
-holds approval; self-use accounts remain valid under `local` and are not
-eligible for a public profile. EggPool remains software an operator runs: the
+administrative domain. A public profile MUST be explicitly configured with at least one enabled
+upstream account; confirming and maintaining the right to use each upstream
+account for the selected deployment is the operator's responsibility. EggPool
+does not verify upstream terms or adjudicate redistribution rights
+(ADR-0041 retires the per-account attestation). EggPool remains software an operator runs: the
 project does not operate a hosted service, act as merchant of record, or store
 payment instruments. Every profile is one administrative domain, so the product
 is not a multi-organization IAM or tenancy layer. See accepted
@@ -116,8 +117,8 @@ and accepted `plans/adrs/ADR-0010-personal-upstream-account-custody.md`.
     profile is canonical and default. Selecting an optional public profile MUST
     NOT change `local` behavior, defaults, or qualification claims. A public
     profile fails closed — it refuses to start — when its declared prerequisites
-    (ingress trust, abuse controls, upstream redistribution attestation) are
-    absent; it never starts degraded.
+    (ingress trust, abuse controls, at least one enabled upstream account)
+    are absent; it never starts degraded.
 14. **Billable usage is settlement evidence.** Charges under a paid profile
     derive from an immutable settlement record owned by the billing boundary.
     Advisory cost estimates, retained request telemetry, and dashboard totals
@@ -178,8 +179,8 @@ default, never an implicit consequence of binding a non-loopback host, and
 never a requirement on `local`.
 
 Under any profile EggPool does not operate a hosted service, act as merchant of
-record, store payment instruments, serve upstream accounts lacking explicit
-redistribution approval, or treat estimated cost as a billable fact. No
+record, store payment instruments, verify upstream terms compliance, or treat
+estimated cost as a billable fact. No
 multi-organization IAM or tenancy layer. No second HTTP abstraction or retry
 owner; no new restart/reload key lists; no buffering of arbitrary native
 streams; no EggPool SSH executor fallback
