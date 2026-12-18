@@ -6,7 +6,7 @@ The completed control/projection storage investigation, including the schema-54 
 
 ## Ownership
 
-`rust/src/db/` owns persistence: `connection.rs` (the serialized `Database` gate and caller-owned transactions), `migrations.rs` (checksum-validated runner), `repositories.rs` (typed catalog/model/request/ping/dashboard/usage access plus shared account/config types), `domains/` (typed domain repository modules for identity, session, registration, model/routing policy, security-event, operator, account-registry, reload, lifecycle, and admission persistence), `contract/` (the backend-neutral persistence contract, declaration checks, and SQLite adapter), `schema_manifest.rs` (the logical schema authority and live validator), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
+`rust/src/db/` owns persistence: `connection.rs` (the serialized `Database` gate and caller-owned transactions), `migrations.rs` (checksum-validated runner), `repositories.rs` (typed catalog/model/ping/dashboard/usage access plus shared account/config types; request compatibility access re-exported from `domains/request.rs`), `domains/` (typed repository modules for identity, session, registration, model/routing policy, security-event, operator, account-registry, reload, lifecycle, admission, budget, plan, funding-source, billing, coordinator, personal-upstream, and request persistence), `contract/` (the backend-neutral persistence contract, declaration checks, and SQLite adapter), `schema_manifest.rs` (the logical schema authority and live validator), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
 
 ## Shared persistence contract and schema authority (public-production M002)
 
@@ -82,11 +82,13 @@ domain modules (`identity.rs`, `web_session.rs`, `registration.rs`,
 `accounts/registry.rs`, `operations/operator.rs`, `runtime_lifecycle/recovery.rs`,
 `reload.rs`), `server/middleware.rs`, and `server/mod.rs` contain no raw
 SQL or rusqlite types. `AccountRepository` lives in
-`db/domains/accounts.rs`; `db::repositories.rs` retains catalog, request,
-ping, dashboard, and usage access plus the shared `Account`/`AccountConfig`
-types. `admission.rs` keeps the one-gate fused credential and admission
-read through the existing `request/admission_facts.rs` owner until
-public-production M004.
+`db/domains/accounts.rs`; `db::repositories.rs` retains catalog, ping,
+dashboard, and usage access plus the shared `Account`/`AccountConfig` types.
+`RequestRepository` lives in `db/domains/request.rs` and is re-exported by
+`db` and `db::repositories`. M004 moves the fused credential/admission
+composer to `db/domains/admission.rs` and funding-facts SQL to
+`db/domains/funding_source.rs`; `request/admission_facts.rs` applies those
+owner-supplied facts to the policy caches.
 
 Every typed operation declares its execution contract through a
 `*_operation_spec` function (`OperationKind`, `SnapshotRead`, or
@@ -101,17 +103,78 @@ the guard fails on SQL or a driver import re-introduced in a ported module.
 No schema, migration, config leaf, route, dependency, or runtime/ceiling
 behavior changed.
 
+## Domain persistence port (public-production M004)
+
+M004 moves the money, budget, plan, billing, coordinator, personal-upstream,
+admission, and request persistence slices into typed owners under
+`rust/src/db/domains/`: `user_budget.rs`, `instance_budget.rs`,
+`commercial_plan.rs`, `funding_source.rs`, `billing_{ledger,tariff,payments,delivery}.rs`,
+`coordinator_{publication,finalization,reconciliation,endpoints}.rs`,
+`personal_upstream.rs`, and `request.rs`; `admission.rs` and
+`routing_policy.rs` are extended. `db/repositories.rs` now retains the M005
+catalog, dashboard, usage, and ping slices plus shared types;
+`RequestRepository` is re-exported from its new domain owner. SQL and SQLite
+driver access for these slices stays only under `rust/src/db/`. Callers keep
+validation, authorization, error mapping, tariff/settlement/budget math,
+policy, and sequencing. Each `OperationSpec` declares a read or atomic
+command and its concurrency requirement/constraints; no check-then-act write
+is split across calls. Coordinator publication/finalization use one SQLite
+gate transaction in their `coordinator_*` owners, with no provider, stream,
+or file I/O held across the transaction.
+
+The boundary guard in `tests/tooling/test_persistence_boundary.py` now leaves
+exactly these 14 M005 modules in `ALLOWED_UNPORTED`: `catalog/reads.rs`,
+`health/repository.rs`, `operations/backup.rs`,
+`operations/config_mutation.rs`, `operations/metrics.rs`,
+`operations/model_info_facts.rs`, `operations/terminal.rs`,
+`public_offering.rs`, `public_site_content.rs`, `public_site_docs.rs`,
+`public_stats.rs`, `runtime.rs`, `server/dashboard/tests.rs`, and
+`server/public_site.rs`. Ported M004 modules are guarded against deliberate
+reintroduction.
+
+## PostgreSQL concurrency checklist (public-production M006)
+
+- **Ledger posting and balance:** lock the account/bucket balance row or use
+  an atomic conditional balance update, and enforce the unique posting source
+  key; prepaid balances cannot cross zero.
+- **Credit grant and replay:** enforce a unique idempotency/rail key; same-amount
+  replay is a no-op, while a changed amount conflicts before any posting,
+  period, audit, or balance mutation.
+- **Plan period opening:** enforce one unique open period per account.
+- **Budget holds:** lock the relevant rows, enforce unique reservation identity,
+  and condition settlement on `active → settled` so concurrent admission or
+  release cannot over-reserve or over-release.
+- **Plan assign/unassign/remove:** lock the affected rows, check the assignment
+  version, and write its audit record atomically.
+- **Publication:** one transaction with row locks, unique request/attempt/
+  reservation keys, a conditional pending-state update, and no provider,
+  stream, or file I/O held across it.
+- **Finalization:** one transaction with row locks, a conditional terminal
+  update, unique settlement keys, and replay as a no-op.
+- **Reconciliation:** bounded conditional updates that re-guard the current
+  state before each repair.
+- **Personal-upstream grants/bindings:** enforce unique grant and binding keys
+  and conditional withdrawal. Config/env file mutation remains node-local
+  until public-production M007.
+- **Request completion:** condition completion on the row still being pending.
+
+SQLite tests serialize writers behind the single gate and therefore cannot
+prove cross-session concurrency. M006 must run these operations with concurrent
+PostgreSQL sessions; M009 qualifies the resulting system under load.
+
 ## Connection and gate
 
 One `Database` holds one async connection behind one semaphore permit (`gate`) plus one worker. `DatabaseConfig::default` is WAL with `synchronous = "NORMAL"`; `configure` enforces `foreign_keys = ON`, the busy timeout, WAL mode (verified on file databases), synchronous level, and the optional journal-size limit. `call` runs one fenced closure; `with_transaction` runs `BEGIN IMMEDIATE` / body / `COMMIT`-or-`ROLLBACK` as one unit; `begin_transaction` returns a caller-owned `DatabaseTransaction` (`call`, `commit`, `rollback`) whose gate permit is held until finished — the primitive behind the reload acceptance window. Ordinary repository writes use `with_transaction`, never the long-lived handle.
 
 A managed inference request acquires that gate once before publication: one
 `ReadKind::CredentialAdmission` acquisition composes the access state and,
-when the access state permits it, the personal credential with the
-admission-facts read (`request/admission_facts.rs`: member-policy revision,
-routing-policy revision, and the funding-source facts the request already
-needs). Each fact keeps its owner and each owner keeps its own statement; the
-composer only sequences those owner-supplied connection-level reads inside
+when permitted, the personal credential read from
+`db/domains/identity.rs` with the admission-facts read assembled by
+`db/domains/admission.rs`. That composer reads policy revisions through their
+own persistence owners and accounting funding facts through
+`db/domains/funding_source.rs`; `request/admission_facts.rs` applies those
+raw facts to owner-held policy caches. Each owner keeps its own statement,
+and the composer only sequences owner-supplied connection-level reads inside
 one acquisition, so no module holds a second copy of another module's SQL.
 The authentication middleware pins the generation lease and carries the
 request-local facts seed into `admit_inference_body`; a generation mismatch

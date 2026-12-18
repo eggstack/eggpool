@@ -116,12 +116,14 @@ adapts the response, and converges durable state.
 - A managed inference request acquires the storage gate once before
   publication: the authentication middleware pins the active generation, then
   one `ReadKind::CredentialAdmission` acquisition composes the access-state
-  and optional personal-credential read (`identity.rs`) with the
-  admission-facts read (`request/admission_facts.rs`: member-policy revision,
-  routing-policy revision, and the funding-source facts the request already
-  needs). Each fact keeps its owner and its owner keeps its SQL; the composer
-  only sequences the owner-supplied connection-level reads inside one
-  acquisition. The request-local seed carries that lease and those facts into
+  and optional personal-credential read from `db/domains/identity.rs` with the
+  admission-facts read assembled by `db/domains/admission.rs`. That composer
+  reads member/routing revisions through their persistence owners and accounting
+  funding facts through `db/domains/funding_source.rs`;
+  `request/admission_facts.rs` applies those raw facts to the owner-held policy
+  caches. Each owner keeps its SQL, and the composer only sequences those
+  owner-supplied connection-level reads inside one acquisition. The request-local
+  seed carries that lease and those facts into
   `admit_inference_body`; when the active generation has moved, or the lease
   could not be acquired at authentication, the body path re-acquires and
   re-reads admission facts rather than reusing stale policy. Browser-session
@@ -167,7 +169,11 @@ adapts the response, and converges durable state.
   dispatch; the immutable owner fields travel in `FinalizationIdentity` and
   must still match before terminalization. Null user IDs remain explicitly
   legacy/unattributed history. The worker survives caller cancellation and
-  compensates lost delivery.
+  compensates lost delivery. The compatibility `RequestRepository`
+  get/list/create-pending/complete operations are owned by
+  `db/domains/request.rs` and re-exported through `db/mod.rs` and
+  `db/repositories.rs`; durable coordinator transitions use their dedicated
+  `db/domains/coordinator_*.rs` owners.
 - `FinalizationSupervisor::register`/`wait` retains terminal ownership;
   registration is lossless at the job capacity: when the job map is full an
   accepted completion waits for a released slot and re-checks duplicate and

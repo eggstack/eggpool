@@ -10,22 +10,24 @@ It also covers the operator payment boundary that credits the ledger.
 
 ## Ownership boundary
 
-`rust/src/billing/` owns six things and nothing else: the operator tariff and
-its revisions (`tariff.rs`), the settlement record and its amount arithmetic
-(`settlement.rs`), the delivery state machine and its scheduler
-(`delivery.rs`), the contract-1 wire body (`contract.rs`), the prepaid ledger
-of postings, plan periods, and admission splits (`ledger.rs`), and the operator
-payment boundary that credits it (`payments.rs`). SQL lives beside the other
-repository SQL in `rust/src/db/`, so the module's business logic carries no
-statement text.
+`rust/src/billing/` owns billing domain behavior: tariff and settlement
+math/policy (`tariff.rs`, `settlement.rs`), the delivery state machine,
+scheduler, and contract-1 body (`delivery.rs`, `contract.rs`), prepaid-ledger
+and spend-order policy (`ledger.rs`, `funding_source.rs`), and the operator
+payment boundary (`payments.rs`). Typed persistence lives in
+`rust/src/db/domains/billing_{ledger,tariff,payments,delivery}.rs`; billing
+modules retain validation, calculations, policy, and transport-facing shapes,
+not SQL or driver access. See the [database deep dive](deep-dive-database.md)
+for operation and transaction details.
 
 The module does not own an HTTP client. Delivery is built per generation on the
 same `providers::transport::ProviderHttpClient` every provider uses, so there is
 exactly one outbound transport owner and no second client crate. The module also
-does not own the request lifecycle: the settlement insert rides
-`coordinator/finalization.rs`'s existing `TransactionKind::Finalization`
-transaction, and it never opens a second connection, a second transaction, or a
-network call.
+does not own the request lifecycle: settlement sequencing remains in
+`coordinator/finalization.rs`, while persistence runs in
+`db/domains/coordinator_finalization.rs` inside the existing
+`TransactionKind::Finalization` transaction. Billing never opens a second
+connection or transaction, and no network call is held across finalization.
 
 The settlement half runs only under `public-paid`: on the other profiles no
 admission snapshot read, no settlement row, no delivery task, no admin page, and
