@@ -211,6 +211,12 @@ Repository baseline for the evidence below is `6f0b158c`.
   runtime evidence supports no change; the pending-request cause is unresolved.
   `coordinator-lifecycle` M002 made the in-process finalization supervisor
   lossless and explicitly left attribution of those pending rows unproven.
+  `public-production` M008 then fixed the cancelled-waiter ownership gap in
+  finalization registration and is conditionally closed through
+  `plans/closure/public-production/008-status.md`: its deterministic
+  regression fails on baseline and passes after the fix, while the Linux
+  1,024/1,025 paced-stream reproduction and exact historical attribution
+  remain the named condition.
 - **Billing and budgets serialize behind SQLite today.** The ledger uses
   append-only postings and a trigger-maintained balance cache
   (`rust/src/billing/ledger.rs`, migration v75); budgets, settlement, plan
@@ -897,7 +903,7 @@ This roadmap closes only when:
 | public-production M005 — port public, telemetry, health, and read-model persistence | blocked | [005](implementation/public-production/005-port-public-telemetry-health-and-read-model-persistence.md) | — | Hard: public-production M004 |
 | public-production M006 — PostgreSQL backend for single-node public deployments | blocked | [006](implementation/public-production/006-postgresql-backend-for-single-node-public-deployments.md) | — | Hard: public-production M005 and ADR-0042 acceptance |
 | public-production M007 — multi-instance public serving over PostgreSQL | blocked | [007](implementation/public-production/007-multi-instance-public-serving-over-postgresql.md) | — | Hard: public-production M006 and ADR-0043 acceptance |
-| public-production M008 — pending-request convergence at high concurrency | ready | [008](implementation/public-production/008-pending-request-convergence-at-high-concurrency.md) | — | None hard; interface with persistence porting |
+| public-production M008 — pending-request convergence at high concurrency | conditionally closed | [008](implementation/public-production/008-pending-request-convergence-at-high-concurrency.md) | [008](closure/public-production/008-status.md) | Conditional: Linux paced-stream 1,024/1,025 reproduction and exact historical attribution unavailable on this macOS host; deterministic regression and ownership fix landed |
 | public-production M009 — public-scale qualification on PostgreSQL and multi-instance | blocked | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | — | Hard: public-production M007 and public-production M008; operational representative Linux hardware and PostgreSQL service |
 | public-production M010 — security hardening closure and decision gates | ready | [010](implementation/public-production/010-security-hardening-closure-and-decision-gates.md) | — | None hard; operational systemd host for security-hardening M007 evidence; security-hardening M006/M008 remain blocked |
 | public-production M011 — payment-boundary qualification evidence | ready | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | — | None hard; external operator live run remains the condition of public-deployment M010 |
