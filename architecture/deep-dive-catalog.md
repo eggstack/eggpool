@@ -8,7 +8,8 @@ See also the review index in [overview.md](overview.md) (§8).
 
 `rust/src/catalog/` owns provider model discovery, normalization, capability metadata,
 limits, withdrawal, and refresh scheduling. Authority files are `mod.rs`, `cache.rs`, and
-`refresh.rs`; durability goes through `db::CatalogRepository` (`list_models`,
+`refresh.rs`; durability goes through `db::domains::catalog::CatalogRepository`
+(re-exported by the `db` facade) (`list_models`,
 `list_provider_models`, `list_account_model_support`, `list_refresh_state`,
 `apply_persistence_batch`). `cache.rs` is the in-memory read authority: routing reads never
 query SQLite. `refresh.rs::CatalogService` fetches, normalizes, applies operator overrides,

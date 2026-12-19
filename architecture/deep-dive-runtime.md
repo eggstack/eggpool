@@ -9,6 +9,7 @@ Back to [Architecture](README.md). See also [overview.md §§2,10](overview.md),
 - `rust/src/server/mod.rs` owns the pre-bound listener, route assembly, shared `AppState`, auth, body admission, signals, and shutdown reporting. Downstream HTTP/1 transport is EggServe-owned (`eggserve-server =0.4.0`, `tower` feature).
 - `rust/src/runtime_lifecycle/` owns the generation state machine; `rust/src/task_supervisor.rs` owns supervised background tasks; `rust/src/reload.rs` plus `rust/src/config_reload_policy.rs` own live publication.
 - `rust/src/operations/status.rs` owns the compact proxy/provider health snapshot (shared readiness evaluation with `readyz`, no outbound probes).
+- `rust/src/db/mod.rs` is the persistence facade; typed SQL owners live under `rust/src/db/domains/`, with shared repository DTOs in `rust/src/db/types.rs`.
 
 ## Process model
 

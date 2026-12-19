@@ -4,7 +4,7 @@
 //! The CLI derived the counts from the request protocols and the dashboard
 //! repository derived them from the persisted `transcoded` column, so the two
 //! surfaces reported different totals for the same request. Both now read the
-//! single owner in `eggpool::db::repositories`.
+//! single owner in `eggpool::db::DashboardRepository`.
 
 use eggpool::{
     db::{DashboardRepository, Database, DatabaseConfig, MigrationRunner},

@@ -46,7 +46,7 @@ async fn offering_view(state: &AppState) -> Option<OfferingView> {
     let offering = crate::public_offering::read_published(&state.database, &servable)
         .await
         .ok()?;
-    let catalog = crate::db::repositories::CatalogRepository::new(&state.database)
+    let catalog = crate::db::CatalogRepository::new(&state.database)
         .list_models()
         .await
         .ok()?;

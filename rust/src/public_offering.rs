@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 use thiserror::Error;
 
-use crate::db::{Database, DatabaseError, repositories::CatalogRepository};
+use crate::db::{CatalogRepository, Database, DatabaseError};
 
 /// Maximum number of model ids the operator can declare.
 pub const PUBLIC_OFFERING_MODEL_LIMIT: usize = 100;

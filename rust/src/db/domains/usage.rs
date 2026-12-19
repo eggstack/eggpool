@@ -7,7 +7,7 @@ use tokio_rusqlite::rusqlite::params;
 use crate::db::contract::{
     ConcurrencyRequirement, OperationKind, OperationSpec, UtcTimestamp, UtcWindow,
 };
-use crate::db::repositories::{DashboardSummary, UsageSummary};
+use crate::db::types::{DashboardSummary, UsageSummary};
 use crate::db::{Database, DatabaseError};
 use crate::public_latency::LATENCY_BUCKET_COUNT;
 use tokio_rusqlite::rusqlite::Connection as SqliteConnection;
@@ -1885,5 +1885,392 @@ mod time_window_tests {
             )
             .expect("window count reads");
         assert_eq!(included, 2);
+    }
+}
+
+#[cfg(test)]
+mod public_stats_repository_tests {
+    use super::UsageRollupRepository;
+    use super::{
+        PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL, PUBLIC_PERIOD_REQUEST_TOTALS_SQL,
+        PUBLIC_PERIOD_ROLLUP_TOTALS_SQL, PUBLIC_STATS_MEMBER_COUNT_SQL, PUBLIC_STATS_TOTALS_SQL,
+        PUBLIC_STATS_WEEKLY_RETENTION_SQL,
+    };
+    use crate::db::{Database, DatabaseConfig, MigrationRunner};
+    use crate::public_stats::{PublicPeriod, PublicPeriodSource};
+    use std::collections::BTreeMap;
+
+    async fn migrated_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("public-period.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        (directory, database)
+    }
+
+    #[tokio::test]
+    async fn selected_periods_use_their_store_and_preserve_fixed_window_figures() {
+        use tokio_rusqlite::rusqlite::params;
+
+        let (_directory, database) = migrated_database().await;
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO accounts(name, api_key_env, provider_id)
+                     VALUES ('period-account', 'PERIOD_TEST_KEY', 'period-provider')",
+                    [],
+                )?;
+                let account_id = connection.query_row(
+                    "SELECT id FROM accounts WHERE name = 'period-account'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                connection.execute(
+                    "INSERT INTO models(model_id, display_name, provider_id)
+                     VALUES ('period-model', 'Period model', 'period-provider')",
+                    [],
+                )?;
+                connection.execute(
+                    r#"INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms, client_country)
+                     VALUES (?1, 'period-model', 'completed', 10, 4, 10.0,
+                        'request-provider', datetime('now', '-2 hours'), 1, 12, 'US')"#,
+                    params![account_id],
+                )?;
+                connection.execute(
+                    r#"INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms, client_country)
+                     VALUES (?1, 'period-model', 'error', 20, 6, 20.0,
+                        'request-provider', datetime('now', '-2 hours'), 1, 30, 'GB')"#,
+                    params![account_id],
+                )?;
+                connection.execute(
+                    r#"INSERT INTO requests(
+                        account_id, model_id, status, input_tokens, output_tokens,
+                        upstream_latency_ms, provider_id, started_at, streamed, first_byte_ms, client_country)
+                     VALUES (?1, 'period-model', 'completed', 2, 1, 5.0,
+                        'request-provider', datetime('now', '-30 minutes'), 1, 8, 'US')"#,
+                    params![account_id],
+                )?;
+
+                for (provider, requests, errors, input, output, cache_read, cache_write, latency, bucket_3, bucket_6) in [
+                    ("provider-a", 990_i64, 90_i64, 10_000_i64, 5_000_i64, 1_000_i64, 200_i64, 99_000_i64, 5_i64, 0_i64),
+                    ("provider-b", 10_i64, 0_i64, 100_i64, 50_i64, 10_i64, 2_i64, 1_000_i64, 0_i64, 5_i64),
+                ] {
+                    connection.execute(
+                        r#"INSERT INTO usage_rollups(
+                            bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                            protocol, streamed, status, request_count, error_count, input_tokens,
+                            output_tokens, cache_read_tokens, cache_write_tokens, latency_ms_sum,
+                            first_byte_ms_sum, first_byte_ms_count, first_byte_ms_bucket_3,
+                            first_byte_ms_bucket_6)
+                         VALUES (datetime('now', '-2 hours'), 300, ?1, 'period-model', ?2,
+                            'openai', 1, 'completed', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, ?10, ?11)"#,
+                        params![provider, account_id, requests, errors, input, output, cache_read, cache_write, latency, bucket_3, bucket_6],
+                    )?;
+                }
+                connection.execute(
+                    r#"INSERT INTO usage_rollups(
+                        bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                        protocol, streamed, status, request_count, error_count, input_tokens,
+                        output_tokens, cache_read_tokens, cache_write_tokens, latency_ms_sum)
+                     VALUES (datetime('now', '-9 days'), 300, 'provider-c', 'month-only-model', ?1,
+                        'openai', 0, 'completed', 1, 0, 7, 9, 4, 2, 10)"#,
+                    params![account_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("the request and rollup fixtures insert");
+
+        let repository = UsageRollupRepository::new(&database);
+        let authors = BTreeMap::new();
+        let fixed = repository
+            .public_stats()
+            .await
+            .expect("fixed snapshot reads");
+        let day = repository
+            .public_stats_for_period(PublicPeriod::Day, &authors)
+            .await
+            .expect("24-hour period reads");
+        assert_eq!(day.source, PublicPeriodSource::Requests);
+        assert_eq!(day.totals.requests, fixed.totals.requests);
+        assert_eq!(day.totals.successes, fixed.totals.successes);
+        assert_eq!(day.totals.errors, fixed.totals.errors);
+        assert_eq!(day.totals.input_tokens, fixed.totals.input_tokens);
+        assert_eq!(day.totals.output_tokens, fixed.totals.output_tokens);
+        assert_eq!(day.totals.avg_latency_ms, fixed.totals.avg_latency_ms);
+        assert_eq!(day.totals.p50_ttft_ms, Some(fixed.totals.p50_ttft_ms));
+        assert_eq!(day.totals.p99_ttft_ms, Some(fixed.totals.p99_ttft_ms));
+        assert_eq!(day.series.len(), fixed.series.len());
+        assert_eq!(day.series[0].bucket, fixed.series[0].hour);
+        assert_eq!(day.series[0].requests, fixed.series[0].requests);
+
+        let one_hour = repository
+            .public_stats_for_period(PublicPeriod::OneHour, &authors)
+            .await
+            .expect("one-hour period reads");
+        assert_eq!(one_hour.source, PublicPeriodSource::Requests);
+        assert_eq!(one_hour.totals.requests, 1);
+
+        let two_days = repository
+            .public_stats_for_period(PublicPeriod::TwoDays, &authors)
+            .await
+            .expect("two-day period reads");
+        assert_eq!(two_days.source, PublicPeriodSource::UsageRollups);
+        assert_eq!(two_days.totals.requests, 1_000);
+        assert_eq!(
+            two_days.granularity,
+            crate::public_stats::PublicPeriodGranularity::Day
+        );
+        assert_eq!(two_days.provider_shares.len(), 2);
+        assert_eq!(two_days.provider_shares[0].provider_id, "provider-a");
+        assert_eq!(two_days.provider_shares[1].provider_id, "provider-b");
+        assert_eq!(two_days.provider_shares[1].share_pct, 1.0);
+
+        let week = repository
+            .public_stats_for_period(PublicPeriod::Week, &authors)
+            .await
+            .expect("week period reads");
+        assert_eq!(week.totals.requests, fixed.week.totals.requests);
+        assert_eq!(week.totals.errors, fixed.week.totals.errors);
+        assert_eq!(week.totals.input_tokens, fixed.week.totals.input_tokens);
+        assert_eq!(week.totals.output_tokens, fixed.week.totals.output_tokens);
+        assert_eq!(week.series.len(), fixed.week.series.len());
+        assert_eq!(week.series[0].bucket, fixed.week.series[0].day);
+        assert_eq!(week.series[0].requests, fixed.week.series[0].requests);
+        assert_eq!(week.totals.p50_ttft_ms, None);
+        assert_eq!(week.totals.p99_ttft_ms, None);
+
+        let month = repository
+            .public_stats_for_period(PublicPeriod::Month, &authors)
+            .await
+            .expect("month period reads");
+        assert_eq!(month.totals.requests, fixed.month.totals.requests);
+        assert_eq!(month.totals.errors, fixed.month.totals.errors);
+        assert_eq!(month.totals.input_tokens, fixed.month.totals.input_tokens);
+        assert_eq!(month.totals.output_tokens, fixed.month.totals.output_tokens);
+        assert_eq!(month.series.len(), fixed.month.series.len());
+        assert_eq!(month.series[0].bucket, fixed.month.series[0].day);
+        assert_eq!(month.series[0].requests, fixed.month.series[0].requests);
+        let histogram = month
+            .histogram_percentiles
+            .expect("aggregate histogram has observations");
+        assert_eq!((histogram.p50.ms, histogram.p99.ms), (100, 1_000));
+        assert_eq!(week.histogram_percentiles, None);
+        assert_eq!(month.totals.p50_ttft_ms, None);
+        assert_eq!(month.totals.p99_ttft_ms, None);
+    }
+
+    #[tokio::test]
+    async fn member_count_and_retention_use_their_fixed_windows_and_withhold_small_cohorts() {
+        use tokio_rusqlite::rusqlite::params;
+
+        let (_directory, database) = migrated_database().await;
+        database
+            .call(|connection| {
+                connection.execute(
+                    "INSERT INTO accounts(name, api_key_env, provider_id)
+                     VALUES ('member-account', 'MEMBER_TEST_KEY', 'member-provider')",
+                    [],
+                )?;
+                let account_id = connection.query_row(
+                    "SELECT id FROM accounts WHERE name = 'member-account'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                connection.execute(
+                    "INSERT INTO models(model_id, display_name, provider_id)
+                     VALUES ('member-model', 'Member model', 'member-provider')",
+                    [],
+                )?;
+                let insert_member =
+                    |member_id: &str,
+                     modifiers: &[&str]|
+                     -> Result<(), tokio_rusqlite::rusqlite::Error> {
+                        connection.execute(
+                        "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                         VALUES (?1, ?1, ?1, 'member', 'test-hash')",
+                        params![member_id],
+                    )?;
+                        for modifier in modifiers {
+                            connection.execute(
+                            "INSERT INTO requests(account_id, model_id, status, user_id, started_at)
+                             VALUES (?1, 'member-model', 'completed', ?2, datetime('now', ?3))",
+                            params![account_id, member_id, modifier],
+                        )?;
+                        }
+                        Ok(())
+                    };
+                for index in 0..4 {
+                    let member_id = format!("stats-member-{index}");
+                    insert_member(&member_id, &["-28 days", "-2 days", "-1 hour"])?;
+                }
+                connection.execute(
+                    "INSERT INTO requests(account_id, model_id, status, started_at)
+                     VALUES (?1, 'member-model', 'completed', datetime('now', '-1 hour'))",
+                    params![account_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("small member/cohort fixture inserts");
+
+        let repository = UsageRollupRepository::new(&database);
+        let authors = BTreeMap::new();
+        let under_threshold = repository
+            .public_stats_for_period(PublicPeriod::OneHour, &authors)
+            .await
+            .expect("one-hour read includes separately fixed disclosures");
+        assert_eq!(under_threshold.distinct_members.window_label, "24h");
+        assert_eq!(
+            under_threshold.distinct_members.window_seconds,
+            24 * 60 * 60
+        );
+        assert_eq!(under_threshold.distinct_members.distinct_members, None);
+        assert!(under_threshold.distinct_members.withheld);
+        assert!(under_threshold.distinct_members.shared_key_traffic_excluded);
+        assert_eq!(under_threshold.weekly_retention.window_label, "30d");
+        assert_eq!(under_threshold.weekly_retention.retention_pct, None);
+        assert_eq!(under_threshold.weekly_retention.cohort_members, None);
+        assert!(under_threshold.weekly_retention.withheld);
+
+        database
+            .call(|connection| {
+                let account_id = connection.query_row(
+                    "SELECT id FROM accounts WHERE name = 'member-account'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                for (member_id, modifiers) in [
+                    ("stats-member-4", vec!["-29 days", "-2 days", "-1 hour"]),
+                    ("stats-member-5", vec!["-25 days"]),
+                ] {
+                    connection.execute(
+                        "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                         VALUES (?1, ?1, ?1, 'member', 'test-hash')",
+                        params![member_id],
+                    )?;
+                    for modifier in modifiers {
+                        connection.execute(
+                            "INSERT INTO requests(account_id, model_id, status, user_id, started_at)
+                             VALUES (?1, 'member-model', 'completed', ?2, datetime('now', ?3))",
+                            params![account_id, member_id, modifier],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .expect("threshold-crossing cohort fixture inserts");
+        let published = repository
+            .public_stats_for_period(PublicPeriod::OneHour, &authors)
+            .await
+            .expect("fixed disclosure windows read");
+        assert_eq!(published.distinct_members.distinct_members, Some(5));
+        assert!(!published.distinct_members.withheld);
+        assert_eq!(published.weekly_retention.cohort_members, Some(6));
+        assert_eq!(published.weekly_retention.retained_members, Some(5));
+        assert_eq!(published.weekly_retention.retention_pct, Some(83.3));
+        assert!(!published.weekly_retention.withheld);
+
+        assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("datetime('now', '-24 hours')"));
+        assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("COUNT(DISTINCT user_id)"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime('now', '-30 days')"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime('now', '-23 days')"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("user_id IS NOT NULL"));
+    }
+
+    #[test]
+    fn rollup_period_and_month_histogram_queries_stay_on_their_bounded_store() {
+        assert!(PUBLIC_PERIOD_REQUEST_TOTALS_SQL.contains("FROM requests"));
+        assert!(PUBLIC_PERIOD_REQUEST_TOTALS_SQL.contains("datetime('now', ?1)"));
+        assert!(PUBLIC_PERIOD_ROLLUP_TOTALS_SQL.contains("FROM usage_rollups"));
+        assert!(PUBLIC_PERIOD_ROLLUP_TOTALS_SQL.contains("datetime('now', ?1)"));
+        assert!(PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("FROM usage_rollups"));
+        assert!(PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("datetime('now', '-30 days')"));
+        assert!(!PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("FROM requests"));
+        assert!(!PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains('?'));
+    }
+
+    #[tokio::test]
+    async fn public_stats_returns_zero_totals_and_percentiles_when_requests_are_empty() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("eggpool.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+
+        let stats = UsageRollupRepository::new(&database)
+            .public_stats()
+            .await
+            .expect("an empty request window is a valid public stats snapshot");
+        assert_eq!(stats.totals.requests, 0);
+        assert_eq!(stats.totals.successes, 0);
+        assert_eq!(stats.totals.errors, 0);
+        assert_eq!(stats.totals.input_tokens, 0);
+        assert_eq!(stats.totals.output_tokens, 0);
+        assert_eq!(stats.totals.avg_latency_ms, 0.0);
+        assert_eq!(stats.totals.p50_ttft_ms, 0.0);
+        assert_eq!(stats.totals.p99_ttft_ms, 0.0);
+        assert_eq!(stats.totals.tokens_per_second, 0.0);
+        assert_eq!(stats.totals.distinct_models, 0);
+        assert!(stats.models.is_empty());
+        assert!(stats.series.is_empty());
+        assert_eq!(stats.week.totals.requests, 0);
+        assert_eq!(stats.week.totals.errors, 0);
+        assert_eq!(stats.week.totals.input_tokens, 0);
+        assert_eq!(stats.week.totals.output_tokens, 0);
+        assert_eq!(stats.week.totals.cache_read_tokens, 0);
+        assert_eq!(stats.week.totals.cache_write_tokens, 0);
+        assert_eq!(stats.week.totals.tokens_per_second, 0.0);
+        assert_eq!(stats.week.totals.distinct_models, 0);
+        assert!(stats.week.models.is_empty());
+        assert!(stats.week.series.is_empty());
+
+        let totals = database
+            .call(|connection| {
+                connection.query_row(PUBLIC_STATS_TOTALS_SQL, [], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, f64>(6)?,
+                        row.get::<_, f64>(7)?,
+                        row.get::<_, f64>(8)?,
+                        row.get::<_, f64>(9)?,
+                        row.get::<_, i64>(10)?,
+                    ))
+                })
+            })
+            .await
+            .expect("the empty totals query returns a numeric row");
+        println!("empty PUBLIC_STATS_TOTALS_SQL row: {totals:?}");
     }
 }

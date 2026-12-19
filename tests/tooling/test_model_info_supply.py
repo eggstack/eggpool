@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FACTS = ROOT / "rust" / "src" / "operations" / "model_info_facts.rs"
+FACTS_PERSISTENCE = ROOT / "rust" / "src" / "db" / "domains" / "model_info_facts.rs"
 OPERATOR = ROOT / "rust" / "src" / "operations" / "operator.rs"
 OPERATOR_PERSISTENCE = ROOT / "rust" / "src" / "db" / "domains" / "operator.rs"
 CONFIG = ROOT / "rust" / "src" / "config.rs"
@@ -43,8 +44,18 @@ def test_the_supply_service_is_the_only_writer_and_validates_with_the_reader() -
 def test_the_supply_writes_are_audited_and_bounded() -> None:
     """Every write lands with its audit row, and the row count is bounded."""
     facts = FACTS.read_text(encoding="utf-8")
+    persistence = FACTS_PERSISTENCE.read_text(encoding="utf-8")
     assert "pub const MAX_BENCHMARKS_PER_MODEL: usize = 32;" in facts
-    assert "user_admin_audit" in facts, "the write path must be audited"
+    assert "model_info_db::mutate(" in facts, (
+        "writes must use the typed persistence operation"
+    )
+    assert "with_transaction(" in persistence, "the mutation stays atomic"
+    assert "INSERT INTO user_admin_audit" in persistence, (
+        "the write path must be audited"
+    )
+    assert "write.audit_action" in persistence, (
+        "the operator action reaches the audit row"
+    )
     for action in (
         "model_info_benchmark_set",
         "model_info_benchmarks_cleared",

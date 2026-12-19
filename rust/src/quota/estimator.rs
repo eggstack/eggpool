@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::db::repositories::UsageWindowSnapshot;
+use crate::db::UsageWindowSnapshot;
 
 use super::state::{
     AccountQuota, ESTIMATED_COST_PER_TOKEN_CEILING_MICRODOLLARS, PersistedWindowSnapshot,

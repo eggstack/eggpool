@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_SITE = ROOT / "rust" / "src" / "server" / "public_site.rs"
+PUBLIC_READ_MODELS = ROOT / "rust" / "src" / "db" / "domains" / "public_read_models.rs"
 MIDDLEWARE = ROOT / "rust" / "src" / "server" / "middleware.rs"
 OFFERING = ROOT / "rust" / "src" / "public_offering.rs"
 ENDPOINTS = ROOT / "rust" / "src" / "coordinator" / "endpoints.rs"
@@ -65,11 +66,20 @@ def test_the_public_surface_resolves_models_from_the_offering() -> None:
     assert "catalog_model_ids" not in site, (
         "the public surface must not derive eligibility from the catalog"
     )
-    assert "crate::public_offering::read_declared_on_connection(" in site, (
-        "the public surface must read the operator's declaration"
+    assert "crate::db::domains::public_read_models::published_page_inputs(" in site, (
+        "the public surface must use its typed one-acquisition read"
     )
-    assert "crate::public_offering::published_from_declared(" in site, (
-        "publication must be declared intersected with the servable set"
+    repository = PUBLIC_READ_MODELS.read_text(encoding="utf-8")
+    read = _region(
+        repository,
+        "pub(crate) async fn published_page_inputs(",
+        "\nfn read_benchmarks(",
+    )
+    assert "public_offering::read_declared_on_connection(connection)" in read, (
+        "the read must use the operator's declaration"
+    )
+    assert "published_from_declared(" in read, (
+        "publication must intersect the declaration with the servable set"
     )
 
     handler = _region(
@@ -117,10 +127,11 @@ def test_the_directory_is_an_exact_public_path_and_stays_profile_gated() -> None
 def test_the_comparison_pair_is_bounded_and_never_reflected() -> None:
     """The pair comes from the published vocabulary and falls back."""
     site = PUBLIC_SITE.read_text(encoding="utf-8")
+    offering = OFFERING.read_text(encoding="utf-8")
     resolution = _region(
-        site,
-        "fn resolve_comparison_pair(",
-        "/// Percent-encode one value for a query string.",
+        offering,
+        "pub(crate) fn resolve_comparison_pair(",
+        "/// Read the complete ordered declaration",
     )
     assert "published.len() < 2" in resolution
     assert "requested" in resolution
@@ -137,11 +148,11 @@ def test_the_comparison_pair_is_bounded_and_never_reflected() -> None:
         "the pair resolves inside the published-set acquisition"
     )
     resolution_read = _region(
-        site,
-        "fn read_published_benchmarks(",
-        "/// Read the published model set",
+        PUBLIC_READ_MODELS.read_text(encoding="utf-8"),
+        "fn read_benchmarks(",
+        "\n}",
     )
-    assert "resolve_comparison_pair(published_model_ids" in resolution_read
+    assert "resolve_comparison_pair(&offering.published_model_ids" in resolution_read
     assert "Path<" not in handler, "the comparison pair is not a path segment"
 
     response = _region(

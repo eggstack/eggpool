@@ -531,7 +531,7 @@ fn out_of_range_month_values_render_without_panicking() {
     );
 
     // The heatmap still renders its month labels.
-    let rows = [crate::db::repositories::DashboardTokenActivityRow {
+    let rows = [crate::db::DashboardTokenActivityRow {
         day: "2026-10-01".to_owned(),
         total_tokens: 1234,
         requests: 2,
@@ -749,27 +749,26 @@ async fn cache_page_renders_the_share_label_and_the_shared_boundary_sentence() {
 #[test]
 fn trace_renderer_does_not_emit_prohibited_error_content() {
     let mut data = crate::db::DashboardData::default();
-    data.requests
-        .push(crate::db::repositories::DashboardRequestRow {
-            started_at: "2026-10-02 00:00:00".into(),
-            account_name: "fixture-account".into(),
-            provider_id: "fixture-provider".into(),
-            model_id: "fixture-model".into(),
-            status: "error".into(),
-            status_code: Some(500),
-            latency_ms: Some(1.0),
-            input_tokens: 0,
-            output_tokens: 0,
-            error_class: Some("upstream_error".into()),
-            error_message: Some(
-                "PROMPT_SENTINEL BODY_SENTINEL TOOL_ARGS_SENTINEL CACHE_KEY_SENTINEL AUTH_SENTINEL"
-                    .into(),
-            ),
-            protocol: "openai".into(),
-            proxy_request_id: Some("safe-request-id".into()),
-            reasoning_tokens: 0,
-            thinking_characters: 0,
-        });
+    data.requests.push(crate::db::DashboardRequestRow {
+        started_at: "2026-10-02 00:00:00".into(),
+        account_name: "fixture-account".into(),
+        provider_id: "fixture-provider".into(),
+        model_id: "fixture-model".into(),
+        status: "error".into(),
+        status_code: Some(500),
+        latency_ms: Some(1.0),
+        input_tokens: 0,
+        output_tokens: 0,
+        error_class: Some("upstream_error".into()),
+        error_message: Some(
+            "PROMPT_SENTINEL BODY_SENTINEL TOOL_ARGS_SENTINEL CACHE_KEY_SENTINEL AUTH_SENTINEL"
+                .into(),
+        ),
+        protocol: "openai".into(),
+        proxy_request_id: Some("safe-request-id".into()),
+        reasoning_tokens: 0,
+        thinking_characters: 0,
+    });
     let html = super::render_traces_page(&data, "recent", "Nord", 50);
     for sentinel in [
         "PROMPT_SENTINEL",
@@ -786,7 +785,7 @@ fn trace_renderer_does_not_emit_prohibited_error_content() {
 
 #[test]
 fn token_heatmap_emits_bounded_theme_aware_calendar_markup() {
-    let rows = [crate::db::repositories::DashboardTokenActivityRow {
+    let rows = [crate::db::DashboardTokenActivityRow {
         day: "2026-10-01".to_owned(),
         total_tokens: 1234,
         requests: 2,
@@ -810,7 +809,7 @@ fn token_heatmap_emits_bounded_theme_aware_calendar_markup() {
 
 #[test]
 fn bandwidth_heatmap_uses_byte_totals_and_byte_tooltips() {
-    let rows = [crate::db::repositories::DashboardTokenActivityRow {
+    let rows = [crate::db::DashboardTokenActivityRow {
         day: "2026-10-01".to_owned(),
         total_tokens: 1234,
         requests: 2,

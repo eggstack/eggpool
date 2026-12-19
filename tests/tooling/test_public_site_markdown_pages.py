@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUST_SRC = ROOT / "rust" / "src"
 SERVER = RUST_SRC / "server"
 CONTENT = RUST_SRC / "public_site_content.rs"
+CONTENT_PERSISTENCE = RUST_SRC / "db" / "domains" / "public_site_content.rs"
 MARKDOWN = RUST_SRC / "public_site_markdown.rs"
 SURFACE = SERVER / "public_site.rs"
 MIDDLEWARE = SERVER / "middleware.rs"
@@ -347,8 +348,9 @@ def test_the_navigation_is_capped_and_the_read_is_bounded() -> None:
         f"{SURFACE.relative_to(ROOT)} the navigation must show published pages only"
     )
 
+    persistence = CONTENT_PERSISTENCE.read_text(encoding="utf-8")
     read = _function_body(
-        content, "read_markdown_page_summaries_on_connection", CONTENT
+        persistence, "read_markdown_page_summaries_on_connection", CONTENT_PERSISTENCE
     )
     assert "LIMIT" in read.upper(), (
         f"{CONTENT.relative_to(ROOT)} the summary read must be bounded in SQL"
@@ -357,9 +359,10 @@ def test_the_navigation_is_capped_and_the_read_is_bounded() -> None:
         f"{CONTENT.relative_to(ROOT)} the summary read must not read the body"
     )
     wrapper = _function_body(content, "read_markdown_page_summaries", CONTENT)
-    assert "read_markdown_page_summaries_on_connection(" in wrapper, (
-        f"{CONTENT.relative_to(ROOT)} the composed read must take the owner's statement"
-    )
+    assert (
+        "db::domains::public_site_content::read_markdown_page_summaries(database)"
+        in wrapper
+    ), f"{CONTENT.relative_to(ROOT)} must delegate through the typed persistence owner"
 
 
 def test_the_markdown_renderer_is_closed() -> None:

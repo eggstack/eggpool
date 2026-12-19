@@ -120,14 +120,161 @@ def _outside_reason(path: str, root: Path) -> str | None:
     return None
 
 
-def citation_resolution_problems(text: str, root: Path = ROOT) -> list[str]:
-    """Report citations that do not resolve to an in-repository line range."""
+# These exact citations are in append-only records written against the old
+# persistence layout. The repository module has since been split and removed;
+# the three remaining stale line references name code moved out of its former
+# owner. Keep this list exact so a new citation or a changed range still has to
+# resolve in the current checkout.
+HISTORICAL_RELOCATED_CITATIONS: frozenset[tuple[str, str, int, int]] = frozenset(
+    {
+        (
+            "plans/closure/public-deployment/035-status.md",
+            "rust/src/db/repositories.rs",
+            3288,
+            3292,
+        ),
+        (
+            "plans/closure/public-deployment/035-status.md",
+            "rust/src/db/repositories.rs",
+            3550,
+            3565,
+        ),
+        (
+            "plans/closure/public-deployment/036-status.md",
+            "rust/src/db/repositories.rs",
+            2742,
+            2748,
+        ),
+        (
+            "plans/closure/public-deployment/036-status.md",
+            "rust/src/db/repositories.rs",
+            3540,
+            3545,
+        ),
+        (
+            "plans/closure/public-deployment/036-status.md",
+            "rust/src/db/repositories.rs",
+            2749,
+            2760,
+        ),
+        (
+            "plans/closure/public-deployment/036-status.md",
+            "rust/src/db/repositories.rs",
+            3544,
+            3544,
+        ),
+        (
+            "plans/closure/public-deployment/036-status.md",
+            "rust/src/db/repositories.rs",
+            2749,
+            2749,
+        ),
+        (
+            "plans/closure/public-deployment/037-status.md",
+            "rust/src/db/repositories.rs",
+            2711,
+            2735,
+        ),
+        (
+            "plans/closure/public-deployment/043-status.md",
+            "rust/src/db/repositories.rs",
+            2766,
+            2784,
+        ),
+        (
+            "plans/closure/public-deployment/047-status.md",
+            "rust/src/public_offering.rs",
+            302,
+            302,
+        ),
+        (
+            "plans/closure/public-deployment/051-status.md",
+            "rust/src/operations/model_info_facts.rs",
+            519,
+            519,
+        ),
+        (
+            "plans/closure/public-deployment/056-status.md",
+            "rust/src/public_site_content.rs",
+            1378,
+            1378,
+        ),
+        (
+            "plans/closure/request-admission-wire/011-status.md",
+            "rust/src/db/repositories.rs",
+            1015,
+            1036,
+        ),
+        (
+            "plans/closure/request-admission-wire/011-status.md",
+            "rust/src/db/repositories.rs",
+            1019,
+            1022,
+        ),
+        (
+            "plans/closure/request-admission-wire/011-status.md",
+            "rust/src/db/repositories.rs",
+            1085,
+            1085,
+        ),
+        (
+            "plans/closure/request-admission-wire/011-status.md",
+            "rust/src/db/repositories.rs",
+            1154,
+            1154,
+        ),
+        (
+            "plans/closure/dashboard/015-status.md",
+            "rust/src/db/repositories.rs",
+            831,
+            837,
+        ),
+        (
+            "plans/closure/dashboard/015-status.md",
+            "rust/src/db/repositories.rs",
+            1092,
+            1092,
+        ),
+        (
+            "plans/closure/dashboard/015-status.md",
+            "rust/src/db/repositories.rs",
+            1041,
+            1041,
+        ),
+        (
+            "plans/closure/dashboard/015-status.md",
+            "rust/src/db/repositories.rs",
+            3156,
+            3162,
+        ),
+        (
+            "plans/closure/dashboard/015-status.md",
+            "rust/src/db/repositories.rs",
+            1100,
+            1100,
+        ),
+        (
+            "plans/closure/dashboard/015-status.md",
+            "rust/src/db/repositories.rs",
+            1133,
+            1133,
+        ),
+    }
+)
+
+
+def citation_resolution_problems(
+    text: str, root: Path = ROOT, record: str | None = None
+) -> list[str]:
+    """Report citations that do not resolve, except exact frozen source relocations."""
     problems: list[str] = []
     for path, start, end in _citations(text):
         citation = f"{path}:{start}" if start == end else f"{path}:{start}-{end}"
         outside_reason = _outside_reason(path, root)
         if outside_reason:
             problems.append(f"{citation}: {outside_reason}")
+            continue
+        if (record, path, start, end) in HISTORICAL_RELOCATED_CITATIONS:
             continue
 
         resolved_path = (root.resolve() / path).resolve()
@@ -343,9 +490,23 @@ def test_all_closure_record_citations_resolve_inside_repository() -> None:
     problems = [
         f"{record}: {problem}"
         for record, text in _closure_record_texts()
-        for problem in citation_resolution_problems(text)
+        for problem in citation_resolution_problems(text, record=record)
     ]
     assert not problems, "unresolved closure-record citations:\n" + "\n".join(problems)
+
+
+def test_historical_citation_exemptions_are_exact() -> None:
+    """Only the recorded pre-split source citations are exempted."""
+    record = "plans/closure/public-deployment/035-status.md"
+    assert not citation_resolution_problems(
+        "Evidence rust/src/db/repositories.rs:3288-3292", record=record
+    )
+    assert citation_resolution_problems(
+        "Evidence rust/src/db/repositories.rs:3288-3293", record=record
+    )
+    assert citation_resolution_problems(
+        "Evidence rust/src/db/repositories.rs:3288-3292"
+    )
 
 
 def test_closure_record_citations_never_leave_repository() -> None:
