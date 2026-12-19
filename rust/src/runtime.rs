@@ -1638,7 +1638,7 @@ async fn offering_listing(
         .snapshot()
         .await
         .map_err(|error| error.to_string())?;
-    let pairs = crate::db::repositories::CatalogRepository::new(database)
+    let pairs = crate::db::CatalogRepository::new(database)
         .list_provider_models()
         .await
         .map_err(|error| error.to_string())?

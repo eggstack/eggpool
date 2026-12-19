@@ -5,7 +5,8 @@ Back to [Architecture](README.md). See also the review index in
 this file is the metrics authority.
 
 `rust/src/operations/metrics.rs` owns bounded request, usage, latency, failure,
-reasoning, and routing telemetry. Correctness-critical request/accounting
+reasoning, and routing telemetry; `db/domains/metrics.rs` owns durable rollup
+rows and SQL. Correctness-critical request/accounting
 state is persisted immediately; low-wear analytics may be coalesced under the
 configured metrics mode.
 

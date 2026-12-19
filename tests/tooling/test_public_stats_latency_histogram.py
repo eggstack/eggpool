@@ -6,8 +6,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 LATENCY = ROOT / "rust" / "src" / "public_latency.rs"
 PUBLIC_STATS = ROOT / "rust" / "src" / "public_stats.rs"
-REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
+USAGE_REPOSITORY = ROOT / "rust" / "src" / "db" / "domains" / "usage.rs"
 METRICS = ROOT / "rust" / "src" / "operations" / "metrics.rs"
+METRICS_PERSISTENCE = ROOT / "rust" / "src" / "db" / "domains" / "metrics.rs"
 MIGRATION = (
     ROOT
     / "rust"
@@ -35,7 +36,7 @@ def _period_sql(repository: str, name: str) -> str:
         repository,
         re.DOTALL,
     )
-    assert match is not None, f"{REPOSITORIES.relative_to(ROOT)} must define {name}"
+    assert match is not None, f"{USAGE_REPOSITORY.relative_to(ROOT)} must define {name}"
     return match.group("sql")
 
 
@@ -123,9 +124,10 @@ def test_histogram_columns_merge_additively_in_the_existing_flush_transaction() 
     )
 
     metrics = METRICS.read_text(encoding="utf-8")
+    metrics_persistence = METRICS_PERSISTENCE.read_text(encoding="utf-8")
     upsert = re.search(
         r'const METRICS_UPSERT_SQL:\s*&str\s*=\s*"(?P<sql>.*?)";',
-        metrics,
+        metrics_persistence,
         re.DOTALL,
     )
     assert upsert is not None, "metrics flush must keep one aggregate upsert statement"
@@ -148,22 +150,28 @@ def test_histogram_columns_merge_additively_in_the_existing_flush_transaction() 
     assert "latency_bucket_index(first_byte_ms.max(0) as u64)" in setter
     assert "self.first_byte_ms_buckets[index] = 1" in setter
     flush = _region(metrics, "pub async fn flush(&self)", "match result {")
-    assert ".with_transaction(move |connection|" in flush
-    assert "connection.prepare(METRICS_UPSERT_SQL)?" in flush
+    assert (
+        "crate::db::domains::metrics::write_rollups(&self.database, database_rows)"
+        in flush
+    )
+    persistence = metrics_persistence
+    assert ".with_transaction(move |connection|" in persistence
+    assert "connection.prepare(METRICS_UPSERT_SQL)?" in persistence
     for index in range(11):
-        assert f"row.aggregate.first_byte_ms_buckets[{index}]" in flush, (
-            f"the transactional flush must bind histogram counter {index}"
+        assert f"first_byte_ms_buckets[{index}]" in persistence, (
+            f"the transactional persistence path must bind histogram counter {index}"
         )
 
 
 def test_month_percentiles_use_rollups_as_estimates_and_leave_day_exact() -> None:
     """ADR-0034 keeps exact day ranks separate from estimated aggregate month bounds."""
-    repository = REPOSITORIES.read_text(encoding="utf-8")
+    repository = USAGE_REPOSITORY.read_text(encoding="utf-8")
     histogram_sql = _period_sql(repository, "PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL")
     assert re.search(r"\bFROM\s+usage_rollups\b", histogram_sql, re.IGNORECASE)
-    assert "datetime('now', '-30 days')" in histogram_sql
+    assert "datetime(?1, 'unixepoch')" in histogram_sql
+    assert "datetime(?2, 'unixepoch')" in histogram_sql
+    assert set(re.findall(r"\?[1-9][0-9]*", histogram_sql)) == {"?1", "?2"}
     assert "FROM requests" not in histogram_sql
-    assert "?" not in histogram_sql
     for column in BUCKET_COLUMNS:
         assert f"SUM({column})" in histogram_sql, f"month read must sum {column}"
 
@@ -184,7 +192,13 @@ def test_month_percentiles_use_rollups_as_estimates_and_leave_day_exact() -> Non
     rollup_branch, separator, after_rollups = projection.partition("let member_count =")
     assert separator
     assert "period == crate::public_stats::PublicPeriod::Month" in rollup_branch
+    assert "PUBLIC_MONTH_WINDOW_SECONDS" in projection
+    assert (
+        "utc_window_ending_at(now, crate::public_stats::PUBLIC_MONTH_WINDOW_SECONDS)"
+        in projection
+    )
     assert "PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL" in rollup_branch
+    assert "params![month_start, month_end]" in rollup_branch
     assert (
         "crate::public_stats::latency_histogram_percentiles(&buckets)" in rollup_branch
     )
@@ -197,6 +211,9 @@ def test_month_percentiles_use_rollups_as_estimates_and_leave_day_exact() -> Non
     assert "p50_ttft_ms: None" in rollup_branch and "p99_ttft_ms: None" in rollup_branch
 
     request_sql = _period_sql(repository, "PUBLIC_PERIOD_REQUEST_TOTALS_SQL")
+    assert "datetime(?1, 'unixepoch')" in request_sql
+    assert "datetime(?2, 'unixepoch')" in request_sql
+    assert "params![window_start, window_end]" in projection
     assert "ROW_NUMBER() OVER (ORDER BY first_byte_ms)" in request_sql, (
         "request-backed p50/p99 must remain exact ranks, not histogram estimates"
     )

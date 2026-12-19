@@ -395,14 +395,12 @@ Deep dives: [Routing and quota](deep-dive-routing.md),
 ### 9. Persistence (SQLite)
 
 `rust/src/db/` (`connection.rs` serialized `tokio-rusqlite` gate with
-`bundled`/`backup` features, explicit caller-owned transactions;
-`migrations.rs` checksum-validated runner; `repositories.rs` typed
-catalog/model/ping/dashboard/usage access plus shared types (request
-compatibility re-exported from its domain owner); `domains/` typed domain
-repository modules for identity, session, registration, policy, security
-events, operator, accounts, reload, lifecycle, budgets, plans, billing,
-coordinator, personal-upstream, admission, and request persistence;
-`contract/` the backend-neutral persistence contract; `mod.rs` facade;
+`bundled`/`backup` features and explicit caller-owned transactions;
+`migrations.rs` checksum-validated runner; `domains/` typed persistence
+owners for identity, sessions, registration, policy, accounts, lifecycle,
+billing, coordinator, catalog, models, ping, dashboard, usage, health, metrics,
+public statistics, read models, and retention; `types.rs` shared DTOs;
+`contract/` backend-neutral contract and SQLite adapter; `mod.rs` facade;
 feature-gated `qualification.rs` tooling-only collector)
 is the only persistence boundary. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash

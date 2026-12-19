@@ -11,6 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RUST_SRC = ROOT / "rust" / "src"
 CONTENT = RUST_SRC / "public_site_content.rs"
+CONTENT_PERSISTENCE = RUST_SRC / "db" / "domains" / "public_site_content.rs"
+PUBLIC_READ_MODELS = RUST_SRC / "db" / "domains" / "public_read_models.rs"
 SURFACE = RUST_SRC / "server" / "public_site.rs"
 SITE_ADMIN = RUST_SRC / "server" / "dashboard" / "site.rs"
 ROUTES = RUST_SRC / "server" / "mod.rs"
@@ -51,7 +53,7 @@ def _struct_body(source: str, name: str) -> str:
 
 
 def test_the_public_rate_projection_is_provider_free():
-    source = _source(CONTENT)
+    source = _source(CONTENT_PERSISTENCE)
     body = _function_body(source, "read_public_rates_on_connection")
     assert "MAX(revision)" in body, "the active revision is the highest one"
     assert "ORDER BY model_id" in body, "one row per model, never per provider"
@@ -106,8 +108,10 @@ def test_the_pricing_page_publishes_cards_and_rates():
     assert "listed_plans(" in pricing and "PublishedRead::Directory" in pricing
     assert "published_models(" in pricing
     published = _function_body(surface, "published_models")
-    assert "read_public_rates_on_connection(connection)" in published
-    assert published.count(".call(") == 1
+    assert "crate::db::domains::public_read_models::published_page_inputs(" in published
+    operation = _function_body(_source(PUBLIC_READ_MODELS), "published_page_inputs")
+    assert "read_public_rates_on_connection(connection)" in operation
+    assert operation.count(".call(") == 1
     assert "render_plan_cards" in pricing and "render_rate_table" in pricing
     cards = _function_body(surface, "render_plan_cards")
     assert "site-plan" in cards

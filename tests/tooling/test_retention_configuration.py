@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
 RUST_SRC = ROOT / "rust" / "src"
+RETENTION = RUST_SRC / "db" / "domains" / "retention.rs"
 
 RETENTION_LEAF = "cleanup_max_rows_per_pass"
 
@@ -65,9 +66,9 @@ def test_the_observation_window_is_wired_from_the_seconds_ttl() -> None:
 
 def test_the_retention_tick_retires_unusable_browser_sessions() -> None:
     """Browser-session retirement is part of the retention tick."""
-    connection = CONNECTION.read_text(encoding="utf-8")
-    tick = connection.split("pub async fn cleanup_retention", 1)[1]
-    tick = tick.split("pub async fn oldest_retained_request_at", 1)[0]
+    retention = RETENTION.read_text(encoding="utf-8")
+    tick = retention.split("pub async fn cleanup_retention", 1)[1]
+    tick = tick.split("fn retention_batch_limit", 1)[0]
     assert "delete_unusable_web_sessions(" in tick, (
         "the retention tick must retire browser sessions that cannot authenticate"
     )

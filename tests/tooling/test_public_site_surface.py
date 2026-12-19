@@ -13,6 +13,7 @@ SURFACE = SERVER / "public_site.rs"
 MIDDLEWARE = SERVER / "middleware.rs"
 POLICY = RUST_SRC / "config_reload_policy.rs"
 CONTENT = RUST_SRC / "public_site_content.rs"
+CONTENT_PERSISTENCE = RUST_SRC / "db" / "domains" / "public_site_content.rs"
 CONFIG = RUST_SRC / "config.rs"
 MIGRATION = (
     ROOT / "rust" / "assets" / "db" / "migrations" / "0079_public_site_content.sql"
@@ -332,14 +333,14 @@ def test_public_plan_listing_column_is_hidden_by_default_and_bounded() -> None:
 
 
 def test_public_site_content_writes_are_audited() -> None:
-    content = CONTENT.read_text(encoding="utf-8")
+    content = CONTENT_PERSISTENCE.read_text(encoding="utf-8")
     for name in ("write_state", "write_page", "set_plan_listed"):
-        body = _function_body(content, name, CONTENT)
+        body = _function_body(content, name, CONTENT_PERSISTENCE)
         assert re.search(
             r"\bINSERT\s+INTO\s+user_admin_audit\b", body, re.IGNORECASE
         ), (
-            f"{CONTENT.relative_to(ROOT)} {name} must insert user_admin_audit "
-            "in the write transaction"
+            f"{CONTENT_PERSISTENCE.relative_to(ROOT)} {name} must insert "
+            "user_admin_audit in the write transaction"
         )
 
 

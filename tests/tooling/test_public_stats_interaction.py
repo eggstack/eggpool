@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BRANDING = ROOT / "rust" / "src" / "public_site.rs"
 SURFACE = ROOT / "rust" / "src" / "server" / "public_site.rs"
 WEEK_WINDOW = ROOT / "rust" / "src" / "public_stats.rs"
-REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
+USAGE_REPOSITORY = ROOT / "rust" / "src" / "db" / "domains" / "usage.rs"
 
 # The metrics the control offers, in the order it offers them.
 METRICS = ("requests", "errors", "input", "output")
@@ -356,7 +356,7 @@ def test_the_caption_states_the_model_bound_the_series_query_carries() -> None:
 
     surface = SURFACE.read_text(encoding="utf-8")
 
-    repositories = REPOSITORIES.read_text(encoding="utf-8")
+    repositories = USAGE_REPOSITORY.read_text(encoding="utf-8")
     declaration = repositories.index("pub(crate) const PUBLIC_WEEK_SERIES_SQL")
     series = repositories[declaration:].split('r#"', 1)[1].split('"#', 1)[0]
     limits = {int(limit) for limit in re.findall(r"LIMIT (\d+)", series)}
@@ -416,7 +416,7 @@ def test_the_selected_period_table_publishes_each_models_own_figures() -> None:
 
 def test_the_week_projection_carries_the_figures_the_models_publish() -> None:
     """A published figure needs a source in the projection."""
-    repositories = REPOSITORIES.read_text(encoding="utf-8")
+    repositories = USAGE_REPOSITORY.read_text(encoding="utf-8")
     declaration = repositories.index("pub(crate) const PUBLIC_WEEK_MODELS_SQL")
     models = repositories[declaration:].split('r#"', 1)[1].split('"#', 1)[0]
     for column in (

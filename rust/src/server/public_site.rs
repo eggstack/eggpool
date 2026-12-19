@@ -837,7 +837,7 @@ struct PublishedModels {
     /// The published model ids, in the operator's order.
     published_model_ids: Vec<String>,
     /// The durable catalog rows, keyed by model id.
-    rows: BTreeMap<String, crate::db::repositories::CatalogModel>,
+    rows: BTreeMap<String, crate::db::CatalogModel>,
     /// The published rates, keyed by model id.
     rates: BTreeMap<String, crate::public_site_content::PublicRate>,
     /// The operator's author map.
@@ -1144,7 +1144,7 @@ async fn published_models(
     let rows = rows
         .into_iter()
         .map(|row| (row.model_id.clone(), row))
-        .collect::<BTreeMap<String, crate::db::repositories::CatalogModel>>();
+        .collect::<BTreeMap<String, crate::db::CatalogModel>>();
     let rates = rates
         .into_iter()
         .map(|rate| (rate.model_id.clone(), rate))
@@ -1175,7 +1175,7 @@ async fn published_models(
 /// stays absent, exactly as it does when the whole catalog were parsed, and a
 /// row with no durable row stays absent.
 fn parse_published_facts(
-    rows: &BTreeMap<String, crate::db::repositories::CatalogModel>,
+    rows: &BTreeMap<String, crate::db::CatalogModel>,
     model_ids: &[String],
 ) -> (
     BTreeMap<String, crate::catalog::ModelCapabilities>,
@@ -5545,8 +5545,8 @@ mod tests {
         model_id: &str,
         capabilities: &str,
         source_metadata: &str,
-    ) -> crate::db::repositories::CatalogModel {
-        crate::db::repositories::CatalogModel {
+    ) -> crate::db::CatalogModel {
+        crate::db::CatalogModel {
             model_id: model_id.to_owned(),
             display_name: None,
             protocol: "openai".to_owned(),

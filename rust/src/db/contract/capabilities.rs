@@ -14,6 +14,21 @@ impl BackendKind {
     }
 }
 
+/// A backend capability a domain caller can require.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistenceCapability {
+    /// SQLite-specific checkpoint, vacuum, and backup maintenance.
+    SqliteMaintenance,
+}
+
+impl PersistenceCapability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SqliteMaintenance => "sqlite maintenance",
+        }
+    }
+}
+
 /// Backend capabilities visible to domain callers.
 ///
 /// A capability says whether an operation is available, never how it is
@@ -29,6 +44,18 @@ pub struct PersistenceCapabilities {
 }
 
 impl PersistenceCapabilities {
+    /// Refuse a backend-specific operation using a typed capability error.
+    pub fn require(self, capability: PersistenceCapability) -> Result<(), super::PersistenceError> {
+        let available = match capability {
+            PersistenceCapability::SqliteMaintenance => self.sqlite_maintenance,
+        };
+        if available {
+            Ok(())
+        } else {
+            Err(super::PersistenceError::UnsupportedCapability { capability })
+        }
+    }
+
     pub const fn sqlite() -> Self {
         Self {
             backend: BackendKind::Sqlite,

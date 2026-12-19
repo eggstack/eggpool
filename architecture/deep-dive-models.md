@@ -9,7 +9,7 @@ See also the review index in [overview.md](overview.md) (§8).
 Typed configuration and runtime models live in `rust/src/config.rs`,
 `rust/src/accounts/registry.rs`, `rust/crates/eggpool-model-routing/` (`policy.rs`,
 `identity.rs`, `lib.rs`), `rust/src/model_router.rs`, `rust/src/routing/`,
-`rust/src/quota/`, `rust/src/catalog/`, and the typed `db` repositories. Structural config
+`rust/src/quota/`, `rust/src/catalog/`, and `rust/src/db/domains/` (typed persistence owners; shared DTOs live in `rust/src/db/types.rs`). Structural config
 is validated before generation publication; generation-owned models are immutable after
 construction and process-owned caches stay separate. Repositories never store credentials,
 prompts, raw bodies, or cache keys.

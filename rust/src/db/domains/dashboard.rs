@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio_rusqlite::rusqlite::{self, params};
 
 use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
-use crate::db::repositories::{
+use crate::db::types::{
     DashboardAccountRow, DashboardCacheSummary, DashboardData, DashboardEventRow, DashboardIpRow,
     DashboardLatencyPercentileRow, DashboardModelRow, DashboardOperationalEventRow,
     DashboardOperationalSummaryRow, DashboardRequestRow, DashboardRetryRow, DashboardRoutingRow,

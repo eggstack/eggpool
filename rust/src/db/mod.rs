@@ -10,9 +10,9 @@ pub(crate) mod hot_statements;
 pub mod migrations;
 #[cfg(feature = "qualification-db-diagnostics")]
 mod qualification;
-pub mod repositories;
 pub mod routing_policy;
 pub mod schema_manifest;
+mod types;
 
 pub use connection::{
     Database, DatabaseConfig, DatabaseError, DatabaseReadCounts, DatabaseStats,
@@ -31,24 +31,31 @@ pub(crate) use connection::TransactionKind;
 pub use contract::{
     AccountOperation, AccountOperations, BackendKind, Clock, ConcurrencyRequirement, FixedClock,
     LockingRequirement, OperationKind, OperationSpec, Persistence, PersistenceCapabilities,
-    PersistenceError, SqlitePersistence, SystemClock, TimeError, UtcTimestamp, UtcWindow,
+    PersistenceCapability, PersistenceError, SqlitePersistence, SystemClock, TimeError,
+    UtcTimestamp, UtcWindow,
 };
 pub use domains::accounts::AccountRepository;
+pub use domains::catalog::CatalogRepository;
+pub use domains::dashboard::DashboardRepository;
+pub use domains::models::ModelRepository;
+pub use domains::ping::PingRepository;
 pub use domains::request::{Request, RequestRepository};
+pub use domains::usage::{UsageRollupRepository, UsageWindowRepository, UsageWindowSnapshot};
 pub use migrations::{Migration, MigrationRunner, MigrationState};
-pub use repositories::{
-    Account, AccountConfig, AccountModelSupport, CatalogModel, CatalogModelWrite,
-    CatalogPersistenceBatch, CatalogPingWrite, CatalogRefreshState, CatalogRefreshWrite,
-    CatalogRepository, DashboardAccountRow, DashboardCacheSummary, DashboardData,
-    DashboardEventRow, DashboardModelRow, DashboardRepository, DashboardRequestRow,
-    DashboardRetryRow, DashboardRoutingRow, DashboardSummary, DashboardTimeseriesRow, Model,
-    ModelRepository, Ping, PingRepository, ProviderModelMetadata, ProviderModelWrite,
-    UsageRollupRepository, UsageSummary, UsageWindowRepository, UsageWindowSnapshot,
-};
 pub use schema_manifest::{
     BackendScope, CheckManifest, ColumnManifest, ForeignKeyManifest, IndexManifest, LogicalType,
     SchemaManifest, SchemaManifestError, SchemaManifestReport, TableManifest, TriggerAssignment,
     TriggerEffect, TriggerManifest, UniqueConstraintManifest, validate_live_schema,
+};
+pub use types::{
+    Account, AccountConfig, AccountModelSupport, CatalogModel, CatalogModelWrite,
+    CatalogPersistenceBatch, CatalogPingWrite, CatalogRefreshState, CatalogRefreshWrite,
+    DashboardAccountRow, DashboardCacheSummary, DashboardData, DashboardEventRow, DashboardIpRow,
+    DashboardLatencyPercentileRow, DashboardModelRow, DashboardOperationalEventRow,
+    DashboardOperationalSummaryRow, DashboardRequestRow, DashboardRetryRow, DashboardRoutingRow,
+    DashboardRoutingSelectionRow, DashboardSummary, DashboardTimeseriesRow,
+    DashboardTokenActivityRow, Model, Ping, ProviderModelMetadata, ProviderModelWrite,
+    UsageSummary,
 };
 
 pub use crate::health::{

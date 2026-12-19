@@ -171,8 +171,8 @@ adapts the response, and converges durable state.
   legacy/unattributed history. The worker survives caller cancellation and
   compensates lost delivery. The compatibility `RequestRepository`
   get/list/create-pending/complete operations are owned by
-  `db/domains/request.rs` and re-exported through `db/mod.rs` and
-  `db/repositories.rs`; durable coordinator transitions use their dedicated
+  `db/domains/request.rs` and re-exported through the `db` facade; durable
+  coordinator transitions use their dedicated
   `db/domains/coordinator_*.rs` owners.
 - `FinalizationSupervisor::register`/`wait` retains terminal ownership;
   registration is lossless at the job capacity: when the job map is full an

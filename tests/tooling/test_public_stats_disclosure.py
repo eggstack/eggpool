@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
+USAGE_REPOSITORY = ROOT / "rust" / "src" / "db" / "domains" / "usage.rs"
 PUBLIC_STATS = ROOT / "rust" / "src" / "public_stats.rs"
 MIGRATION = (
     ROOT / "rust" / "assets" / "db" / "migrations" / "0079_public_site_content.sql"
@@ -51,12 +51,12 @@ def _projection_violations(sql: str) -> list[str]:
 
 def test_legacy_day_projection_stays_bounded_and_disclosure_safe() -> None:
     """Preserve the legacy 24-hour query; period-aware reads use new SQL."""
-    repository_source = REPOSITORIES.read_text(encoding="utf-8")
+    repository_source = USAGE_REPOSITORY.read_text(encoding="utf-8")
     totals_sql = _sql_constant(
-        repository_source, "PUBLIC_STATS_TOTALS_SQL", REPOSITORIES
+        repository_source, "PUBLIC_STATS_TOTALS_SQL", USAGE_REPOSITORY
     )
     models_sql = _sql_constant(
-        repository_source, "PUBLIC_STATS_MODELS_SQL", REPOSITORIES
+        repository_source, "PUBLIC_STATS_MODELS_SQL", USAGE_REPOSITORY
     )
 
     for name, sql in (
@@ -65,7 +65,7 @@ def test_legacy_day_projection_stays_bounded_and_disclosure_safe() -> None:
     ):
         violations = _projection_violations(sql)
         assert not violations, (
-            f"{REPOSITORIES.relative_to(ROOT)} {name} selects forbidden "
+            f"{USAGE_REPOSITORY.relative_to(ROOT)} {name} selects forbidden "
             f"disclosure columns: {violations}"
         )
 
@@ -75,54 +75,61 @@ def test_legacy_day_projection_stays_bounded_and_disclosure_safe() -> None:
         "SELECT first_byte_ms,", "SELECT provider_id, first_byte_ms,", 1
     )
     assert bad_sample != totals_sql, (
-        f"{REPOSITORIES.relative_to(ROOT)} totals SQL changed shape; "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} totals SQL changed shape; "
         "the known-bad guard sample could not be constructed"
     )
     assert "provider id or name" in _projection_violations(bad_sample), (
         "the disclosure guard must reject a known-bad projection with provider_id"
     )
 
-    fixed_window = re.compile(
-        r"datetime\s*\(\s*'now'\s*,\s*'-24 hours'\s*\)", re.IGNORECASE
-    )
     for name, sql in (
         ("PUBLIC_STATS_TOTALS_SQL", totals_sql),
         ("PUBLIC_STATS_MODELS_SQL", models_sql),
     ):
-        assert fixed_window.search(sql), (
-            f"{REPOSITORIES.relative_to(ROOT)} {name} must use the fixed 24-hour window"
+        assert set(re.findall(r"\?[1-9][0-9]*", sql)) == {"?1", "?2"}, (
+            f"{USAGE_REPOSITORY.relative_to(ROOT)} {name} must accept only "
+            "the internally generated start and end bounds"
         )
-        assert not re.search(
-            r"\?|(?<!:)\:[A-Za-z_]\w*|@[A-Za-z_]\w*|\$[A-Za-z_]\w*", sql
-        ), (
-            f"{REPOSITORIES.relative_to(ROOT)} {name} must not accept "
-            "a caller-supplied period"
-        )
+        assert "datetime(?1, 'unixepoch')" in sql
+        assert "datetime(?2, 'unixepoch')" in sql
+
+    day_read = repository_source[
+        repository_source.index(
+            "pub async fn public_stats(&self)"
+        ) : repository_source.index("pub async fn public_stats_for_period(")
+    ]
+    assert "PUBLIC_STATS_WINDOW_SECONDS" in day_read
+    assert (
+        "utc_window_ending_at(now, crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS)"
+        in day_read
+    )
+    assert "let (day_start, day_end) = utc_window_bounds(day_window);" in day_read
+    assert "params![day_start, day_end]" in day_read
 
     assert re.search(r"\bGROUP\s+BY\s+r\.model_id\b", models_sql, re.IGNORECASE), (
-        f"{REPOSITORIES.relative_to(ROOT)} per-model projection must "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} per-model projection must "
         "group by r.model_id alone"
     )
     assert not re.search(
         r"\bGROUP\s+BY\b[^\n;]*provider_", models_sql, re.IGNORECASE
     ), (
-        f"{REPOSITORIES.relative_to(ROOT)} per-model projection must not "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} per-model projection must not "
         "group by a provider column"
     )
     assert re.search(r"\bLIMIT\s+25\b", models_sql, re.IGNORECASE), (
-        f"{REPOSITORIES.relative_to(ROOT)} per-model projection must be "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} per-model projection must be "
         "bounded by LIMIT 25"
     )
     assert re.search(
         r"query_row\s*\(\s*PUBLIC_STATS_TOTALS_SQL\s*,\s*\[\s*\]", repository_source
     ), (
-        f"{REPOSITORIES.relative_to(ROOT)} totals query must not receive "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} totals query must not receive "
         "a caller-selected period"
     )
     assert re.search(
         r"prepare\s*\(\s*PUBLIC_STATS_MODELS_SQL\s*\)", repository_source
     ), (
-        f"{REPOSITORIES.relative_to(ROOT)} per-model query must not "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} per-model query must not "
         "receive a caller-selected period"
     )
 
@@ -136,17 +143,17 @@ def test_public_stats_projection_omits_the_deprecated_bucket() -> None:
     inflate the distinct-model count, while the traffic it carries still
     counts in the published totals.
     """
-    repository_source = REPOSITORIES.read_text(encoding="utf-8")
+    repository_source = USAGE_REPOSITORY.read_text(encoding="utf-8")
     totals_sql = _sql_constant(
-        repository_source, "PUBLIC_STATS_TOTALS_SQL", REPOSITORIES
+        repository_source, "PUBLIC_STATS_TOTALS_SQL", USAGE_REPOSITORY
     )
     models_sql = _sql_constant(
-        repository_source, "PUBLIC_STATS_MODELS_SQL", REPOSITORIES
+        repository_source, "PUBLIC_STATS_MODELS_SQL", USAGE_REPOSITORY
     )
 
     deprecated = "__deprecated__"
     assert models_sql.count(deprecated) == 1, (
-        f"{REPOSITORIES.relative_to(ROOT)} per-model projection must exclude "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} per-model projection must exclude "
         f"the {deprecated} bucket exactly once"
     )
     assert re.search(
@@ -154,7 +161,7 @@ def test_public_stats_projection_omits_the_deprecated_bucket() -> None:
         models_sql,
         re.IGNORECASE,
     ), (
-        f"{REPOSITORIES.relative_to(ROOT)} per-model projection must exclude "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} per-model projection must exclude "
         "the deprecated bucket from its rows"
     )
     assert re.search(
@@ -163,18 +170,18 @@ def test_public_stats_projection_omits_the_deprecated_bucket() -> None:
         totals_sql,
         re.IGNORECASE,
     ), (
-        f"{REPOSITORIES.relative_to(ROOT)} the distinct-model count must "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} the distinct-model count must "
         "exclude the deprecated bucket"
     )
 
     # The totals still aggregate every row, including the traffic the
     # deprecated bucket carries, so the published figures stay honest.
     assert re.search(r"COUNT\s*\(\s*\*\s*\)", totals_sql, re.IGNORECASE), (
-        f"{REPOSITORIES.relative_to(ROOT)} the totals must still count every "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} the totals must still count every "
         "request row"
     )
     assert totals_sql.count(deprecated) == 1, (
-        f"{REPOSITORIES.relative_to(ROOT)} the totals must reference the "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} the totals must reference the "
         f"{deprecated} bucket only inside the distinct-model count, so the "
         "request and token aggregates still cover that traffic"
     )
@@ -182,7 +189,7 @@ def test_public_stats_projection_omits_the_deprecated_bucket() -> None:
     # Keep the guard honest: removing either filter must be detected.
     without_model_filter = models_sql.replace("r.model_id != '__deprecated__'", "")
     assert without_model_filter != models_sql, (
-        f"{REPOSITORIES.relative_to(ROOT)} per-model projection changed shape; "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} per-model projection changed shape; "
         "the known-bad guard sample could not be constructed"
     )
     assert not re.search(
@@ -195,7 +202,7 @@ def test_public_stats_projection_omits_the_deprecated_bucket() -> None:
         "CASE WHEN model_id != '__deprecated__' THEN model_id END", "model_id"
     )
     assert without_count_filter != totals_sql, (
-        f"{REPOSITORIES.relative_to(ROOT)} totals SQL changed shape; "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} totals SQL changed shape; "
         "the known-bad guard sample could not be constructed"
     )
     assert not re.search(
@@ -212,30 +219,31 @@ def test_legacy_day_series_stays_bounded_and_disclosure_safe() -> None:
     The ADR-0031 period-aware series is guarded separately and binds its
     validated, code-owned span rather than changing this legacy query.
     """
-    repository_source = REPOSITORIES.read_text(encoding="utf-8")
+    repository_source = USAGE_REPOSITORY.read_text(encoding="utf-8")
     series_sql = _sql_constant(
-        repository_source, "PUBLIC_STATS_SERIES_SQL", REPOSITORIES
+        repository_source, "PUBLIC_STATS_SERIES_SQL", USAGE_REPOSITORY
     )
 
     violations = _projection_violations(series_sql)
     assert not violations, (
-        f"{REPOSITORIES.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL selects "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL selects "
         f"forbidden disclosure columns: {violations}"
     )
 
-    fixed_window = re.compile(
-        r"datetime\s*\(\s*'now'\s*,\s*'-24 hours'\s*\)", re.IGNORECASE
+    assert set(re.findall(r"\?[1-9][0-9]*", series_sql)) == {"?1", "?2"}, (
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} "
+        "PUBLIC_STATS_SERIES_SQL must accept only "
+        "the internally generated start and end bounds"
     )
-    assert fixed_window.search(series_sql), (
-        f"{REPOSITORIES.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must use the "
-        "fixed 24-hour window"
-    )
-    assert not re.search(
-        r"\?|(?<!:)\:[A-Za-z_]\w*|@[A-Za-z_]\w*|\$[A-Za-z_]\w*", series_sql
-    ), (
-        f"{REPOSITORIES.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must not accept "
-        "a caller-supplied period"
-    )
+    assert "datetime(?1, 'unixepoch')" in series_sql
+    assert "datetime(?2, 'unixepoch')" in series_sql
+    day_read = repository_source[
+        repository_source.index(
+            "pub async fn public_stats(&self)"
+        ) : repository_source.index("pub async fn public_stats_for_period(")
+    ]
+    assert "PUBLIC_STATS_SERIES_SQL" in day_read
+    assert "params![day_start, day_end]" in day_read
 
     # The series is bucketed by the request hour and grouped by the hour and
     # the model, so one row is one model in one hour.
@@ -244,22 +252,24 @@ def test_legacy_day_series_stays_bounded_and_disclosure_safe() -> None:
         series_sql,
         re.IGNORECASE,
     ), (
-        f"{REPOSITORIES.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must bucket by "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must bucket by "
         "the request hour"
     )
     assert re.search(r"\bGROUP\s+BY\b[^;]*r\.model_id", series_sql, re.IGNORECASE), (
-        f"{REPOSITORIES.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must group by the "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} "
+        "PUBLIC_STATS_SERIES_SQL must group by the "
         "hour and the model"
     )
     assert re.search(r"\bLIMIT\s+25\b", series_sql, re.IGNORECASE), (
-        f"{REPOSITORIES.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must be bounded "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must be bounded "
         "by the published model set"
     )
 
     # The deprecated bucket is not a publishable model, so it never enters the
     # chart either.
     assert re.search(r"model_id\s*!=\s*'__deprecated__'", series_sql, re.IGNORECASE), (
-        f"{REPOSITORIES.relative_to(ROOT)} PUBLIC_STATS_SERIES_SQL must exclude the "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} "
+        "PUBLIC_STATS_SERIES_SQL must exclude the "
         "deprecated bucket"
     )
 
@@ -267,7 +277,7 @@ def test_legacy_day_series_stays_bounded_and_disclosure_safe() -> None:
     assert re.search(
         r"prepare\s*\(\s*PUBLIC_STATS_SERIES_SQL\s*\)", repository_source
     ), (
-        f"{REPOSITORIES.relative_to(ROOT)} the series query must not receive a "
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} the series query must not receive a "
         "caller-selected period"
     )
 

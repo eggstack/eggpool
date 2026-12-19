@@ -444,7 +444,7 @@ A dashboard fact that two surfaces report is derived once and consumed by
 both. The milestone that reconciled them is
 `plans/implementation/dashboard/013-observation-projection-derivation-reconciliation.md`.
 
-**Transcoding.** `TranscodingSummary` in `rust/src/db/repositories.rs` is the
+**Transcoding.** `TranscodingSummary` in `rust/src/db/domains/dashboard.rs` is the
 only owner of the transcoding derivation. `eggpool stats transcoding` and
 `/api/stats/transcoding` both read it, so the two surfaces report the same
 counts and the same `client→upstream` breakdown. The population is the

@@ -6,7 +6,7 @@ The completed control/projection storage investigation, including the schema-54 
 
 ## Ownership
 
-`rust/src/db/` owns persistence: `connection.rs` (the serialized `Database` gate and caller-owned transactions), `migrations.rs` (checksum-validated runner), `repositories.rs` (typed catalog/model/ping/dashboard/usage access plus shared account/config types; request compatibility access re-exported from `domains/request.rs`), `domains/` (typed repository modules for identity, session, registration, model/routing policy, security-event, operator, account-registry, reload, lifecycle, admission, budget, plan, funding-source, billing, coordinator, personal-upstream, and request persistence), `contract/` (the backend-neutral persistence contract, declaration checks, and SQLite adapter), `schema_manifest.rs` (the logical schema authority and live validator), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
+`rust/src/db/` owns persistence: `connection.rs` (the serialized `Database` gate and caller-owned transactions), `migrations.rs` (checksum-validated runner), `domains/` (typed repository and SQL owners for identity, session, registration, policy, account registry, reload, lifecycle, admission, budgets, plans, billing, coordinator, personal upstream, requests, catalog, models, ping, dashboard, usage, health, metrics, public statistics, read models, and retention), `types.rs` (shared persistence DTOs), `contract/` (the backend-neutral persistence contract, declaration checks, and SQLite adapter), `schema_manifest.rs` (the logical schema authority and live validator), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
 
 ## Shared persistence contract and schema authority (public-production M002)
 
@@ -59,6 +59,10 @@ covers logical values, null versus empty string, booleans, UTC boundaries,
 integer bounds, text/blob fidelity, unique/check/foreign-key constraints,
 generated ids, commit/rollback, idempotent conflict, trigger effects, and typed
 account operations, and includes a deliberately broken fixture that must fail.
+M005 also validates each domain's exact `ALL`/prefix/spec catalog and exercises
+empty projections, catalog merge/preserve, durable health hydration and
+fail-closed behavior, oldest-first bounded retention, and typed refusal of
+SQLite-only maintenance by a PostgreSQL capability set.
 
 Future schema evolution under ADR-0042 updates this manifest and adds an
 append-only SQLite migration plus its paired PostgreSQL migration; the
@@ -82,13 +86,14 @@ domain modules (`identity.rs`, `web_session.rs`, `registration.rs`,
 `accounts/registry.rs`, `operations/operator.rs`, `runtime_lifecycle/recovery.rs`,
 `reload.rs`), `server/middleware.rs`, and `server/mod.rs` contain no raw
 SQL or rusqlite types. `AccountRepository` lives in
-`db/domains/accounts.rs`; `db::repositories.rs` retains catalog, ping,
-dashboard, and usage access plus the shared `Account`/`AccountConfig` types.
-`RequestRepository` lives in `db/domains/request.rs` and is re-exported by
-`db` and `db::repositories`. M004 moves the fused credential/admission
-composer to `db/domains/admission.rs` and funding-facts SQL to
-`db/domains/funding_source.rs`; `request/admission_facts.rs` applies those
-owner-supplied facts to the policy caches.
+`db/domains/accounts.rs`; `RequestRepository` lives in `db/domains/request.rs`;
+both are re-exported through the `db` facade. M004 moves the fused
+credential/admission composer to `db/domains/admission.rs` and funding-facts
+SQL to `db/domains/funding_source.rs`; `request/admission_facts.rs` applies
+those owner-supplied facts to the policy caches. M005 moves the remaining
+catalog, model, ping, dashboard, usage, health, metrics, public-statistics,
+public-read-model, and retention persistence behind their typed owners under
+`db/domains/`; shared DTOs are in `db/types.rs` and re-exported by `db/mod.rs`.
 
 Every typed operation declares its execution contract through a
 `*_operation_spec` function (`OperationKind`, `SnapshotRead`, or
@@ -97,9 +102,9 @@ lock or constraint a PostgreSQL backend must enforce in M006. The reusable
 suite in `rust/tests/persistence_contract.rs` checks every declared spec
 and exercises single-use token consumption, session revocation and rotation,
 unique identity constraints, policy revisions, audit atomicity, and lifecycle
-updates against the SQLite adapter. The remaining unported allowance in
-`tests/tooling/test_persistence_boundary.py` lists only M004/M005 modules;
-the guard fails on SQL or a driver import re-introduced in a ported module.
+updates against the SQLite adapter. `tests/tooling/test_persistence_boundary.py` keeps `ALLOWED_UNPORTED` empty;
+its M003/M004/M005 module lists are regression sentinels that fail if SQL or
+a driver import is reintroduced in a ported module.
 No schema, migration, config leaf, route, dependency, or runtime/ceiling
 behavior changed.
 
@@ -111,9 +116,11 @@ admission, and request persistence slices into typed owners under
 `commercial_plan.rs`, `funding_source.rs`, `billing_{ledger,tariff,payments,delivery}.rs`,
 `coordinator_{publication,finalization,reconciliation,endpoints}.rs`,
 `personal_upstream.rs`, and `request.rs`; `admission.rs` and
-`routing_policy.rs` are extended. `db/repositories.rs` now retains the M005
-catalog, dashboard, usage, and ping slices plus shared types;
-`RequestRepository` is re-exported from its new domain owner. SQL and SQLite
+`routing_policy.rs` are extended. M005 subsequently moves the catalog, model, ping, dashboard, and usage slices
+into `db/domains/{catalog,models,ping,dashboard,usage}.rs`, with additional
+health, metrics, public-statistics, public-read-model, and retention owners;
+shared DTOs move to `db/types.rs` and remain available through the `db` facade.
+`RequestRepository` is re-exported from its domain owner through that facade. SQL and SQLite
 driver access for these slices stays only under `rust/src/db/`. Callers keep
 validation, authorization, error mapping, tariff/settlement/budget math,
 policy, and sequencing. Each `OperationSpec` declares a read or atomic
@@ -122,15 +129,11 @@ is split across calls. Coordinator publication/finalization use one SQLite
 gate transaction in their `coordinator_*` owners, with no provider, stream,
 or file I/O held across the transaction.
 
-The boundary guard in `tests/tooling/test_persistence_boundary.py` now leaves
-exactly these 14 M005 modules in `ALLOWED_UNPORTED`: `catalog/reads.rs`,
-`health/repository.rs`, `operations/backup.rs`,
-`operations/config_mutation.rs`, `operations/metrics.rs`,
-`operations/model_info_facts.rs`, `operations/terminal.rs`,
-`public_offering.rs`, `public_site_content.rs`, `public_site_docs.rs`,
-`public_stats.rs`, `runtime.rs`, `server/dashboard/tests.rs`, and
-`server/public_site.rs`. Ported M004 modules are guarded against deliberate
-reintroduction.
+The M005 repository port keeps `ALLOWED_UNPORTED = {}`. The boundary test's
+`PORTED_M005_MODULES` list protects application callers, while the SQL and
+driver scanner remains empty outside `rust/src/db/`; no public API, schema,
+migration, route, dependency, configuration, or persistence behavior changes
+in this repository split.
 
 ## PostgreSQL concurrency checklist (public-production M006)
 

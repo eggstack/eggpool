@@ -4,6 +4,8 @@ use tokio_rusqlite::rusqlite::ffi;
 
 use crate::db::DatabaseError;
 
+use super::PersistenceCapability;
+
 /// A backend-neutral persistence failure.
 ///
 /// Adapters own driver translation; domain modules match only these categories.
@@ -29,6 +31,8 @@ pub enum PersistenceError {
     },
     #[error("persistence migration failure: {detail}")]
     Migration { detail: String },
+    #[error("persistence backend does not support required capability: {}", capability.as_str())]
+    UnsupportedCapability { capability: PersistenceCapability },
     #[error("persistence unavailable during {operation}: {detail}")]
     Unavailable { operation: String, detail: String },
     #[error("persistence integrity failure: {detail}")]

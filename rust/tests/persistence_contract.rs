@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,13 +15,19 @@ use eggpool::{
         PublicationOutcome, PublicationService,
     },
     db::{
-        Account, AccountConfig, AccountOperation, BackendKind, ConcurrencyRequirement, Database,
+        Account, AccountConfig, AccountOperation, BackendKind, CatalogModelWrite,
+        CatalogPersistenceBatch, CatalogRepository, ConcurrencyRequirement, Database,
         DatabaseConfig, FixedClock, LockingRequirement, MigrationRunner, OperationKind,
-        OperationSpec, Persistence, PersistenceCapabilities, PersistenceError, SqlitePersistence,
-        UtcTimestamp, UtcWindow,
+        OperationSpec, Persistence, PersistenceCapabilities, PersistenceCapability,
+        PersistenceError, RetentionCleanupPolicy, SqlitePersistence, UsageRollupRepository,
+        UsageWindowRepository, UtcTimestamp, UtcWindow,
     },
     email::{EmailError, MailFuture, Mailer, OutboundMessage},
-    health::HealthManager,
+    health::{
+        AccountBackoffRecord, AccountBackoffRepository, BackoffReason, EvidenceProvenance,
+        HealthHydrationError, HealthManager, ModelQuarantine, ModelQuarantineRepository,
+        QuarantineEntry, QuarantineState, hydrate_generation_health,
+    },
     identity::{self, AuthenticatedPrincipal, IdentityError, PrincipalKind},
     model_policy::{ModelPolicyService, ProfileRateTier},
     personal_upstream::{self, GrantEffect},
@@ -2073,6 +2079,157 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
                 ));
             }
 
+            let m005_start = specs.len();
+            append_operation_specs(
+                &mut specs,
+                "public_site_content.",
+                eggpool::db::domains::public_site_content::PublicSiteContentOperation::ALL,
+                eggpool::db::domains::public_site_content::public_site_content_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "public_offering.",
+                eggpool::db::domains::public_offering::PublicOfferingOperation::ALL,
+                eggpool::db::domains::public_offering::public_offering_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "model_info_facts.",
+                eggpool::db::domains::model_info_facts::ModelInfoFactsOperation::ALL,
+                eggpool::db::domains::model_info_facts::model_info_facts_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "backup.",
+                eggpool::db::domains::backup::BackupOperation::ALL,
+                eggpool::db::domains::backup::backup_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "catalog.",
+                eggpool::db::domains::catalog::CatalogOperation::ALL,
+                eggpool::db::domains::catalog::catalog_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "models.",
+                eggpool::db::domains::models::ModelOperation::ALL,
+                eggpool::db::domains::models::model_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "ping.",
+                eggpool::db::domains::ping::PingOperation::ALL,
+                eggpool::db::domains::ping::ping_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "dashboard.",
+                eggpool::db::domains::dashboard::DashboardOperation::ALL,
+                eggpool::db::domains::dashboard::dashboard_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "usage.",
+                eggpool::db::domains::usage::UsageOperation::ALL,
+                eggpool::db::domains::usage::usage_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "health.",
+                eggpool::db::domains::health::HealthOperation::ALL,
+                eggpool::db::domains::health::health_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "metrics.",
+                eggpool::db::domains::metrics::MetricsOperation::ALL,
+                eggpool::db::domains::metrics::metrics_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "public_stats.",
+                eggpool::db::domains::public_stats::PublicStatsOperation::ALL,
+                eggpool::db::domains::public_stats::public_stats_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "public_read_model.",
+                eggpool::db::domains::public_read_models::PublicReadModelOperation::ALL,
+                eggpool::db::domains::public_read_models::public_read_model_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
+                "retention.",
+                eggpool::db::domains::retention::RetentionOperation::ALL,
+                eggpool::db::domains::retention::retention_operation_spec,
+            );
+            let m005_names = specs[m005_start..]
+                .iter()
+                .map(|(_, spec)| spec.name)
+                .collect::<Vec<_>>();
+            let expected_m005_names = [
+                "public_site_content.read_state",
+                "public_site_content.read_pages",
+                "public_site_content.read_page",
+                "public_site_content.read_markdown_page",
+                "public_site_content.read_markdown_page_summaries",
+                "public_site_content.read_shell",
+                "public_site_content.write_state",
+                "public_site_content.write_page",
+                "public_site_content.write_markdown_page",
+                "public_site_content.delete_markdown_page",
+                "public_site_content.set_plan_listed",
+                "public_site_content.listed_plans",
+                "public_site_content.public_rates",
+                "public_site_content.plan_listing_flags",
+                "public_offering.read_declared",
+                "public_offering.add_model",
+                "public_offering.remove_model",
+                "public_offering.set_order",
+                "public_offering.add_all_served",
+                "model_info_facts.mutate",
+                "backup.inspect_staged_database",
+                "catalog.list_models",
+                "catalog.list_provider_models",
+                "catalog.list_account_model_support",
+                "catalog.list_refresh_state",
+                "catalog.apply_persistence_batch",
+                "models.list",
+                "models.get",
+                "ping.recent",
+                "ping.latest_grouped",
+                "ping.record",
+                "dashboard.transcoding_summary",
+                "dashboard.timeseries",
+                "dashboard.grouped_timeseries",
+                "dashboard.observability_stats",
+                "dashboard.load",
+                "usage.read_usage_windows",
+                "usage.read_public_stats",
+                "usage.read_public_period",
+                "usage.read_summary",
+                "usage.read_dashboard_summary",
+                "usage.read_basic_dashboard_summary",
+                "health.read_backoffs",
+                "health.upsert_backoff",
+                "health.clear_backoffs",
+                "health.expire_backoffs",
+                "health.read_quarantines",
+                "health.upsert_quarantine",
+                "health.clear_quarantine",
+                "health.expire_quarantines",
+                "metrics.record_rollups",
+                "public_stats.read_aggregate",
+                "public_stats.read_period",
+                "public_stats.read_benchmark_inputs",
+                "public_read_model.published_page_inputs",
+                "retention.cleanup",
+            ];
+            if m005_names != expected_m005_names {
+                return Err(format!("M005 operation catalog mismatch: {m005_names:?}"));
+            }
+
             let mut names = HashSet::new();
             for (prefix, spec) in &specs {
                 if spec.name.trim().is_empty() {
@@ -2478,6 +2635,268 @@ async fn fixed_clock_and_utc_window_boundaries_are_explicit() {
     assert_eq!(eggpool::db::Clock::now_utc(&clock), start);
     clock.set(end);
     assert_eq!(eggpool::db::Clock::now_utc(&clock), end);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn empty_read_models_return_empty_or_zeroed_projections() {
+    let fixture = SqliteFixture::new().await;
+    let repository = UsageRollupRepository::new(&fixture.database);
+    let window = UtcWindow::new(
+        UtcTimestamp::from_unix_seconds(1_700_000_000),
+        UtcTimestamp::from_unix_seconds(1_700_086_400),
+    )
+    .expect("valid window");
+    let summary = repository.summary(window).await.expect("empty summary");
+    assert_eq!(summary.total_requests, 0);
+    assert_eq!(summary.error_requests, 0);
+    assert_eq!(summary.input_tokens, 0);
+    assert_eq!(summary.output_tokens, 0);
+    assert_eq!(summary.cost_microdollars, 0);
+    assert_eq!(summary.streamed_requests, 0);
+    assert_eq!(summary.avg_latency_ms, 0.0);
+
+    let public = repository.public_stats().await.expect("empty public stats");
+    assert_eq!(public.totals.requests, 0);
+    assert_eq!(public.totals.errors, 0);
+    assert!(public.models.is_empty());
+    assert!(
+        UsageWindowRepository::new(&fixture.database)
+            .get_all_usage_windows("2026-01-01 00:00:00")
+            .await
+            .expect("empty usage windows")
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn catalog_refresh_batch_merges_new_rows_without_withdrawing_existing_rows() {
+    let fixture = SqliteFixture::new().await;
+    let repository = CatalogRepository::new(&fixture.database);
+    let write_model = |model_id: &str, first_seen_at, last_seen_at| CatalogModelWrite {
+        model_id: model_id.to_owned(),
+        display_name: Some(format!("{model_id} display")),
+        protocol: "openai".to_owned(),
+        capabilities: serde_json::json!({"context": 16}),
+        source_metadata: serde_json::json!({"source": "contract"}),
+        first_seen_at,
+        last_seen_at,
+        protocol_source: Some("catalog".to_owned()),
+    };
+    repository
+        .apply_persistence_batch(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            CatalogPersistenceBatch {
+                models: vec![write_model("contract-existing-model", 100, 200)],
+                ..CatalogPersistenceBatch::default()
+            },
+        )
+        .await
+        .expect("initial catalog row persists");
+
+    let existing_models = repository.list_models().await.expect("existing models");
+    let existing_provider_models = repository
+        .list_provider_models()
+        .await
+        .expect("existing provider models");
+    let existing_support = repository
+        .list_account_model_support()
+        .await
+        .expect("existing account support");
+    repository
+        .apply_persistence_batch(
+            existing_models,
+            existing_provider_models,
+            existing_support,
+            CatalogPersistenceBatch {
+                models: vec![
+                    write_model("contract-existing-model", 100, 200),
+                    write_model("contract-added-model", 300, 400),
+                ],
+                ..CatalogPersistenceBatch::default()
+            },
+        )
+        .await
+        .expect("additive catalog refresh persists");
+
+    let rows = repository.list_models().await.expect("merged catalog rows");
+    let existing = rows
+        .iter()
+        .find(|row| row.model_id == "contract-existing-model")
+        .expect("previous catalog model is preserved");
+    assert_eq!(existing.first_seen_at, "100");
+    assert_eq!(existing.last_seen_at, "200");
+    assert!(
+        rows.iter()
+            .any(|row| row.model_id == "contract-added-model")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn durable_health_state_hydrates_and_repository_failure_fails_closed() {
+    let fixture = SqliteFixture::new().await;
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute_batch(
+                "INSERT INTO providers (provider_id, base_url, protocols) VALUES ('health-provider', 'https://health.invalid', '[\"openai\"]');
+                 INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (1, 'health-account', 'HEALTH_KEY', 1, 1.0, 'health-provider');",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("health account seeds");
+
+    let now = 1_700_000_000.0;
+    let backoffs = AccountBackoffRepository::new(&fixture.database);
+    backoffs
+        .upsert(&AccountBackoffRecord {
+            id: 0,
+            account_id: 1,
+            model_id: None,
+            reason: BackoffReason::RateLimited,
+            status_code: Some(429),
+            error_class: Some("rate_limited".to_owned()),
+            consecutive_failures: 1,
+            backoff_until_epoch: Some(now + 60.0),
+            last_failure_epoch: now,
+            updated_epoch: now,
+        })
+        .await
+        .expect("backoff state saves");
+    let quarantine = ModelQuarantine::default();
+    let key = quarantine.key(
+        "health-provider",
+        "health-account",
+        "health-model",
+        None,
+        "openai",
+    );
+    let quarantines = ModelQuarantineRepository::new(&fixture.database);
+    quarantines
+        .upsert_entry(&QuarantineEntry {
+            key: key.clone(),
+            state: QuarantineState::Quarantined,
+            evidence_provenance: EvidenceProvenance::RuntimeHttp,
+            reason: "model_unavailable".to_owned(),
+            first_observed: now,
+            last_observed: now,
+            observation_count: 1,
+            expiry: Some(now + 120.0),
+            cleared_at: None,
+            clear_reason: None,
+            last_status_code: Some(404),
+            last_error_class: Some("model_not_found".to_owned()),
+        })
+        .await
+        .expect("quarantine state saves");
+
+    let health = HealthManager::new();
+    health.register_account(1, "health-account");
+    let hydrated_quarantine = ModelQuarantine::default();
+    let account_names = BTreeMap::from([(1, "health-account".to_owned())]);
+    let report = hydrate_generation_health(
+        &backoffs,
+        &quarantines,
+        &health,
+        &hydrated_quarantine,
+        &account_names,
+        now,
+    )
+    .await
+    .expect("durable health hydrates");
+    assert_eq!(report.backoffs, 1);
+    assert_eq!(report.quarantines, 1);
+    assert_eq!(
+        health
+            .snapshot("health-account")
+            .expect("registered account")
+            .last_failure_category,
+        Some(BackoffReason::RateLimited)
+    );
+    assert!(hydrated_quarantine.is_model_quarantined(&key, now));
+
+    fixture.database.close().await.expect("database closes");
+    let failed = hydrate_generation_health(
+        &backoffs,
+        &quarantines,
+        &HealthManager::new(),
+        &ModelQuarantine::default(),
+        &account_names,
+        now,
+    )
+    .await;
+    assert!(matches!(failed, Err(HealthHydrationError::Backoff(_))));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retention_tick_uses_oldest_first_order_and_enforces_batch_bounds() {
+    let fixture = SqliteFixture::new().await;
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute_batch(
+                "INSERT INTO providers (provider_id, base_url, protocols) VALUES ('retention-provider', 'https://retention.invalid', '[\"openai\"]');
+                 INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (1, 'retention-account', 'RETENTION_KEY', 1, 1.0, 'retention-provider');
+                 INSERT INTO models (model_id, protocol, provider_id) VALUES ('retention-model', 'openai', 'retention-provider');
+                 INSERT INTO requests (id, account_id, model_id, status, started_at) VALUES
+                    (1, 1, 'retention-model', 'completed', datetime('now', '-90 days')),
+                    (2, 1, 'retention-model', 'completed', datetime('now', '-80 days')),
+                    (3, 1, 'retention-model', 'completed', datetime('now', '-70 days'));",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("historical request rows seed");
+    let report = fixture
+        .database
+        .cleanup_retention(RetentionCleanupPolicy {
+            request_days: 30,
+            event_days: 30,
+            ping_days: 30,
+            operational_event_days: 30,
+            routing_decision_days: 30,
+            rollup_days: 30,
+            price_snapshot_days: 30,
+            model_info_observation_seconds: 2_592_000,
+            max_rows_per_batch: 1,
+            max_batches: 1,
+            max_tick_duration: Duration::from_secs(5),
+            target_rows_per_tick: 1,
+        })
+        .await
+        .expect("bounded retention tick");
+    assert_eq!(report.rows_changed, 1);
+    assert!(report.target_reached);
+    assert!(report.budget_exhausted);
+    let survivors = fixture
+        .database
+        .call(|connection| {
+            let oldest: i64 =
+                connection.query_row("SELECT COUNT(*) FROM requests WHERE id = 1", [], |row| {
+                    row.get(0)
+                })?;
+            let newer: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM requests WHERE id IN (2, 3)",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((oldest, newer))
+        })
+        .await
+        .expect("retention survivors read");
+    assert_eq!(survivors, (0, 2));
+}
+
+#[test]
+fn postgresql_refuses_sqlite_maintenance_with_a_typed_capability_error() {
+    assert!(matches!(
+        PersistenceCapabilities::postgresql().require(PersistenceCapability::SqliteMaintenance),
+        Err(PersistenceError::UnsupportedCapability {
+            capability: PersistenceCapability::SqliteMaintenance,
+        })
+    ));
 }
 
 struct BrokenFixture {

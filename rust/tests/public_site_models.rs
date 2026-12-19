@@ -24,7 +24,7 @@ use eggpool::{
         InferenceState, PublicationService, RetryPolicy, StreamingCoordinator, WireResolver,
         WireResolverConfig,
     },
-    db::{Database, DatabaseConfig, MigrationRunner},
+    db::{Account, Database, DatabaseConfig, MigrationRunner},
     providers::ProviderClientPool,
     public_offering,
     quota::QuotaEstimator,
@@ -114,7 +114,7 @@ fn public_config() -> Config {
 fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> {
     let registry = AccountRegistry::from_config(
         config,
-        &[eggpool::db::repositories::Account {
+        &[Account {
             id: 1,
             name: "test-account".to_owned(),
             api_key_env: String::new(),

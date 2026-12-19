@@ -10,7 +10,7 @@ mod error;
 mod operation;
 mod sqlite;
 
-pub use capabilities::{BackendKind, PersistenceCapabilities};
+pub use capabilities::{BackendKind, PersistenceCapabilities, PersistenceCapability};
 pub use clock::{Clock, FixedClock, SystemClock, TimeError, UtcTimestamp, UtcWindow};
 pub use error::PersistenceError;
 pub use operation::{
