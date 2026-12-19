@@ -1894,11 +1894,12 @@ mod public_stats_repository_tests {
     use super::{
         PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL, PUBLIC_PERIOD_REQUEST_TOTALS_SQL,
         PUBLIC_PERIOD_ROLLUP_TOTALS_SQL, PUBLIC_STATS_MEMBER_COUNT_SQL, PUBLIC_STATS_TOTALS_SQL,
-        PUBLIC_STATS_WEEKLY_RETENTION_SQL,
+        PUBLIC_STATS_WEEKLY_RETENTION_SQL, database_utc_now, utc_window_bounds,
+        utc_window_ending_at,
     };
     use crate::db::{Database, DatabaseConfig, MigrationRunner};
     use crate::public_stats::{PublicPeriod, PublicPeriodSource};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     async fn migrated_database() -> (tempfile::TempDir, Database) {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -1917,6 +1918,26 @@ mod public_stats_repository_tests {
             .await
             .expect("schema migrates");
         (directory, database)
+    }
+
+    fn sql_placeholders(sql: &str) -> BTreeSet<String> {
+        sql.match_indices('?')
+            .filter_map(|(index, _)| {
+                let digits: String = sql[index + 1..]
+                    .chars()
+                    .take_while(|character| character.is_ascii_digit())
+                    .collect();
+                if digits.is_empty() {
+                    None
+                } else {
+                    Some(format!("?{digits}"))
+                }
+            })
+            .collect()
+    }
+
+    fn placeholders_for(indices: &[u8]) -> BTreeSet<String> {
+        indices.iter().map(|index| format!("?{index}")).collect()
     }
 
     #[tokio::test]
@@ -2187,27 +2208,54 @@ mod public_stats_repository_tests {
         assert_eq!(published.weekly_retention.retention_pct, Some(83.3));
         assert!(!published.weekly_retention.withheld);
 
-        assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("datetime('now', '-24 hours')"));
+        assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("datetime(?1, 'unixepoch')"));
+        assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("datetime(?2, 'unixepoch')"));
         assert!(PUBLIC_STATS_MEMBER_COUNT_SQL.contains("COUNT(DISTINCT user_id)"));
-        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime('now', '-30 days')"));
-        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime('now', '-23 days')"));
+        assert_eq!(
+            sql_placeholders(PUBLIC_STATS_MEMBER_COUNT_SQL),
+            placeholders_for(&[1, 2]),
+            "the member count accepts only its internally generated bounds"
+        );
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime(?1, 'unixepoch')"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime(?2, 'unixepoch')"));
+        assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("datetime(?3, 'unixepoch')"));
+        assert!(
+            PUBLIC_STATS_WEEKLY_RETENTION_SQL
+                .contains("first_started_at < datetime(?3, 'unixepoch')")
+        );
+        assert_eq!(
+            sql_placeholders(PUBLIC_STATS_WEEKLY_RETENTION_SQL),
+            placeholders_for(&[1, 2, 3]),
+            "the retention cohort accepts only its internally generated bounds"
+        );
         assert!(PUBLIC_STATS_WEEKLY_RETENTION_SQL.contains("user_id IS NOT NULL"));
     }
 
     #[test]
     fn rollup_period_and_month_histogram_queries_stay_on_their_bounded_store() {
         assert!(PUBLIC_PERIOD_REQUEST_TOTALS_SQL.contains("FROM requests"));
-        assert!(PUBLIC_PERIOD_REQUEST_TOTALS_SQL.contains("datetime('now', ?1)"));
         assert!(PUBLIC_PERIOD_ROLLUP_TOTALS_SQL.contains("FROM usage_rollups"));
-        assert!(PUBLIC_PERIOD_ROLLUP_TOTALS_SQL.contains("datetime('now', ?1)"));
         assert!(PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("FROM usage_rollups"));
-        assert!(PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("datetime('now', '-30 days')"));
         assert!(!PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains("FROM requests"));
-        assert!(!PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL.contains('?'));
+        for sql in [
+            PUBLIC_PERIOD_REQUEST_TOTALS_SQL,
+            PUBLIC_PERIOD_ROLLUP_TOTALS_SQL,
+            PUBLIC_MONTH_LATENCY_HISTOGRAM_SQL,
+        ] {
+            assert!(sql.contains("datetime(?1, 'unixepoch')"));
+            assert!(sql.contains("datetime(?2, 'unixepoch')"));
+            assert_eq!(
+                sql_placeholders(sql),
+                placeholders_for(&[1, 2]),
+                "the bounded period query accepts only its internally generated window"
+            );
+        }
     }
 
     #[tokio::test]
     async fn public_stats_returns_zero_totals_and_percentiles_when_requests_are_empty() {
+        use tokio_rusqlite::rusqlite::params;
+
         let directory = tempfile::tempdir().expect("temporary directory");
         let database = Database::open(DatabaseConfig {
             path: directory
@@ -2253,21 +2301,29 @@ mod public_stats_repository_tests {
 
         let totals = database
             .call(|connection| {
-                connection.query_row(PUBLIC_STATS_TOTALS_SQL, [], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, f64>(6)?,
-                        row.get::<_, f64>(7)?,
-                        row.get::<_, f64>(8)?,
-                        row.get::<_, f64>(9)?,
-                        row.get::<_, i64>(10)?,
-                    ))
-                })
+                let now = database_utc_now(connection)?;
+                let window =
+                    utc_window_ending_at(now, crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS);
+                let (day_start, day_end) = utc_window_bounds(window);
+                connection.query_row(
+                    PUBLIC_STATS_TOTALS_SQL,
+                    params![day_start, day_end],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, f64>(6)?,
+                            row.get::<_, f64>(7)?,
+                            row.get::<_, f64>(8)?,
+                            row.get::<_, f64>(9)?,
+                            row.get::<_, i64>(10)?,
+                        ))
+                    },
+                )
             })
             .await
             .expect("the empty totals query returns a numeric row");

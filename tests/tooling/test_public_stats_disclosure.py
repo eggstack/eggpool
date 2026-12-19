@@ -121,10 +121,11 @@ def test_legacy_day_projection_stays_bounded_and_disclosure_safe() -> None:
         "bounded by LIMIT 25"
     )
     assert re.search(
-        r"query_row\s*\(\s*PUBLIC_STATS_TOTALS_SQL\s*,\s*\[\s*\]", repository_source
+        r"query_row\s*\(\s*PUBLIC_STATS_TOTALS_SQL\s*,\s*params!\[\s*day_start,\s*day_end\s*\]",
+        day_read,
     ), (
-        f"{USAGE_REPOSITORY.relative_to(ROOT)} totals query must not receive "
-        "a caller-selected period"
+        f"{USAGE_REPOSITORY.relative_to(ROOT)} totals query must bind only its "
+        "internally generated day window"
     )
     assert re.search(
         r"prepare\s*\(\s*PUBLIC_STATS_MODELS_SQL\s*\)", repository_source

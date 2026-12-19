@@ -1387,7 +1387,7 @@ mod tests {
         PUBLIC_WEEK_MODELS_SQL, PUBLIC_WEEK_PREVIOUS_MODELS_SQL, PUBLIC_WEEK_SERIES_SQL,
         PUBLIC_WEEK_TOTALS_SQL,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::net::{IpAddr, Ipv6Addr};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1405,6 +1405,26 @@ mod tests {
             .find_map(|line| line.strip_prefix("LIMIT "))
             .and_then(|limit| limit.trim().parse::<usize>().ok())
             .expect("the published series query bounds its model set")
+    }
+
+    fn sql_placeholders(sql: &str) -> BTreeSet<String> {
+        sql.match_indices('?')
+            .filter_map(|(index, _)| {
+                let digits: String = sql[index + 1..]
+                    .chars()
+                    .take_while(|character| character.is_ascii_digit())
+                    .collect();
+                if digits.is_empty() {
+                    None
+                } else {
+                    Some(format!("?{digits}"))
+                }
+            })
+            .collect()
+    }
+
+    fn placeholders_for(indices: &[u8]) -> BTreeSet<String> {
+        indices.iter().map(|index| format!("?{index}")).collect()
     }
 
     fn stats_fixture() -> PublicStats {
@@ -1497,16 +1517,24 @@ mod tests {
                     "public stats SQL must not contain forbidden column {column}"
                 );
             }
-            assert!(sql.contains("datetime('now', '-24 hours')"));
-            assert!(sql.contains("datetime('now')"));
+            assert!(sql.contains("datetime(?1, 'unixepoch')"));
+            assert!(sql.contains("datetime(?2, 'unixepoch')"));
+            assert_eq!(
+                sql_placeholders(&sql),
+                placeholders_for(&[1, 2]),
+                "public stats SQL accepts only its internally generated bounds"
+            );
         }
+        assert_eq!(super::PUBLIC_STATS_WINDOW_SECONDS, 24 * 60 * 60);
         assert!(PUBLIC_STATS_MODELS_SQL.contains("GROUP BY r.model_id"));
         assert!(PUBLIC_STATS_MODELS_SQL.contains("LIMIT 25"));
-        // The hourly series aggregates the same fixed window, so no
-        // request can widen the scan, and it accepts no parameter.
-        assert!(
-            !PUBLIC_STATS_SERIES_SQL.contains('?'),
-            "the public series accepts no caller-supplied parameter"
+        // The hourly series aggregates the same bounded window, so no
+        // request can widen the scan, and it accepts only the internally
+        // generated start and end bounds.
+        assert_eq!(
+            sql_placeholders(PUBLIC_STATS_SERIES_SQL),
+            placeholders_for(&[1, 2]),
+            "the public series accepts only its internally generated bounds"
         );
         assert!(PUBLIC_STATS_SERIES_SQL.contains("LIMIT 25"));
         assert!(
@@ -1544,12 +1572,27 @@ mod tests {
                 );
             }
             assert!(sql.contains("from usage_rollups") || sql.contains("join usage_rollups"));
-            assert!(sql.contains("datetime('now', '-7 days')"));
-            assert!(
-                !sql.contains('?'),
-                "the public week accepts no caller-supplied parameter"
+        }
+        assert_eq!(super::PUBLIC_WEEK_WINDOW_SECONDS, 7 * 24 * 60 * 60);
+        for sql in [
+            PUBLIC_WEEK_TOTALS_SQL,
+            PUBLIC_WEEK_MODELS_SQL,
+            PUBLIC_WEEK_SERIES_SQL,
+        ] {
+            let sql = sql.to_ascii_lowercase();
+            assert!(sql.contains("datetime(?1, 'unixepoch')"));
+            assert!(sql.contains("datetime(?2, 'unixepoch')"));
+            assert_eq!(
+                sql_placeholders(&sql),
+                placeholders_for(&[1, 2]),
+                "the public week accepts only its internally generated bounds"
             );
         }
+        assert_eq!(
+            sql_placeholders(PUBLIC_WEEK_PREVIOUS_MODELS_SQL),
+            placeholders_for(&[1, 2, 3]),
+            "the preceding week accepts only its internally generated bounds"
+        );
         assert!(PUBLIC_WEEK_MODELS_SQL.contains("GROUP BY model_id"));
         assert!(PUBLIC_WEEK_SERIES_SQL.contains("date(u.bucket_start)"));
         // The page states the model coverage of the published series, so the
@@ -1588,11 +1631,18 @@ mod tests {
         let sql = PUBLIC_WEEK_PREVIOUS_MODELS_SQL;
         // The comparison ends where the published week begins, so the two
         // periods share a boundary rather than overlapping.
-        assert!(sql.contains("datetime('now', '-14 days')"));
-        assert!(sql.contains("datetime('now', '-7 days')"));
-        // It accepts no caller-supplied parameter, so no request can move
-        // the period it compares against.
-        assert!(!sql.contains('?'));
+        assert!(sql.contains("datetime(?3, 'unixepoch')"));
+        assert!(sql.contains("datetime(?1, 'unixepoch')"));
+        assert!(sql.contains("datetime(?2, 'unixepoch')"));
+        assert!(sql.contains("u.bucket_start >= datetime(?3, 'unixepoch')"));
+        assert!(sql.contains("u.bucket_start < datetime(?1, 'unixepoch')"));
+        // It accepts only the internally generated start and end bounds, so
+        // no request can move the period it compares against.
+        assert_eq!(
+            sql_placeholders(sql),
+            placeholders_for(&[1, 2, 3]),
+            "the preceding week accepts only its internally generated bounds"
+        );
         // It is bounded by the same published model set the rows carry.
         assert!(sql.contains("LIMIT 25"));
         assert_eq!(
@@ -1635,12 +1685,15 @@ mod tests {
                 );
             }
             assert!(sql.contains("from usage_rollups") || sql.contains("join usage_rollups"));
-            assert!(sql.contains("datetime('now', '-30 days')"));
-            assert!(
-                !sql.contains('?'),
-                "the public month accepts no caller-supplied parameter"
+            assert!(sql.contains("datetime(?1, 'unixepoch')"));
+            assert!(sql.contains("datetime(?2, 'unixepoch')"));
+            assert_eq!(
+                sql_placeholders(&sql),
+                placeholders_for(&[1, 2]),
+                "the public month accepts only its internally generated bounds"
             );
         }
+        assert_eq!(super::PUBLIC_MONTH_WINDOW_SECONDS, 30 * 24 * 60 * 60);
         assert!(PUBLIC_MONTH_MODELS_SQL.contains("GROUP BY model_id"));
         assert!(PUBLIC_MONTH_SERIES_SQL.contains("date(u.bucket_start)"));
         // The month covers the same models the published series covers, so
