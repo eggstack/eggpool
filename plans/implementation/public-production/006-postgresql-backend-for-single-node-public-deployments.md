@@ -1,6 +1,6 @@
 # Public Production Milestone 6 — PostgreSQL backend for single-node public deployments
 
-Status: ready
+Status: active
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
