@@ -1,6 +1,6 @@
 # Public Production Milestone 6 — PostgreSQL backend for single-node public deployments
 
-Status: active
+Status: implemented
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
@@ -17,7 +17,7 @@ Long-term requirements:
 
 Applicable ADRs:
 
-- Proposed: `plans/adrs/ADR-0042-shared-persistence-contract-with-interchangeable-backends.md` — acceptance and the contract/schema rules are hard prerequisites.
+- Accepted: `plans/adrs/ADR-0042-shared-persistence-contract-with-interchangeable-backends.md` — the contract/schema rules are implemented by this milestone.
 - Accepted: `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` — SQLite topology unchanged.
 - Accepted: `plans/adrs/ADR-0039-public-serving-concurrency-is-a-capacity-fact.md` and `plans/adrs/ADR-0040-public-serving-concurrency-supports-no-change.md` — no runtime/ceiling change.
 - Accepted: `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md` — settlement boundary unchanged.

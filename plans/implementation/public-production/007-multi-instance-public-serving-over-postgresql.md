@@ -1,6 +1,6 @@
 # Public Production Milestone 7 — Multi-instance public serving over PostgreSQL
 
-Status: blocked
+Status: ready
 
 Repository baseline: `6f0b158c` (branch `feat/auto-20261217-281a7a49`), schema head v87.
 
@@ -17,8 +17,8 @@ Long-term requirements:
 
 Applicable ADRs:
 
-- Proposed: `plans/adrs/ADR-0043-multi-instance-public-serving-over-shared-postgresql.md` — acceptance and `public-production` M006 closure are hard prerequisites.
-- Proposed (must be accepted and implemented by `public-production` M006): `plans/adrs/ADR-0042-shared-persistence-contract-with-interchangeable-backends.md`.
+- Accepted: `plans/adrs/ADR-0043-multi-instance-public-serving-over-shared-postgresql.md` — acceptance and `public-production` M006 closure are satisfied.
+- Accepted (implemented by `public-production` M006): `plans/adrs/ADR-0042-shared-persistence-contract-with-interchangeable-backends.md`.
 - Accepted: `plans/adrs/ADR-0039-public-serving-concurrency-is-a-capacity-fact.md` and `plans/adrs/ADR-0040-public-serving-concurrency-supports-no-change.md` — runtime/ceiling unchanged.
 - Accepted: `plans/adrs/ADR-0013-deployment-profiles-and-authorized-upstream-redistribution.md` — operator-owned ingress, profile separation; `plans/adrs/ADR-0014-billing-settlement-record-and-endpoint-contract.md` — settlement boundary.
 - Accepted: `plans/adrs/ADR-0038-the-storage-read-isolation-promise.md` — SQLite local topology unchanged.
