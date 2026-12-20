@@ -307,8 +307,7 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `public-production` M004 -> `public-production` M005.
 - `public-production` M005 -> `public-production` M006.
 - `public-production` M006 and ADR-0043 acceptance -> `public-production` M007.
-- `public-production` M007 and `public-production` M008 ->
-  `public-production` M009.
+- `public-production` M008 -> `public-production` M009.
 
 ### Interface dependencies
 
@@ -617,8 +616,9 @@ capacity, latency, failures, database contention/pool wait, shared-limit
 overhead, lease behavior, and settlement correctness, and record evidence
 without changing production ceilings or runtime automatically.
 
-Dependencies: `public-production` M007 and `public-production` M008 (hard);
-representative Linux hardware and PostgreSQL service (operational).
+Dependencies: `public-production` M008 (hard); representative Linux hardware
+and PostgreSQL service (operational). `public-production` M007 is closed through
+`plans/closure/public-production/007-status.md`.
 
 Deliverable boundary: qualification runner extensions, workload/profile matrix,
 machine-readable + narrative evidence artifact set, failure/layer analysis, and
@@ -902,9 +902,9 @@ This roadmap closes only when:
 | public-production M004 — port money, budget, and admission persistence | closed | [004](implementation/public-production/004-port-money-budget-and-admission-persistence.md) | [004](closure/public-production/004-status.md) | — |
 | public-production M005 — port public, telemetry, health, and read-model persistence | closed | [005](implementation/public-production/005-port-public-telemetry-health-and-read-model-persistence.md) | [005](closure/public-production/005-status.md) | — |
 | public-production M006 — PostgreSQL backend for single-node public deployments | closed | [006](implementation/public-production/006-postgresql-backend-for-single-node-public-deployments.md) | [006](closure/public-production/006-status.md) | — |
-| public-production M007 — multi-instance public serving over PostgreSQL | ready | [007](implementation/public-production/007-multi-instance-public-serving-over-postgresql.md) | — | None — public-production M006 closed through `plans/closure/public-production/006-status.md` and ADR-0043 accepted |
+| public-production M007 — multi-instance public serving over PostgreSQL | closed | [007](implementation/public-production/007-multi-instance-public-serving-over-postgresql.md) | [007](closure/public-production/007-status.md) | — |
 | public-production M008 — pending-request convergence at high concurrency | conditionally closed | [008](implementation/public-production/008-pending-request-convergence-at-high-concurrency.md) | [008](closure/public-production/008-status.md) | Conditional: Linux paced-stream 1,024/1,025 reproduction and exact historical attribution unavailable on this macOS host; deterministic regression and ownership fix landed |
-| public-production M009 — public-scale qualification on PostgreSQL and multi-instance | blocked | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | — | Hard: public-production M007 and public-production M008; operational representative Linux hardware and PostgreSQL service |
+| public-production M009 — public-scale qualification on PostgreSQL and multi-instance | blocked | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | — | Hard: public-production M008; operational representative Linux hardware and PostgreSQL service |
 | public-production M010 — security hardening closure and decision gates | ready | [010](implementation/public-production/010-security-hardening-closure-and-decision-gates.md) | — | None hard; operational systemd host for security-hardening M007 evidence; security-hardening M006/M008 remain blocked |
 | public-production M011 — payment-boundary qualification evidence | ready | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | — | None hard; external operator live run remains the condition of public-deployment M010 |
 | public-production M012 — public presentation milestone closure | ready | [012](implementation/public-production/012-public-presentation-milestone-closure.md) | — | None hard; depends on implementation commits being present |
