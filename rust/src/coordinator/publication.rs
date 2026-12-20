@@ -93,9 +93,9 @@ pub struct PublicationInput {
     /// Country derived at ingress from the trusted client address. No raw
     /// address is retained in the publication input or request row.
     pub client_country: Option<&'static str>,
-    /// Process-local requested-tokens-per-second bucket. Absent in tests and
-    /// unattributed paths, where no profile ceiling applies.
-    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    /// Requested-tokens-per-second bucket for the selected cluster mode.
+    /// Absent in tests and unattributed paths, where no profile ceiling applies.
+    pub(crate) token_rate: Option<crate::request::TokenRateAdmission>,
 }
 
 impl std::fmt::Debug for PublicationInput {

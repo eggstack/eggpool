@@ -536,6 +536,21 @@ override applies to the next registration because `effective_verification` reads
 it per call; only the configured baseline and the routes themselves are
 restart-required, and the page says exactly that.
 
+## Multi-instance persistence and mutation boundary
+
+In multi mode, every node reads the same PostgreSQL-backed identities,
+credentials, browser sessions, and session CSRF digests. Login-failure,
+registration-action, and personal-token throttles use shared coordination and
+database time; a coordination failure refuses authentication/intake instead
+of falling back to a node-local throttle. The registration feature still
+requires its public route gates and configured intake path.
+
+Member personal-upstream add/remove operations are refused before the local
+config or environment files are changed in multi mode: `personal_upstream.rs`
+requires an operator-owned mutation. The operator provisioning path remains
+available, so provider/account configuration and credentials must be kept
+equivalent on every node; EggPool does not distribute those files or secrets.
+
 ## Durable tables
 
 Identity, session, policy, budget, upstream, and security-event tables are additive migrations of the embedded chain:

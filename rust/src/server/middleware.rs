@@ -111,8 +111,14 @@ pub(super) async fn authenticate(
         );
         return unauthorized("Invalid or missing API key");
     }
-    if token_candidate.is_some() && !crate::web_session::personal_token_attempt_allowed(token_peer)
-    {
+    let personal_token_allowed = match state.coordination.as_ref() {
+        Some(coordination) => match coordination.personal_token_allowed(token_peer).await {
+            Ok(allowed) => allowed,
+            Err(_) => return auth_unavailable(),
+        },
+        None => crate::web_session::personal_token_attempt_allowed(token_peer),
+    };
+    if token_candidate.is_some() && !personal_token_allowed {
         state.record_security_event(
             crate::security_events::SecurityEventCode::AgentTokenThrottled,
             crate::security_events::SecurityEventOutcome::Throttled,
@@ -139,7 +145,10 @@ pub(super) async fn authenticate(
             None,
             lease.generation().capacity().is_declared_public(),
         );
-        let limiter = state.admission_fairness.clone();
+        let limiter = state
+            .coordination
+            .is_none()
+            .then(|| state.admission_fairness.clone());
         let token = token_candidate.map(str::to_owned);
         let required_scope = crate::identity::required_agent_scope(&path);
         let accounting = state.server.accounting_enabled();
@@ -257,7 +266,17 @@ pub(super) async fn authenticate(
             crate::security_events::SecurityPrincipalKind::AgentToken,
             None,
         );
-        crate::web_session::record_personal_token_failure(token_peer);
+        if let Some(coordination) = state.coordination.as_ref() {
+            if coordination
+                .record_personal_token_failure(token_peer)
+                .await
+                .is_err()
+            {
+                return auth_unavailable();
+            }
+        } else {
+            crate::web_session::record_personal_token_failure(token_peer);
+        }
     }
     if personal_credential_allowed(&path) && path != "/api/user-budget" {
         if token_candidate.is_none() {
@@ -802,6 +821,16 @@ pub(super) async fn admit_inference_body(
             }
         },
     };
+    if let Err(error) = lease
+        .generation()
+        .inference()
+        .router_handle()
+        .refresh_shared_visibility()
+        .await
+    {
+        tracing::warn!(%error, "shared visibility refresh failed");
+        return coordination_unavailable_response(surface);
+    }
     let Ok(limit) = usize::try_from(lease.generation().config().server.max_request_body_bytes)
     else {
         return error_body_response(
@@ -850,9 +879,24 @@ pub(super) async fn admit_inference_body(
                 None,
                 lease.generation().capacity().is_declared_public(),
             );
-            let certified = state
-                .admission_fairness
-                .certify_global_refusal(global_policy, Instant::now());
+            let certified = match state.coordination.as_ref() {
+                Some(coordination) => {
+                    match coordination.admit_fairness(global_policy, None).await {
+                        Ok(crate::request::AdmissionFairnessDecision::Limited {
+                            retry_after_seconds,
+                            scope,
+                        }) => Some(crate::request::AdmissionFairnessDecision::Limited {
+                            retry_after_seconds,
+                            scope,
+                        }),
+                        Ok(_) => None,
+                        Err(_) => return coordination_unavailable_response(surface),
+                    }
+                }
+                None => state
+                    .admission_fairness
+                    .certify_global_refusal(global_policy, Instant::now()),
+            };
             if let Some(crate::request::AdmissionFairnessDecision::Limited {
                 retry_after_seconds,
                 scope,
@@ -905,11 +949,17 @@ pub(super) async fn admit_inference_body(
                 lease.generation().config().deployment_profile(),
             ),
         ));
-        admission.token_rate = Some(
-            state
-                .token_rate
-                .with_max_tracked_principals(active_fairness.max_tracked_principals),
-        );
+        admission.token_rate = Some(match state.coordination.as_ref() {
+            Some(coordination) => crate::request::TokenRateAdmission::Shared {
+                max_tracked_principals: active_fairness.max_tracked_principals,
+                node_id: coordination.node_id().to_owned(),
+            },
+            None => crate::request::TokenRateAdmission::Local(
+                state
+                    .token_rate
+                    .with_max_tracked_principals(active_fairness.max_tracked_principals),
+            ),
+        });
         admission.routing_policy = facts.routing_policy;
         // The rate buckets follow the source that will most likely fund the
         // request. It is a prediction only: money and concurrency are decided by
@@ -923,9 +973,22 @@ pub(super) async fn admit_inference_body(
             None,
             lease.generation().capacity().is_declared_public(),
         );
-        let certified = state
-            .admission_fairness
-            .certify_global_refusal(global_policy, Instant::now());
+        let certified = match state.coordination.as_ref() {
+            Some(coordination) => match coordination.admit_fairness(global_policy, None).await {
+                Ok(crate::request::AdmissionFairnessDecision::Limited {
+                    retry_after_seconds,
+                    scope,
+                }) => Some(crate::request::AdmissionFairnessDecision::Limited {
+                    retry_after_seconds,
+                    scope,
+                }),
+                Ok(_) => None,
+                Err(_) => return coordination_unavailable_response(surface),
+            },
+            None => state
+                .admission_fairness
+                .certify_global_refusal(global_policy, Instant::now()),
+        };
         if let Some(crate::request::AdmissionFairnessDecision::Limited {
             retry_after_seconds,
             scope,
@@ -956,11 +1019,21 @@ pub(super) async fn admit_inference_body(
         profile_minute_rate,
         lease.generation().capacity().is_declared_public(),
     );
-    let fairness_headers = match state.admission_fairness.admit_at(
-        fairness_policy,
-        principal_id.as_deref(),
-        Instant::now(),
-    ) {
+    let fairness_decision = match state.coordination.as_ref() {
+        Some(coordination) => match coordination
+            .admit_fairness(fairness_policy, principal_id.as_deref())
+            .await
+        {
+            Ok(decision) => decision,
+            Err(_) => return coordination_unavailable_response(surface),
+        },
+        None => state.admission_fairness.admit_at(
+            fairness_policy,
+            principal_id.as_deref(),
+            Instant::now(),
+        ),
+    };
+    let fairness_headers = match fairness_decision {
         crate::request::AdmissionFairnessDecision::Disabled => None,
         crate::request::AdmissionFairnessDecision::Allowed { remaining, scope } => {
             Some((remaining, scope))
@@ -1002,12 +1075,21 @@ pub(super) async fn admit_inference_body(
         .map(|length| length.min(INITIAL_RESERVATION_BYTES))
         .unwrap_or(INITIAL_RESERVATION_BYTES);
     let mut reservation =
-        match crate::request::resource_budget::RawBodyReservation::try_acquire_for_request(
+        match crate::request::resource_budget::RawBodyReservation::acquire_for_request(
             initial_reservation,
             &body_budget_context,
-        ) {
+            state.coordination.as_ref(),
+        )
+        .await
+        {
             Ok(reservation) => reservation,
-            Err(refusal) => return backpressure_response(surface, refusal),
+            Err(crate::request::resource_budget::RawBodyAdmissionError::Refused(refusal)) => {
+                return backpressure_response(surface, refusal);
+            }
+            Err(crate::request::resource_budget::RawBodyAdmissionError::Coordination(error)) => {
+                tracing::warn!(%error, "shared raw-body admission coordination failed");
+                return coordination_unavailable_response(surface);
+            }
         };
     let body = std::mem::replace(request.body_mut(), Body::empty());
     // Stream the body in frames, growing the process budget incrementally so
@@ -1033,8 +1115,18 @@ pub(super) async fn admit_inference_body(
                 }
                 if total > accounted {
                     let need = total - accounted;
-                    if let Err(refusal) = reservation.try_grow_for_request(need) {
-                        return backpressure_response(surface, refusal);
+                    if let Err(error) = reservation.try_grow_for_request_async(need).await {
+                        return match error {
+                            crate::request::resource_budget::RawBodyGrowthError::Refused(
+                                refusal,
+                            ) => backpressure_response(surface, refusal),
+                            crate::request::resource_budget::RawBodyGrowthError::Coordination(
+                                error,
+                            ) => {
+                                tracing::warn!(%error, "shared raw-body growth coordination failed");
+                                coordination_unavailable_response(surface)
+                            }
+                        };
                     }
                     accounted = total;
                 }
@@ -1056,6 +1148,11 @@ pub(super) async fn admit_inference_body(
     request.extensions_mut().insert(Arc::new(reservation));
     request.extensions_mut().insert(admission);
     *request.body_mut() = Body::from(collected);
+    // The handler extracts `Bytes`, whose Axum default body limit is 2 MiB
+    // independently of this generation's live limit. The body above already
+    // passed that live limit, so raise the extractor ceiling to the same
+    // value instead of letting a second, unrelated limit reject it.
+    axum::extract::DefaultBodyLimit::max(limit).apply(&mut request);
     let mut response = next.run(request).await;
     if let Some((remaining, scope)) = fairness_headers {
         let headers = response.headers_mut();
@@ -1095,6 +1192,17 @@ pub(super) fn is_inference_path(path: &str) -> bool {
             | "/v1/messages"
             | "/v1/responses"
             | "/v1/responses/compact"
+    )
+}
+
+/// Shared coordination storage is required in multi mode. A database failure
+/// fails closed with the existing service-unavailable mapping; no in-memory
+/// limiter fallback is permitted.
+fn coordination_unavailable_response(surface: crate::wire::ir::ClientSurface) -> Response {
+    error_body_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        surface,
+        endpoint_error_body(surface, "Coordination service unavailable"),
     )
 }
 
@@ -1413,6 +1521,7 @@ mod tests {
         let public = ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,

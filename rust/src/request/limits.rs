@@ -4,7 +4,25 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Hard ceiling for a provider-bound request adapted from an admitted
+/// inbound body. It matches the server's own maximum live request-body
+/// limit, so any body admission accepted can always be forwarded.
+pub const MAX_PROVIDER_REQUEST_BODY_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_SSE_FRAME_BYTES: usize = 64 * 1024;
+
+/// Derive the provider-bound request ceiling from the live server limit.
+///
+/// The floor keeps the provider transport's historical 10 MiB bound when
+/// an operator lowers the server limit; the ceiling matches the server's
+/// own maximum so no admitted body is rejected during wire adaptation.
+pub fn provider_request_body_limit(server_limit: u64) -> usize {
+    usize::try_from(server_limit)
+        .unwrap_or(MAX_PROVIDER_REQUEST_BODY_BYTES)
+        .clamp(
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+            MAX_PROVIDER_REQUEST_BODY_BYTES,
+        )
+}
 pub const MAX_ESTIMATED_INPUT_TOKENS: u64 = 128_000;
 pub const CONTEXT_ESTIMATE_MIN_TOKENS: u64 = 1_000;
 // Media/protocol acceptance constants are single-sourced in the wire kernel.

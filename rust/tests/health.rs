@@ -17,8 +17,8 @@ use eggpool::{
     },
     health::{
         BackoffReason, CircuitBreaker, CircuitState, EvidenceProvenance, HealthManager,
-        ModelQuarantine, QuarantineState, classify_failure_category, compute_backoff_seconds,
-        get_backoff_policy,
+        ModelQuarantine, QuarantineEntry, QuarantineState, classify_failure_category,
+        compute_backoff_seconds, get_backoff_policy,
     },
 };
 
@@ -688,4 +688,117 @@ async fn a_policy_derived_deadline_survives_a_durable_write() {
         "the durable deadline must stay inside the policy cap: {stored}"
     );
     database.close().await.expect("database closes");
+}
+
+#[test]
+fn durable_backoff_sync_clears_stale_local_effects_and_keeps_operator_state() {
+    let now = Arc::new(AtomicU64::new(100));
+    let manager = {
+        let now = Arc::clone(&now);
+        HealthManager::with_clock(move || now.load(Ordering::Relaxed) as f64)
+    };
+    manager.register_account(1, "account-a");
+    manager.disable_model("account-a", "model-stale", Some(300.0));
+    manager.record_cooldown("account-a", BackoffReason::RateLimited, 300.0);
+    let account_names = BTreeMap::from([(1, "account-a".into())]);
+    let records = [eggpool::health::AccountBackoffRecord {
+        id: 1,
+        account_id: 1,
+        model_id: Some("model-durable".into()),
+        reason: BackoffReason::ModelUnavailable,
+        status_code: Some(404),
+        error_class: None,
+        consecutive_failures: 2,
+        backoff_until_epoch: Some(160.0),
+        last_failure_epoch: 100.0,
+        updated_epoch: 100.0,
+    }];
+    manager
+        .sync_backoffs(&records, &account_names, 100.0)
+        .expect("durable sync");
+    let snapshot = manager.snapshot("account-a").expect("health");
+    assert!(!snapshot.disabled_models.contains_key("model-stale"));
+    assert_eq!(
+        snapshot
+            .disabled_models
+            .get("model-durable")
+            .copied()
+            .flatten(),
+        Some(160.0)
+    );
+    assert_eq!(snapshot.health_state, "healthy");
+    assert_eq!(snapshot.cooldown_until, 0.0);
+    assert_eq!(manager.model_failure_count("account-a", "model-durable"), 2);
+    // Empty durable truth clears the effect another node cleared.
+    manager
+        .sync_backoffs(&[], &account_names, 100.0)
+        .expect("durable sync");
+    let snapshot = manager.snapshot("account-a").expect("health");
+    assert!(snapshot.disabled_models.is_empty());
+    // An operator disable is outside the durable writer's vocabulary and
+    // must survive a refresh.
+    manager.disable_account("account-a", "operator", Some(60.0));
+    manager
+        .sync_backoffs(&[], &account_names, 100.0)
+        .expect("durable sync");
+    let snapshot = manager.snapshot("account-a").expect("health");
+    assert_eq!(snapshot.disabled_reason, "operator");
+    assert_eq!(snapshot.health_state, "operator");
+    assert!(!snapshot.is_healthy);
+    // An authentication disable is durable-backed and clears when gone.
+    manager.disable_account("account-a", "authentication_failed", None);
+    manager
+        .sync_backoffs(&[], &account_names, 100.0)
+        .expect("durable sync");
+    let snapshot = manager.snapshot("account-a").expect("health");
+    assert!(snapshot.disabled_reason.is_empty());
+    assert!(snapshot.is_healthy);
+    assert_eq!(snapshot.health_state, "healthy");
+}
+
+#[test]
+fn quarantine_sync_replaces_stale_entries_and_drops_healthy_rows() {
+    let quarantine = ModelQuarantine::default();
+    let stale_key = quarantine.key("provider-a", "account-a", "model-stale", None, "openai");
+    quarantine.record_observation(
+        stale_key.clone(),
+        EvidenceProvenance::RuntimeHttp,
+        "upstream_server_error",
+        None,
+        None,
+        100.0,
+    );
+    assert!(quarantine.is_model_quarantined(&stale_key, 100.0));
+    let durable_key = quarantine.key("provider-a", "account-a", "model-durable", None, "openai");
+    let healthy_key = quarantine.key("provider-a", "account-a", "model-healthy", None, "openai");
+    let mut durable = BTreeMap::new();
+    for (key, state) in [
+        (&durable_key, QuarantineState::Quarantined),
+        (&healthy_key, QuarantineState::Healthy),
+    ] {
+        let expiry = (state == QuarantineState::Quarantined).then_some(200.0);
+        durable.insert(
+            key.clone(),
+            QuarantineEntry {
+                key: key.clone(),
+                state,
+                evidence_provenance: EvidenceProvenance::RuntimeHttp,
+                reason: "upstream_server_error".into(),
+                first_observed: 90.0,
+                last_observed: 100.0,
+                observation_count: 2,
+                expiry,
+                cleared_at: None,
+                clear_reason: None,
+                last_status_code: None,
+                last_error_class: None,
+            },
+        );
+    }
+    quarantine.replace_entries(durable, 100.0);
+    assert!(!quarantine.is_model_quarantined(&stale_key, 100.0));
+    assert!(quarantine.is_model_quarantined(&durable_key, 100.0));
+    assert!(!quarantine.is_model_quarantined(&healthy_key, 100.0));
+    quarantine.replace_entries(BTreeMap::new(), 100.0);
+    assert!(!quarantine.is_model_quarantined(&durable_key, 100.0));
 }

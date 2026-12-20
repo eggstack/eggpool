@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{
+    config::ClusterMode,
     config_reload_policy::ConfigTransition,
     db::{Database, DatabaseError},
     operations::config_mutation::{
@@ -34,6 +35,10 @@ pub enum PersonalUpstreamError {
     SecretRejected,
     #[error("self-service is not allowed")]
     GrantDenied,
+    #[error(
+        "personal upstream mutation is unavailable in multi-instance mode; configuration is operator-owned"
+    )]
+    MultiInstanceMutationUnavailable,
     #[error("binding was not found")]
     BindingNotFound,
     #[error("publication failed and the previous files were restored")]
@@ -291,6 +296,10 @@ pub struct PersonalAccountWrite<'a> {
     pub secret: &'a str,
     pub config_path: &'a Path,
     pub env_path: &'a Path,
+    /// The process-fixed cluster mode projected from validated configuration.
+    pub cluster_mode: ClusterMode,
+    /// True only for a member's own self-service mutation. Operator
+    /// provisioning is permitted to keep node configuration in sync.
     pub require_self_service: bool,
 }
 
@@ -306,6 +315,7 @@ pub async fn add_personal_account_publishing(
     write: PersonalAccountWrite<'_>,
     publish: PublishMode,
 ) -> Result<(), PersonalUpstreamError> {
+    refuse_member_mutation_in_multi(write.cluster_mode, write.require_self_service)?;
     let PersonalAccountWrite {
         actor_id,
         user_id,
@@ -315,6 +325,7 @@ pub async fn add_personal_account_publishing(
         config_path,
         env_path,
         require_self_service,
+        ..
     } = write;
     validate_names(provider_id, account_name)?;
     if !bundled_provider(provider_id) {
@@ -376,6 +387,7 @@ pub async fn remove_personal_account_publishing(
     write: PersonalAccountWrite<'_>,
     publish: PublishMode,
 ) -> Result<(), PersonalUpstreamError> {
+    refuse_member_mutation_in_multi(write.cluster_mode, write.require_self_service)?;
     let PersonalAccountWrite {
         actor_id,
         user_id,
@@ -409,6 +421,17 @@ pub async fn remove_personal_account_publishing(
     delete_binding(database, provider_id, account_name).await
 }
 
+fn refuse_member_mutation_in_multi(
+    cluster_mode: ClusterMode,
+    require_self_service: bool,
+) -> Result<(), PersonalUpstreamError> {
+    if cluster_mode == ClusterMode::Multi && require_self_service {
+        Err(PersonalUpstreamError::MultiInstanceMutationUnavailable)
+    } else {
+        Ok(())
+    }
+}
+
 impl PersonalUpstreamError {
     pub fn kind(&self) -> &'static str {
         match self {
@@ -418,6 +441,7 @@ impl PersonalUpstreamError {
             Self::NameCollision => "name_collision",
             Self::SecretRejected => "secret_rejected",
             Self::GrantDenied => "grant_denied",
+            Self::MultiInstanceMutationUnavailable => "multi_instance_mutation_unavailable",
             Self::BindingNotFound => "binding_not_found",
             Self::PublicationRestored => "publication_restored",
             Self::RepairRequired => "repair_required",

@@ -35,6 +35,8 @@ pub enum ClaimError {
     NotPending { claim_id: u64 },
     #[error("claim quota ownership failed: {0}")]
     Quota(#[from] QuotaInvariantError),
+    #[error("shared coordination storage is unavailable for routing claims")]
+    CoordinationUnavailable,
     #[error("claim account {account_name:?} is not registered in local ownership")]
     UnknownAccount { account_name: String },
     #[error("active ownership for claim account {account_name:?} would underflow")]
@@ -193,6 +195,7 @@ pub struct SelectionClaim {
     book: Arc<Mutex<ClaimBook>>,
     estimator: QuotaEstimator,
     health: Option<HealthManager>,
+    shared_quota: Option<Arc<crate::coordination::SharedQuotaReservation>>,
 }
 
 impl SelectionClaim {
@@ -213,6 +216,7 @@ impl SelectionClaim {
         book: Arc<Mutex<ClaimBook>>,
         estimator: QuotaEstimator,
         health: Option<HealthManager>,
+        shared_quota: Option<Arc<crate::coordination::SharedQuotaReservation>>,
     ) -> Self {
         Self {
             id: 0,
@@ -231,6 +235,13 @@ impl SelectionClaim {
             book,
             estimator,
             health,
+            shared_quota,
+        }
+    }
+
+    fn release_shared_quota(&self) {
+        if let Some(shared) = self.shared_quota.as_ref() {
+            shared.release_in_background();
         }
     }
 
@@ -293,6 +304,7 @@ impl SelectionClaim {
         if state != ClaimState::Pending {
             return Ok(ClaimTransition::AlreadyTransitioned);
         }
+        self.release_shared_quota();
         ensure_active_ownership(&book, &self.account_name)?;
         self.estimator.release_pending_claim(
             &self.account_name,
@@ -351,6 +363,7 @@ impl SelectionClaim {
         if matches!(claim.state, ClaimState::Released | ClaimState::RolledBack) {
             return Ok(ClaimTransition::AlreadyTransitioned);
         }
+        self.release_shared_quota();
         if claim.state == ClaimState::Pending {
             ensure_active_ownership(&book, &self.account_name)?;
             self.estimator.release_pending_claim(
@@ -375,6 +388,7 @@ impl SelectionClaim {
     /// ownership.  C006 calls this after durable terminal convergence; the
     /// separate bit keeps duplicate finalization from subtracting twice.
     pub fn release_quota_reservation(&self) -> Result<ClaimTransition, ClaimError> {
+        self.release_shared_quota();
         let mut book = lock_book(&self.book);
         let claim = book
             .claims
@@ -659,6 +673,7 @@ mod tests {
             }),
             book,
             crate::quota::QuotaEstimator::default(),
+            None,
             None,
         )
     }

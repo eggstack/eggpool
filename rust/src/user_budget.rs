@@ -514,26 +514,45 @@ pub(crate) enum TokenRateOutcome {
 /// member's process-local second bucket. A declared ceiling with no proof is
 /// not enforceable and is refused, never admitted unpriced.
 pub(crate) fn admit_token_rate(
+    connection: Option<&mut crate::db::sql::Connection<'_>>,
     limit: Option<u32>,
-    limiter: Option<&crate::request::TokenRateLimiter>,
+    limiter: Option<&crate::request::TokenRateAdmission>,
     user_id: Option<&str>,
     proof: Option<&BudgetProof>,
-) -> TokenRateOutcome {
+) -> Result<TokenRateOutcome, crate::db::sql::Error> {
     let (Some(limit), Some(limiter), Some(user_id)) = (limit, limiter, user_id) else {
-        return TokenRateOutcome::Disabled;
+        return Ok(TokenRateOutcome::Disabled);
     };
     let Some(tokens) = proof.and_then(single_attempt_worst_tokens) else {
-        return TokenRateOutcome::NotEnforceable;
+        return Ok(TokenRateOutcome::NotEnforceable);
     };
-    match limiter.admit_at(
-        limit,
-        user_id,
-        tokens,
-        limiter.max_tracked_principals(),
-        std::time::Instant::now(),
-    ) {
-        crate::request::TokenRateDecision::Allowed { .. } => TokenRateOutcome::Allowed,
-        crate::request::TokenRateDecision::Limited { .. } => TokenRateOutcome::Exceeded,
+    match limiter {
+        crate::request::TokenRateAdmission::Local(limiter) => {
+            match limiter.admit_at(
+                limit,
+                user_id,
+                tokens,
+                limiter.max_tracked_principals(),
+                std::time::Instant::now(),
+            ) {
+                crate::request::TokenRateDecision::Allowed { .. } => Ok(TokenRateOutcome::Allowed),
+                crate::request::TokenRateDecision::Limited { .. } => Ok(TokenRateOutcome::Exceeded),
+            }
+        }
+        crate::request::TokenRateAdmission::Shared {
+            max_tracked_principals,
+            node_id,
+        } => match crate::coordination::consume_token_rate(
+            connection.ok_or(crate::db::sql::Error::InvalidQuery)?,
+            node_id,
+            limit,
+            user_id,
+            tokens,
+            *max_tracked_principals,
+        )? {
+            crate::request::TokenRateDecision::Allowed { .. } => Ok(TokenRateOutcome::Allowed),
+            crate::request::TokenRateDecision::Limited { .. } => Ok(TokenRateOutcome::Exceeded),
+        },
     }
 }
 
@@ -610,7 +629,7 @@ mod hard_cost_tests {
 #[cfg(test)]
 mod token_rate_tests {
     use super::*;
-    use crate::request::TokenRateLimiter;
+    use crate::request::{TokenRateAdmission, TokenRateLimiter};
 
     fn proof(tokens: i64) -> BudgetProof {
         BudgetProof {
@@ -620,11 +639,26 @@ mod token_rate_tests {
         }
     }
 
+    fn admit(
+        limit: Option<u32>,
+        limiter: Option<&TokenRateAdmission>,
+        user_id: Option<&str>,
+        proof: Option<&BudgetProof>,
+    ) -> TokenRateOutcome {
+        admit_token_rate(None, limit, limiter, user_id, proof)
+            .expect("the local token-rate decision does not use SQL")
+    }
+
+    fn local(limiter: &TokenRateLimiter) -> TokenRateAdmission {
+        TokenRateAdmission::Local(limiter.clone())
+    }
+
     #[test]
     fn a_profile_ceiling_charges_the_worst_case_proof_once_per_request() {
         let limiter = TokenRateLimiter::default().with_max_tracked_principals(2);
+        let limiter = local(&limiter);
         assert_eq!(
-            admit_token_rate(
+            admit(
                 Some(600),
                 Some(&limiter),
                 Some("member-a"),
@@ -633,7 +667,7 @@ mod token_rate_tests {
             TokenRateOutcome::Allowed
         );
         assert_eq!(
-            admit_token_rate(
+            admit(
                 Some(600),
                 Some(&limiter),
                 Some("member-a"),
@@ -642,7 +676,7 @@ mod token_rate_tests {
             TokenRateOutcome::Exceeded
         );
         assert_eq!(
-            admit_token_rate(
+            admit(
                 Some(600),
                 Some(&limiter),
                 Some("member-b"),
@@ -655,9 +689,9 @@ mod token_rate_tests {
 
     #[test]
     fn a_declared_ceiling_without_a_proof_fails_closed() {
-        let limiter = TokenRateLimiter::default();
+        let limiter = local(&TokenRateLimiter::default());
         assert_eq!(
-            admit_token_rate(Some(1000), Some(&limiter), Some("member-a"), None),
+            admit(Some(1000), Some(&limiter), Some("member-a"), None),
             TokenRateOutcome::NotEnforceable
         );
         let unbounded_output = BudgetProof {
@@ -666,7 +700,7 @@ mod token_rate_tests {
             tariff_microdollars_per_million_tokens: None,
         };
         assert_eq!(
-            admit_token_rate(
+            admit(
                 Some(1000),
                 Some(&limiter),
                 Some("member-a"),
@@ -678,17 +712,17 @@ mod token_rate_tests {
 
     #[test]
     fn an_absent_ceiling_limiter_or_principal_admits_nothing_to_charge() {
-        let limiter = TokenRateLimiter::default();
+        let limiter = local(&TokenRateLimiter::default());
         assert_eq!(
-            admit_token_rate(None, Some(&limiter), Some("member-a"), Some(&proof(10))),
+            admit(None, Some(&limiter), Some("member-a"), Some(&proof(10))),
             TokenRateOutcome::Disabled
         );
         assert_eq!(
-            admit_token_rate(Some(1000), None, Some("member-a"), Some(&proof(10))),
+            admit(Some(1000), None, Some("member-a"), Some(&proof(10))),
             TokenRateOutcome::Disabled
         );
         assert_eq!(
-            admit_token_rate(Some(1000), Some(&limiter), None, Some(&proof(10))),
+            admit(Some(1000), Some(&limiter), None, Some(&proof(10))),
             TokenRateOutcome::Disabled
         );
     }

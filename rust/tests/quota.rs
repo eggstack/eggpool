@@ -437,3 +437,45 @@ fn non_finite_observation_timestamp_is_rejected_without_mutating_the_window() {
         "a finite observation after a rejected one is still accepted"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn database_time_usage_windows_use_the_database_clock() {
+    let path = std::env::temp_dir().join(format!(
+        "eggpool-m007-usage-{}-{}.sqlite3",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let database = Database::open(DatabaseConfig {
+        path: path.to_string_lossy().into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations");
+    database
+        .call(|connection| {
+            connection.execute_batch(include_str!(
+                "../../tests/fixtures/database/schema54-routing-domain-seed.sql"
+            ))
+        })
+        .await
+        .expect("seed");
+    // The seeded request uses the table's CURRENT_TIMESTAMP default, so a
+    // database-time read must observe it no matter what the process clock
+    // says; the pending request stays excluded.
+    let rows = UsageWindowRepository::new(&database)
+        .get_all_usage_windows_now()
+        .await
+        .expect("database-time usage query");
+    assert_eq!(rows[&1].request_count_5h, 1);
+    assert_eq!(rows[&1].token_count_5h, 150);
+    assert!(!rows.contains_key(&2));
+    database.close().await.expect("database closes");
+    fs::remove_file(PathBuf::from(&path)).expect("temporary database removed");
+}

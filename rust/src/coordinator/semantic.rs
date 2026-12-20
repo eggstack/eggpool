@@ -545,7 +545,16 @@ impl SemanticSelector {
         };
         let timeout = Duration::try_from_secs_f64(router.selector_timeout_s)
             .unwrap_or(Duration::from_secs(2));
-        match tokio::time::timeout(timeout, self.select_inner(router, &prompt, started)).await {
+        // The internal selector dispatch nests a full finite coordinator
+        // execution inside the originating request's future. Box the inner
+        // future so a virtual request's debug-build state machine does not
+        // double the stack frame chain and overflow a 2 MiB test thread.
+        match tokio::time::timeout(
+            timeout,
+            Box::pin(self.select_inner(router, &prompt, started)),
+        )
+        .await
+        {
             Ok(selection) => selection,
             Err(_) => self.fallback(router, started, 1, SelectorFallback::Timeout, false, false),
         }

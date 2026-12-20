@@ -296,7 +296,7 @@ fn store_local_midstream(
 /// stream closes here instead of waiting for transport EOF. A provider that
 /// holds the socket open after its terminal must never turn a complete
 /// delivery into a midstream failure or a health penalty.
-pub(crate) fn store_forwarded_terminal(
+pub(crate) async fn store_forwarded_terminal(
     parts: &mut PendingStreamFinalizationParts,
     facts: &AttemptStreamFacts,
     router: &RoutingRouter,
@@ -323,6 +323,7 @@ pub(crate) fn store_forwarded_terminal(
             );
             if let Some(claim) = parts.claim.as_ref() {
                 router.record_success(claim);
+                router.record_durable_success(claim).await;
                 if let Some(usage) = usage.as_ref() {
                     router.record_usage(claim, usage);
                 }
@@ -383,7 +384,7 @@ fn flush_client_terminator(
         .filter(|bytes| !bytes.is_empty())
 }
 
-pub(crate) fn store_eof(
+pub(crate) async fn store_eof(
     parts: &mut PendingStreamFinalizationParts,
     facts: &AttemptStreamFacts,
     router: &RoutingRouter,
@@ -479,6 +480,7 @@ pub(crate) fn store_eof(
             );
             if let Some(claim) = parts.claim.as_ref() {
                 router.record_success(claim);
+                router.record_durable_success(claim).await;
                 if let Some(usage) = tail_usage.as_ref() {
                     router.record_usage(claim, usage);
                 }

@@ -15,6 +15,25 @@ Back to [Architecture](README.md). See also [overview.md §§2,10](overview.md),
 
 `eggpool serve` runs one native process on Tokio's `current_thread` runtime (`rust/src/main.rs`). `[server].threads` remains a validated compatibility key in diagnostics but does not select Tokio workers; its reload disposition stays restart-required. The performance campaign keeps the single-thread runtime, streaming bridge, SQLite gate, and routing lock unless comparable loopback evidence justifies a narrow change.
 
+## Shared coordination selection
+
+Configuration validation accepts `cluster.mode = "multi"` only with an
+operator-public deployment profile, `[database].backend = "postgres"`, and
+the compiled `postgres` feature. `cluster.mode` is restart-required so a
+running process cannot switch between local and shared limiters.
+`ProcessRuntime::start_coordination` leaves `single` mode on its existing
+process-local implementations; in `multi` it constructs
+`SharedCoordination` before serving and installs it for the process and task
+supervisor.
+
+Each multi-mode process generates its own node ID and maintains a
+database-time node lease with a 30-second TTL (renewed at most every ten
+seconds while task ticks run). A restart creates a new process identity; the
+old lease expires. Startup diagnostics report only cluster mode, node ID,
+backend, schema version, and coordination status; they do not include the
+database URL or credentials. Global task leadership is a separate fenced
+lease described in [Background](deep-dive-background.md).
+
 ## Server transport boundary
 
 `serve_listener` builds the Axum router, derives `eggserve_runtime_config`, chains `Server::builder().runtime(config).from_listener(listener).build()`, wraps the router with `TowerToEggserve::with_policy` using `RequestBodyPolicy::Stream { max_bytes: 1 GiB }` (`EGG_SERVE_REQUEST_BODY_LIMIT`), and drives it with `start_with_service`. The handle splits into a shutdown control plus passive typed completion (`into_parts` / `completion.wait()`). EggServe owns HTTP/1 parsing, connection admission, and bounded drain: at most 1024 connections and 1024 in-flight requests, explicit header/parser ceilings, and a five-second graceful connection drain inside the ten-second foreground deadline (`GRACEFUL_SHUTDOWN_TIMEOUT`).

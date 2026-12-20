@@ -219,6 +219,32 @@ impl CatalogService {
         self.refresh_locked(None).await
     }
 
+    /// Persist the configured static models additively at a multi-instance
+    /// generation build. Static models are seeded in memory and never pass
+    /// through `refresh()`, so without this seed the shared `models` table
+    /// would have no row for them and request publication would fail the
+    /// `requests_fk_2` model reference. Only coordination enables the
+    /// seed; single-instance behavior is unchanged.
+    pub async fn persist_static_models(&self) -> Result<(), CatalogRefreshError> {
+        let account_ids: BTreeMap<String, i64> = self
+            .registry
+            .all()
+            .map(|identity| (identity.account_name.clone(), identity.account_id))
+            .collect();
+        let batch = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .static_persistence_projection(&self.config, &account_ids);
+        if batch.models.is_empty() && batch.provider_models.is_empty() && batch.support.is_empty() {
+            return Ok(());
+        }
+        CatalogRepository::new(&self.database)
+            .seed_static_persistence(batch)
+            .await?;
+        Ok(())
+    }
+
     /// Refresh one enabled account.  Ordinary provider failures become a
     /// stable `Failed` result; unknown/disabled/uncredentialed accounts return
     /// `None` so D006 can distinguish an unavailable recovery operation.

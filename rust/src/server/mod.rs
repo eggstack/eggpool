@@ -245,6 +245,8 @@ pub enum ServerError {
     Process(#[from] crate::operations::process::ProcessError),
     #[error("cannot bind listener: {detail}")]
     StartupConflict { detail: String },
+    #[error("shared coordination startup failed: {detail}")]
+    Cluster { detail: String },
 }
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -526,6 +528,7 @@ impl ServerRuntime {
             body_tasks: self.inner.body_tasks.clone(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
             token_rate: crate::request::TokenRateLimiter::default(),
+            coordination: self.inner.process.coordination(),
         });
         let runtime_config =
             eggserve_runtime_config().map_err(|error| ServerError::EggServe(Box::new(error)))?;
@@ -823,6 +826,8 @@ pub struct ServerState {
     /// read here from the same validated configuration the generation was
     /// built from.
     deployment_profile: DeploymentProfile,
+    /// Validated, process-fixed cluster mode used by mutation adapters.
+    cluster_mode: crate::config::ClusterMode,
     dashboard_enabled: bool,
     dashboard_public: bool,
     dashboard_theme: String,
@@ -869,6 +874,11 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// The cluster mode projected from the process-validated configuration.
+    pub(crate) fn cluster_mode(&self) -> crate::config::ClusterMode {
+        self.cluster_mode
+    }
+
     /// The registration surface, if this instance serves one.
     pub(crate) fn registration(
         &self,
@@ -959,6 +969,7 @@ impl ServerState {
         Self {
             api_key: config.resolved_server_api_key(),
             deployment_profile: config.deployment_profile(),
+            cluster_mode: config.resolved_cluster_mode(),
             dashboard_enabled: config.dashboard.enabled,
             dashboard_public: config.dashboard.public,
             dashboard_theme: config.dashboard.theme.clone(),
@@ -989,6 +1000,7 @@ pub struct AppState {
     body_tasks: BodyTaskTracker,
     admission_fairness: crate::request::AdmissionFairnessLimiter,
     token_rate: crate::request::TokenRateLimiter,
+    coordination: Option<Arc<crate::coordination::SharedCoordination>>,
 }
 
 impl AppState {
@@ -1028,6 +1040,7 @@ impl AppState {
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
             token_rate: crate::request::TokenRateLimiter::default(),
+            coordination: None,
         }
     }
 
@@ -1058,6 +1071,7 @@ impl AppState {
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
             token_rate: crate::request::TokenRateLimiter::default(),
+            coordination: None,
         }
     }
 }
@@ -1161,6 +1175,12 @@ pub async fn run_with_digest(
             return Err(error.into());
         }
     };
+    if let Err(error) = process.start_coordination(&config).await {
+        let _ = database.close().await;
+        return Err(ServerError::Cluster {
+            detail: error.to_string(),
+        });
+    }
     if let Err(error) = process.reconcile_startup().await {
         let _ = database.close().await;
         return Err(error.into());
@@ -1219,6 +1239,7 @@ pub async fn run_with_digest(
         body_tasks: BodyTaskTracker::new(),
         admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
         token_rate: crate::request::TokenRateLimiter::default(),
+        coordination: process.coordination(),
     };
     let control_server = match crate::operations::control::start(control_path, move |request| {
         let reload_service = reload_service.clone();
@@ -1408,6 +1429,12 @@ pub async fn serve_listener(
             return Err(error.into());
         }
     };
+    if let Err(error) = process.start_coordination(&config).await {
+        let _ = database.close().await;
+        return Err(ServerError::Cluster {
+            detail: error.to_string(),
+        });
+    }
     let migration_state = match db::MigrationRunner::new(&database).run().await {
         Ok(state) => state,
         Err(error) => {
@@ -1513,6 +1540,12 @@ pub async fn serve_listener_with_inference(
             return Err(error.into());
         }
     };
+    if let Err(error) = process.start_coordination(&config).await {
+        let _ = database.close().await;
+        return Err(ServerError::Cluster {
+            detail: error.to_string(),
+        });
+    }
     let public_site = Arc::new(
         crate::public_site::resolve(&config, config.deployment_profile())
             .map_err(|error| ServerError::Generation(error.into()))?,
@@ -1972,6 +2005,7 @@ mod tests {
         ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,

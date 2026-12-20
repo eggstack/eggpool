@@ -224,6 +224,26 @@ pub async fn clear_backoffs(
         .await
 }
 
+/// Delete the model-scoped backoff rows one model success clears.
+///
+/// A success resets only the model's own disable and escalation rung; an
+/// account-wide cooldown is not cleared here, matching the in-memory
+/// success transition that leaves an active rate-limit backoff in place.
+pub async fn clear_model_backoffs(
+    database: &Database,
+    account_id: i64,
+    model_id: String,
+) -> Result<usize, DatabaseError> {
+    database
+        .sql_transaction(move |connection| {
+            connection.execute(
+                "DELETE FROM account_backoffs WHERE account_id = ?1 AND model_id = ?2",
+                params![account_id, model_id],
+            )
+        })
+        .await
+}
+
 pub async fn expire_backoffs(database: &Database, now: String) -> Result<usize, DatabaseError> {
     database.sql_transaction(move |connection| {
             connection.execute(
@@ -313,6 +333,27 @@ pub async fn clear_quarantine(
             connection.execute(
                 "UPDATE model_quarantine SET state='healthy',expiry=NULL,cleared_at=?1,clear_reason=?2,updated_at=datetime('now') WHERE provider_id=?3 AND account_id=?4 AND canonical_model_id=?5 AND upstream_model_id IS NOT DISTINCT FROM ?6 AND upstream_protocol=?7",
                 params![now, reason, key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol],
+            )
+        })
+        .await
+}
+
+/// Lift terminal withdrawals for one account/model after a success.
+///
+/// This mirrors the in-memory authoritative-reappearance lift exactly: only
+/// terminal-withdrawn rows move back to healthy, and an active
+/// suspected/quarantined row keeps gating until its own expiry or clear.
+pub async fn clear_terminal_quarantine_for(
+    database: &Database,
+    account_id: String,
+    canonical_model_id: String,
+    now: String,
+) -> Result<usize, DatabaseError> {
+    database
+        .sql_transaction(move |connection| {
+            connection.execute(
+                "UPDATE model_quarantine SET state='healthy',expiry=NULL,cleared_at=?1,clear_reason='authoritative_reappearance',updated_at=datetime('now') WHERE account_id=?2 AND canonical_model_id=?3 AND state='terminal_withdrawn'",
+                params![now, account_id, canonical_model_id],
             )
         })
         .await

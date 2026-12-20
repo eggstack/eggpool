@@ -762,6 +762,12 @@ impl FiniteCoordinator {
         let mut attempted_wires: BTreeMap<String, BTreeSet<WireSurface>> = BTreeMap::new();
         let mut last_identity: Option<FinalizationIdentity> = None;
         let mut last_upstream: Option<LastUpstream> = None;
+        // Last pre-handoff failure facts (effects, status, upstream
+        // protocol). The exhaustion terminal below must reuse them so the
+        // terminal command stays compatible with the already-persisted
+        // failed-attempt row; durable finalization fails closed on
+        // incompatible facts.
+        let mut last_failure: Option<(FailureEffects, Option<StatusCode>, &'static str)> = None;
         let request_start = Instant::now();
         let request_bytes = request.raw_body.len();
         // Compact operations are forwarded natively and only to a provider
@@ -860,28 +866,51 @@ impl FiniteCoordinator {
                     return Ok(self.pending_terminal(identity, None, response, data));
                 }
                 return match last_identity {
-                    Some(identity) => Ok(self.pending_terminal(
-                        identity,
-                        None,
-                        self.error_response(
+                    Some(identity) => {
+                        let response = self.error_response(
                             request.client_surface,
                             &request.proxy_request_id,
                             attempt_number.saturating_sub(1).max(1),
                             StatusCode::SERVICE_UNAVAILABLE,
                             "no eligible provider remained after retry",
-                        ),
-                        FinalizationData {
-                            outcome: FinalizationOutcome::UpstreamError,
-                            status_code: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
-                            error_class: Some("NoEligibleRoute".into()),
-                            release_reason: Some("attempt_failed".into()),
-                            downstream_started: false,
-                            bytes_received: bounded_usize(request_bytes),
-                            latency_ms: duration_i64(request_start.elapsed()),
-                            cache_counter_status: Some("not_reported".to_owned()),
-                            ..FinalizationData::default()
-                        },
-                    )),
+                        );
+                        let data = match last_failure {
+                            // A retryable pre-handoff failure was already
+                            // cleaned up and persisted for this attempt.
+                            // Reuse its facts so the terminal command
+                            // converges instead of conflicting; the client
+                            // still sees the synthetic exhaustion envelope.
+                            Some((effects, status, upstream_protocol)) => {
+                                let mut data = self.failure_data(
+                                    &identity,
+                                    upstream_protocol,
+                                    &effects,
+                                    status,
+                                    None,
+                                    request_start.elapsed(),
+                                    request_bytes,
+                                    0,
+                                );
+                                data.is_retry_outcome = false;
+                                data.retry_category = Some("exhausted".into());
+                                data
+                            }
+                            // No dispatch ever reached an upstream: the
+                            // failure is the selection itself.
+                            None => FinalizationData {
+                                outcome: FinalizationOutcome::UpstreamError,
+                                status_code: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                                error_class: Some("NoEligibleRoute".into()),
+                                release_reason: Some("attempt_failed".into()),
+                                downstream_started: false,
+                                bytes_received: bounded_usize(request_bytes),
+                                latency_ms: duration_i64(request_start.elapsed()),
+                                cache_counter_status: Some("not_reported".to_owned()),
+                                ..FinalizationData::default()
+                            },
+                        };
+                        Ok(self.pending_terminal(identity, None, response, data))
+                    }
                     // No dispatch ever reached an upstream, so the failure is
                     // a selection failure. A recorded capability miss means the
                     // accounts that were reachable could not have served the
@@ -1283,11 +1312,21 @@ impl FiniteCoordinator {
                 Err(error) => {
                     let is_body_too_large = matches!(
                         &error,
-                        AttemptError::Transport(TransportError::ResponseBodyTooLarge)
+                        AttemptError::Transport(
+                            TransportError::ResponseBodyTooLarge
+                                | TransportError::RequestBodyTooLarge
+                        )
                     );
                     let (source, category_hint) = match &error {
                         AttemptError::Transport(TransportError::ResponseBodyTooLarge) => (
                             FailureSource::ProviderResponse,
+                            Some(FailureCategory::Fatal),
+                        ),
+                        // Refusing our own outbound body is a local
+                        // transport-limit misconfiguration, never an
+                        // account or provider fault.
+                        AttemptError::Transport(TransportError::RequestBodyTooLarge) => (
+                            FailureSource::LocalPreparation,
                             Some(FailureCategory::Fatal),
                         ),
                         AttemptError::Transport(_) => (FailureSource::Transport, None),
@@ -1312,6 +1351,7 @@ impl FiniteCoordinator {
                         self.apply_effects(&published.claim, &effects).await;
                     }
                     if self.should_retry(&effects) {
+                        last_failure = Some((effects.clone(), None, upstream_protocol));
                         self.cleanup_failed_attempt(
                             &published,
                             self.retry_cleanup_data(
@@ -1389,6 +1429,7 @@ impl FiniteCoordinator {
                     self.apply_effects(&published.claim, &effects).await;
                 }
                 if self.should_retry(&effects) {
+                    last_failure = Some((effects.clone(), Some(failure_status), upstream_protocol));
                     self.cleanup_failed_attempt(
                         &published,
                         self.retry_cleanup_data(
@@ -1462,6 +1503,7 @@ impl FiniteCoordinator {
                         self.apply_effects(&published.claim, &effects).await;
                     }
                     if self.should_retry(&effects) {
+                        last_failure = Some((effects.clone(), None, upstream_protocol));
                         self.cleanup_failed_attempt(
                             &published,
                             self.retry_cleanup_data(
@@ -1557,6 +1599,11 @@ impl FiniteCoordinator {
                             self.apply_effects(&published.claim, &effects).await;
                         }
                         if self.should_retry(&effects) {
+                            last_failure = Some((
+                                effects.clone(),
+                                Some(StatusCode::BAD_GATEWAY),
+                                upstream_protocol,
+                            ));
                             self.cleanup_failed_attempt(
                                 &published,
                                 self.retry_cleanup_data(
@@ -1615,6 +1662,7 @@ impl FiniteCoordinator {
                             Instant::now(),
                         );
                         self.router.record_success(&published.claim);
+                        self.router.record_durable_success(&published.claim).await;
                         if let Some(usage) = decoded.usage.as_ref() {
                             self.router.record_usage(&published.claim, usage);
                         }
@@ -1695,6 +1743,8 @@ impl FiniteCoordinator {
                                 upstream_request_id: upstream.upstream_request_id.clone(),
                                 headers_elapsed: upstream.headers_elapsed,
                             });
+                            last_failure =
+                                Some((effects.clone(), Some(upstream.status), upstream_protocol));
                             self.cleanup_failed_attempt(
                                 &published,
                                 self.retry_cleanup_data(
@@ -1829,6 +1879,8 @@ impl FiniteCoordinator {
                         self.apply_effects(&published.claim, &effects).await;
                     }
                     if self.should_retry(&effects) {
+                        last_failure =
+                            Some((effects.clone(), Some(upstream.status), upstream_protocol));
                         self.cleanup_failed_attempt(
                             &published,
                             self.retry_cleanup_data(
@@ -1933,6 +1985,7 @@ impl FiniteCoordinator {
                     Instant::now(),
                 );
                 self.router.record_success(&published.claim);
+                self.router.record_durable_success(&published.claim).await;
                 let usage = decoded.input_tokens.map(|input_tokens| CanonicalUsage {
                     input_tokens: Some(input_tokens),
                     output_tokens: Some(0),
@@ -2031,6 +2084,7 @@ impl FiniteCoordinator {
                         Instant::now(),
                     );
                     self.router.record_success(&published.claim);
+                    self.router.record_durable_success(&published.claim).await;
                     if let Some(usage) = decoded.usage.as_ref() {
                         self.router.record_usage(&published.claim, usage);
                     }
@@ -2118,6 +2172,8 @@ impl FiniteCoordinator {
                             upstream_request_id: upstream.upstream_request_id.clone(),
                             headers_elapsed: upstream.headers_elapsed,
                         });
+                        last_failure =
+                            Some((effects.clone(), Some(upstream.status), upstream_protocol));
                         self.cleanup_failed_attempt(
                             &published,
                             self.retry_cleanup_data(

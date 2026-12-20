@@ -12,6 +12,7 @@ mod cli;
 pub mod commercial_plan;
 pub mod config;
 pub mod config_reload_policy;
+pub(crate) mod coordination;
 pub mod coordinator;
 pub mod db;
 pub mod deployment;

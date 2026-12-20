@@ -45,9 +45,11 @@ static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy)]
 enum MigrationCase {
     EmptyToHead,
+    ExistingV87Upgrade,
     VersionAhead,
     ConcurrentMigrators,
     Rollback,
+    CoordinationRollback,
     LedgerNameMismatch,
 }
 
@@ -257,15 +259,19 @@ async fn scalar_bool(database: &Database, statement: &'static str) -> bool {
 }
 
 #[cfg(feature = "postgres")]
-async fn assert_single_baseline_ledger_row(database: &Database) {
+async fn assert_two_migration_ledger_rows(database: &Database) {
     assert_eq!(
         scalar_i64(database, "SELECT COUNT(*)::bigint FROM _migrations").await,
-        1,
-        "the baseline is recorded exactly once"
+        2,
+        "both PostgreSQL migrations are recorded exactly once"
     );
     assert_eq!(
-        scalar_i64(database, "SELECT version FROM _migrations").await,
+        scalar_i64(database, "SELECT MIN(version) FROM _migrations").await,
         87
+    );
+    assert_eq!(
+        scalar_i64(database, "SELECT MAX(version) FROM _migrations").await,
+        88
     );
 }
 
@@ -298,6 +304,24 @@ async fn assert_baseline_objects(database: &Database) {
 }
 
 #[cfg(feature = "postgres")]
+async fn assert_coordination_objects(database: &Database) {
+    for table in ["coordination_buckets", "coordination_visibility"] {
+        assert!(
+            scalar_bool(
+                database,
+                match table {
+                    "coordination_buckets" =>
+                        "SELECT to_regclass('public.coordination_buckets') IS NOT NULL",
+                    _ => "SELECT to_regclass('public.coordination_visibility') IS NOT NULL",
+                }
+            )
+            .await,
+            "coordination table exists after v88"
+        );
+    }
+}
+
+#[cfg(feature = "postgres")]
 async fn run_migration_case(test_name: &str, case: MigrationCase) {
     match case {
         MigrationCase::EmptyToHead => {
@@ -306,18 +330,50 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .run()
                 .await
                 .expect("empty PostgreSQL database migrates to head");
-            assert_eq!(first.applied_this_run, vec![87]);
-            assert_eq!(first.applied_versions, vec![87]);
-            assert_single_baseline_ledger_row(&database).await;
+            assert_eq!(first.applied_this_run, vec![87, 88]);
+            assert_eq!(first.applied_versions, vec![87, 88]);
+            assert_two_migration_ledger_rows(&database).await;
             assert_baseline_objects(&database).await;
+            assert_coordination_objects(&database).await;
 
             let second = MigrationRunner::new(&database)
                 .run()
                 .await
                 .expect("a second migration run succeeds");
             assert!(second.applied_this_run.is_empty());
-            assert_eq!(second.applied_versions, vec![87]);
-            assert_single_baseline_ledger_row(&database).await;
+            assert_eq!(second.applied_versions, vec![87, 88]);
+            assert_two_migration_ledger_rows(&database).await;
+            database.close().await.expect("migration pool closes");
+        }
+        MigrationCase::ExistingV87Upgrade => {
+            let database = open_postgres(test_name, "DATABASE").await;
+            let baseline = *MigrationRunner::postgres_migrations()
+                .first()
+                .expect("the embedded baseline is present");
+            assert_eq!(baseline.version, 87);
+            database
+                .sql_call(move |connection| connection.execute_batch(baseline.sql))
+                .await
+                .expect("the v87 baseline SQL is applied directly");
+            let baseline_name = baseline.name;
+            let baseline_version = baseline.version;
+            let ledger = format!(
+                "INSERT INTO _migrations (version, name, applied_at) VALUES ({baseline_version}, '{baseline_name}', CURRENT_TIMESTAMP)"
+            );
+            database
+                .sql_call(move |connection| connection.execute_batch(&ledger))
+                .await
+                .expect("the embedded v87 name is recorded in the ledger");
+
+            let upgrade = MigrationRunner::new(&database)
+                .run()
+                .await
+                .expect("an existing v87 database upgrades");
+            assert_eq!(upgrade.applied_this_run, vec![88]);
+            assert_eq!(upgrade.applied_versions, vec![87, 88]);
+            assert_two_migration_ledger_rows(&database).await;
+            assert_baseline_objects(&database).await;
+            assert_coordination_objects(&database).await;
             database.close().await.expect("migration pool closes");
         }
         MigrationCase::VersionAhead => {
@@ -325,11 +381,11 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
             MigrationRunner::new(&database)
                 .run()
                 .await
-                .expect("baseline applies before version-ahead fixture");
+                .expect("known migrations apply before version-ahead fixture");
             database
                 .sql_call(|connection| {
                     connection.execute_batch(
-                        "INSERT INTO _migrations (version, name, applied_at) VALUES (88, 'future_migration', 'test')",
+                        "INSERT INTO _migrations (version, name, applied_at) VALUES (89, 'future_migration', 'test')",
                     )
                 })
                 .await
@@ -340,7 +396,7 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .await
                 .expect_err("a binary refuses a database newer than its migration head");
             assert!(
-                matches!(error, DatabaseError::UnknownMigration { version: 88 }),
+                matches!(error, DatabaseError::UnknownMigration { version: 89 }),
                 "expected typed unknown migration refusal, got {error:?}"
             );
             database.close().await.expect("migration pool closes");
@@ -354,20 +410,22 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 tokio::join!(first_runner.run(), second_runner.run());
             let first = first_result.expect("first concurrent migrator completes");
             let second = second_result.expect("second concurrent migrator completes");
-            assert_eq!(first.applied_versions, vec![87]);
-            assert_eq!(second.applied_versions, vec![87]);
+            assert_eq!(first.applied_versions, vec![87, 88]);
+            assert_eq!(second.applied_versions, vec![87, 88]);
             assert_ne!(
                 first.applied_this_run.is_empty(),
                 second.applied_this_run.is_empty(),
-                "exactly one migrator applies the baseline"
+                "exactly one migrator applies both migrations"
             );
             assert!(
-                (first.applied_this_run == vec![87] && second.applied_this_run.is_empty())
-                    || (second.applied_this_run == vec![87] && first.applied_this_run.is_empty()),
-                "one migrator applies v87 and the other reports no new migration"
+                (first.applied_this_run == vec![87, 88] && second.applied_this_run.is_empty())
+                    || (second.applied_this_run == vec![87, 88]
+                        && first.applied_this_run.is_empty()),
+                "one migrator applies v87 and v88 and the other reports no new migration"
             );
-            assert_single_baseline_ledger_row(&first_database).await;
+            assert_two_migration_ledger_rows(&first_database).await;
             assert_baseline_objects(&first_database).await;
+            assert_coordination_objects(&first_database).await;
             first_database
                 .close()
                 .await
@@ -421,12 +479,56 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
             );
             database.close().await.expect("migration pool closes");
         }
+        MigrationCase::CoordinationRollback => {
+            let database = open_postgres(test_name, "DATABASE").await;
+            database
+                .sql_call(|connection| {
+                    connection.execute_batch("CREATE TABLE coordination_buckets (sentinel integer)")
+                })
+                .await
+                .expect("conflicting v88 coordination table is pre-created");
+
+            let error = MigrationRunner::new(&database)
+                .run()
+                .await
+                .expect_err("a failing v88 migration is rolled back independently");
+            assert!(
+                matches!(error, DatabaseError::MigrationFailed { .. }),
+                "the v88 failure is returned through the migration error boundary: {error:?}"
+            );
+            assert_eq!(
+                scalar_i64(&database, "SELECT COUNT(*)::bigint FROM _migrations").await,
+                1,
+                "the already committed v87 ledger row remains"
+            );
+            assert_eq!(
+                scalar_i64(&database, "SELECT MAX(version) FROM _migrations").await,
+                87
+            );
+            assert!(
+                scalar_bool(
+                    &database,
+                    "SELECT to_regclass('public.accounts') IS NOT NULL"
+                )
+                .await,
+                "the committed baseline remains"
+            );
+            assert!(
+                scalar_bool(
+                    &database,
+                    "SELECT to_regclass('public.coordination_visibility') IS NULL"
+                )
+                .await,
+                "the failed v88 migration leaves no partial coordination table"
+            );
+            database.close().await.expect("migration pool closes");
+        }
         MigrationCase::LedgerNameMismatch => {
             let database = open_postgres(test_name, "DATABASE").await;
             MigrationRunner::new(&database)
                 .run()
                 .await
-                .expect("baseline applies before name-mismatch fixture");
+                .expect("known migrations apply before name-mismatch fixture");
             database
                 .sql_call(|connection| {
                     connection.execute_batch(
@@ -465,10 +567,20 @@ macro_rules! postgres_migration_test {
 #[cfg(feature = "postgres")]
 postgres_migration_test!(postgres_empty_to_head_migrates_once_then_noops, EmptyToHead);
 #[cfg(feature = "postgres")]
+postgres_migration_test!(
+    postgres_existing_v87_upgrades_with_only_v88,
+    ExistingV87Upgrade
+);
+#[cfg(feature = "postgres")]
 postgres_migration_test!(postgres_version_ahead_is_refused, VersionAhead);
 #[cfg(feature = "postgres")]
 postgres_migration_test!(postgres_concurrent_migrators_serialize, ConcurrentMigrators);
 #[cfg(feature = "postgres")]
 postgres_migration_test!(postgres_baseline_failure_rolls_back, Rollback);
+#[cfg(feature = "postgres")]
+postgres_migration_test!(
+    postgres_coordination_failure_rolls_back_v88_only,
+    CoordinationRollback
+);
 #[cfg(feature = "postgres")]
 postgres_migration_test!(postgres_ledger_name_mismatch_is_refused, LedgerNameMismatch);

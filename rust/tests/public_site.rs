@@ -657,7 +657,7 @@ fn every_public_site_leaf_is_restart_required() {
         disposition_for("registration.invitations_enabled"),
         ReloadDisposition::RestartRequired
     );
-    assert_eq!(field_dispositions().len(), 202);
+    assert_eq!(field_dispositions().len(), 203);
     assert_eq!(
         disposition_for("public_stats.model_authors"),
         ReloadDisposition::Live

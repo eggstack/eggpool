@@ -257,6 +257,23 @@ CI runs these PostgreSQL targets in a dedicated `postgres` job with a
 `postgres_concurrency`. Tests run serially; the concurrency parent fails in
 CI when `EGGPOOL_TEST_POSTGRES_URL` is unset and skips locally.
 
+## Multi-instance coordination (M007)
+
+SQLite remains at schema v87: `rust/assets/db/schema_manifest.json` is still
+the SQLite authority and M007 adds no SQLite migration. PostgreSQL adds
+migration v88 (`rust/assets/db/postgres/088_coordination_tables.sql`) for
+shared coordination buckets, capacity permits, flush-event identities,
+node/leader leases, raw-body reservations, throttles, and visibility
+revisions.
+
+`rust/src/coordination/mod.rs::SharedCoordination` is the one PostgreSQL
+implementation of the coordination ports. It uses PostgreSQL database time,
+short transactions, and transaction-scoped advisory locks for shared updates.
+The process selects it only in `cluster.mode = "multi"`; single mode keeps
+the existing process-local implementations. This layer does not become a
+second policy core: authorization and monetary/billing state remain in their
+ordinary transactional domain operations and are never leased or cached.
+
 ## Connection and gate
 
 SQLite's `Database` holds one async connection behind one semaphore permit
@@ -315,11 +332,12 @@ the `_migrations` ledger, rejects unknown versions and ledger-name mismatches,
 and refuses migration marked read-only. SQLite applies all pending migrations
 in one atomic transaction. PostgreSQL validates the embedded PostgreSQL
 checksum manifest, takes the fixed session advisory lock, re-reads
-`_migrations` after the lock, applies each pending baseline migration in its
+`_migrations` after the lock, applies each pending PostgreSQL migration in its
 own transaction with its ledger row, and removes the lock before the lease
-returns. The generated v87 baseline lives under
-`rust/assets/db/postgres/` with its own `checksums.json`. Restore validation
-additionally checks the staged ledger against this inventory.
+returns. The generated v87 baseline and the PostgreSQL-only v88 coordination
+migration live under `rust/assets/db/postgres/` with the PostgreSQL
+`checksums.json`. Restore validation additionally checks the staged ledger
+against this inventory.
 
 Migration 79 (`0079_public_site_content.sql`) creates `public_site_state` and
 `public_site_pages`, and adds `commercial_plans.listed_publicly` with a hidden default. The

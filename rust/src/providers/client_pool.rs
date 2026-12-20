@@ -131,12 +131,19 @@ impl ProviderClientPool {
     pub fn from_config(config: &Config) -> Result<Self, ProviderClientPoolError> {
         let mut topology = ClientTopology::default();
         for (provider_id, provider) in &config.providers {
-            let provider_config = ProviderHttpConfig::try_from(provider).map_err(|kind| {
+            let mut provider_config = ProviderHttpConfig::try_from(provider).map_err(|kind| {
                 ProviderClientPoolError::ProviderTransport {
                     provider_id: provider_id.clone(),
                     kind,
                 }
             })?;
+            // The provider-bound ceiling tracks the live server request
+            // limit so any body admission accepted can be adapted and sent;
+            // it is never below the transport default.
+            provider_config.max_request_body_bytes =
+                crate::request::limits::provider_request_body_limit(
+                    config.server.max_request_body_bytes,
+                );
             let direct_client =
                 ProviderHttpClient::new(provider_config.clone()).map_err(|kind| {
                     ProviderClientPoolError::ProviderTransport {

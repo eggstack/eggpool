@@ -8,7 +8,10 @@ use thiserror::Error;
 use crate::{
     config::{ProviderAuthConfig, ProviderConfig, ProviderStaticHeaderConfig},
     providers::{ProviderClientPool, ProviderClientPoolError, ProviderResponse, TransportError},
-    request::AdmittedRequest,
+    request::{
+        AdmittedRequest,
+        limits::{DEFAULT_MAX_REQUEST_BODY_BYTES, MAX_PROVIDER_REQUEST_BODY_BYTES},
+    },
     wire::ir::ClientSurface,
     wire::{ConfiguredWireProfile, WireRuntime, WireRuntimeContext, WireRuntimeError},
 };
@@ -122,6 +125,7 @@ pub struct AttemptBuilder {
     clients: ProviderClientPool,
     wire: WireRuntime,
     fault_injector: Option<CoordinatorFaultInjector>,
+    request_body_limit: usize,
 }
 
 impl AttemptBuilder {
@@ -130,7 +134,19 @@ impl AttemptBuilder {
             clients,
             wire,
             fault_injector: None,
+            request_body_limit: DEFAULT_MAX_REQUEST_BODY_BYTES,
         }
+    }
+
+    /// Bound the outbound request the wire context accepts and emits.
+    /// The ceiling is clamped to the transport's legal range and never
+    /// alters the separate provider response bound.
+    pub fn with_request_body_limit(mut self, limit: usize) -> Self {
+        self.request_body_limit = limit.clamp(
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+            MAX_PROVIDER_REQUEST_BODY_BYTES,
+        );
+        self
     }
 
     /// Attach a test-only crash fault injector for provider-send
@@ -199,6 +215,11 @@ impl AttemptBuilder {
         );
         context.provider_id = Some(input.identity.provider_id.clone());
         context.provider_kind = input.provider.kind.clone();
+        // Bound the outbound request exactly as the live server bounds
+        // inbound admission, so any admitted body can be adapted and sent.
+        // `max_provider_body_bytes` remains the separate response bound.
+        context.max_request_body_bytes = self.request_body_limit;
+        context.max_encoded_body_bytes = self.request_body_limit;
         if let Some(surface) = input
             .provider
             .wire_surfaces
@@ -439,6 +460,8 @@ impl AttemptBuilder {
         );
         context.provider_id = Some(input.identity.provider_id.clone());
         context.provider_kind = input.provider.kind.clone();
+        context.max_request_body_bytes = self.request_body_limit;
+        context.max_encoded_body_bytes = self.request_body_limit;
         context = context.with_compaction(capabilities.clone());
         let prepared =
             self.wire

@@ -1,3 +1,12 @@
+[cluster]
+# "single" (default) keeps process-local coordination and in-memory limits.
+# "multi" serves several operator-public nodes behind an operator-owned load
+# balancer over one PostgreSQL database. Multi requires an operator-public
+# deployment profile, `[database].backend = "postgres"`, the compiled
+# `postgres` feature, and the new PostgreSQL-only v88 coordination migration.
+# Changing this value requires a restart.
+mode = "single"
+
 [deployment]
 # Deployment profile. `local` is canonical and the default: an
 # operator-hosted instance with no public surface, no member intake, and no

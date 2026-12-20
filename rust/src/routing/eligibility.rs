@@ -503,12 +503,12 @@ fn candidate_for_account(
         // reason code is unchanged, so the routing-decision schema does not
         // change. `LocalQuotaMode::ScoreOnly` does not admit on quota
         // grounds and is unaffected.
-        let within_limits = estimator
+        if !estimator
             .get_account_quota(&identity.account_name)
             .is_some_and(|mut quota| {
                 quota.is_within_limits(facts.now as f64, facts.projected_tokens)
-            });
-        if !within_limits {
+            })
+        {
             exclude("quota_exhausted");
             return None;
         }

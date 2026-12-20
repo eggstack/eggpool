@@ -35,7 +35,8 @@ use crate::{
     accounts::{AccountRegistry, CredentialStore},
     catalog::{CatalogService, ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
     config::{Config, ProviderConfig},
-    db::{Account, Database},
+    coordination::SharedCoordination,
+    db::{Account, Database, domains::usage::UsageWindowRepository},
     health::{AccountBackoffRepository, HealthManager, ModelQuarantine, ModelQuarantineRepository},
     model_router::{
         AffinitySelection, CompiledModelRouter, ModelRouterAffinity, ModelRouterRegistry,
@@ -47,7 +48,9 @@ use crate::{
         admit_parsed_request, canonical_request_from_object, parse_request_body_off_thread,
         validate_responses_stateless_policy,
     },
-    routing::{DurableHealth, EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
+    routing::{
+        DurableHealth, EligibilityPolicy, RoutingRequestFacts, RoutingRouter, SharedVisibility,
+    },
     wire::{
         ConfiguredWireProfile, WireCodecId, WireProfileDefinition, WireProfileRegistry,
         WireRuntime, WireSurface, configured_profiles, ir::ClientSurface,
@@ -747,7 +750,7 @@ pub struct ResolvedInference {
 #[derive(Clone, Default)]
 pub(crate) struct AdmissionContext {
     pub(crate) policy: Option<std::sync::Arc<crate::model_policy::ModelPolicySnapshot>>,
-    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) token_rate: Option<crate::request::TokenRateAdmission>,
     pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
     /// The routing policy snapshot, when the fused admission read found
     /// one that carries the revision it probed.
@@ -761,7 +764,7 @@ pub(crate) struct AdmissionContext {
 pub(crate) struct AdmissionBudget {
     pub(crate) plan_rate_tier: crate::model_policy::ProfileRateTier,
     pub(crate) prepaid_rate_tier: crate::model_policy::ProfileRateTier,
-    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) token_rate: Option<crate::request::TokenRateAdmission>,
     pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
 }
 
@@ -1690,6 +1693,7 @@ pub(crate) async fn build_inference_state_with_shared(
     model_registry: ModelRouterRegistry,
     provider_profiles: BTreeMap<String, Vec<ConfiguredWireProfile>>,
     config_path: Option<&std::path::Path>,
+    coordination: Option<Arc<SharedCoordination>>,
 ) -> Result<InferenceState, String> {
     build_inference_state_with_shared_and_accounts(
         config,
@@ -1701,6 +1705,7 @@ pub(crate) async fn build_inference_state_with_shared(
         provider_profiles,
         None,
         config_path,
+        coordination,
     )
     .await
 }
@@ -1720,6 +1725,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     provider_profiles: BTreeMap<String, Vec<ConfiguredWireProfile>>,
     durable_accounts_override: Option<Vec<Account>>,
     config_path: Option<&std::path::Path>,
+    coordination: Option<Arc<SharedCoordination>>,
 ) -> Result<InferenceState, String> {
     let credentials = CredentialStore::from_config_near(config, config_path);
     let durable_accounts: Vec<Account> = match durable_accounts_override {
@@ -1775,9 +1781,11 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     // transitions, and model withdrawal do run in production.
     let health = HealthManager::new();
     let mut account_names = BTreeMap::new();
+    let mut account_ids = BTreeMap::new();
     for account in registry.all() {
         health.register_account(account.account_id, &account.account_name);
         account_names.insert(account.account_id, account.account_name.clone());
+        account_ids.insert(account.account_name.clone(), account.account_id);
         let mut quota = AccountQuota::new(account.account_name.clone());
         // The operator-configured weight and window offsets are routing state,
         // not decoration: without them `utilization` cannot scale capacity by
@@ -1790,6 +1798,21 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         quotas.push(quota);
     }
     let estimator = QuotaEstimator::new(quotas);
+    // Hydrate the rolling usage windows at the generation boundary so a
+    // restart or reload scores accounts from durable usage instead of an
+    // empty window. Database time computes the window boundaries, and a read
+    // failure fails the generation closed.
+    // Single mode keeps its existing generation-local snapshot; the shared
+    // durable projection is part of multi-instance coordination only.
+    let usage_windows = UsageWindowRepository::new(database);
+    if coordination.is_some() {
+        let quota_snapshots = usage_windows
+            .get_all_usage_windows_now()
+            .await
+            .map_err(|error| format!("durable quota hydration failed: {error}"))?;
+        let quota_loaded_at = crate::routing::epoch_seconds() as f64;
+        estimator.hydrate_usage_windows(&quota_snapshots, &account_ids, quota_loaded_at);
+    }
     let shared_catalog = Arc::new(std::sync::Mutex::new(catalog));
     let catalog_service = Arc::new(CatalogService::with_shared_cache(
         config.clone(),
@@ -1799,14 +1822,35 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         credentials.clone(),
         Arc::clone(&shared_catalog),
     ));
+    // A multi-instance generation seeds its configured static models in
+    // memory without a refresh; persist them additively so a request admitted
+    // by this generation references a durable `models` row. A database
+    // failure fails the generation closed instead of publishing a catalog
+    // that cannot record a request.
+    if coordination.is_some() {
+        catalog_service
+            .persist_static_models()
+            .await
+            .map_err(|error| format!("static model catalog persistence failed: {error}"))?;
+    }
     // Durable health state is hydrated before the generation is published, so
     // a restart observes the backoffs and quarantines the previous process
     // decided instead of routing as if nothing had happened. Hydration is
     // bounded and skips a row that names an account this generation does not
     // know; a repository failure that cannot be bounded fails the generation
     // closed rather than publishing partially hydrated health.
-    let backoff_repository = AccountBackoffRepository::new(database);
-    let quarantine_repository = ModelQuarantineRepository::new(database);
+    let backoff_repository = match coordination.as_ref() {
+        Some(coordination) => {
+            AccountBackoffRepository::new(database).with_coordination(Arc::clone(coordination))
+        }
+        None => AccountBackoffRepository::new(database),
+    };
+    let quarantine_repository = match coordination.as_ref() {
+        Some(coordination) => {
+            ModelQuarantineRepository::new(database).with_coordination(Arc::clone(coordination))
+        }
+        None => ModelQuarantineRepository::new(database),
+    };
     let quarantine = ModelQuarantine::default();
     let wall_now = crate::routing::epoch_seconds() as f64;
     crate::health::hydrate_generation_health(
@@ -1835,8 +1879,20 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         backoff_repository,
         quarantine_repository,
     ));
+    let router = match coordination {
+        Some(coordination) => {
+            let visibility =
+                SharedVisibility::new(Arc::clone(&coordination), account_ids, account_names);
+            router
+                .with_shared_visibility(visibility)
+                .with_shared_quota(coordination)
+        }
+        None => router,
+    };
     let wire = WireRuntime::embedded().map_err(|error| format!("wire runtime failed: {error}"))?;
-    let attempts = AttemptBuilder::new(client_pool, wire.clone());
+    let attempts = AttemptBuilder::new(client_pool, wire.clone()).with_request_body_limit(
+        crate::request::limits::provider_request_body_limit(config.server.max_request_body_bytes),
+    );
     let paid_profile =
         config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
     let accounting_enabled = config.billing.allowance_accounting;

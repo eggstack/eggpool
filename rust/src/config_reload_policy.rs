@@ -631,6 +631,9 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     // Capacity posture is fixed for admitted work: an in-flight request must
     // not observe two postures.
     ("deployment.capacity", ReloadDisposition::RestartRequired),
+    // Cluster coordination is selected once at startup; a running generation
+    // must not switch between process-local and shared limiters.
+    ("cluster.mode", ReloadDisposition::RestartRequired),
     // Email delivery and registration are published-generation facts: the
     // mailer and the route mount are built with the generation, so a change
     // under a running instance is not available. Both sections are inert

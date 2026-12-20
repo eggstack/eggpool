@@ -12,6 +12,7 @@ pub mod billing_payments;
 pub mod billing_tariff;
 pub mod catalog;
 pub mod commercial_plan;
+pub mod coordination;
 pub mod coordinator_endpoints;
 pub mod coordinator_finalization;
 pub mod coordinator_publication;

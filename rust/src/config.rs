@@ -266,6 +266,62 @@ impl DeploymentConfig {
     }
 }
 
+/// Whether this process is the only node serving the deployment or one node
+/// of an explicitly configured shared-PostgreSQL fleet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClusterMode {
+    /// The deployment's existing process-local coordination and in-memory
+    /// limiters. This is the default and leaves SQLite and single-node
+    /// PostgreSQL behavior unchanged.
+    #[default]
+    Single,
+    /// Several operator-public nodes share one PostgreSQL database and
+    /// coordinate admission, capacity, health/quota visibility, and global
+    /// background work through it. No local SQLite fallback exists.
+    Multi,
+}
+
+impl ClusterMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Multi => "multi",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "single" => Some(Self::Single),
+            "multi" => Some(Self::Multi),
+            _ => None,
+        }
+    }
+
+    pub const fn accepted_values() -> &'static str {
+        "single, multi"
+    }
+}
+
+/// Cluster coordination selection. The default keeps every existing
+/// deployment on its process-local implementation.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClusterConfig {
+    pub mode: String,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            mode: ClusterMode::Single.as_str().to_owned(),
+        }
+    }
+}
+
+fn bounded_config_value(value: &str) -> String {
+    value.chars().take(64).collect()
+}
+
 /// Longest operator-supplied brand name.
 pub(crate) const PUBLIC_SITE_BRAND_NAME_MAX: usize = 120;
 /// Longest operator-supplied tagline.
@@ -2588,6 +2644,7 @@ fn model_router_policies(
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub deployment: DeploymentConfig,
+    pub cluster: ClusterConfig,
     pub public_site: PublicSiteConfig,
     pub public_stats: PublicStatsConfig,
     pub email: EmailConfig,
@@ -2646,6 +2703,26 @@ impl Config {
     pub fn capacity(&self) -> Result<crate::deployment::ResolvedCapacity, ConfigError> {
         crate::deployment::resolve_capacity(self)
             .map_err(|error| ConfigError::validation(error.to_string()))
+    }
+
+    /// Resolve the configured cluster coordination mode.
+    ///
+    /// An unrecognized value is refused at validation; before validation it
+    /// falls back to `single`, the closed process-local behavior.
+    pub fn cluster_mode(&self) -> Result<ClusterMode, ConfigError> {
+        ClusterMode::parse(&self.cluster.mode).ok_or_else(|| {
+            ConfigError::validation(format!(
+                "cluster.mode must be one of {}; got {}",
+                ClusterMode::accepted_values(),
+                bounded_config_value(&self.cluster.mode)
+            ))
+        })
+    }
+
+    /// The validated mode, or the closed single-node default when this
+    /// configuration has not been validated yet.
+    pub fn resolved_cluster_mode(&self) -> ClusterMode {
+        self.cluster_mode().unwrap_or_default()
     }
 
     /// Compile the optional virtual-router registry before publishing a
@@ -2773,6 +2850,24 @@ impl Config {
         self.deployment.resolve(self)?;
         crate::deployment::resolve_capacity(self)
             .map_err(|error| ConfigError::validation(error.to_string()))?;
+        let cluster_mode = self.cluster_mode()?;
+        if cluster_mode == ClusterMode::Multi {
+            if !self.deployment_profile().is_operator_public() {
+                return Err(ConfigError::validation(
+                    "cluster.mode = \"multi\" requires an operator-public deployment profile",
+                ));
+            }
+            if self.database.backend != DatabaseBackend::Postgres {
+                return Err(ConfigError::validation(
+                    "cluster.mode = \"multi\" requires database.backend = \"postgres\"",
+                ));
+            }
+            if !cfg!(feature = "postgres") {
+                return Err(ConfigError::validation(
+                    "cluster.mode = \"multi\" requires the 'postgres' feature",
+                ));
+            }
+        }
         validate_public_site(&self.public_site)?;
         validate_public_stats(&self.public_stats)?;
         validate_email(&self.email)?;

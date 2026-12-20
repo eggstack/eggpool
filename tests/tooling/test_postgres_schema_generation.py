@@ -15,6 +15,7 @@ GENERATOR = ROOT / "scripts/generate_postgres_schema.py"
 MANIFEST = ROOT / "rust/assets/db/schema_manifest.json"
 POSTGRES_DIR = ROOT / "rust/assets/db/postgres"
 BASELINE = POSTGRES_DIR / "087_postgres_baseline.sql"
+COORDINATION = POSTGRES_DIR / "088_coordination_tables.sql"
 CHECKSUMS = POSTGRES_DIR / "checksums.json"
 
 
@@ -34,23 +35,47 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert BASELINE.is_file()
+    assert COORDINATION.is_file()
     assert CHECKSUMS.is_file()
 
     baseline = BASELINE.read_text(encoding="utf-8")
+    coordination = COORDINATION.read_text(encoding="utf-8")
     manifest = _read_json(MANIFEST)
     ledger = _read_json(CHECKSUMS)
     files = cast("dict[str, str]", ledger["files"])
-    assert set(files) == {BASELINE.name}
+    assert set(files) == {BASELINE.name, COORDINATION.name}
     assert files[BASELINE.name] == hashlib.sha256(BASELINE.read_bytes()).hexdigest()
+    assert (
+        files[COORDINATION.name]
+        == hashlib.sha256(COORDINATION.read_bytes()).hexdigest()
+    )
 
     postgres_migrations = sorted(POSTGRES_DIR.glob("*.sql"))
-    assert [path.name for path in postgres_migrations] == [BASELINE.name]
+    assert [path.name for path in postgres_migrations] == [
+        BASELINE.name,
+        COORDINATION.name,
+    ]
 
-    expected_tables = {str(table["name"]) for table in manifest["tables"]}
+    shared_tables = [
+        table for table in manifest["tables"] if table["scope"] == "shared"
+    ]
+    coordination_tables = [
+        table for table in manifest["tables"] if table["scope"] == "postgre_sql"
+    ]
+    assert len(shared_tables) == 83
+    assert len(coordination_tables) == 7
+
+    expected_tables = {str(table["name"]) for table in shared_tables}
     actual_tables = set(
         re.findall(r"(?m)^CREATE TABLE ([A-Za-z_][A-Za-z0-9_]*)\s*\(", baseline)
     )
     assert actual_tables == expected_tables
+
+    expected_coordination_tables = {str(table["name"]) for table in coordination_tables}
+    actual_coordination_tables = set(
+        re.findall(r"(?m)^CREATE TABLE ([A-Za-z_][A-Za-z0-9_]*)\s*\(", coordination)
+    )
+    assert actual_coordination_tables == expected_coordination_tables
 
     expected_triggers = {str(trigger["name"]) for trigger in manifest["triggers"]}
     actual_triggers = set(
@@ -58,9 +83,7 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     )
     assert actual_triggers == expected_triggers
 
-    expected_foreign_keys = sum(
-        len(table["foreign_keys"]) for table in manifest["tables"]
-    )
+    expected_foreign_keys = sum(len(table["foreign_keys"]) for table in shared_tables)
     assert (
         len(
             re.findall(
@@ -72,14 +95,22 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
         == 61
     )
 
-    expected_indexes = sum(len(table["indexes"]) for table in manifest["tables"])
+    expected_indexes = sum(len(table["indexes"]) for table in shared_tables)
     assert (
         len(re.findall(r"(?m)^CREATE (?:UNIQUE )?INDEX\b", baseline))
         == expected_indexes
         == 135
     )
+    expected_coordination_indexes = sum(
+        len(table["indexes"]) for table in coordination_tables
+    )
+    assert (
+        len(re.findall(r"(?m)^CREATE (?:UNIQUE )?INDEX\b", coordination))
+        == expected_coordination_indexes
+        == 8
+    )
 
-    expected_checks = sum(len(table["checks"]) for table in manifest["tables"])
+    expected_checks = sum(len(table["checks"]) for table in shared_tables)
     assert (
         len(
             re.findall(
@@ -95,13 +126,14 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     assert set(
         re.findall(r"(?m)^INSERT INTO ([A-Za-z_][A-Za-z0-9_]*)\s*\(", baseline)
     ) == {str(seed["table"]) for seed in seed_rows}
-    assert not re.search(r"(?im)^\s*(?:BEGIN|COMMIT)\s*;", baseline)
-    for marker in ("-----BEGIN", "Bearer ", "sk-"):
-        assert marker not in baseline
-    for sqlite_construct in (
-        r"\bAUTOINCREMENT\b",
-        r"\bWITHOUT\s+ROWID\b",
-        r"\bINSERT\s+OR\b",
-        r"\bPRAGMA\b",
-    ):
-        assert re.search(sqlite_construct, baseline, re.I) is None
+    for sql in (baseline, coordination):
+        assert not re.search(r"(?im)^\s*(?:BEGIN|COMMIT)\s*;", sql)
+        for marker in ("-----BEGIN", "Bearer ", "sk-"):
+            assert marker not in sql
+        for sqlite_construct in (
+            r"\bAUTOINCREMENT\b",
+            r"\bWITHOUT\s+ROWID\b",
+            r"\bINSERT\s+OR\b",
+            r"\bPRAGMA\b",
+        ):
+            assert re.search(sqlite_construct, sql, re.I) is None

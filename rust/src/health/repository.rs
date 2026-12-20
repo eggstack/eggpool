@@ -2,11 +2,13 @@
 
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use thiserror::Error;
 
+use crate::coordination::SharedCoordination;
 use crate::db::domains::health::{self as health_db, QuarantineWrite, RawBackoff, RawQuarantine};
 use crate::db::{Database, DatabaseError};
 
@@ -132,13 +134,24 @@ pub struct ModelQuarantineRecord {
 #[derive(Debug, Clone)]
 pub struct AccountBackoffRepository {
     database: Database,
+    coordination: Option<Arc<SharedCoordination>>,
 }
 
 impl AccountBackoffRepository {
     pub fn new(database: &Database) -> Self {
         Self {
             database: database.clone(),
+            coordination: None,
         }
+    }
+
+    /// Notify other nodes after this repository commits a health change.
+    ///
+    /// The bump happens after the mutation commits; a notification failure
+    /// is reported and never rolls the committed mutation back.
+    pub(crate) fn with_coordination(mut self, coordination: Arc<SharedCoordination>) -> Self {
+        self.coordination = Some(coordination);
+        self
     }
 
     pub async fn list_all(
@@ -179,6 +192,23 @@ impl AccountBackoffRepository {
             .map_err(|error| AccountBackoffRepositoryError::Invalid(error.to_string()))
     }
 
+    /// Replace durable-backed health effects with the shared durable truth.
+    ///
+    /// Unlike startup hydration, this clears an effect another node
+    /// cleared, so a recovery committed elsewhere is observed within the
+    /// visibility refresh bound.
+    pub async fn sync_into(
+        &self,
+        manager: &super::HealthManager,
+        account_names: &BTreeMap<i64, String>,
+        wall_now: f64,
+    ) -> Result<usize, AccountBackoffRepositoryError> {
+        let records = self.list_all(5_000).await?;
+        manager
+            .sync_backoffs(&records, account_names, wall_now)
+            .map_err(|error| AccountBackoffRepositoryError::Invalid(error.to_string()))
+    }
+
     pub async fn list_active(
         &self,
         now: f64,
@@ -215,9 +245,9 @@ impl AccountBackoffRepository {
         });
         let last_failure_at = epoch_to_timestamp(now);
         let backoff_until = deadline.map(epoch_to_timestamp);
-        health_db::upsert_backoff(&self.database, record, last_failure_at, backoff_until)
-            .await
-            .map_err(Into::into)
+        health_db::upsert_backoff(&self.database, record, last_failure_at, backoff_until).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(())
     }
 
     pub async fn clear_success(
@@ -231,9 +261,10 @@ impl AccountBackoffRepository {
             .iter()
             .map(|reason| reason.as_str().to_owned())
             .collect();
-        health_db::clear_backoffs(&self.database, account_id, model_id, reason_names)
-            .await
-            .map_err(Into::into)
+        let cleared =
+            health_db::clear_backoffs(&self.database, account_id, model_id, reason_names).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
     }
 
     pub async fn clear_authentication(
@@ -244,23 +275,44 @@ impl AccountBackoffRepository {
             .await
     }
 
+    /// Clear the model-scoped backoff rows a model success resets.
+    pub async fn clear_model_scope(
+        &self,
+        account_id: i64,
+        model_id: &str,
+    ) -> Result<usize, AccountBackoffRepositoryError> {
+        let cleared =
+            health_db::clear_model_backoffs(&self.database, account_id, model_id.to_owned())
+                .await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
+    }
+
     pub async fn expire_old(&self, now: f64) -> Result<usize, AccountBackoffRepositoryError> {
-        health_db::expire_backoffs(&self.database, epoch_to_timestamp(now))
-            .await
-            .map_err(Into::into)
+        let expired = health_db::expire_backoffs(&self.database, epoch_to_timestamp(now)).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(expired)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelQuarantineRepository {
     database: Database,
+    coordination: Option<Arc<SharedCoordination>>,
 }
 
 impl ModelQuarantineRepository {
     pub fn new(database: &Database) -> Self {
         Self {
             database: database.clone(),
+            coordination: None,
         }
+    }
+
+    /// Notify other nodes after this repository commits a quarantine change.
+    pub(crate) fn with_coordination(mut self, coordination: Arc<SharedCoordination>) -> Self {
+        self.coordination = Some(coordination);
+        self
     }
 
     pub async fn list_all(
@@ -295,6 +347,21 @@ impl ModelQuarantineRepository {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Replace the in-memory quarantine map with the shared durable truth.
+    pub async fn sync_into(
+        &self,
+        quarantine: &ModelQuarantine,
+        wall_now: f64,
+    ) -> Result<usize, ModelQuarantineRepositoryError> {
+        let records = self.list_all(5_000).await?;
+        let mut entries = BTreeMap::new();
+        for record in records {
+            let entry = entry_from_row(&record).map_err(ModelQuarantineRepositoryError::Invalid)?;
+            entries.insert(entry.key.clone(), entry);
+        }
+        Ok(quarantine.replace_entries(entries, wall_now))
     }
 
     pub async fn list_active(
@@ -334,9 +401,9 @@ impl ModelQuarantineRepository {
             last_status_code: entry.last_status_code,
             last_error_class: entry.last_error_class,
         };
-        health_db::upsert_quarantine(&self.database, write)
-            .await
-            .map_err(Into::into)
+        health_db::upsert_quarantine(&self.database, write).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(())
     }
 
     pub async fn mark_cleared(
@@ -345,20 +412,49 @@ impl ModelQuarantineRepository {
         reason: &str,
         now: f64,
     ) -> Result<usize, ModelQuarantineRepositoryError> {
-        health_db::clear_quarantine(
+        let cleared = health_db::clear_quarantine(
             &self.database,
             key.clone(),
             reason.to_owned(),
             epoch_to_timestamp(now),
         )
-        .await
-        .map_err(Into::into)
+        .await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
+    }
+
+    /// Lift the terminal withdrawals a model success authorizes.
+    pub async fn clear_authoritative_reappearance(
+        &self,
+        account_id: &str,
+        canonical_model_id: &str,
+        now: f64,
+    ) -> Result<usize, ModelQuarantineRepositoryError> {
+        let cleared = health_db::clear_terminal_quarantine_for(
+            &self.database,
+            account_id.to_owned(),
+            canonical_model_id.to_owned(),
+            epoch_to_timestamp(now),
+        )
+        .await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
     }
 
     pub async fn expire_old(&self, now: f64) -> Result<usize, ModelQuarantineRepositoryError> {
-        health_db::expire_quarantines(&self.database, epoch_to_timestamp(now))
-            .await
-            .map_err(Into::into)
+        let expired =
+            health_db::expire_quarantines(&self.database, epoch_to_timestamp(now)).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(expired)
+    }
+}
+
+/// Bump the shared health namespace after a durable health write commits.
+async fn notify_health_visibility(coordination: Option<&Arc<SharedCoordination>>) {
+    if let Some(coordination) = coordination
+        && let Err(error) = coordination.mark_visibility_changed("health").await
+    {
+        tracing::warn!(%error, "health visibility notification failed");
     }
 }
 

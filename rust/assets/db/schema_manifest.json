@@ -2108,6 +2108,377 @@
       "foreign_keys": []
     },
     {
+      "name": "coordination_buckets",
+      "scope": "postgre_sql",
+      "columns": [
+        {
+          "name": "bucket_kind",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "bucket_key",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "tokens",
+          "logical_type": "real",
+          "nullable": false
+        },
+        {
+          "name": "updated_at",
+          "logical_type": "real",
+          "nullable": false
+        },
+        {
+          "name": "expires_at",
+          "logical_type": "real",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "bucket_kind",
+        "bucket_key"
+      ],
+      "unique_constraints": [],
+      "indexes": [
+        {
+          "name": "idx_coordination_buckets_expires",
+          "columns": [
+            "expires_at"
+          ],
+          "unique": false,
+          "predicate": null
+        }
+      ],
+      "checks": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "coordination_capacity_permits",
+      "scope": "postgre_sql",
+      "columns": [
+        {
+          "name": "permit_id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "cap_kind",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "cap_key",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "node_id",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "node_epoch",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "slots",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "created_at",
+          "logical_type": "real",
+          "nullable": false
+        },
+        {
+          "name": "expires_at",
+          "logical_type": "real",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "permit_id"
+      ],
+      "unique_constraints": [],
+      "indexes": [
+        {
+          "name": "idx_coordination_capacity_permits_key",
+          "columns": [
+            "cap_kind",
+            "cap_key",
+            "expires_at"
+          ],
+          "unique": false,
+          "predicate": null
+        },
+        {
+          "name": "idx_coordination_capacity_permits_node",
+          "columns": [
+            "node_id",
+            "expires_at"
+          ],
+          "unique": false,
+          "predicate": null
+        }
+      ],
+      "checks": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "coordination_flush_events",
+      "scope": "postgre_sql",
+      "columns": [
+        {
+          "name": "event_id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "node_id",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "event_kind",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "event_key",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "created_at",
+          "logical_type": "real",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "event_id"
+      ],
+      "unique_constraints": [
+        {
+          "columns": [
+            "node_id",
+            "event_kind",
+            "event_key"
+          ]
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_coordination_flush_events_created",
+          "columns": [
+            "created_at"
+          ],
+          "unique": false,
+          "predicate": null
+        }
+      ],
+      "checks": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "coordination_leases",
+      "scope": "postgre_sql",
+      "columns": [
+        {
+          "name": "lease_kind",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "lease_key",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "holder_id",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "fencing_epoch",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "expires_at",
+          "logical_type": "real",
+          "nullable": false
+        },
+        {
+          "name": "updated_at",
+          "logical_type": "real",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "lease_kind",
+        "lease_key"
+      ],
+      "unique_constraints": [],
+      "indexes": [
+        {
+          "name": "idx_coordination_leases_expires",
+          "columns": [
+            "expires_at"
+          ],
+          "unique": false,
+          "predicate": null
+        }
+      ],
+      "checks": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "coordination_raw_body_reservations",
+      "scope": "postgre_sql",
+      "columns": [
+        {
+          "name": "reservation_id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "principal_key",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "node_id",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "node_epoch",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "bytes",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "created_at",
+          "logical_type": "real",
+          "nullable": false
+        },
+        {
+          "name": "expires_at",
+          "logical_type": "real",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "reservation_id"
+      ],
+      "unique_constraints": [],
+      "indexes": [
+        {
+          "name": "idx_coordination_raw_body_principal",
+          "columns": [
+            "principal_key",
+            "expires_at"
+          ],
+          "unique": false,
+          "predicate": null
+        },
+        {
+          "name": "idx_coordination_raw_body_expires",
+          "columns": [
+            "expires_at"
+          ],
+          "unique": false,
+          "predicate": null
+        }
+      ],
+      "checks": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "coordination_throttles",
+      "scope": "postgre_sql",
+      "columns": [
+        {
+          "name": "throttle_kind",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "throttle_key",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "attempts",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "window_started",
+          "logical_type": "real",
+          "nullable": false
+        },
+        {
+          "name": "expires_at",
+          "logical_type": "real",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "throttle_kind",
+        "throttle_key"
+      ],
+      "unique_constraints": [],
+      "indexes": [
+        {
+          "name": "idx_coordination_throttles_expires",
+          "columns": [
+            "expires_at"
+          ],
+          "unique": false,
+          "predicate": null
+        }
+      ],
+      "checks": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "coordination_visibility",
+      "scope": "postgre_sql",
+      "columns": [
+        {
+          "name": "namespace",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "revision",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "updated_at",
+          "logical_type": "real",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "namespace"
+      ],
+      "unique_constraints": [],
+      "indexes": [],
+      "checks": [],
+      "foreign_keys": []
+    },
+    {
       "name": "email_tokens",
       "scope": "shared",
       "columns": [
