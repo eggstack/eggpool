@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -54,10 +55,29 @@ InvocationStatus: TypeAlias = Literal[
 ]
 
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(api[_-]?key|token|password|secret)(\s*[:=]\s*)\S+"
+    r"(?i)(api[_-]?key|token|password|secret|prompt|body)(\s*[:=]\s*)\S+"
 )
 _BEARER = re.compile(r"(?i)bearer\s+\S+")
+_DSN = re.compile(
+    r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|redis|rediss|sqlite)://[^\s\"'<>]+"
+)
 _URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_IP_ADDRESS = re.compile(
+    r"(?<![\w:])(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|::1|(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4})(?=:[0-9]{1,5}\b|[^\w:]|$)",
+    re.IGNORECASE,
+)
+_HOST_PORT = re.compile(
+    r"\b(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,63}(?::[0-9]{1,5})?\b",
+    re.IGNORECASE,
+)
+
+
+def _redact_ip_address(match: re.Match[str]) -> str:
+    try:
+        ipaddress.ip_address(match.group(0))
+    except ValueError:
+        return match.group(0)
+    return "<address-redacted>"
 
 
 @dataclass(frozen=True)
@@ -112,7 +132,10 @@ def _bounded_text(value: str) -> str:
     text = _SECRET_ASSIGNMENT.sub(r"\1\2<redacted>", text)
     text = re.sub(r"\bsk-[A-Za-z0-9_-]+", "<redacted>", text)
     text = re.sub(r"\bepk1_[A-Za-z0-9_-]+", "<redacted>", text)
+    text = _DSN.sub("<dsn-redacted>", text)
     text = _URL.sub("<url-redacted>", text)
+    text = _IP_ADDRESS.sub(_redact_ip_address, text)
+    text = _HOST_PORT.sub("<host-redacted>", text)
     return text.encode("utf-8", "replace")[:MAX_STRING_BYTES].decode("utf-8", "replace")
 
 
@@ -314,6 +337,11 @@ def _sanitize_json(value: object, depth: int = 0) -> JsonValue:
                 safe[_bounded_text(key)] = _sanitize_json(item, depth + 1)
         return safe
     return None
+
+
+def sanitize_json(value: object) -> JsonValue:
+    """Bound, redact, and validate an external value before publication."""
+    return _sanitize_json(value)
 
 
 def _contains_number(value: JsonValue) -> bool:

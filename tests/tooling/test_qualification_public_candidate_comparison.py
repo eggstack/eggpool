@@ -270,6 +270,23 @@ def test_report_has_no_verdict_or_go_no_go_fields(tmp_path: Path) -> None:
     assert report["comparison"]["comparable_evidence_present"] is True
 
 
+def test_bounded_text_redacts_dsn_addresses_prompts_and_bodies() -> None:
+    value = comparison._bounded_text(
+        "postgresql://user:pass@db.example.test:5432/name "
+        "http://192.0.2.25:8181/v1 "
+        "192.0.2.25:8181 prompt=private body:payload "
+        "host.example.test:8181"
+    )
+
+    assert "db.example.test" not in value
+    assert "user:pass" not in value
+    assert "192.0.2.25" not in value
+    assert "private" not in value
+    assert "payload" not in value
+    assert "host.example.test" not in value
+    assert len(value.encode("utf-8")) <= comparison.MAX_STRING_BYTES
+
+
 def test_runner_arguments_are_identical_except_for_binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

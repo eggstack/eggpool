@@ -76,6 +76,7 @@ bugs.md
 # the rule and the tracked state in agreement; see docs/releasing.md.
 /artifacts/qualification/*
 !/artifacts/qualification/deployment-capacity-m009/
+!/artifacts/qualification/public-production-m009/
 !/artifacts/qualification/m003/
 !/artifacts/qualification/m004/
 !/artifacts/qualification/m007-pi5-2026-10-03/
