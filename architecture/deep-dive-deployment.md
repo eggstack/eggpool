@@ -89,6 +89,15 @@ profile without reproducible size/runtime benefit and complete supported-target
 qualification. SBC characterization is descriptive, not hardware-CI or a
 release threshold.
 
+The separate `scripts/qualification_public_scale.py` runner is tooling-only: it
+records a three-topology finite/paced-stream matrix and failure scenarios, but
+does not execute load cells. Its `--functional-only` path checks rendered
+fixtures with the shipped parser and only starts a local SQLite health smoke;
+PostgreSQL stops after parser validation so no non-disposable database is
+contacted. Missing capacity evidence stays blocked/not-run. This tool does not
+replace `qualification_sbc.py` or weaken its physical Linux/aarch64 refusal;
+see the retained [M009 result](../artifacts/qualification/public-production-m009/README.md).
+
 ## Desktop helper release pipeline
 
 The release workflow builds the proxy wheel/raw pairs (Linux x86_64/aarch64,

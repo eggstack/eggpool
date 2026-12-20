@@ -1,0 +1,70 @@
+# Non-shipping public-scale qualification fixture. All credentials and DSNs are
+# supplied through the named environment variables below, never stored here.
+# Harness-owned test identities (not config keys):
+# - qscale-admin: administrator role
+# - qscale-member-a and qscale-member-b: member role
+# The harness provisions identities only through shipped operator/member flows.
+
+[cluster]
+mode = "multi"
+
+[deployment]
+profile = "public-invited"
+capacity = "public"
+
+[registration]
+enabled = true
+verification_required = false
+base_url = "http://127.0.0.1:11300"
+
+[admission_fairness]
+requests_per_minute_per_principal = 60000
+global_requests_per_minute = 600000
+
+[server]
+host = "127.0.0.1"
+port = 11300
+api_key_env = "EGGPOOL_QUALIFICATION_SERVER_KEY"
+access_log = false
+max_request_body_bytes = 1048576
+
+[database]
+backend = "postgres"
+url_env = "EGGPOOL_QUALIFICATION_DATABASE_URL"
+pool_max_connections = 16
+
+
+[models]
+startup_refresh = false
+refresh_interval_s = 300
+
+[model_info]
+enabled = false
+startup_refresh = false
+
+[backup]
+enabled = false
+
+[providers.fixture]
+id = "fixture"
+base_url = "__PUBLIC_SCALE_PROVIDER_URL__"
+protocols = ["openai"]
+pool_timeout_s = 10.0
+max_connections = 64
+
+[providers.fixture.auth]
+mode = "bearer"
+
+[[providers.fixture.static_models]]
+id = "qscale-responses"
+protocol = "openai"
+
+[[providers.fixture.accounts]]
+name = "qscale-account-a"
+api_key_env = "EGGPOOL_QUALIFICATION_PROVIDER_KEY"
+enabled = true
+
+[[providers.fixture.accounts]]
+name = "qscale-account-b"
+api_key_env = "EGGPOOL_QUALIFICATION_PROVIDER_KEY"
+enabled = true

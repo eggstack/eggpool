@@ -162,6 +162,20 @@ is sized for public traffic. It is not a measured capacity claim and it is not
 a service-level agreement; measuring what a posture actually carried is a
 separate milestone that needs representative hardware.
 
+#### Public-scale qualification boundary
+
+The non-shipping `scripts/qualification_public_scale.py` tool records a planned
+SQLite-single, PostgreSQL-single, and PostgreSQL-multi matrix for finite and
+paced-stream workloads, including explicit failure scenarios. A generated
+matrix is not a load run: unmeasured cells remain `blocked` or `not_run`, with
+metrics and correctness audits left unset. Its `--functional-only` mode
+renders the fixture to private temporary paths and loopback ports, runs the
+shipped config parser, and for SQLite performs only an HTTP health smoke. The
+PostgreSQL modes stop after parser validation and do not connect to a database.
+Neither mode is capacity evidence or changes the separate physical-SBC
+refusal. The retained host result and exact dispositions are in the
+[public-production M009 artifact](../artifacts/qualification/public-production-m009/README.md).
+
 #### The declared-public scenario diagnostic
 
 A declared `public` posture prints one informational line in `eggpool

@@ -182,7 +182,12 @@ PostgreSQL sessions across independent pooled connections in
 `rust/tests/postgres_concurrency.rs`: each case owns a disposable schema,
 runs in a subprocess worker, and observes contention through row locks,
 unique constraints, barriers, and bounded timeouts rather than fixed sleeps.
-M009 qualifies the resulting system under load.
+Deployment-capacity M009's paired, declared-public comparison ran on a
+virtualised Linux guest and closed with a no-go: it supports no runtime or
+transport-ceiling change and is not a representative serving-envelope claim.
+The separate public-deployment M008 physical paced-stream condition remains
+blocked, and no multi-node PostgreSQL load result is inferred from parser-only
+fixture validation. See the [M009 evidence boundary](../artifacts/qualification/public-production-m009/README.md).
 
 ## PostgreSQL backend (public-production M006)
 
