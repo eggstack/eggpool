@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::db::sql::{self, params};
 use serde::{Deserialize, Serialize};
-use tokio_rusqlite::rusqlite::{self, params};
 
 /// Exposure projection: canonical model names or provider-qualified names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -64,48 +64,43 @@ pub struct RoutingPolicyRows {
 }
 
 /// Read the monotonic policy revision.
-pub fn read_revision(connection: &rusqlite::Connection) -> rusqlite::Result<i64> {
+pub fn read_revision(connection: &sql::Connection<'_>) -> sql::Result<i64> {
     connection.query_row(
         "SELECT revision FROM routing_policy_state WHERE singleton = 1",
-        [],
+        sql::params![],
         |row| row.get(0),
     )
 }
 
 /// Load every policy row. The caller wraps this in one transaction so the
 /// revision and the rows it describes cannot disagree.
-pub fn load_rows(connection: &rusqlite::Connection) -> rusqlite::Result<RoutingPolicyRows> {
+pub fn load_rows(connection: &sql::Connection<'_>) -> sql::Result<RoutingPolicyRows> {
     let (revision, mode) = connection.query_row(
         "SELECT revision, exposure_mode FROM routing_policy_state WHERE singleton = 1",
-        [],
+        sql::params![],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )?;
     let exposure_mode = ExposureMode::parse(&mode).unwrap_or_default();
     let mut model_policy = BTreeMap::new();
     let mut statement =
         connection.prepare("SELECT provider_id, model_id, enabled FROM provider_model_policy")?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(sql::params![], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
+            row.get::<_, bool>(2)?,
         ))
     })?;
     for row in rows {
         let (provider_id, model_id, enabled) = row?;
-        model_policy.insert(
-            (provider_id, model_id),
-            ProviderModelPolicy {
-                enabled: enabled != 0,
-            },
-        );
+        model_policy.insert((provider_id, model_id), ProviderModelPolicy { enabled });
     }
     let mut metadata = BTreeMap::new();
     let mut statement = connection.prepare(
         "SELECT model_id, provider_id, display_name, context_tokens, input_tokens, output_tokens \
          FROM model_metadata_override",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(sql::params![], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?,
@@ -131,14 +126,14 @@ pub fn load_rows(connection: &rusqlite::Connection) -> rusqlite::Result<RoutingP
 
 /// Set the exposure mode and advance the revision in one statement.
 pub fn write_mode(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     mode: ExposureMode,
     actor_id: &str,
-) -> rusqlite::Result<()> {
+) -> sql::Result<()> {
     connection.execute(
         "UPDATE routing_policy_state \
          SET exposure_mode = ?1, revision = revision + 1, \
-             updated_by = ?2, updated_at = CURRENT_TIMESTAMP \
+             updated_by = ?2, updated_at = datetime('now') \
          WHERE singleton = 1",
         params![mode.as_str(), actor_id],
     )?;
@@ -147,30 +142,30 @@ pub fn write_mode(
 
 /// Insert or replace one per-provider-model decision.
 pub fn upsert_model_policy(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     provider_id: &str,
     model_id: &str,
     enabled: bool,
     actor_id: &str,
-) -> rusqlite::Result<bool> {
+) -> sql::Result<bool> {
     connection.execute(
         "INSERT INTO provider_model_policy(provider_id, model_id, enabled, updated_by) \
          VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT(provider_id, model_id) DO UPDATE SET \
              enabled = excluded.enabled, \
              updated_by = excluded.updated_by, \
-             updated_at = CURRENT_TIMESTAMP",
-        params![provider_id, model_id, i64::from(enabled), actor_id],
+             updated_at = datetime('now')",
+        params![provider_id, model_id, enabled, actor_id],
     )?;
     Ok(true)
 }
 
 /// Delete one decision. Returns whether a row existed.
 pub fn delete_model_policy(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     provider_id: &str,
     model_id: &str,
-) -> rusqlite::Result<bool> {
+) -> sql::Result<bool> {
     let removed = connection.execute(
         "DELETE FROM provider_model_policy WHERE provider_id = ?1 AND model_id = ?2",
         params![provider_id, model_id],
@@ -180,17 +175,17 @@ pub fn delete_model_policy(
 
 /// Insert or replace one metadata overlay scope.
 pub fn upsert_metadata(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     model_id: &str,
     provider_id: Option<&str>,
     overlay: &MetadataOverride,
     actor_id: &str,
-) -> rusqlite::Result<()> {
+) -> sql::Result<()> {
     let updated = connection.execute(
         "UPDATE model_metadata_override SET \
              display_name = ?3, context_tokens = ?4, input_tokens = ?5, \
-             output_tokens = ?6, updated_by = ?7, updated_at = CURRENT_TIMESTAMP \
-         WHERE model_id = ?1 AND provider_id IS ?2",
+             output_tokens = ?6, updated_by = ?7, updated_at = datetime('now') \
+         WHERE model_id = ?1 AND provider_id IS NOT DISTINCT FROM ?2",
         params![
             model_id,
             provider_id,
@@ -224,12 +219,12 @@ pub fn upsert_metadata(
 
 /// Delete one metadata scope. Returns whether a row existed.
 pub fn delete_metadata(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     model_id: &str,
     provider_id: Option<&str>,
-) -> rusqlite::Result<bool> {
+) -> sql::Result<bool> {
     let removed = connection.execute(
-        "DELETE FROM model_metadata_override WHERE model_id = ?1 AND provider_id IS ?2",
+        "DELETE FROM model_metadata_override WHERE model_id = ?1 AND provider_id IS NOT DISTINCT FROM ?2",
         params![model_id, provider_id],
     )?;
     Ok(removed == 1)
@@ -237,13 +232,13 @@ pub fn delete_metadata(
 
 /// Append one policy audit row. Callers run this in the mutation transaction.
 pub fn insert_audit(
-    connection: &rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     actor_id: &str,
     action: &str,
     target_kind: &str,
     target_id: &str,
     detail: Option<&str>,
-) -> rusqlite::Result<()> {
+) -> sql::Result<()> {
     connection.execute(
         "INSERT INTO routing_policy_audit(actor_id, action, target_kind, target_id, detail) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -254,9 +249,9 @@ pub fn insert_audit(
 
 /// Read the newest policy audit rows for the admin page.
 pub fn recent_audit(
-    connection: &rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     limit: i64,
-) -> rusqlite::Result<Vec<RoutingPolicyAuditRow>> {
+) -> sql::Result<Vec<RoutingPolicyAuditRow>> {
     let mut statement = connection.prepare(
         "SELECT actor_id, action, target_kind, target_id, detail, created_at \
          FROM routing_policy_audit ORDER BY created_at DESC, id DESC LIMIT ?1",

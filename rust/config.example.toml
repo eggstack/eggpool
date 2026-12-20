@@ -200,10 +200,19 @@ keepalive_timeout_s = 30
 # read guardrail is raised to the largest configured interval.
 
 [database]
+# "sqlite" (local/on-prem default) or "postgres" (single-node public
+# deployment, requires the compiled `postgres` feature). Changing the backend
+# requires a restart.
+backend = "sqlite"
 path = "usage.sqlite3"
 busy_timeout_ms = 5000
 wal = true
 synchronous = "NORMAL"
+# Bounded PostgreSQL pool capacity (1..=64; used only by the postgres backend).
+pool_max_connections = 8
+# The environment variable NAME holding the PostgreSQL connection URL.
+# The URL itself is never stored, logged, or printed by check-config.
+# url_env = "EGGPOOL_DATABASE_URL"
 # The runtime owns one read/write SQLite connection behind one serialized
 # gate, with one worker. The console's runtime page reports that as the
 # "Stats DB" card.

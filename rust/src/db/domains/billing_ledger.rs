@@ -5,8 +5,9 @@
 //! reconciliation view recomputes it instead of repairing it. Every posting is
 //! integer microdollars and idempotent on its source, so a replay writes
 //! nothing and a duplicate settlement cannot debit twice.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{Connection, OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::billing::BillingError;
 use crate::billing::ledger::valid_source;
@@ -188,7 +189,7 @@ pub const fn billing_ledger_operation_spec(operation: BillingLedgerOperation) ->
 /// the same ten facts at every call site without removing one of them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_posting(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
     bucket: Bucket,
     kind: PostingKind,
@@ -198,10 +199,12 @@ pub(crate) fn insert_posting(
     plan_id: Option<&str>,
     period_id: Option<&str>,
     actor: Option<&str>,
-) -> Result<Option<i64>, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Option<i64>, sql::Error> {
     if amount_microdollars == 0 || !valid_source(source_kind, source_id) {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+        return Err(sql::Error::InvalidQuery);
     }
+    let _ = lock_account(connection, account_id)?;
+    let _ = bucket_balance(connection, account_id, bucket)?;
     let inserted = connection.execute(
         "INSERT INTO billing_ledger_postings
          (account_id, bucket, kind, amount_microdollars, source_kind, source_id,
@@ -223,18 +226,49 @@ pub(crate) fn insert_posting(
     Ok((inserted == 1).then(|| connection.last_insert_rowid()))
 }
 
+pub(crate) fn lock_account(
+    connection: &sql::Connection<'_>,
+    account_id: &str,
+) -> Result<bool, sql::Error> {
+    let query = format!(
+        "SELECT id FROM users WHERE id = ?1{}",
+        connection.row_lock_clause()
+    );
+    Ok(connection
+        .query_row(&query, [account_id], |row| row.get::<_, String>(0))
+        .optional()?
+        .is_some())
+}
+
+pub(crate) fn lock_account_settings(
+    connection: &sql::Connection<'_>,
+    account_id: &str,
+) -> Result<(), sql::Error> {
+    let query = format!(
+        "SELECT account_id FROM billing_account_settings WHERE account_id = ?1{}",
+        connection.row_lock_clause()
+    );
+    let _: Option<String> = connection
+        .query_row(&query, [account_id], |row| row.get(0))
+        .optional()?;
+    Ok(())
+}
+
 pub(crate) fn bucket_balance(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
     bucket: Bucket,
-) -> Result<i64, tokio_rusqlite::rusqlite::Error> {
+) -> Result<i64, sql::Error> {
+    let _ = lock_account(connection, account_id)?;
+    let query = format!(
+        "SELECT balance_microdollars FROM billing_balance_cache
+         WHERE account_id = ?1 AND bucket = ?2{}",
+        connection.row_lock_clause()
+    );
     connection
-        .query_row(
-            "SELECT balance_microdollars FROM billing_balance_cache
-             WHERE account_id = ?1 AND bucket = ?2",
-            params![account_id, bucket.as_str()],
-            |row| row.get(0),
-        )
+        .query_row(&query, params![account_id, bucket.as_str()], |row| {
+            row.get(0)
+        })
         .optional()
         .map(Option::unwrap_or_default)
 }
@@ -242,10 +276,10 @@ pub(crate) fn bucket_balance(
 /// Money already committed to requests that are still in flight. Expired rows
 /// are excluded by predicate, so a crashed request cannot hold funds forever.
 pub(crate) fn active_holds(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
     bucket: Bucket,
-) -> Result<i64, tokio_rusqlite::rusqlite::Error> {
+) -> Result<i64, sql::Error> {
     let column = match bucket {
         Bucket::PlanAllowance => "plan_microdollars",
         Bucket::Prepaid => "prepaid_microdollars",
@@ -263,41 +297,51 @@ pub(crate) fn active_holds(
 /// admission transaction, so two concurrent admissions cannot spend the same
 /// microdollar.
 pub(crate) fn admission_split(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
     hold_microdollars: i64,
     default_topup_microdollars: Option<i64>,
-) -> Result<AdmissionSplit, tokio_rusqlite::rusqlite::Error> {
+) -> Result<AdmissionSplit, sql::Error> {
+    let _ = lock_account(connection, account_id)?;
+    let period_query = format!(
+        "SELECT period_id FROM billing_plan_periods
+         WHERE account_id = ?1 AND state = 'open' AND period_end > datetime('now'){}",
+        connection.row_lock_clause()
+    );
     let period: Option<String> = connection
-        .query_row(
-            "SELECT period_id FROM billing_plan_periods
-             WHERE account_id = ?1 AND state = 'open' AND period_end > datetime('now')",
-            [account_id],
-            |row| row.get(0),
-        )
+        .query_row(&period_query, [account_id], |row| row.get(0))
         .optional()?;
+    lock_account_settings(connection, account_id)?;
+    let settings_query = format!(
+        "SELECT spend_preference, spend_preference_until, auto_topup_amount_microdollars
+         FROM billing_account_settings WHERE account_id = ?1{}",
+        connection.row_lock_clause()
+    );
     let settings: Option<(Option<String>, Option<String>, Option<i64>)> = connection
-        .query_row(
-            "SELECT spend_preference, spend_preference_until, auto_topup_amount_microdollars
-             FROM billing_account_settings WHERE account_id = ?1",
-            [account_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        .query_row(&settings_query, [account_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
     let (preference, until, configured_topup) = settings.unwrap_or((None, None, None));
-    let now: String = connection.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let now: String =
+        connection.query_row("SELECT datetime('now')", sql::params![], |row| row.get(0))?;
     let spend_order = effective_spend_order(preference.as_deref(), until.as_deref(), &now);
     let overflow_enabled = preference_enables_overflow(preference.as_deref());
     let topup_hint = configured_topup.or(default_topup_microdollars);
     // An expired period stops funding admission before its expiry posting
     // lands, so this predicate is the only eligibility authority.
+    let plan_balance = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
+    let prepaid_balance = bucket_balance(connection, account_id, Bucket::Prepaid)?;
     let plan_available = match period {
-        Some(_) => bucket_balance(connection, account_id, Bucket::PlanAllowance)?
-            .saturating_sub(active_holds(connection, account_id, Bucket::PlanAllowance)?),
+        Some(_) => plan_balance.saturating_sub(active_holds(
+            connection,
+            account_id,
+            Bucket::PlanAllowance,
+        )?),
         None => 0,
     };
-    let prepaid_available = bucket_balance(connection, account_id, Bucket::Prepaid)?
-        .saturating_sub(active_holds(connection, account_id, Bucket::Prepaid)?);
+    let prepaid_available =
+        prepaid_balance.saturating_sub(active_holds(connection, account_id, Bucket::Prepaid)?);
     let mut split = split_hold(
         hold_microdollars,
         plan_available,
@@ -311,12 +355,16 @@ pub(crate) fn admission_split(
 }
 
 pub(crate) fn write_split(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
     account_id: &str,
     split: &AdmissionSplit,
     ttl_seconds: i64,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
+    let _ = lock_account(connection, account_id)?;
+    lock_account_settings(connection, account_id)?;
+    let _ = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
+    let _ = bucket_balance(connection, account_id, Bucket::Prepaid)?;
     connection.execute(
         "INSERT INTO billing_reservation_splits
          (request_id, account_id, plan_microdollars, prepaid_microdollars, period_id,
@@ -354,30 +402,31 @@ pub(crate) struct UsageOutcome {
 /// enabled at admission, and a cost above both is recorded as a shortfall on
 /// the split row rather than as a negative balance.
 pub(crate) fn settle_usage(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
     account_id: &str,
     amount_microdollars: i64,
     source_kind: &str,
     source_id: &str,
-) -> Result<Option<UsageOutcome>, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Option<UsageOutcome>, sql::Error> {
+    let _ = lock_account(connection, account_id)?;
+    let split_query = format!(
+        "SELECT account_id, plan_microdollars, prepaid_microdollars, period_id,
+                overflow_enabled, spend_order
+         FROM billing_reservation_splits WHERE request_id = ?1{}",
+        connection.row_lock_clause()
+    );
     let split: Option<(String, i64, i64, Option<String>, i64, String)> = connection
-        .query_row(
-            "SELECT account_id, plan_microdollars, prepaid_microdollars, period_id,
-                    overflow_enabled, spend_order
-             FROM billing_reservation_splits WHERE request_id = ?1",
-            [request_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
+        .query_row(&split_query, [request_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
         .optional()?;
     let Some((split_account, split_plan, split_prepaid, period_id, overflow, stored_order)) = split
     else {
@@ -386,7 +435,7 @@ pub(crate) fn settle_usage(
         return Ok(None);
     };
     if split_account != account_id || amount_microdollars < 0 {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+        return Err(sql::Error::InvalidQuery);
     }
     let spend_order = SpendOrder::parse(&stored_order).unwrap_or(SpendOrder::PlanFirst);
     let (plan_debit, prepaid_debit, remaining) = match spend_order {
@@ -460,7 +509,7 @@ pub(crate) fn settle_usage(
     }
     connection.execute(
         "UPDATE billing_reservation_splits
-         SET state = 'settled', settled_at = CURRENT_TIMESTAMP,
+         SET state = 'settled', settled_at = datetime('now'),
              shortfall_microdollars = ?2
          WHERE request_id = ?1",
         params![request_id, remaining],
@@ -477,12 +526,12 @@ pub(crate) fn settle_usage(
 /// Release one split without posting anything. A cancelled request never moved
 /// money, so releasing is the whole compensation.
 pub(crate) fn release_split(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     connection.execute(
         "UPDATE billing_reservation_splits
-         SET state = 'released', released_at = CURRENT_TIMESTAMP
+         SET state = 'released', released_at = datetime('now')
          WHERE request_id = ?1 AND state = 'active'",
         [request_id],
     )?;
@@ -508,7 +557,7 @@ pub async fn member_balance(
 ) -> Result<MemberBalance, BillingError> {
     let account_id = account_id.to_owned();
     Ok(database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let plan: i64 = connection
                 .query_row(
                     "SELECT balance_microdollars FROM billing_balance_cache
@@ -585,7 +634,7 @@ impl BillingService {
         let account_id = account_id.to_owned();
         Ok(self
             .database
-            .call(move |connection| read_spend_preference_state(connection, &account_id))
+            .sql_call(move |connection| read_spend_preference_state(connection, &account_id))
             .await?)
     }
 
@@ -613,9 +662,9 @@ impl BillingService {
 type SpendPreferenceRow = (Option<String>, Option<String>, Option<String>, String);
 
 fn read_spend_preference_state(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
-) -> Result<SpendPreferenceState, tokio_rusqlite::rusqlite::Error> {
+) -> Result<SpendPreferenceState, sql::Error> {
     let row: Option<SpendPreferenceRow> = connection
         .query_row(
             "SELECT settings.spend_preference, settings.spend_preference_until,
@@ -628,7 +677,7 @@ fn read_spend_preference_state(
         )
         .optional()?;
     let Some((preference, until, acknowledged_at, now)) = row else {
-        return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
+        return Err(sql::Error::QueryReturnedNoRows);
     };
     let effective_order = effective_spend_order(preference.as_deref(), until.as_deref(), &now);
     Ok(SpendPreferenceState {
@@ -667,17 +716,20 @@ async fn persist_spend_preference(
     let preference_value = preference.as_str().to_owned();
     let overflow_enabled = preference_enables_overflow(Some(&preference_value));
     database
-        .with_transaction(move |connection| {
-            let member: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'member')",
-                [&account_id],
-                |row| row.get(0),
-            )?;
-            if !member {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
+        .sql_transaction(move |connection| {
+            let member_query = format!(
+                "SELECT id FROM users WHERE id = ?1 AND role = 'member'{}",
+                connection.row_lock_clause()
+            );
+            let member = connection
+                .query_row(&member_query, [&account_id], |row| row.get::<_, String>(0))
+                .optional()?;
+            if member.is_none() {
+                return Err(sql::Error::QueryReturnedNoRows);
             }
+            lock_account_settings(connection, &account_id)?;
             let written_at: String =
-                connection.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+                connection.query_row("SELECT datetime('now')", sql::params![], |row| row.get(0))?;
             let until: Option<String> = if preference == SpendPreference::PrepaidFirst {
                 match minutes {
                     Some(minutes) => {
@@ -766,7 +818,7 @@ const BALANCE_ROWS_SQL: &str = "SELECT u.id, u.username,
         COALESCE(prepaid.balance_microdollars, 0),
         (SELECT period_end FROM billing_plan_periods
           WHERE account_id = u.id AND state = 'open'),
-        COALESCE(settings.overflow_enabled, 1),
+        COALESCE(settings.overflow_enabled, TRUE),
         COALESCE((SELECT SUM(amount_microdollars) FROM billing_ledger_postings
                    WHERE account_id = u.id AND bucket = 'plan_allowance'), 0),
         COALESCE((SELECT SUM(amount_microdollars) FROM billing_ledger_postings
@@ -787,7 +839,7 @@ pub async fn balances(
 ) -> Result<Vec<AccountBalanceRow>, BillingError> {
     let limit = i64::from(limit.clamp(1, 500));
     Ok(database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(BALANCE_ROWS_SQL)?;
             let rows = statement
                 .query_map([limit], |row| {
@@ -824,7 +876,7 @@ pub struct ReconciliationRow {
 
 pub async fn reconciliation(database: &Database) -> Result<Vec<ReconciliationRow>, BillingError> {
     Ok(database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT account_id, bucket, SUM(cached), SUM(posted) FROM (
                      SELECT account_id, bucket, balance_microdollars AS cached, 0 AS posted
@@ -837,7 +889,7 @@ pub async fn reconciliation(database: &Database) -> Result<Vec<ReconciliationRow
                  ORDER BY account_id, bucket",
             )?;
             let rows = statement
-                .query_map([], |row| {
+                .query_map(sql::params![], |row| {
                     let cached: i64 = row.get(2)?;
                     let posted: i64 = row.get(3)?;
                     Ok(ReconciliationRow {
@@ -871,7 +923,7 @@ pub async fn posting_history(
     let account_id = account_id.to_owned();
     let limit = i64::from(limit.clamp(1, 200));
     Ok(database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT bucket, kind, amount_microdollars, created_at
                  FROM billing_ledger_postings WHERE account_id = ?1
@@ -958,7 +1010,10 @@ pub async fn open_plan_period(
     let period_end = period_end.to_owned();
     let rail_reference = rail_reference.map(str::to_owned);
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            if !lock_account(connection, &account_id)? {
+                return Ok(Err(BillingError::UnknownAccountOrPlan));
+            }
             let plan: Option<(i64, i64, Option<i64>)> = connection
                 .query_row(
                     "SELECT price_microdollars, grant_microdollars, grant_multiplier_bps
@@ -975,15 +1030,17 @@ pub async fn open_plan_period(
                 Err(error) => return Ok(Err(error)),
             };
             if let Some(reference) = rail_reference.as_deref() {
+                let existing_query = format!(
+                    "SELECT amount_microdollars, COALESCE(period_id, '')
+                     FROM billing_ledger_postings
+                     WHERE source_kind = 'payment' AND source_id = ?1
+                       AND bucket = 'plan_allowance' AND kind = 'grant'{}",
+                    connection.row_lock_clause()
+                );
                 let existing: Option<(i64, String)> = connection
-                    .query_row(
-                        "SELECT amount_microdollars, COALESCE(period_id, '')
-                         FROM billing_ledger_postings
-                         WHERE source_kind = 'payment' AND source_id = ?1
-                           AND bucket = 'plan_allowance' AND kind = 'grant'",
-                        [reference],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
+                    .query_row(&existing_query, [reference], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
                     .optional()?;
                 if let Some((amount, period_id)) = existing {
                     if amount == grant {
@@ -1011,11 +1068,12 @@ pub async fn open_plan_period(
                 Ok(id) => id,
                 Err(error) => return Ok(Err(error)),
             };
-            connection.execute(
+            let inserted = connection.execute(
                 "INSERT INTO billing_plan_periods
                  (period_id, account_id, plan_id, grant_microdollars, price_microdollars,
                   multiplier_bps, period_start, period_end, state, rail_reference, created_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10)
+                 ON CONFLICT DO NOTHING",
                 params![
                     period_id,
                     account_id,
@@ -1029,6 +1087,31 @@ pub async fn open_plan_period(
                     actor,
                 ],
             )?;
+            if inserted != 1 {
+                if let Some(reference) = rail_reference.as_deref() {
+                    let replay: Option<(i64, String)> = connection
+                        .query_row(
+                            "SELECT amount_microdollars, COALESCE(period_id, '')
+                             FROM billing_ledger_postings
+                             WHERE source_kind = 'payment' AND source_id = ?1
+                               AND bucket = 'plan_allowance' AND kind = 'grant'",
+                            [reference],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((amount, existing_period_id)) = replay {
+                        if amount == grant {
+                            return Ok(Ok(PlanGrantOutcome {
+                                period_id: existing_period_id,
+                                grant_microdollars: grant,
+                                replayed: true,
+                            }));
+                        }
+                        return Ok(Err(BillingError::GrantConflict));
+                    }
+                }
+                return Ok(Err(BillingError::PeriodAlreadyOpen));
+            }
             let (source_kind, source_id) = match rail_reference.as_deref() {
                 Some(reference) => ("payment", reference),
                 None => ("period", period_id.as_str()),
@@ -1047,7 +1130,7 @@ pub async fn open_plan_period(
             )?;
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-                 VALUES (?1, 'billing_plan_grant', 'billing_plan_period', ?2, CURRENT_TIMESTAMP)",
+                 VALUES (?1, 'billing_plan_grant', 'billing_plan_period', ?2, datetime('now'))",
                 params![actor, period_id],
             )?;
             Ok(Ok(PlanGrantOutcome {
@@ -1082,7 +1165,7 @@ pub async fn apply_adjustment(
     let actor = actor.to_owned();
     let reason = reason.trim().to_owned();
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let balance = bucket_balance(connection, &account_id, bucket)?;
             if amount_microdollars < 0 && balance.saturating_add(amount_microdollars) < 0 {
                 return Ok(Err(BillingError::BalanceFloor));
@@ -1106,7 +1189,7 @@ pub async fn apply_adjustment(
             let note = if reason.is_empty() { source_id } else { reason };
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-                 VALUES (?1, 'billing_ledger_adjustment', 'billing_account', ?2, CURRENT_TIMESTAMP)",
+                 VALUES (?1, 'billing_ledger_adjustment', 'billing_account', ?2, datetime('now'))",
                 params![actor, note],
             )?;
             Ok(Ok(()))
@@ -1120,20 +1203,43 @@ pub async fn apply_adjustment(
 pub async fn expire_due_periods(database: &Database, limit: u32) -> Result<u32, BillingError> {
     let limit = i64::from(limit.clamp(1, 256));
     Ok(database
-        .with_transaction(move |connection| {
-            let due: Vec<(String, String, i64)> = {
+        .sql_transaction(move |connection| {
+            let due_ids: Vec<String> = {
                 let mut statement = connection.prepare(
-                    "SELECT period_id, account_id, grant_microdollars
-                     FROM billing_plan_periods
+                    "SELECT period_id FROM billing_plan_periods
                      WHERE state = 'open' AND period_end <= datetime('now')
                      ORDER BY period_end LIMIT ?1",
                 )?;
                 statement
-                    .query_map([limit], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .query_map([limit], |row| row.get(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
             let mut expired = 0_u32;
-            for (period_id, account_id, grant) in due {
+            for period_id in due_ids {
+                let account_id: Option<String> = connection
+                    .query_row(
+                        "SELECT account_id FROM billing_plan_periods WHERE period_id = ?1",
+                        [&period_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(account_id) = account_id else {
+                    continue;
+                };
+                if !lock_account(connection, &account_id)? {
+                    continue;
+                }
+                let period_query = format!(
+                    "SELECT grant_microdollars FROM billing_plan_periods
+                     WHERE period_id = ?1 AND state = 'open' AND period_end <= datetime('now'){}",
+                    connection.row_lock_clause()
+                );
+                let grant: Option<i64> = connection
+                    .query_row(&period_query, [&period_id], |row| row.get(0))
+                    .optional()?;
+                let Some(grant) = grant else {
+                    continue;
+                };
                 let used: i64 = connection.query_row(
                     "SELECT COALESCE(-SUM(amount_microdollars), 0)
                      FROM billing_ledger_postings
@@ -1159,12 +1265,15 @@ pub async fn expire_due_periods(database: &Database, limit: u32) -> Result<u32, 
                         None,
                     )?;
                 }
-                connection.execute(
+                let changed = connection.execute(
                     "UPDATE billing_plan_periods SET state = 'expired'
-                     WHERE period_id = ?1 AND state = 'open'",
+                     WHERE period_id = ?1 AND state = 'open'
+                       AND period_end <= datetime('now')",
                     [&period_id],
                 )?;
-                expired += 1;
+                if changed == 1 {
+                    expired += 1;
+                }
             }
             Ok(expired)
         })

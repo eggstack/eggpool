@@ -2,6 +2,8 @@
 
 #[cfg(feature = "qualification-dedicated-checkpointer")]
 use std::sync::Mutex;
+#[cfg(feature = "postgres")]
+use std::sync::atomic::AtomicU8;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,6 +18,12 @@ use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio_rusqlite::{Connection as AsyncConnection, Error as AsyncSqliteError};
 
+#[cfg(feature = "postgres")]
+use super::postgres::{PostgresLease, PostgresPool};
+use super::sql::{self, OptionalExtension as SqlOptionalExtension};
+use crate::config::DatabaseBackend;
+use crate::db::contract::{BackendKind, PersistenceCapabilities};
+
 #[cfg(test)]
 use crate::db::domains::retention::{
     REQUEST_RETIREMENT_ID_COLUMN, REQUEST_RETIREMENT_ORDER, REQUEST_RETIREMENT_PREDICATE,
@@ -26,16 +34,18 @@ use crate::db::domains::retention::{
 type SqliteConnection = tokio_rusqlite::rusqlite::Connection;
 type SqliteError = tokio_rusqlite::rusqlite::Error;
 
-use tokio_rusqlite::rusqlite::OptionalExtension;
-
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
+    pub backend: DatabaseBackend,
     pub path: String,
     pub busy_timeout_ms: u32,
     pub wal: bool,
     pub synchronous: String,
     pub read_only: bool,
     pub journal_size_limit: Option<u64>,
+    /// The environment variable name holding the PostgreSQL connection URL.
+    pub url_env: Option<String>,
+    pub pool_max_connections: u32,
 }
 
 /// Bounded, generation-selected retention work.  Each loop iteration uses a
@@ -76,12 +86,15 @@ pub struct RetentionCleanupReport {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
+            backend: DatabaseBackend::Sqlite,
             path: ":memory:".to_owned(),
             busy_timeout_ms: 5_000,
             wal: true,
             synchronous: "NORMAL".to_owned(),
             read_only: false,
             journal_size_limit: None,
+            url_env: None,
+            pool_max_connections: 8,
         }
     }
 }
@@ -89,12 +102,15 @@ impl Default for DatabaseConfig {
 impl From<&crate::config::DatabaseConfig> for DatabaseConfig {
     fn from(config: &crate::config::DatabaseConfig) -> Self {
         Self {
+            backend: config.backend,
             path: config.path.clone(),
             busy_timeout_ms: config.busy_timeout_ms,
             wal: config.wal,
             synchronous: config.synchronous.clone(),
             read_only: false,
             journal_size_limit: config.journal_size_limit,
+            url_env: config.url_env.clone(),
+            pool_max_connections: config.pool_max_connections,
         }
     }
 }
@@ -153,8 +169,28 @@ pub enum DatabaseError {
     },
     #[error("database schema requires migrations but is read-only")]
     ReadOnlyMigration,
+    #[error("database migration failed: {detail}")]
+    MigrationFailed { detail: String },
     #[error("database worker semaphore closed")]
     WorkerClosed,
+    #[error("database query failed during {operation}: {source}")]
+    Query {
+        operation: String,
+        #[source]
+        source: Box<sql::Error>,
+    },
+    #[error("database backend busy during {operation} after {busy_timeout_ms} ms: {detail}")]
+    BackendBusy {
+        operation: String,
+        busy_timeout_ms: u32,
+        detail: String,
+    },
+    #[error("database backend unavailable during {operation}: {detail}")]
+    Unavailable { operation: String, detail: String },
+    #[error("database backend does not support required capability: {capability}")]
+    UnsupportedCapability { capability: &'static str },
+    #[error("database configuration is invalid: {detail}")]
+    Configuration { detail: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -290,7 +326,9 @@ impl CheckpointMaintenanceStats {
 }
 
 struct DatabaseInner {
-    connection: AsyncConnection,
+    connection: Option<AsyncConnection>,
+    #[cfg(feature = "postgres")]
+    postgres: Option<Arc<PostgresPool>>,
     gate: Arc<Semaphore>,
     closed: AtomicBool,
     physical_closed: AtomicBool,
@@ -463,24 +501,50 @@ impl Database {
                 detail: "worker I/O attribution is supported only on Linux".to_owned(),
             });
         }
-        let connection = if config.read_only && config.path != ":memory:" {
-            let uri = format!("file:{}?mode=ro", percent_encode_path(&config.path));
-            AsyncConnection::open_with_flags(
-                uri,
-                tokio_rusqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | tokio_rusqlite::rusqlite::OpenFlags::SQLITE_OPEN_URI,
-            )
-            .await
-        } else if config.path == ":memory:" {
-            AsyncConnection::open_in_memory().await
-        } else {
-            AsyncConnection::open(&config.path).await
+        if config.backend == DatabaseBackend::Postgres
+            && (dedicated_enabled || persist_journal_candidate || worker_io_attribution)
+        {
+            return Err(DatabaseError::UnsupportedCapability {
+                capability: "sqlite-only qualification mode",
+            });
         }
-        .map_err(|source| map_sqlite("open", config.busy_timeout_ms, source))?;
+        #[cfg(feature = "postgres")]
+        let postgres = match config.backend {
+            DatabaseBackend::Sqlite => None,
+            DatabaseBackend::Postgres => Some(PostgresPool::open(&config).await?),
+        };
+        #[cfg(not(feature = "postgres"))]
+        if config.backend == DatabaseBackend::Postgres {
+            return Err(DatabaseError::UnsupportedCapability {
+                capability: "postgres feature",
+            });
+        }
+        let connection = if config.backend == DatabaseBackend::Postgres {
+            None
+        } else {
+            Some(
+                if config.read_only && config.path != ":memory:" {
+                    let uri = format!("file:{}?mode=ro", percent_encode_path(&config.path));
+                    AsyncConnection::open_with_flags(
+                        uri,
+                        tokio_rusqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | tokio_rusqlite::rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                    )
+                    .await
+                } else if config.path == ":memory:" {
+                    AsyncConnection::open_in_memory().await
+                } else {
+                    AsyncConnection::open(&config.path).await
+                }
+                .map_err(|source| map_sqlite("open", config.busy_timeout_ms, source))?,
+            )
+        };
 
         let database = Self {
             inner: Arc::new(DatabaseInner {
                 connection,
+                #[cfg(feature = "postgres")]
+                postgres,
                 gate: Arc::new(Semaphore::new(1)),
                 closed: AtomicBool::new(false),
                 physical_closed: AtomicBool::new(false),
@@ -523,7 +587,10 @@ impl Database {
             return Err(error);
         }
         #[cfg(feature = "qualification-dedicated-checkpointer")]
-        if dedicated_enabled && let Err(error) = database.open_dedicated_checkpointer().await {
+        if database.backend() == BackendKind::Sqlite
+            && dedicated_enabled
+            && let Err(error) = database.open_dedicated_checkpointer().await
+        {
             let _ = database.close().await;
             return Err(error);
         }
@@ -532,6 +599,71 @@ impl Database {
 
     pub fn config(&self) -> &DatabaseConfig {
         &self.inner.config
+    }
+
+    /// The selected persistence backend for this opened database.
+    pub fn backend(&self) -> BackendKind {
+        match self.inner.config.backend {
+            DatabaseBackend::Sqlite => BackendKind::Sqlite,
+            DatabaseBackend::Postgres => BackendKind::PostgreSql,
+        }
+    }
+
+    /// The capabilities visible to domain callers for this backend.
+    pub fn capabilities(&self) -> PersistenceCapabilities {
+        match self.backend() {
+            BackendKind::Sqlite => PersistenceCapabilities::sqlite(),
+            BackendKind::PostgreSql => PersistenceCapabilities::postgresql(),
+        }
+    }
+
+    fn sqlite_connection(&self) -> Result<AsyncConnection, DatabaseError> {
+        self.inner
+            .connection
+            .clone()
+            .ok_or(DatabaseError::UnsupportedCapability {
+                capability: "sqlite connection",
+            })
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn postgres_lease(
+        &self,
+        operation: &str,
+    ) -> Result<PostgresLease, DatabaseError> {
+        let pool = self.postgres_pool()?;
+        pool.acquire(operation).await
+    }
+
+    #[cfg(feature = "postgres")]
+    fn postgres_pool(&self) -> Result<Arc<PostgresPool>, DatabaseError> {
+        self.inner
+            .postgres
+            .clone()
+            .ok_or(DatabaseError::UnsupportedCapability {
+                capability: "postgres backend",
+            })
+    }
+
+    fn record_sql_call(&self, kind: Option<ReadKind>) {
+        self.inner.calls.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            Some(ReadKind::Admission) => {
+                self.inner.admission_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ReadKind::Credential) => {
+                self.inner.credential_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ReadKind::CredentialAdmission) => {
+                self.inner
+                    .credential_admission_reads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ReadKind::Session) => {
+                self.inner.session_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
     }
 
     pub fn stats(&self) -> DatabaseStats {
@@ -665,6 +797,17 @@ impl Database {
     }
 
     pub async fn close(&self) -> Result<(), DatabaseError> {
+        if self.backend() == BackendKind::PostgreSql {
+            self.inner.closed.store(true, Ordering::Release);
+            if self.inner.physical_closed.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
+            #[cfg(feature = "postgres")]
+            if let Some(pool) = self.inner.postgres.as_ref() {
+                pool.close();
+            }
+            return Ok(());
+        }
         let permit = self
             .inner
             .gate
@@ -679,13 +822,8 @@ impl Database {
         }
         #[cfg(feature = "qualification-dedicated-checkpointer")]
         let dedicated_result = self.close_dedicated_checkpointer().await;
-        let result = self
-            .inner
-            .connection
-            .clone()
-            .close()
-            .await
-            .map_err(|error| match error {
+        let result = match self.sqlite_connection() {
+            Ok(connection) => connection.close().await.map_err(|error| match error {
                 AsyncSqliteError::Close((_, source)) => {
                     map_sqlite("close", self.inner.config.busy_timeout_ms, source)
                 }
@@ -694,7 +832,9 @@ impl Database {
                     map_sqlite("close", self.inner.config.busy_timeout_ms, source)
                 }
                 _ => DatabaseError::WorkerClosed,
-            });
+            }),
+            Err(error) => Err(error),
+        };
         drop(permit);
         #[cfg(feature = "qualification-dedicated-checkpointer")]
         dedicated_result?;
@@ -753,9 +893,8 @@ impl Database {
             }
             None => {}
         }
-        let result = self
-            .inner
-            .connection
+        let connection = self.sqlite_connection()?;
+        let result = connection
             .call(move |connection| {
                 let result = operation(connection);
                 drop(permit);
@@ -778,18 +917,6 @@ impl Database {
     {
         self.with_transaction_kind(TransactionKind::Other, operation)
             .await
-    }
-
-    pub(crate) async fn with_named_transaction<F, R>(
-        &self,
-        kind: TransactionKind,
-        operation: F,
-    ) -> Result<R, DatabaseError>
-    where
-        F: FnOnce(&mut SqliteConnection) -> Result<R, SqliteError> + Send + 'static,
-        R: Send + 'static,
-    {
-        self.with_transaction_kind(kind, operation).await
     }
 
     async fn with_transaction_kind<F, R>(
@@ -822,9 +949,8 @@ impl Database {
         let qualification = worker_io_attribution.then(|| Arc::clone(&self.inner.qualification));
         #[cfg(feature = "qualification-db-diagnostics")]
         let call_started_at = Instant::now();
-        let result = self
-            .inner
-            .connection
+        let connection = self.sqlite_connection()?;
+        let result = connection
             .call(move |connection| {
                 // tokio-rusqlite queues this closure independently of the
                 // caller's future. Keep the serialization gate with the
@@ -1098,6 +1224,228 @@ impl Database {
         }
     }
 
+    /// Execute one closure against the backend-neutral SQL facade.
+    ///
+    /// SQLite runs the closure on its serialized worker connection.
+    /// PostgreSQL leases one bounded connection and runs the same closure on
+    /// a blocking thread while the async driver connection task stays on the
+    /// current-thread runtime.
+    pub async fn sql_call<F, R>(&self, operation: F) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.sql_call_inner(None, operation).await
+    }
+
+    /// One SQL call whose read kind is counted.
+    pub async fn sql_call_with_read_kind<F, R>(
+        &self,
+        kind: ReadKind,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.sql_call_inner(Some(kind), operation).await
+    }
+
+    async fn sql_call_inner<F, R>(
+        &self,
+        kind: Option<ReadKind>,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        match self.inner.config.backend {
+            DatabaseBackend::Sqlite => {
+                let permit = self.acquire_permit().await?;
+                self.record_sql_call(kind);
+                let connection = self.sqlite_connection()?;
+                let captured: Arc<std::sync::Mutex<Option<sql::Error>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let capture = Arc::clone(&captured);
+                let timeout = self.inner.config.busy_timeout_ms;
+                let result = connection
+                    .call(move |connection| {
+                        let mut sql_connection = sql::Connection::Sqlite(connection);
+                        let outcome = operation(&mut sql_connection);
+                        drop(permit);
+                        match outcome {
+                            Ok(value) => Ok(value),
+                            Err(error) => {
+                                *capture.lock().unwrap_or_else(|error| error.into_inner()) =
+                                    Some(error);
+                                Err(tokio_rusqlite::rusqlite::Error::InvalidQuery)
+                            }
+                        }
+                    })
+                    .await;
+                match result {
+                    Ok(value) => Ok(value),
+                    Err(AsyncSqliteError::ConnectionClosed) => Err(DatabaseError::Closed),
+                    Err(AsyncSqliteError::Close((_, source)) | AsyncSqliteError::Error(source)) => {
+                        if let Some(error) = captured
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take()
+                        {
+                            Err(map_sql_error(timeout, "query", error))
+                        } else {
+                            Err(map_sqlite("query", timeout, source))
+                        }
+                    }
+                    Err(_) => Err(DatabaseError::WorkerClosed),
+                }
+            }
+            DatabaseBackend::Postgres => {
+                #[cfg(not(feature = "postgres"))]
+                {
+                    let _ = (kind, operation);
+                    Err(DatabaseError::UnsupportedCapability {
+                        capability: "postgres feature",
+                    })
+                }
+                #[cfg(feature = "postgres")]
+                {
+                    Box::pin(async move {
+                        self.record_sql_call(kind);
+                        let pool = self.postgres_pool()?;
+                        // The lease moves into the blocking closure: dropping
+                        // this future must not return the connection to the
+                        // pool while the query is still running.
+                        let lease = pool.acquire("query").await?;
+                        let handle = tokio::runtime::Handle::current();
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            let session = sql::PgSession::new(lease.client(), handle);
+                            let mut sql_connection = sql::Connection::Postgres(&session);
+                            operation(&mut sql_connection)
+                        })
+                        .await
+                        .map_err(|_| DatabaseError::WorkerClosed)?;
+                        outcome.map_err(|error| map_sql_error(0, "query", error))
+                    })
+                    .await
+                }
+            }
+        }
+    }
+
+    /// Execute one closure inside a database transaction against the
+    /// backend-neutral SQL facade.
+    pub async fn sql_transaction<F, R>(&self, operation: F) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.sql_with_named_transaction(TransactionKind::Other, operation)
+            .await
+    }
+
+    pub(crate) async fn sql_with_named_transaction<F, R>(
+        &self,
+        kind: TransactionKind,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        match self.inner.config.backend {
+            DatabaseBackend::Sqlite => {
+                let captured: Arc<std::sync::Mutex<Option<sql::Error>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let capture = Arc::clone(&captured);
+                let timeout = self.inner.config.busy_timeout_ms;
+                let result = self
+                    .with_transaction_kind(kind, move |connection| {
+                        let mut sql_connection = sql::Connection::Sqlite(connection);
+                        match operation(&mut sql_connection) {
+                            Ok(value) => Ok(value),
+                            Err(error) => {
+                                *capture.lock().unwrap_or_else(|error| error.into_inner()) =
+                                    Some(error);
+                                Err(tokio_rusqlite::rusqlite::Error::InvalidQuery)
+                            }
+                        }
+                    })
+                    .await;
+                match result {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        if let Some(sql_error) = captured
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take()
+                        {
+                            Err(map_sql_error(timeout, "transaction", sql_error))
+                        } else {
+                            Err(error)
+                        }
+                    }
+                }
+            }
+            DatabaseBackend::Postgres => {
+                #[cfg(not(feature = "postgres"))]
+                {
+                    let _ = (kind, operation);
+                    Err(DatabaseError::UnsupportedCapability {
+                        capability: "postgres feature",
+                    })
+                }
+                #[cfg(feature = "postgres")]
+                {
+                    Box::pin(async move {
+                        let _ = kind;
+                        self.inner.calls.fetch_add(1, Ordering::Relaxed);
+                        self.inner.transactions.fetch_add(1, Ordering::Relaxed);
+                        let pool = self.postgres_pool()?;
+                        // The lease and the BEGIN/COMMIT/ROLLBACK work all
+                        // live in the blocking closure. A dropped future sets
+                        // `cancelled`; the closure then rolls back instead of
+                        // committing and only returns the connection after
+                        // the rollback completes.
+                        let lease = pool.acquire("transaction").await?;
+                        let handle = tokio::runtime::Handle::current();
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        let mut cancellation = PostgresCancellation::new(Arc::clone(&cancelled));
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            let mut transaction = PostgresTransactionGuard::new(lease, handle);
+                            transaction.begin()?;
+                            let result = {
+                                let session = transaction.session();
+                                let mut sql_connection = sql::Connection::Postgres(&session);
+                                operation(&mut sql_connection)
+                            };
+                            if cancelled.load(Ordering::Acquire) {
+                                let _ = transaction.rollback();
+                                return Err(sql::Error::Closed);
+                            }
+                            match result {
+                                Ok(value) => {
+                                    transaction.commit()?;
+                                    Ok(value)
+                                }
+                                Err(error) => {
+                                    let _ = transaction.rollback();
+                                    Err(error)
+                                }
+                            }
+                        })
+                        .await
+                        .map_err(|_| DatabaseError::WorkerClosed)?;
+                        cancellation.disarm();
+                        outcome.map_err(|error| map_sql_error(0, "transaction", error))
+                    })
+                    .await
+                }
+            }
+        }
+    }
+
     /// Begin a transaction whose lifetime is controlled by the caller.
     ///
     /// The connection gate remains held until `commit` or `rollback`.  This
@@ -1117,43 +1465,102 @@ impl Database {
     where
         F: FnOnce() + Send + 'static,
     {
-        if self.inner.config.read_only {
-            return Err(DatabaseError::ReadOnly);
-        }
-        let permit = self.acquire_permit().await?;
-        self.inner.calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.transactions.fetch_add(1, Ordering::Relaxed);
-        let timeout = self.inner.config.busy_timeout_ms;
-        let database = self.clone();
         let runtime = tokio::runtime::Handle::current();
-        match self
-            .inner
-            .connection
-            .clone()
-            .call(move |connection| {
-                connection.execute_batch("BEGIN IMMEDIATE")?;
-                after_begin();
-                Ok(DatabaseTransaction {
-                    database,
-                    permit: Some(permit),
-                    runtime,
-                    finished: false,
-                })
-            })
-            .await
-        {
-            Ok(transaction) => Ok(transaction),
-            Err(error) => Err(match error {
-                AsyncSqliteError::ConnectionClosed => DatabaseError::Closed,
-                AsyncSqliteError::Close((_, source)) | AsyncSqliteError::Error(source) => {
-                    map_sqlite("begin transaction", timeout, source)
+        match self.inner.config.backend {
+            DatabaseBackend::Sqlite => {
+                if self.inner.config.read_only {
+                    return Err(DatabaseError::ReadOnly);
                 }
-                _ => DatabaseError::WorkerClosed,
-            }),
+                let permit = self.acquire_permit().await?;
+                self.inner.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.transactions.fetch_add(1, Ordering::Relaxed);
+                let timeout = self.inner.config.busy_timeout_ms;
+                let database = self.clone();
+                let connection = self.sqlite_connection()?;
+                match connection
+                    .call(move |connection| {
+                        connection.execute_batch("BEGIN IMMEDIATE")?;
+                        after_begin();
+                        Ok(DatabaseTransaction {
+                            database,
+                            state: TransactionState::Sqlite {
+                                permit: Some(permit),
+                            },
+                            runtime,
+                            finished: false,
+                        })
+                    })
+                    .await
+                {
+                    Ok(transaction) => Ok(transaction),
+                    Err(error) => Err(match error {
+                        AsyncSqliteError::ConnectionClosed => DatabaseError::Closed,
+                        AsyncSqliteError::Close((_, source)) | AsyncSqliteError::Error(source) => {
+                            map_sqlite("begin transaction", timeout, source)
+                        }
+                        _ => DatabaseError::WorkerClosed,
+                    }),
+                }
+            }
+            DatabaseBackend::Postgres => {
+                #[cfg(not(feature = "postgres"))]
+                {
+                    let _ = after_begin;
+                    Err(DatabaseError::UnsupportedCapability {
+                        capability: "postgres feature",
+                    })
+                }
+                #[cfg(feature = "postgres")]
+                {
+                    Box::pin(async move {
+                        self.inner.calls.fetch_add(1, Ordering::Relaxed);
+                        self.inner.transactions.fetch_add(1, Ordering::Relaxed);
+                        let pool = self.postgres_pool()?;
+                        // The lease belongs to the blocking closure from
+                        // BEGIN through the handoff. If this future is
+                        // dropped, the closure rolls back before the lease
+                        // can return an open transaction to the pool.
+                        let lease = pool.acquire("begin transaction").await?;
+                        let handle = runtime.clone();
+                        let database = self.clone();
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        let mut cancellation = PostgresCancellation::new(Arc::clone(&cancelled));
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            let mut transaction =
+                                PostgresTransactionGuard::new(lease, handle.clone());
+                            transaction.begin()?;
+                            after_begin();
+                            if cancelled.load(Ordering::Acquire) {
+                                let _ = transaction.rollback();
+                                return Err(sql::Error::Closed);
+                            }
+                            let lease = transaction.take_lease();
+                            Ok(DatabaseTransaction {
+                                database,
+                                state: TransactionState::Postgres {
+                                    inner: PostgresTransaction::new(lease),
+                                },
+                                runtime: handle,
+                                finished: false,
+                            })
+                        })
+                        .await
+                        .map_err(|_| DatabaseError::WorkerClosed)?;
+                        cancellation.disarm();
+                        outcome.map_err(|error| map_sql_error(0, "begin transaction", error))
+                    })
+                    .await
+                }
+            }
         }
     }
 
     pub async fn quick_check(&self) -> Result<(), DatabaseError> {
+        if self.backend() == BackendKind::PostgreSql {
+            return Err(DatabaseError::UnsupportedCapability {
+                capability: "sqlite maintenance",
+            });
+        }
         let checks = self
             .call(|connection| {
                 let mut statement = connection.prepare("PRAGMA quick_check")?;
@@ -1175,6 +1582,11 @@ impl Database {
     /// SQLite returns checkpoint counters; the supervisor intentionally keeps
     /// only the success/failure category and does not retain database detail.
     pub async fn checkpoint(&self) -> Result<(), DatabaseError> {
+        if self.backend() == BackendKind::PostgreSql {
+            return Err(DatabaseError::UnsupportedCapability {
+                capability: "sqlite maintenance",
+            });
+        }
         self.call(|connection| {
             run_passive_checkpoint(connection)?;
             Ok(())
@@ -1191,6 +1603,11 @@ impl Database {
         policy: CheckpointMaintenancePolicy,
         observed_transactions: &AtomicU64,
     ) -> Result<CheckpointMaintenanceOutcome, DatabaseError> {
+        if self.backend() == BackendKind::PostgreSql {
+            return Err(DatabaseError::UnsupportedCapability {
+                capability: "sqlite maintenance",
+            });
+        }
         #[cfg(feature = "qualification-persist-journal")]
         if self.inner.persist_journal_candidate {
             return Ok(CheckpointMaintenanceOutcome::NotApplicable);
@@ -1227,9 +1644,8 @@ impl Database {
         };
         self.inner.calls.fetch_add(1, Ordering::Relaxed);
         let soft = policy.soft_wal_frames;
-        let inspected = self
-            .inner
-            .connection
+        let connection = self.sqlite_connection()?;
+        let inspected = connection
             .call(move |connection| {
                 let progress = query_wal_progress(connection)?;
                 if progress.busy {
@@ -1466,6 +1882,11 @@ impl Database {
     /// The serialized gate prevents this from racing another operation, while
     /// SQLite's configured busy timeout keeps contention bounded.
     pub async fn vacuum(&self) -> Result<(), DatabaseError> {
+        if self.backend() == BackendKind::PostgreSql {
+            return Err(DatabaseError::UnsupportedCapability {
+                capability: "sqlite maintenance",
+            });
+        }
         self.call(|connection| {
             connection.execute_batch("VACUUM")?;
             Ok(())
@@ -1478,6 +1899,11 @@ impl Database {
     /// so the source connection remains under the same serialized gate as all
     /// other database operations.
     pub async fn backup_to(&self, destination: std::path::PathBuf) -> Result<(), DatabaseError> {
+        if self.backend() == BackendKind::PostgreSql {
+            return Err(DatabaseError::UnsupportedCapability {
+                capability: "sqlite maintenance",
+            });
+        }
         self.call(move |source| {
             let mut target = tokio_rusqlite::rusqlite::Connection::open(destination)?;
             let backup = tokio_rusqlite::rusqlite::backup::Backup::new(source, &mut target)?;
@@ -1502,11 +1928,11 @@ impl Database {
     /// It never counts the table, so the projection stays cheap on a store
     /// that holds a long request history.
     pub async fn oldest_retained_request_at(&self) -> Result<Option<String>, DatabaseError> {
-        self.call(|connection| {
+        self.sql_call(|connection| {
             connection
                 .query_row(
                     "SELECT started_at FROM requests ORDER BY started_at LIMIT 1",
-                    [],
+                    sql::params![],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
@@ -1515,6 +1941,11 @@ impl Database {
     }
 
     async fn configure(&self) -> Result<(), DatabaseError> {
+        if self.backend() == BackendKind::PostgreSql {
+            // PostgreSQL observes its own transaction, locking, and isolation
+            // semantics; SQLite's pragmas stay inert under this backend.
+            return Ok(());
+        }
         #[cfg(feature = "qualification-db-diagnostics")]
         validate_qualification_checkpoint_overrides()?;
         let config = self.inner.config.clone();
@@ -2034,20 +2465,319 @@ fn elapsed_us(started_at: Instant) -> u64 {
     started_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
 }
 
-/// A caller-controlled SQLite transaction.  It is deliberately not a general
-/// transaction abstraction: it exists to keep the runtime acceptance gate and
-/// the durable config-derived state under one explicit owner.
+/// Armed while a PostgreSQL blocking operation is awaited from an async
+/// future. Dropping the future sets the flag so the blocking closure rolls
+/// back instead of committing, and the lease stays with the closure until
+/// that rollback finishes.
+#[cfg(feature = "postgres")]
+pub(crate) struct PostgresCancellation {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresCancellation {
+    pub(crate) fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for PostgresCancellation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostgresTransactionPhase {
+    Open,
+    Committing,
+    Committed,
+    RollingBack,
+    RolledBack,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresTransactionPhase {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Committing => 1,
+            Self::Committed => 2,
+            Self::RollingBack => 3,
+            Self::RolledBack => 4,
+        }
+    }
+
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Committing,
+            2 => Self::Committed,
+            3 => Self::RollingBack,
+            4 => Self::RolledBack,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// Shared ownership of the single PostgreSQL connection held by an open
+/// `DatabaseTransaction`.
+///
+/// Every operation moves the lease into its blocking closure, so a dropped
+/// async future cannot return the connection to the pool while the
+/// statement (or a transaction command) is still running. The async gate
+/// serializes operations on the connection, and the phase makes the
+/// commit/cancel/drop decision linearizable.
+#[cfg(feature = "postgres")]
+struct PostgresTransaction {
+    lease: std::sync::Mutex<Option<PostgresLease>>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    phase: AtomicU8,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresTransaction {
+    fn new(lease: PostgresLease) -> Arc<Self> {
+        Arc::new(Self {
+            lease: std::sync::Mutex::new(Some(lease)),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            phase: AtomicU8::new(PostgresTransactionPhase::Open.as_u8()),
+        })
+    }
+
+    fn phase(&self) -> PostgresTransactionPhase {
+        PostgresTransactionPhase::from_u8(self.phase.load(Ordering::Acquire))
+    }
+
+    fn transition(&self, from: PostgresTransactionPhase, to: PostgresTransactionPhase) -> bool {
+        self.phase
+            .compare_exchange(
+                from.as_u8(),
+                to.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn take_lease(&self) -> Option<PostgresLease> {
+        self.lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    fn return_lease(&self, lease: PostgresLease) {
+        let mut slot = self.lease.lock().unwrap_or_else(|error| error.into_inner());
+        if slot.is_none() {
+            *slot = Some(lease);
+        }
+    }
+}
+
+/// A blocking-scoped guard that owns a lease and an outside transaction.
+///
+/// If the closure returns without committing, or panics while unwinding, the
+/// guard rolls the transaction back before the lease is dropped and the
+/// connection becomes available again.
+#[cfg(feature = "postgres")]
+struct PostgresTransactionGuard {
+    lease: Option<PostgresLease>,
+    handle: tokio::runtime::Handle,
+    open: bool,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresTransactionGuard {
+    fn new(lease: PostgresLease, handle: tokio::runtime::Handle) -> Self {
+        Self {
+            lease: Some(lease),
+            handle,
+            open: false,
+        }
+    }
+
+    fn resume(lease: PostgresLease, handle: tokio::runtime::Handle) -> Self {
+        Self {
+            lease: Some(lease),
+            handle,
+            open: true,
+        }
+    }
+
+    fn session(&self) -> sql::PgSession {
+        sql::PgSession::new(
+            self.lease
+                .as_ref()
+                .expect("transaction guard holds a lease")
+                .client(),
+            self.handle.clone(),
+        )
+    }
+
+    fn begin(&mut self) -> Result<(), sql::Error> {
+        let session = self.session();
+        session.batch_execute_raw("BEGIN")?;
+        self.open = true;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), sql::Error> {
+        if !self.open {
+            return Ok(());
+        }
+        let session = self.session();
+        match session.batch_execute_raw("COMMIT") {
+            Ok(()) => {
+                self.open = false;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    fn rollback(&mut self) -> Result<(), sql::Error> {
+        if !self.open {
+            return Ok(());
+        }
+        self.open = false;
+        let session = self.session();
+        match session.batch_execute_raw("ROLLBACK") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if let Some(lease) = self.lease.as_mut() {
+                    lease.discard();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn take_lease(mut self) -> PostgresLease {
+        self.open = false;
+        self.lease.take().expect("transaction guard holds a lease")
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for PostgresTransactionGuard {
+    fn drop(&mut self) {
+        let _ = self.rollback();
+    }
+}
+
+/// Returns a transaction's lease to its shared slot when a blocking
+/// statement ends, so an in-flight call cannot strand the connection.
+#[cfg(feature = "postgres")]
+struct PostgresLeaseReturn {
+    transaction: Arc<PostgresTransaction>,
+    lease: Option<PostgresLease>,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresLeaseReturn {
+    fn new(transaction: Arc<PostgresTransaction>, lease: PostgresLease) -> Self {
+        Self {
+            transaction,
+            lease: Some(lease),
+        }
+    }
+
+    fn client(&self) -> Arc<tokio_postgres::Client> {
+        self.lease
+            .as_ref()
+            .expect("lease return holds a lease")
+            .client()
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for PostgresLeaseReturn {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.transaction.return_lease(lease);
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn schedule_postgres_rollback(
+    transaction: Arc<PostgresTransaction>,
+    runtime: tokio::runtime::Handle,
+) {
+    if !transaction.transition(
+        PostgresTransactionPhase::Open,
+        PostgresTransactionPhase::RollingBack,
+    ) {
+        return;
+    }
+    runtime.spawn(async move {
+        let _gate = Arc::clone(&transaction.gate).lock_owned().await;
+        if let Some(lease) = transaction.take_lease() {
+            let handle = tokio::runtime::Handle::current();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut lease = lease;
+                let session = sql::PgSession::new(lease.client(), handle);
+                let rollback = session.batch_execute_raw("ROLLBACK");
+                drop(session);
+                if rollback.is_err() {
+                    lease.discard();
+                }
+                drop(lease);
+            })
+            .await;
+        }
+        transaction.phase.store(
+            PostgresTransactionPhase::RolledBack.as_u8(),
+            Ordering::Release,
+        );
+    });
+}
+
+/// A caller-controlled persistence transaction. It is deliberately not a
+/// general transaction abstraction: it exists to keep the runtime acceptance
+/// gate and the durable config-derived state under one explicit owner.
 ///
 /// Dropping an unfinished holder bricks later writes (the next `BEGIN
-/// IMMEDIATE` fails), so every holder must be committed or rolled back.
-/// `Drop` issues a best-effort async `ROLLBACK` through the runtime handle
+/// IMMEDIATE` fails, or a PostgreSQL connection would stay inside its
+/// transaction), so every holder must be committed or rolled back. `Drop`
+/// issues a best-effort async `ROLLBACK` through the runtime handle
 /// captured when the transaction began.
 #[must_use = "an unfinished DatabaseTransaction bricks later writes on drop; commit or roll it back"]
 pub struct DatabaseTransaction {
     database: Database,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    state: TransactionState,
     runtime: tokio::runtime::Handle,
     finished: bool,
+}
+
+enum TransactionState {
+    Sqlite {
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    },
+    #[cfg(feature = "postgres")]
+    Postgres { inner: Arc<PostgresTransaction> },
+}
+
+impl TransactionState {
+    fn take_permit(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match self {
+            Self::Sqlite { permit } => permit.take(),
+            #[cfg(feature = "postgres")]
+            Self::Postgres { .. } => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for DatabaseTransaction {
@@ -2062,46 +2792,214 @@ impl std::fmt::Debug for DatabaseTransaction {
 impl DatabaseTransaction {
     pub async fn call<F, R>(&self, operation: F) -> Result<R, DatabaseError>
     where
-        F: FnOnce(&mut SqliteConnection) -> Result<R, SqliteError> + Send + 'static,
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
         R: Send + 'static,
     {
         if self.finished {
             return Err(DatabaseError::Closed);
         }
-        self.database
-            .inner
-            .connection
-            .clone()
-            .call(operation)
-            .await
-            .map_err(|error| match error {
-                AsyncSqliteError::ConnectionClosed => DatabaseError::Closed,
-                AsyncSqliteError::Close((_, source)) | AsyncSqliteError::Error(source) => {
-                    map_sqlite(
-                        "transaction operation",
-                        self.database.inner.config.busy_timeout_ms,
-                        source,
-                    )
+        match &self.state {
+            TransactionState::Sqlite { .. } => {
+                let connection = self.database.sqlite_connection()?;
+                let captured: Arc<std::sync::Mutex<Option<sql::Error>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let capture = Arc::clone(&captured);
+                let timeout = self.database.inner.config.busy_timeout_ms;
+                let result = connection
+                    .call(move |connection| {
+                        let mut sql_connection = sql::Connection::Sqlite(connection);
+                        match operation(&mut sql_connection) {
+                            Ok(value) => Ok(value),
+                            Err(error) => {
+                                *capture.lock().unwrap_or_else(|error| error.into_inner()) =
+                                    Some(error);
+                                Err(tokio_rusqlite::rusqlite::Error::InvalidQuery)
+                            }
+                        }
+                    })
+                    .await;
+                match result {
+                    Ok(value) => Ok(value),
+                    Err(AsyncSqliteError::ConnectionClosed) => Err(DatabaseError::Closed),
+                    Err(AsyncSqliteError::Close((_, source)) | AsyncSqliteError::Error(source)) => {
+                        if let Some(error) = captured
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take()
+                        {
+                            Err(map_sql_error(timeout, "transaction operation", error))
+                        } else {
+                            Err(map_sqlite("transaction operation", timeout, source))
+                        }
+                    }
+                    Err(_) => Err(DatabaseError::WorkerClosed),
                 }
-                _ => DatabaseError::WorkerClosed,
-            })
+            }
+            #[cfg(feature = "postgres")]
+            TransactionState::Postgres { .. } => Box::pin(self.postgres_call(operation)).await,
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn postgres_call<F, R>(&self, operation: F) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        let TransactionState::Postgres { inner } = &self.state else {
+            return Err(DatabaseError::Closed);
+        };
+        let shared = Arc::clone(inner);
+        if shared.phase() != PostgresTransactionPhase::Open {
+            return Err(DatabaseError::Closed);
+        }
+        // The gate serializes statements on one transaction connection. It
+        // is moved into the blocking closure, so a dropped future leaves it
+        // held until the statement finishes and the lease is back in the
+        // slot.
+        let gate = Arc::clone(&shared.gate).lock_owned().await;
+        if shared.phase() != PostgresTransactionPhase::Open {
+            drop(gate);
+            return Err(DatabaseError::Closed);
+        }
+        let Some(lease) = shared.take_lease() else {
+            drop(gate);
+            return Err(DatabaseError::Closed);
+        };
+        let handle = tokio::runtime::Handle::current();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let lease_return = PostgresLeaseReturn::new(shared, lease);
+            let session = sql::PgSession::new(lease_return.client(), handle);
+            let mut sql_connection = sql::Connection::Postgres(&session);
+            operation(&mut sql_connection)
+        })
+        .await
+        .map_err(|_| DatabaseError::WorkerClosed)?;
+        outcome.map_err(|error| map_sql_error(0, "transaction operation", error))
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn commit_postgres(&mut self) -> Result<(), DatabaseError> {
+        let TransactionState::Postgres { inner } = &self.state else {
+            return Ok(());
+        };
+        let shared = Arc::clone(inner);
+        let gate = Arc::clone(&shared.gate).lock_owned().await;
+        if !shared.transition(
+            PostgresTransactionPhase::Open,
+            PostgresTransactionPhase::Committing,
+        ) {
+            self.finished = true;
+            let phase = shared.phase();
+            drop(gate);
+            return if phase == PostgresTransactionPhase::Committed {
+                Ok(())
+            } else {
+                Err(DatabaseError::Closed)
+            };
+        }
+        let Some(lease) = shared.take_lease() else {
+            shared.phase.store(
+                PostgresTransactionPhase::RolledBack.as_u8(),
+                Ordering::Release,
+            );
+            self.finished = true;
+            drop(gate);
+            return Ok(());
+        };
+        // From here the blocking closure owns the lease and the commit/
+        // rollback decision. Dropping this future must not schedule a second
+        // ROLLBACK against the connection.
+        self.finished = true;
+        let handle = tokio::runtime::Handle::current();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let mut transaction = PostgresTransactionGuard::resume(lease, handle);
+            transaction.commit()
+        })
+        .await
+        .map_err(|_| DatabaseError::WorkerClosed)?;
+        match outcome {
+            Ok(()) => {
+                shared.phase.store(
+                    PostgresTransactionPhase::Committed.as_u8(),
+                    Ordering::Release,
+                );
+                #[cfg(feature = "qualification-dedicated-checkpointer")]
+                self.database.signal_successful_commit();
+                Ok(())
+            }
+            Err(error) => {
+                shared.phase.store(
+                    PostgresTransactionPhase::RolledBack.as_u8(),
+                    Ordering::Release,
+                );
+                Err(map_sql_error(0, "commit", error))
+            }
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn rollback_postgres(&mut self) -> Result<(), DatabaseError> {
+        let TransactionState::Postgres { inner } = &self.state else {
+            return Ok(());
+        };
+        let shared = Arc::clone(inner);
+        let gate = Arc::clone(&shared.gate).lock_owned().await;
+        let transitioned = shared.transition(
+            PostgresTransactionPhase::Open,
+            PostgresTransactionPhase::RollingBack,
+        );
+        self.finished = true;
+        if !transitioned {
+            let phase = shared.phase();
+            drop(gate);
+            return if phase == PostgresTransactionPhase::RolledBack {
+                Ok(())
+            } else {
+                Err(DatabaseError::Closed)
+            };
+        }
+        let Some(lease) = shared.take_lease() else {
+            shared.phase.store(
+                PostgresTransactionPhase::RolledBack.as_u8(),
+                Ordering::Release,
+            );
+            drop(gate);
+            return Ok(());
+        };
+        let handle = tokio::runtime::Handle::current();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let mut transaction = PostgresTransactionGuard::resume(lease, handle);
+            transaction.rollback()
+        })
+        .await
+        .map_err(|_| DatabaseError::WorkerClosed)?;
+        shared.phase.store(
+            PostgresTransactionPhase::RolledBack.as_u8(),
+            Ordering::Release,
+        );
+        outcome.map_err(|error| map_sql_error(0, "rollback", error))
     }
 
     pub async fn commit(mut self) -> Result<(), DatabaseError> {
         if self.finished {
             return Err(DatabaseError::Closed);
         }
-        let result = self
-            .database
-            .inner
-            .connection
-            .clone()
+        #[cfg(feature = "postgres")]
+        if matches!(&self.state, TransactionState::Postgres { .. }) {
+            return Box::pin(self.commit_postgres()).await;
+        }
+        let connection = self.database.sqlite_connection()?;
+        let result = connection
             .call(|connection| connection.execute_batch("COMMIT"))
             .await;
         match result {
             Ok(()) => {
                 self.finished = true;
-                self.permit.take();
+                self.state.take_permit();
                 #[cfg(feature = "qualification-dedicated-checkpointer")]
                 self.database.signal_successful_commit();
                 Ok(())
@@ -2116,11 +3014,8 @@ impl DatabaseTransaction {
                     }
                     _ => return Err(DatabaseError::WorkerClosed),
                 };
-                let rollback_error =
-                    self.database
-                        .inner
-                        .connection
-                        .clone()
+                let rollback_error = match self.database.sqlite_connection() {
+                    Ok(connection) => connection
                         .call(|connection| connection.execute_batch("ROLLBACK"))
                         .await
                         .err()
@@ -2128,9 +3023,11 @@ impl DatabaseTransaction {
                             AsyncSqliteError::Close((_, source))
                             | AsyncSqliteError::Error(source) => Some(source),
                             _ => None,
-                        });
+                        }),
+                    Err(_) => None,
+                };
                 self.finished = true;
-                self.permit.take();
+                self.state.take_permit();
                 Err(DatabaseError::CommitFailed {
                     source: Box::new(commit),
                     rollback_error: rollback_error.map(Box::new),
@@ -2143,15 +3040,16 @@ impl DatabaseTransaction {
         if self.finished {
             return Ok(());
         }
-        let result = self
-            .database
-            .inner
-            .connection
-            .clone()
+        #[cfg(feature = "postgres")]
+        if matches!(&self.state, TransactionState::Postgres { .. }) {
+            return Box::pin(self.rollback_postgres()).await;
+        }
+        let connection = self.database.sqlite_connection()?;
+        let result = connection
             .call(|connection| connection.execute_batch("ROLLBACK"))
             .await;
         self.finished = true;
-        self.permit.take();
+        self.state.take_permit();
         match result {
             Ok(()) => Ok(()),
             Err(AsyncSqliteError::ConnectionClosed) => Err(DatabaseError::Closed),
@@ -2176,18 +3074,28 @@ impl Drop for DatabaseTransaction {
         // IMMEDIATE fails). Best-effort async rollback.
         tracing::error!("database transaction dropped without commit or rollback");
         self.finished = true;
-        let connection = self.database.inner.connection.clone();
-        // The rollback task keeps the gate: releasing it when `self` drops
-        // would let the next writer start BEGIN IMMEDIATE while this ROLLBACK
-        // is still pending, which SQLite rejects and which could otherwise
-        // leave the new transaction rolled back underneath it.
-        let permit = self.permit.take();
-        self.runtime.spawn(async move {
-            let _ = connection
-                .call(|connection| connection.execute_batch("ROLLBACK"))
-                .await;
-            drop(permit);
-        });
+        match &mut self.state {
+            TransactionState::Sqlite { permit } => {
+                let permit = permit.take();
+                // The rollback task keeps the gate: releasing it when `self`
+                // drops would let the next writer start BEGIN IMMEDIATE while
+                // this ROLLBACK is still pending, which SQLite rejects and
+                // which could otherwise leave the new transaction rolled back
+                // underneath it.
+                if let Ok(connection) = self.database.sqlite_connection() {
+                    self.runtime.spawn(async move {
+                        let _ = connection
+                            .call(|connection| connection.execute_batch("ROLLBACK"))
+                            .await;
+                        drop(permit);
+                    });
+                }
+            }
+            #[cfg(feature = "postgres")]
+            TransactionState::Postgres { inner } => {
+                schedule_postgres_rollback(Arc::clone(inner), self.runtime.clone());
+            }
+        }
     }
 }
 
@@ -2263,6 +3171,26 @@ fn run_passive_checkpoint(
         log_frames: u32::try_from(log.max(0)).unwrap_or(u32::MAX),
         checkpointed_frames: u32::try_from(checkpointed.max(0)).unwrap_or(u32::MAX),
     })
+}
+
+fn map_sql_error(busy_timeout_ms: u32, operation: &str, error: sql::Error) -> DatabaseError {
+    match error {
+        sql::Error::Closed => DatabaseError::Closed,
+        sql::Error::ReadOnly => DatabaseError::ReadOnly,
+        sql::Error::Busy { detail, .. } => DatabaseError::BackendBusy {
+            operation: operation.to_owned(),
+            busy_timeout_ms,
+            detail,
+        },
+        sql::Error::Unavailable { detail } => DatabaseError::Unavailable {
+            operation: operation.to_owned(),
+            detail,
+        },
+        other => DatabaseError::Query {
+            operation: operation.to_owned(),
+            source: Box::new(other),
+        },
+    }
 }
 
 fn map_sqlite(operation: &str, busy_timeout_ms: u32, source: SqliteError) -> DatabaseError {

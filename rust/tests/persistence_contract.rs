@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(feature = "postgres")]
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(feature = "postgres")]
+use eggpool::db::AccountOperations;
 use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
@@ -21,6 +25,7 @@ use eggpool::{
         OperationSpec, Persistence, PersistenceCapabilities, PersistenceCapability,
         PersistenceError, RetentionCleanupPolicy, SqlitePersistence, UsageRollupRepository,
         UsageWindowRepository, UtcTimestamp, UtcWindow,
+        sql::{self, OptionalExtension as SqlOptionalExtension},
     },
     email::{EmailError, MailFuture, Mailer, OutboundMessage},
     health::{
@@ -39,7 +44,6 @@ use eggpool::{
     web_session,
 };
 use tokio::sync::mpsc;
-use tokio_rusqlite::rusqlite::{Connection, Error as SqliteError, OptionalExtension, params};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -364,70 +368,73 @@ CREATE TEMP TABLE IF NOT EXISTS contract_child (
 );";
 
 fn insert_probe(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     key: &str,
     value: &LogicalValue,
-) -> Result<(), SqliteError> {
+) -> sql::Result<()> {
     match value {
         LogicalValue::Null => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind) VALUES (?1, 'null')",
-                [key],
+                sql::params![key],
             )?;
         }
         LogicalValue::Integer(value) => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind, int_value) VALUES (?1, 'integer', ?2)",
-                params![key, value],
+                sql::params![key, *value],
             )?;
         }
         LogicalValue::Real(value) => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind, real_value) VALUES (?1, 'real', ?2)",
-                params![key, value],
+                sql::params![key, *value],
             )?;
         }
         LogicalValue::Text(value) => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind, text_value) VALUES (?1, 'text', ?2)",
-                params![key, value],
+                sql::params![key, value],
             )?;
         }
         LogicalValue::Blob(value) => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind, blob_value) VALUES (?1, 'blob', ?2)",
-                params![key, value],
+                sql::params![key, value],
             )?;
         }
         LogicalValue::Boolean(value) => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind, bool_value) VALUES (?1, 'boolean', ?2)",
-                params![key, i64::from(*value)],
+                sql::params![key, *value],
             )?;
         }
         LogicalValue::Timestamp(value) => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind, timestamp_value) \
                  VALUES (?1, 'timestamp', ?2)",
-                params![key, value.unix_micros()],
+                sql::params![key, value.unix_micros()],
             )?;
         }
         LogicalValue::Json(value) => {
             connection.execute(
                 "INSERT INTO contract_probe (key, kind, text_value) VALUES (?1, 'json', ?2)",
-                params![key, value],
+                sql::params![key, value],
             )?;
         }
     }
     Ok(())
 }
 
-fn load_probe_row(connection: &Connection, key: &str) -> Result<Option<LogicalValue>, SqliteError> {
+fn load_probe_row(
+    connection: &sql::Connection<'_>,
+    key: &str,
+) -> sql::Result<Option<LogicalValue>> {
     let row = connection
         .query_row(
             "SELECT kind, int_value, real_value, text_value, blob_value, bool_value, \
                     timestamp_value FROM contract_probe WHERE key = ?1",
-            [key],
+            sql::params![key],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -435,7 +442,7 @@ fn load_probe_row(connection: &Connection, key: &str) -> Result<Option<LogicalVa
                     row.get::<_, Option<f64>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<Vec<u8>>>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<bool>>(5)?,
                     row.get::<_, Option<i64>>(6)?,
                 ))
             },
@@ -446,25 +453,23 @@ fn load_probe_row(connection: &Connection, key: &str) -> Result<Option<LogicalVa
     };
     let value = match kind.as_str() {
         "null" => LogicalValue::Null,
-        "integer" => LogicalValue::Integer(integer.ok_or(SqliteError::InvalidQuery)?),
-        "real" => LogicalValue::Real(real.ok_or(SqliteError::InvalidQuery)?),
-        "text" => LogicalValue::Text(text.ok_or(SqliteError::InvalidQuery)?),
-        "blob" => LogicalValue::Blob(blob.ok_or(SqliteError::InvalidQuery)?),
-        "boolean" => LogicalValue::Boolean(boolean.ok_or(SqliteError::InvalidQuery)? != 0),
+        "integer" => LogicalValue::Integer(integer.ok_or(sql::Error::InvalidQuery)?),
+        "real" => LogicalValue::Real(real.ok_or(sql::Error::InvalidQuery)?),
+        "text" => LogicalValue::Text(text.ok_or(sql::Error::InvalidQuery)?),
+        "blob" => LogicalValue::Blob(blob.ok_or(sql::Error::InvalidQuery)?),
+        "boolean" => LogicalValue::Boolean(boolean.ok_or(sql::Error::InvalidQuery)?),
         "timestamp" => LogicalValue::Timestamp(UtcTimestamp::from_unix_micros(
-            timestamp.ok_or(SqliteError::InvalidQuery)?,
+            timestamp.ok_or(sql::Error::InvalidQuery)?,
         )),
-        "json" => LogicalValue::Json(text.ok_or(SqliteError::InvalidQuery)?),
-        _ => return Err(SqliteError::InvalidQuery),
+        "json" => LogicalValue::Json(text.ok_or(sql::Error::InvalidQuery)?),
+        _ => return Err(sql::Error::InvalidQuery),
     };
     Ok(Some(value))
 }
 
-// SQLite serializes writers behind one gate; these assertions prove operation outcomes, not PostgreSQL concurrency. M006 must rerun concurrency-shaped checks with separate PostgreSQL sessions.
 struct SqliteFixture {
     database: Database,
     persistence: SqlitePersistence,
-    counter: AtomicU64,
 }
 
 impl SqliteFixture {
@@ -484,8 +489,84 @@ impl SqliteFixture {
         Self {
             database,
             persistence,
+        }
+    }
+}
+
+const CONTRACT_PROBE_SETUP: &str = r#"
+CREATE TABLE IF NOT EXISTS contract_probe (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    int_value BIGINT,
+    real_value DOUBLE PRECISION,
+    text_value TEXT,
+    blob_value BYTEA,
+    bool_value BOOLEAN,
+    timestamp_value BIGINT
+);
+CREATE TABLE IF NOT EXISTS contract_unique (key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS contract_check (value BIGINT NOT NULL CHECK (value >= 0));
+CREATE TABLE IF NOT EXISTS contract_parent (id BIGINT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS contract_child (
+    id BIGINT PRIMARY KEY,
+    parent_id BIGINT NOT NULL REFERENCES contract_parent(id)
+);
+"#;
+
+struct ContractDatabaseFixture {
+    database: Database,
+    persistence: Box<dyn Persistence>,
+    counter: AtomicU64,
+}
+
+impl ContractDatabaseFixture {
+    async fn initialize(database: Database, persistence: Box<dyn Persistence>) -> Self {
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("contract fixture migrations apply");
+        if database.backend() == BackendKind::Sqlite {
+            database
+                .sql_call(|connection| connection.execute_batch("PRAGMA foreign_keys = ON;"))
+                .await
+                .expect("SQLite contract probe foreign keys enable");
+        }
+        database
+            .sql_call(|connection| connection.execute_batch(CONTRACT_PROBE_SETUP))
+            .await
+            .expect("contract fixture probe schema applies");
+        Self {
+            database,
+            persistence,
             counter: AtomicU64::new(0),
         }
+    }
+
+    async fn sqlite() -> Self {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("contract fixture database opens");
+        let persistence: Box<dyn Persistence> = Box::new(SqlitePersistence::new(&database));
+        Self::initialize(database, persistence).await
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn postgres() -> Self {
+        let url_env = std::env::var("EGGPOOL_TEST_POSTGRES_URL_ENV")
+            .expect("PostgreSQL worker receives a fixture-specific URL variable name");
+        let database = Database::open(postgres_fixture_config(url_env))
+            .await
+            .expect("PostgreSQL contract fixture database opens");
+        let persistence: Box<dyn Persistence> = Box::new(PostgresTestPersistence::new(&database));
+        Self::initialize(database, persistence).await
+    }
+
+    fn backend(&self) -> BackendKind {
+        self.persistence.backend()
+    }
+
+    fn capabilities(&self) -> PersistenceCapabilities {
+        self.persistence.capabilities()
     }
 
     fn next_key(&self, prefix: &str) -> String {
@@ -495,18 +576,181 @@ impl SqliteFixture {
 
     async fn load_probe(&self, key: String) -> Result<Option<LogicalValue>, PersistenceError> {
         self.database
-            .call(move |connection| load_probe_row(connection, &key))
+            .sql_call(move |connection| load_probe_row(connection, &key))
             .await
             .map_err(PersistenceError::from_database_error)
     }
 
-    async fn scalar_i64(&self, sql: &'static str) -> Result<i64, PersistenceError> {
+    async fn scalar_i64(&self, sql_text: &'static str) -> Result<i64, PersistenceError> {
         self.database
-            .call(move |connection| connection.query_row(sql, [], |row| row.get(0)))
+            .sql_call(move |connection| {
+                connection.query_row(sql_text, sql::params![], |row| row.get(0))
+            })
+            .await
+            .map_err(PersistenceError::from_database_error)
+    }
+
+    async fn install_audit_failure_trigger(&self) -> Result<(), PersistenceError> {
+        let trigger = match self.backend() {
+            BackendKind::Sqlite => {
+                r#"CREATE TRIGGER contract_reject_disable_audit
+                BEFORE INSERT ON user_admin_audit WHEN NEW.action = 'disable_user'
+                BEGIN SELECT RAISE(ABORT, 'injected audit write failure'); END;"#
+            }
+            BackendKind::PostgreSql => {
+                r#"CREATE OR REPLACE FUNCTION contract_reject_disable_audit_fn()
+                RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.action = 'disable_user' THEN
+                        RAISE EXCEPTION 'injected audit write failure';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$;
+                CREATE TRIGGER contract_reject_disable_audit
+                BEFORE INSERT ON user_admin_audit FOR EACH ROW
+                EXECUTE FUNCTION contract_reject_disable_audit_fn();"#
+            }
+        }
+        .to_owned();
+        self.database
+            .sql_call(move |connection| connection.execute_batch(&trigger))
+            .await
+            .map_err(PersistenceError::from_database_error)
+    }
+
+    async fn install_reload_failure_trigger(&self) -> Result<(), PersistenceError> {
+        let trigger = match self.backend() {
+            BackendKind::Sqlite => {
+                r#"CREATE TRIGGER contract_reject_reload_account
+                BEFORE INSERT ON accounts WHEN NEW.name = 'contract-two'
+                BEGIN SELECT RAISE(ABORT, 'injected reload write failure'); END;"#
+            }
+            BackendKind::PostgreSql => {
+                r#"CREATE OR REPLACE FUNCTION contract_reject_reload_account_fn()
+                RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.name = 'contract-two' THEN
+                        RAISE EXCEPTION 'injected reload write failure';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$;
+                CREATE TRIGGER contract_reject_reload_account
+                BEFORE INSERT ON accounts FOR EACH ROW
+                EXECUTE FUNCTION contract_reject_reload_account_fn();"#
+            }
+        }
+        .to_owned();
+        self.database
+            .sql_call(move |connection| connection.execute_batch(&trigger))
             .await
             .map_err(PersistenceError::from_database_error)
     }
 }
+
+#[cfg(feature = "postgres")]
+struct PostgresTestPersistence {
+    database: Database,
+    accounts: PostgresTestAccountOperations,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresTestPersistence {
+    fn new(database: &Database) -> Self {
+        Self {
+            database: database.clone(),
+            accounts: PostgresTestAccountOperations {
+                repository: eggpool::db::AccountRepository::new(database),
+            },
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+struct PostgresTestAccountOperations {
+    repository: eggpool::db::AccountRepository,
+}
+
+#[cfg(feature = "postgres")]
+impl AccountOperations for PostgresTestAccountOperations {
+    fn get_by_name<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Account>, PersistenceError>> {
+        Box::pin(async move {
+            self.repository
+                .get_by_name(name)
+                .await
+                .map_err(PersistenceError::from_database_error)
+        })
+    }
+
+    fn list_enabled<'a>(&'a self) -> BoxFuture<'a, Result<Vec<Account>, PersistenceError>> {
+        Box::pin(async move {
+            self.repository
+                .list_enabled()
+                .await
+                .map_err(PersistenceError::from_database_error)
+        })
+    }
+
+    fn list_all<'a>(&'a self) -> BoxFuture<'a, Result<Vec<Account>, PersistenceError>> {
+        Box::pin(async move {
+            self.repository
+                .list_all()
+                .await
+                .map_err(PersistenceError::from_database_error)
+        })
+    }
+
+    fn sync_from_config<'a>(
+        &'a self,
+        accounts: Vec<AccountConfig>,
+    ) -> BoxFuture<'a, Result<Vec<(String, i64)>, PersistenceError>> {
+        Box::pin(async move {
+            self.repository
+                .sync_from_config(accounts)
+                .await
+                .map_err(PersistenceError::from_database_error)
+        })
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Persistence for PostgresTestPersistence {
+    fn backend(&self) -> BackendKind {
+        BackendKind::PostgreSql
+    }
+
+    fn capabilities(&self) -> PersistenceCapabilities {
+        PersistenceCapabilities::postgresql()
+    }
+
+    fn account_operations(&self) -> &dyn AccountOperations {
+        &self.accounts
+    }
+
+    fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>> {
+        Box::pin(async move {
+            let seconds = self
+                .database
+                .sql_call(|connection| {
+                    connection.query_row(
+                        "SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint",
+                        sql::params![],
+                        |row| row.get::<_, i64>(0),
+                    )
+                })
+                .await
+                .map_err(PersistenceError::from_database_error)?;
+            Ok(UtcTimestamp::from_unix_seconds(seconds))
+        })
+    }
+}
+
+#[cfg(feature = "postgres")]
+static POSTGRES_SCHEMA_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn contract_credit_grant(
     account_id: &str,
@@ -528,11 +772,11 @@ async fn seed_contract_user(database: &Database, user_id: &str, role: &str) {
     let user_id = user_id.to_owned();
     let role = role.to_owned();
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection.execute(
                 "INSERT INTO users (id, username, normalized_username, role, password_hash, state) \
                  VALUES (?1, ?1, ?1, ?2, 'contract-hash', 'active')",
-                params![user_id, role],
+                sql::params![user_id, role],
             )?;
             Ok(())
         })
@@ -582,16 +826,16 @@ struct CoordinatorContractFixture {
 
 async fn coordinator_contract_fixture(database: &Database) -> CoordinatorContractFixture {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.execute(
                 "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id) \
                  VALUES (1, 'contract-account', 'UNUSED', 1, 'contract-provider')",
-                [],
+                (),
             )?;
             connection.execute(
                 "INSERT INTO models (model_id, protocol, provider_id, resolution_status) \
                  VALUES ('contract-model', 'openai', 'contract-provider', 'resolved')",
-                [],
+                (),
             )?;
             Ok(())
         })
@@ -702,7 +946,7 @@ async fn publish_contract_request(
     *published
 }
 
-impl ContractFixture for SqliteFixture {
+impl ContractFixture for ContractDatabaseFixture {
     fn backend(&self) -> BackendKind {
         self.persistence.backend()
     }
@@ -719,7 +963,7 @@ impl ContractFixture for SqliteFixture {
         Box::pin(async move {
             let loaded = self
                 .database
-                .call(move |connection| {
+                .sql_call(move |connection| {
                     insert_probe(connection, &key, &value)?;
                     load_probe_row(connection, &key)
                 })
@@ -735,7 +979,7 @@ impl ContractFixture for SqliteFixture {
     fn duplicate_key(&self, key: String) -> BoxFuture<'_, Result<(), PersistenceError>> {
         Box::pin(async move {
             self.database
-                .with_transaction(move |connection| {
+                .sql_transaction(move |connection| {
                     connection.execute("INSERT INTO contract_unique (key) VALUES (?1)", [&key])?;
                     connection.execute("INSERT INTO contract_unique (key) VALUES (?1)", [&key])?;
                     Ok(())
@@ -748,8 +992,8 @@ impl ContractFixture for SqliteFixture {
     fn check_violation(&self) -> BoxFuture<'_, Result<(), PersistenceError>> {
         Box::pin(async move {
             self.database
-                .with_transaction(|connection| {
-                    connection.execute("INSERT INTO contract_check (value) VALUES (-1)", [])?;
+                .sql_transaction(|connection| {
+                    connection.execute("INSERT INTO contract_check (value) VALUES (-1)", ())?;
                     Ok(())
                 })
                 .await
@@ -760,10 +1004,10 @@ impl ContractFixture for SqliteFixture {
     fn foreign_key_violation(&self) -> BoxFuture<'_, Result<(), PersistenceError>> {
         Box::pin(async move {
             self.database
-                .with_transaction(|connection| {
+                .sql_transaction(|connection| {
                     connection.execute(
                         "INSERT INTO contract_child (id, parent_id) VALUES (1, 99999)",
-                        [],
+                        (),
                     )?;
                     Ok(())
                 })
@@ -779,7 +1023,7 @@ impl ContractFixture for SqliteFixture {
     ) -> BoxFuture<'_, Result<Option<LogicalValue>, PersistenceError>> {
         Box::pin(async move {
             self.database
-                .with_transaction({
+                .sql_transaction({
                     let value = value.clone();
                     let key = key.clone();
                     move |connection| {
@@ -801,14 +1045,14 @@ impl ContractFixture for SqliteFixture {
         Box::pin(async move {
             let _ = self
                 .database
-                .with_transaction({
+                .sql_transaction({
                     let value = value.clone();
                     let key = key.clone();
                     move |connection| {
                         insert_probe(connection, &key, &value)?;
                         connection.query_row(
                             "SELECT value FROM contract_rollback_missing_table",
-                            [],
+                            (),
                             |row| row.get::<_, i64>(0),
                         )?;
                         Ok(())
@@ -837,20 +1081,20 @@ impl ContractFixture for SqliteFixture {
     fn trigger_revision_bump(&self) -> BoxFuture<'_, Result<TriggerObservation, PersistenceError>> {
         Box::pin(async move {
             self.database
-                .call(|connection| {
+                .sql_call(|connection| {
                     let before = connection.query_row(
                         "SELECT revision FROM public_site_state WHERE singleton = 1",
-                        [],
+                        (),
                         |row| row.get::<_, i64>(0),
                     )?;
                     connection.execute(
                         "UPDATE public_site_state SET stats_enabled = stats_enabled \
                          WHERE singleton = 1",
-                        [],
+                        (),
                     )?;
                     let after = connection.query_row(
                         "SELECT revision FROM public_site_state WHERE singleton = 1",
-                        [],
+                        (),
                         |row| row.get::<_, i64>(0),
                     )?;
                     Ok(TriggerObservation { before, after })
@@ -1158,25 +1402,13 @@ impl ContractFixture for SqliteFixture {
             let audit_before = self
                 .scalar_i64("SELECT COUNT(*) FROM user_admin_audit")
                 .await?;
-            self.database
-                .call(|connection| {
-                    connection.execute_batch(
-                        r#"CREATE TRIGGER contract_reject_disable_audit
-                           BEFORE INSERT ON user_admin_audit
-                           WHEN NEW.action = 'disable_user'
-                           BEGIN
-                             SELECT RAISE(ABORT, 'injected audit write failure');
-                           END;"#,
-                    )
-                })
-                .await
-                .map_err(PersistenceError::from_database_error)?;
+            self.install_audit_failure_trigger().await?;
             let mutation =
                 identity::set_user_enabled(&self.database, &admin.id, &member.id, false).await;
             let member_id = member.id.clone();
             let target_state = self
                 .database
-                .call(move |connection| {
+                .sql_call(move |connection| {
                     connection.query_row(
                         "SELECT state FROM users WHERE id = ?1",
                         [&member_id],
@@ -1245,19 +1477,7 @@ impl ContractFixture for SqliteFixture {
                 .map(|account| account.name)
                 .collect::<Vec<_>>();
             let providers_before = self.scalar_i64("SELECT COUNT(*) FROM providers").await?;
-            self.database
-                .call(|connection| {
-                    connection.execute_batch(
-                        r#"CREATE TRIGGER contract_reject_reload_account
-                           BEFORE INSERT ON accounts
-                           WHEN NEW.name = 'contract-two'
-                           BEGIN
-                             SELECT RAISE(ABORT, 'injected reload write failure');
-                           END;"#,
-                    )
-                })
-                .await
-                .map_err(PersistenceError::from_database_error)?;
+            self.install_reload_failure_trigger().await?;
             let mut candidate = old_config;
             candidate
                 .providers
@@ -1435,7 +1655,7 @@ impl ContractFixture for SqliteFixture {
             let proxy_request_id = "contract-shortfall-request".to_owned();
             let (state, shortfall) = self
                 .database
-                .call(move |connection| {
+                .sql_call(move |connection| {
                     connection.query_row(
                         "SELECT split.state, split.shortfall_microdollars
                          FROM billing_reservation_splits AS split
@@ -1467,11 +1687,11 @@ impl ContractFixture for SqliteFixture {
             let user_id = "contract-plan-period-user";
             seed_contract_user(&self.database, user_id, "member").await;
             self.database
-                .call(|connection| {
+                .sql_call(|connection| {
                     connection.execute(
                         "INSERT INTO commercial_plans (id, name, price_microdollars, grant_microdollars)
                          VALUES ('contract-plan', 'Contract Plan', 1_000_000, 1_000_000)",
-                        [],
+                        (),
                     )?;
                     Ok(())
                 })
@@ -1550,7 +1770,7 @@ impl ContractFixture for SqliteFixture {
             let proxy_request_id = "contract-hold-release-request".to_owned();
             let split_state = self
                 .database
-                .call(move |connection| {
+                .sql_call(move |connection| {
                     connection.query_row(
                         "SELECT split.state
                          FROM billing_reservation_splits AS split
@@ -1631,7 +1851,7 @@ impl ContractFixture for SqliteFixture {
             let proxy_request_id = "contract-settlement-replay-request".to_owned();
             let split_settled = self
                 .database
-                .call(move |connection| {
+                .sql_call(move |connection| {
                     connection.query_row(
                         "SELECT split.state = 'settled'
                          FROM billing_reservation_splits AS split
@@ -1685,7 +1905,7 @@ impl ContractFixture for SqliteFixture {
             let proxy_request_id = "contract-reservation-release-request".to_owned();
             let (reservation_status, request_pending, attempt_completed) = self
                 .database
-                .call(move |connection| {
+                .sql_call(move |connection| {
                     connection.query_row(
                         "SELECT reservation.status, request.status = 'pending',
                                 attempt.completed_at IS NOT NULL
@@ -1742,7 +1962,7 @@ impl ContractFixture for SqliteFixture {
             let count_user_id = user_id.to_owned();
             let grant_rows = self
                 .database
-                .call(move |connection| {
+                .sql_call(move |connection| {
                     connection.query_row(
                         "SELECT COUNT(*) FROM personal_upstream_grants
                          WHERE scope = 'user' AND user_id = ?1",
@@ -2586,21 +2806,142 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
 #[tokio::test(flavor = "current_thread")]
 async fn sqlite_contract_suite_runs_every_case() {
     for case in ContractCase::ALL {
-        let fixture = SqliteFixture::new().await;
+        let fixture = ContractDatabaseFixture::sqlite().await;
         run_case(&fixture, *case)
             .await
             .unwrap_or_else(|error| panic!("{case:?} failed: {error}"));
     }
 }
 
+#[cfg(feature = "postgres")]
+fn postgres_fixture_config(url_env: String) -> DatabaseConfig {
+    let mut config = DatabaseConfig::default();
+    config.backend = eggpool::config::DatabaseBackend::Postgres;
+    config.url_env = Some(url_env);
+    config.pool_max_connections = 8;
+    config
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_schema_url(base_url: &str, schema: &str) -> String {
+    let separator = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{separator}options=-csearch_path%3D{schema}%2Cpublic")
+}
+
+#[cfg(feature = "postgres")]
+async fn run_postgres_contract_cases() {
+    const BASE_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL";
+    let base_url = match std::env::var(BASE_URL_ENV) {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            eprintln!("skipping PostgreSQL persistence contract: {BASE_URL_ENV} is unset or empty");
+            return;
+        }
+    };
+    let admin = Database::open(postgres_fixture_config(BASE_URL_ENV.to_owned()))
+        .await
+        .expect("PostgreSQL admin connection opens for disposable schemas");
+
+    for (case_index, case) in ContractCase::ALL.iter().enumerate() {
+        let schema = format!(
+            "eggpool_contract_{}_{}",
+            std::process::id(),
+            POSTGRES_SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let create_schema = schema.clone();
+        admin
+            .sql_call(move |connection| {
+                connection.execute_batch(&format!("CREATE SCHEMA {create_schema}"))
+            })
+            .await
+            .unwrap_or_else(|error| panic!("create isolated PostgreSQL schema: {error}"));
+
+        let url_env = format!(
+            "EGGPOOL_TEST_POSTGRES_URL_{}_{}",
+            std::process::id(),
+            case_index
+        );
+        let scoped_url = postgres_schema_url(&base_url, &schema);
+        let executable = std::env::current_exe().expect("test executable path is available");
+        let worker_url_env = url_env.clone();
+        let worker_result = tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(executable);
+            command
+                .arg("--exact")
+                .arg("postgres_contract_case_worker")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env("EGGPOOL_TEST_POSTGRES_URL_ENV", &worker_url_env)
+                .env(&worker_url_env, scoped_url)
+                .env("EGGPOOL_TEST_POSTGRES_CASE_INDEX", case_index.to_string());
+            command.output()
+        })
+        .await;
+
+        let drop_schema = schema.clone();
+        let cleanup = admin
+            .sql_call(move |connection| {
+                connection.execute_batch(&format!("DROP SCHEMA {drop_schema} CASCADE"))
+            })
+            .await;
+        cleanup.unwrap_or_else(|error| panic!("drop isolated PostgreSQL schema: {error}"));
+
+        let output = worker_result
+            .expect("PostgreSQL contract worker thread completes")
+            .unwrap_or_else(|error| panic!("launch {case:?} PostgreSQL worker: {error}"));
+        assert!(
+            output.status.success(),
+            "PostgreSQL contract case {case:?} failed.\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_contract_suite_runs_every_case() {
+    #[cfg(feature = "postgres")]
+    run_postgres_contract_cases().await;
+    #[cfg(not(feature = "postgres"))]
+    eprintln!(
+        "skipping PostgreSQL persistence contract: binary built without the postgres feature"
+    );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "invoked as a subprocess by postgres_contract_suite_runs_every_case"]
+async fn postgres_contract_case_worker() {
+    let index = std::env::var("EGGPOOL_TEST_POSTGRES_CASE_INDEX")
+        .expect("parent supplies contract case index")
+        .parse::<usize>()
+        .expect("contract case index parses");
+    let case = *ContractCase::ALL
+        .get(index)
+        .expect("contract case index is in range");
+    let fixture = ContractDatabaseFixture::postgres().await;
+    let capabilities = fixture.capabilities();
+    assert_eq!(fixture.backend(), BackendKind::PostgreSql);
+    assert_eq!(capabilities.backend, BackendKind::PostgreSql);
+    assert!(capabilities.shared_coordination);
+    assert!(!capabilities.sqlite_maintenance);
+    assert!(capabilities.database_clock);
+    run_case(&fixture, case)
+        .await
+        .unwrap_or_else(|error| panic!("{case:?} failed: {error}"));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn sqlite_contract_exposes_expected_capabilities_and_specs() {
     let fixture = SqliteFixture::new().await;
-    assert_eq!(fixture.backend(), BackendKind::Sqlite);
-    assert_eq!(fixture.capabilities().backend, BackendKind::Sqlite);
-    assert!(fixture.capabilities().sqlite_maintenance);
-    assert!(!fixture.capabilities().shared_coordination);
-    assert!(fixture.capabilities().database_clock);
+    assert_eq!(fixture.persistence.backend(), BackendKind::Sqlite);
+    assert_eq!(
+        fixture.persistence.capabilities().backend,
+        BackendKind::Sqlite
+    );
+    assert!(fixture.persistence.capabilities().sqlite_maintenance);
+    assert!(!fixture.persistence.capabilities().shared_coordination);
+    assert!(fixture.persistence.capabilities().database_clock);
 
     let persistence = SqlitePersistence::new(&fixture.database);
     let accounts = persistence.account_operations();
@@ -2900,7 +3241,7 @@ fn postgresql_refuses_sqlite_maintenance_with_a_typed_capability_error() {
 }
 
 struct BrokenFixture {
-    inner: SqliteFixture,
+    inner: ContractDatabaseFixture,
 }
 
 impl ContractFixture for BrokenFixture {
@@ -3073,7 +3414,7 @@ impl ContractFixture for BrokenFixture {
 #[tokio::test(flavor = "current_thread")]
 async fn deliberately_broken_fixture_fails_the_reused_suite() {
     let broken = BrokenFixture {
-        inner: SqliteFixture::new().await,
+        inner: ContractDatabaseFixture::sqlite().await,
     };
     let error = run_case(&broken, ContractCase::LogicalRoundTrips)
         .await
@@ -3084,7 +3425,7 @@ async fn deliberately_broken_fixture_fails_the_reused_suite() {
 #[tokio::test(flavor = "current_thread")]
 async fn deliberately_broken_fixture_fails_new_financial_contract_case() {
     let broken = BrokenFixture {
-        inner: SqliteFixture::new().await,
+        inner: ContractDatabaseFixture::sqlite().await,
     };
     let error = run_case(&broken, ContractCase::DoublePosting)
         .await
@@ -3098,7 +3439,7 @@ async fn deliberately_broken_fixture_fails_new_financial_contract_case() {
 #[tokio::test(flavor = "current_thread")]
 async fn deliberately_broken_fixture_fails_new_session_contract_case() {
     let broken = BrokenFixture {
-        inner: SqliteFixture::new().await,
+        inner: ContractDatabaseFixture::sqlite().await,
     };
     let error = run_case(&broken, ContractCase::SessionRevocation)
         .await

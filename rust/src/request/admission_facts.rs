@@ -76,7 +76,7 @@ pub(crate) async fn read(
     let routing_policy_service = routing_policy_service.cloned();
     let user_id = user_id.to_owned();
     database
-        .call_with_read_kind(ReadKind::Admission, move |connection| {
+        .sql_call_with_read_kind(ReadKind::Admission, move |connection| {
             crate::db::domains::admission::read_with_connection(
                 connection,
                 &model_policy_service,

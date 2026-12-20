@@ -3,8 +3,9 @@
 //! The reload service owns the transaction lifecycle, pointer/task
 //! coordination, and compensation decisions; this module owns the typed
 //! statements that run inside the caller's transaction.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{self, params, params_from_iter};
+use crate::db::sql::{params, params_from_iter};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -72,8 +73,7 @@ pub(crate) async fn load_auth_rows(
     database: &Database,
     ids: Vec<i64>,
 ) -> Result<Vec<AuthBackoffRow>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
@@ -110,7 +110,7 @@ pub(crate) async fn accounts_snapshot(
         .call(|connection| {
             let mut statement = connection.prepare("SELECT COUNT(*), MAX(id) FROM accounts")?;
             let (count, max_id): (i64, Option<i64>) =
-                statement.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                statement.query_row(sql::params![], |row| Ok((row.get(0)?, row.get(1)?)))?;
             Ok((count, max_id))
         })
         .await
@@ -151,9 +151,9 @@ pub(crate) async fn restore_reload(
 }
 
 fn apply_provider_rows(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection,
     providers: &[ProviderProjection],
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), sql::Error> {
     for provider in providers {
         connection.execute(
             "INSERT INTO providers (provider_id, base_url, protocols) VALUES (?1, ?2, ?3) ON CONFLICT(provider_id) DO UPDATE SET base_url=excluded.base_url, protocols=excluded.protocols, enabled=1",
@@ -165,7 +165,10 @@ fn apply_provider_rows(
         )?;
     }
     if providers.is_empty() {
-        connection.execute("UPDATE providers SET enabled = 0 WHERE enabled = 1", [])?;
+        connection.execute(
+            "UPDATE providers SET enabled = 0 WHERE enabled = 1",
+            sql::params![],
+        )?;
     } else {
         let placeholders = (1..=providers.len())
             .map(|index| format!("?{index}"))
@@ -186,9 +189,9 @@ fn apply_provider_rows(
 }
 
 fn apply_account_rows(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection,
     accounts: &[AccountProjection],
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), sql::Error> {
     for account in accounts {
         connection.execute(
             "INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(name) DO UPDATE SET api_key_env=excluded.api_key_env, enabled=excluded.enabled, weight=excluded.weight, provider_id=excluded.provider_id",
@@ -203,7 +206,10 @@ fn apply_account_rows(
         )?;
     }
     if accounts.is_empty() {
-        connection.execute("UPDATE accounts SET enabled = 0 WHERE enabled = 1", [])?;
+        connection.execute(
+            "UPDATE accounts SET enabled = 0 WHERE enabled = 1",
+            sql::params![],
+        )?;
     } else {
         let placeholders = (1..=accounts.len())
             .map(|index| format!("?{index}"))
@@ -224,9 +230,9 @@ fn apply_account_rows(
 }
 
 fn clear_auth_rows(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection,
     account_ids: &[i64],
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), sql::Error> {
     for account_id in account_ids {
         connection.execute(
             "DELETE FROM account_backoffs WHERE account_id = ?1 AND reason = 'authentication_failed'",
@@ -237,12 +243,16 @@ fn clear_auth_rows(
 }
 
 fn restore_auth_rows(
-    connection: &mut rusqlite::Connection,
+    connection: &mut sql::Connection,
     rows: &[AuthBackoffRow],
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), sql::Error> {
     for row in rows {
         connection.execute(
-            "INSERT OR REPLACE INTO account_backoffs (id, account_id, model_id, reason, status_code, error_class, consecutive_failures, backoff_until, last_failure_at, updated_at) VALUES (?1, ?2, ?3, 'authentication_failed', ?4, ?5, ?6, ?7, ?8, ?9)",
+            "DELETE FROM account_backoffs WHERE id = ?1 OR (account_id = ?2 AND model_id IS NOT DISTINCT FROM ?3 AND reason = 'authentication_failed')",
+            params![row.id, row.account_id, row.model_id],
+        )?;
+        connection.execute(
+            "INSERT INTO account_backoffs (id, account_id, model_id, reason, status_code, error_class, consecutive_failures, backoff_until, last_failure_at, updated_at) VALUES (?1, ?2, ?3, 'authentication_failed', ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 row.id,
                 row.account_id,

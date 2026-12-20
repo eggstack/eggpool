@@ -3,9 +3,10 @@
 //! Operator validation, pricing decisions, repair policy, and model-info merge
 //! rules stay in crate::operations::operator; this module owns SQL, row mapping,
 //! and transaction boundaries.
+use crate::db::sql;
 
+use crate::db::sql::{Error as SqliteError, OptionalExtension, params};
 use serde_json::{Value, json};
-use tokio_rusqlite::rusqlite::{Error as SqliteError, OptionalExtension, params};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -166,7 +167,7 @@ pub const fn operator_operation_spec(operation: OperatorOperation) -> OperationS
 /// Reproduce the previous rusqlite InvalidParameterName classification for
 /// domain validation failures without exposing the driver type to the domain.
 pub(crate) fn invalid_parameter_error(operation: &str, message: String) -> DatabaseError {
-    DatabaseError::Sqlite {
+    DatabaseError::Query {
         operation: operation.to_owned(),
         source: Box::new(SqliteError::InvalidParameterName(message)),
     }
@@ -193,8 +194,7 @@ pub(crate) async fn list_catalog_models_for_info(
     database: &Database,
     limit: i64,
 ) -> Result<Vec<CatalogInfoModel>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT model_id, display_name, protocol, capabilities, source_metadata FROM models WHERE model_id != '__deprecated__' ORDER BY model_id LIMIT ?1",
             )?;
@@ -225,22 +225,28 @@ where
         + Send
         + 'static,
 {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
             let mut created = 0;
             let mut updated = 0;
             for row in rows {
+                let canonical_query = format!(
+                    "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id = ?1{lock}"
+                );
                 let existing: Option<(String, String)> = connection
                     .query_row(
-                        "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id = ?1",
+                        &canonical_query,
                         [&row.model_id],
                         |stored| Ok((stored.get(0)?, stored.get(1)?)),
                     )
                     .optional()?;
                 let is_new = existing.is_none();
+                let override_query = format!(
+                    "SELECT display_name FROM model_info_overrides WHERE model_id = ?1{lock}"
+                );
                 let database_display_name: Option<String> = connection
                     .query_row(
-                        "SELECT display_name FROM model_info_overrides WHERE model_id = ?1",
+                        &override_query,
                         [&row.model_id],
                         |stored| stored.get::<_, Option<String>>(0),
                     )
@@ -267,8 +273,7 @@ pub(crate) async fn list_model_info(
     status: Option<String>,
     limit: i64,
 ) -> Result<Vec<Value>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE (?1 IS NULL OR status = ?1) ORDER BY status, model_id LIMIT ?2",
             )?;
@@ -283,8 +288,7 @@ pub(crate) async fn show_model_info(
     database: &Database,
     model_id: String,
 ) -> Result<Option<Value>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection
                 .query_row(
                     "SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE lower(model_id)=lower(?1)",
@@ -302,8 +306,7 @@ pub(crate) async fn list_compact_model_observations(
     database: &Database,
     model_id: String,
 ) -> Result<Vec<Value>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 r#"SELECT o.source, o.source_model_id, o.provider_id, o.observed_at,
                       o.confidence, o.normalized_json
@@ -419,8 +422,7 @@ pub(crate) async fn list_aliases(
     source: Option<String>,
     limit: i64,
 ) -> Result<Vec<Value>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT source,alias,provider_id,confidence,active,last_seen_at FROM model_info_aliases WHERE lower(model_id)=lower(?1) AND (?2 IS NULL OR source=?2) ORDER BY source,last_seen_at DESC LIMIT ?3",
             )?;
@@ -453,12 +455,11 @@ pub(crate) async fn seed_configured_aliases(
     database: &Database,
     aliases: Vec<ConfiguredAliasWrite>,
 ) -> Result<usize, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let mut count = 0;
             for alias in aliases {
                 let changed = connection.execute(
-                    "INSERT INTO model_info_aliases (model_id,provider_id,alias,source,confidence,active,notes) VALUES (?1,?2,?3,?4,1.0,1,?5) ON CONFLICT(provider_id,alias,source) DO UPDATE SET model_id=excluded.model_id,confidence=excluded.confidence,active=1,last_seen_at=CURRENT_TIMESTAMP,notes=excluded.notes",
+                    "INSERT INTO model_info_aliases (model_id,provider_id,alias,source,confidence,active,notes) VALUES (?1,?2,?3,?4,1.0,1,?5) ON CONFLICT(provider_id,alias,source) DO UPDATE SET model_id=excluded.model_id,confidence=excluded.confidence,active=1,last_seen_at=datetime('now'),notes=excluded.notes",
                     params![alias.model_id, alias.provider_id, alias.alias, alias.source, alias.notes],
                 )?;
                 count += usize::from(changed > 0);
@@ -479,7 +480,7 @@ pub(crate) async fn list_model_info_repair_rows(
     limit: i64,
 ) -> Result<Vec<ModelInfoRepairRow>, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT model_id,detail_json FROM model_info_canonical ORDER BY model_id LIMIT ?1",
             )?;
@@ -500,14 +501,33 @@ pub(crate) async fn model_limits_for_repair(
     model_id: String,
 ) -> Result<Option<String>, DatabaseError> {
     database
-        .call(move |connection| {
-            connection
+        .sql_call(move |connection| {
+            let row: Option<(String, String)> = connection
                 .query_row(
-                    "SELECT json_object('effective_context',json_extract(capabilities,'$.context_tokens'),'external_context',json_extract(source_metadata,'$.context_window_external'),'effective_output',json_extract(capabilities,'$.max_output_tokens'),'external_output',json_extract(source_metadata,'$.max_output_tokens')) FROM models WHERE model_id=?1",
+                    "SELECT capabilities, source_metadata FROM models WHERE model_id=?1",
                     [model_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()
+                .optional()?;
+            let Some((capabilities, source_metadata)) = row else {
+                return Ok(None);
+            };
+            let parse = |raw: String| {
+                serde_json::from_str::<Value>(&raw).map_err(|_| sql::Error::Backend {
+                    detail: "model metadata is not valid JSON".to_owned(),
+                })
+            };
+            let capabilities = parse(capabilities)?;
+            let source_metadata = parse(source_metadata)?;
+            let extract =
+                |document: &Value, key: &str| document.get(key).cloned().unwrap_or(Value::Null);
+            let limits = json!({
+                "effective_context": extract(&capabilities, "context_tokens"),
+                "external_context": extract(&source_metadata, "context_window_external"),
+                "effective_output": extract(&capabilities, "max_output_tokens"),
+                "external_output": extract(&source_metadata, "max_output_tokens"),
+            });
+            Ok(Some(limits.to_string()))
         })
         .await
 }
@@ -517,12 +537,30 @@ pub(crate) async fn update_model_info_repair(
     model_id: String,
     detail_json: String,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let query = format!("SELECT provenance_json FROM model_info_canonical WHERE model_id=?1{lock}");
+            let provenance: Option<String> = connection
+                .query_row(&query, [&model_id], |row| row.get(0))
+                .optional()?;
+            let Some(provenance) = provenance else {
+                return Ok(());
+            };
+            let mut document: Value =
+                serde_json::from_str(&provenance).map_err(|_| sql::Error::Backend {
+                    detail: "model provenance is not valid JSON".to_owned(),
+                })?;
+            let Some(object) = document.as_object_mut() else {
+                return Err(sql::Error::Backend {
+                    detail: "model provenance is not a JSON object".to_owned(),
+                });
+            };
+            object.insert("backfilled_limits".to_owned(), Value::Bool(true));
+            let provenance = document.to_string();
             connection
                 .execute(
-                    "UPDATE model_info_canonical SET detail_json=?1,provenance_json=json_set(provenance_json,'$.backfilled_limits',true) WHERE model_id=?2",
-                    params![detail_json, model_id],
+                    "UPDATE model_info_canonical SET detail_json=?1,provenance_json=?2 WHERE model_id=?3",
+                    params![detail_json, provenance, model_id],
                 )
                 .map(|_| ())
         })
@@ -551,7 +589,7 @@ pub(crate) struct CostRow {
 }
 
 impl CostRow {
-    fn from_row(row: &tokio_rusqlite::rusqlite::Row<'_>) -> Result<Self, SqliteError> {
+    fn from_row(row: &sql::Row<'_>) -> Result<Self, SqliteError> {
         Ok(Self {
             id: row.get(0)?,
             model_id: row.get(1)?,
@@ -577,7 +615,7 @@ impl CostRow {
         })
     }
 
-    fn from_repair_row(row: &tokio_rusqlite::rusqlite::Row<'_>) -> Result<Self, SqliteError> {
+    fn from_repair_row(row: &sql::Row<'_>) -> Result<Self, SqliteError> {
         let mut value = Self::from_row(row)?;
         value.local_cost = row.get(14)?;
         value.local_exactness = row.get(15)?;
@@ -590,8 +628,7 @@ pub(crate) async fn recompute_cost_rows(
     database: &Database,
     limit: Option<i64>,
 ) -> Result<Vec<CostRow>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let sql = "SELECT id,model_id,provider_id,exactness,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,cost_microdollars,provider_cost_microdollars,reserved_microdollars,input_tokens_reported,upstream_protocol FROM requests WHERE status!='pending' ORDER BY started_at DESC,id DESC";
             let sql = if limit.is_some() {
                 format!("{sql} LIMIT ?1")
@@ -603,7 +640,7 @@ pub(crate) async fn recompute_cost_rows(
                 Some(limit) => statement
                     .query_map([limit], CostRow::from_row)?
                     .collect(),
-                None => statement.query_map([], CostRow::from_row)?.collect(),
+                None => statement.query_map(sql::params![], CostRow::from_row)?.collect(),
             }
         })
         .await
@@ -615,10 +652,9 @@ pub(crate) async fn repair_cost_rows(
     since: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<CostRow>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.input_tokens_reported,r.upstream_protocol,r.local_cost_microdollars,r.local_cost_exactness,a.name FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR COALESCE(r.provider_id,'') LIKE '%'||?1||'%' OR COALESCE(a.name,'') LIKE '%'||?1||'%') AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,-1)",
+                "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.input_tokens_reported,r.upstream_protocol,r.local_cost_microdollars,r.local_cost_exactness,a.name FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR LOWER(COALESCE(r.provider_id,'')) LIKE LOWER('%'||?1||'%') OR LOWER(COALESCE(a.name,'')) LIKE LOWER('%'||?1||'%')) AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC NULLS LAST,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,9223372036854775807)",
             )?;
             statement
                 .query_map(params![provider, since, limit], CostRow::from_repair_row)?
@@ -627,20 +663,42 @@ pub(crate) async fn repair_cost_rows(
         .await
 }
 
+type PriceSnapshotRow = (
+    Option<i64>,
+    Option<f64>,
+    Option<i64>,
+    Option<f64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 pub(crate) async fn price_snapshot(
     database: &Database,
     model_id: String,
     provider_id: String,
 ) -> Result<Option<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>, DatabaseError> {
-    database
-        .call(move |connection| {
-            connection
+    database.sql_call(move |connection| {
+            let row: Option<PriceSnapshotRow> = connection
                 .query_row(
-                    "SELECT COALESCE(input_per_million_microdollars,CAST(input_price_per_1k * 1000000000 AS INTEGER)),COALESCE(output_per_million_microdollars,CAST(output_price_per_1k * 1000000000 AS INTEGER)),cache_read_per_million_microdollars,cache_write_per_million_microdollars FROM model_price_snapshots WHERE model_id=?1 AND provider_id=?2 ORDER BY captured_at DESC,id DESC LIMIT 1",
+                    "SELECT input_per_million_microdollars,input_price_per_1k,output_per_million_microdollars,output_price_per_1k,cache_read_per_million_microdollars,cache_write_per_million_microdollars FROM model_price_snapshots WHERE model_id=?1 AND provider_id=?2 ORDER BY captured_at DESC,id DESC LIMIT 1",
                     params![model_id, provider_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )
-                .optional()
+                .optional()?;
+            Ok(row.map(
+                |(input_million, input_1k, output_million, output_1k, cache_read, cache_write)| {
+                    (
+                        input_million.or_else(|| {
+                            input_1k.map(|price| (price * 1_000_000_000.0) as i64)
+                        }),
+                        output_million.or_else(|| {
+                            output_1k.map(|price| (price * 1_000_000_000.0) as i64)
+                        }),
+                        cache_read,
+                        cache_write,
+                    )
+                },
+            ))
         })
         .await
 }
@@ -657,7 +715,7 @@ pub(crate) async fn apply_recomputed_costs(
     updates: Vec<RequestCostUpdate>,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             for update in updates {
                 connection.execute(
                     "UPDATE requests SET cost_microdollars=?1,exactness=?2 WHERE id=?3",
@@ -685,9 +743,21 @@ pub(crate) async fn apply_cost_repairs(
     provider: Option<String>,
     since: Option<String>,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
             for update in updates {
+                let query = format!(
+                    "SELECT COALESCE(cost_microdollars, 0), COALESCE(exactness, 'unknown') FROM requests WHERE id = ?1{lock}"
+                );
+                let current: Option<(i64, String)> = connection
+                    .query_row(&query, [update.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                let Some((old_cost, old_exactness)) = current else {
+                    continue;
+                };
+                if old_cost != update.old_cost || old_exactness != update.old_exactness {
+                    continue;
+                }
                 connection.execute(
                     "UPDATE requests SET cost_microdollars=?1,exactness=?2 WHERE id=?3",
                     params![update.cost, update.exactness, update.id],
@@ -760,11 +830,13 @@ pub(crate) async fn explain_dashboard(
     let mut result = Vec::with_capacity(queries.len());
     for (name, sql) in queries {
         let plan = database
-            .call({
+            .sql_call({
                 let sql = sql.clone();
                 move |connection| {
                     let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                    statement.query_map([], |row| row.get(3))?.collect()
+                    statement
+                        .query_map(sql::params![], |row| row.get(3))?
+                        .collect()
                 }
             })
             .await?;
@@ -773,7 +845,7 @@ pub(crate) async fn explain_dashboard(
     Ok(result)
 }
 
-fn model_info_value(row: &tokio_rusqlite::rusqlite::Row<'_>) -> Result<Value, SqliteError> {
+fn model_info_value(row: &sql::Row<'_>) -> Result<Value, SqliteError> {
     let detail: String = row.get(3)?;
     let provenance: String = row.get(4)?;
     let conflicts: String = row.get(5)?;

@@ -555,7 +555,7 @@ async fn insert_binding(
     state: &str,
     action: &str,
 ) -> Result<(), PersonalUpstreamError> {
-    crate::db::domains::personal_upstream::insert_binding(
+    let outcome = crate::db::domains::personal_upstream::insert_binding(
         database,
         actor_id.to_owned(),
         user_id.to_owned(),
@@ -564,8 +564,19 @@ async fn insert_binding(
         state.to_owned(),
         action.to_owned(),
     )
-    .await?;
-    Ok(())
+    .await;
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(DatabaseError::Query { source, .. })
+            if matches!(
+                source.as_ref(),
+                crate::db::sql::Error::Constraint { conflict: true, .. }
+            ) =>
+        {
+            Err(PersonalUpstreamError::NameCollision)
+        }
+        Err(error) => Err(PersonalUpstreamError::Database(error)),
+    }
 }
 
 async fn withdraw_binding(

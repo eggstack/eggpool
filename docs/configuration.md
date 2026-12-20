@@ -79,3 +79,32 @@ Omit `[tools]`, or leave `enabled`, `gateway_enabled`, and
 `hosted_execution_enabled` false. Any true switch fails `check-config`
 and startup. EggPool does not execute tools. See
 [Tool execution](tool-gateway.md).
+
+## Database backend
+
+`[database].backend` selects `"sqlite"` (default; local and on-prem) or
+`"postgres"` (single-node public deployment). `"postgres"` requires the
+compiled `postgres` feature; a `--no-default-features` build rejects it with
+a typed error. Every `[database]` leaf is restart-required, and reload never
+switches backends. There is no automatic fallback: a PostgreSQL instance whose
+feature, environment variable, or connection is unavailable fails closed and
+never creates or opens a SQLite database.
+
+`[database].pool_max_connections` bounds the PostgreSQL pool (1–64, default 8).
+The connection URL is supplied only through the environment variable named by
+`[database].url_env`; that leaf is the variable name, never the URL. The URL,
+its credentials, and driver internals are never written to logs, and
+`eggpool check-config` reports only the variable name and pool size. The
+PostgreSQL client uses pure-Rust TLS with the bundled WebPKI roots and no
+OpenSSL. Under `"postgres"`, the SQLite-only leaves (`path`,
+`busy_timeout_ms`, `wal`, `synchronous`, and `journal_size_limit`) are
+inert and startup prints one bounded notice; they are not rejected so an
+existing file can switch backends.
+
+Schema migrations apply at startup or through `eggpool migrate` from the
+generated PostgreSQL baseline under an advisory lock with checksum validation.
+PostgreSQL backup and point-in-time recovery are operator-owned; the SQLite
+backup, restore, vacuum, cron, and qualification paths are SQLite-only and
+return a typed refusal under PostgreSQL. See the
+[Backup and Restore guide](backup-restore.md) and
+[Deployment Guide](deployment.md).

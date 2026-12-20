@@ -1,6 +1,7 @@
 //! Typed persistence for predicted request funding facts.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{Connection, Error};
+use crate::db::sql::Error;
 
 use crate::billing::funding_source::FundingFacts;
 use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
@@ -26,7 +27,7 @@ pub const fn funding_source_operation_spec(operation: FundingSourceOperation) ->
 
 /// Read stored spend preference, lazy expiry, and cached balances using the caller's snapshot.
 pub(crate) fn read_funding_facts_with(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
 ) -> Result<FundingFacts, Error> {
     connection.query_row(

@@ -2,6 +2,7 @@
 //!
 //! Event collection and retention scheduling stay in `crate::security_events`; this module owns SQL,
 //! aggregate row mapping, and the atomic flush boundary.
+use crate::db::sql;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -33,6 +34,7 @@ pub const fn security_event_operation_spec(operation: SecurityEventOperation) ->
                 constraints: &[
                     "security_events_window_unique (window_start, event_code, outcome, principal_kind, COALESCE(user_id, '')) upsert target",
                     "upserts, expiry pruning, row count, and oldest-first row-cap deletion share one transaction",
+                    "PostgreSQL flushes take a table lock so the global cap is safe even when empty",
                     "flush transactions serialize while enforcing the global retained-row cap",
                 ],
             },
@@ -58,8 +60,14 @@ pub(crate) async fn flush(
     prune_expired: bool,
     retention_cutoff: i64,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            // The global row cap needs a serialization point even when the
+            // event table is empty; SQLite already serializes this transaction.
+            if !connection.row_lock_clause().is_empty() {
+                connection.execute_batch(
+                    "LOCK TABLE security_events IN SHARE ROW EXCLUSIVE MODE",
+                )?;
+            }
             for aggregate in aggregates {
                 connection.execute(
                     "INSERT INTO security_events \
@@ -88,7 +96,7 @@ pub(crate) async fn flush(
             }
             let row_count: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM security_events",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )?;
             let excess = row_count.saturating_sub(MAX_RETAINED_ROWS as i64);
@@ -111,13 +119,13 @@ pub(crate) async fn test_read_rows(
     database: &Database,
 ) -> Result<Vec<(i64, String, String, String, Option<String>, i64)>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT window_start, event_code, outcome, principal_kind, user_id, event_count \
                  FROM security_events",
             )?;
             statement
-                .query_map([], |row| {
+                .query_map(sql::params![], |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,
@@ -137,8 +145,7 @@ pub(crate) async fn test_seed_expired_event(
     database: &Database,
     expired: i64,
 ) -> Result<(), DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection.execute(
                 "INSERT INTO security_events(window_start, event_code, outcome, principal_kind, user_id, event_count) VALUES (?1, 'sign_in_failed', 'refused', 'anonymous', NULL, 1)",
                 [expired],
@@ -154,8 +161,7 @@ pub(crate) async fn test_seed_expiry_and_capacity(
     expired: i64,
     now: i64,
 ) -> Result<(), DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection.execute(
                 "INSERT INTO security_events(window_start, event_code, outcome, principal_kind, user_id, event_count) \
                  VALUES (?1, 'sign_in_failed', 'refused', 'anonymous', NULL, 1)",
@@ -176,8 +182,12 @@ pub(crate) async fn test_seed_expiry_and_capacity(
 #[cfg(test)]
 pub(crate) async fn test_count_events(database: &Database) -> Result<i64, DatabaseError> {
     database
-        .call(|connection| {
-            connection.query_row("SELECT COUNT(*) FROM security_events", [], |row| row.get(0))
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM security_events",
+                sql::params![],
+                |row| row.get(0),
+            )
         })
         .await
 }
@@ -188,10 +198,13 @@ pub(crate) async fn test_retention_counts(
     expired: i64,
 ) -> Result<(i64, i64, i64), DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             Ok((
-                connection
-                    .query_row("SELECT COUNT(*) FROM security_events", [], |row| row.get(0))?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM security_events",
+                    sql::params![],
+                    |row| row.get(0),
+                )?,
                 connection.query_row(
                     "SELECT COUNT(*) FROM security_events WHERE window_start = ?1",
                     [expired],
@@ -199,7 +212,7 @@ pub(crate) async fn test_retention_counts(
                 )?,
                 connection.query_row(
                     "SELECT event_count FROM security_events WHERE user_id = 'newest-user'",
-                    [],
+                    sql::params![],
                     |row| row.get(0),
                 )?,
             ))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
@@ -259,9 +260,59 @@ def test_schema_manifest_aligns_with_v87_migration_authority() -> None:
         assert trigger["scope"] == "sqlite"
         assert trigger["mechanism"] == "sqlite_trigger"
         assert trigger["effects"], f"trigger {trigger['name']} has no effects"
+    assert len(manifest["seed_rows"]) == 9
+    tables_by_name = {table["name"]: table for table in manifest["tables"]}
+    for seed in manifest["seed_rows"]:
+        table = tables_by_name[seed["table"]]
+        columns = {column["name"] for column in table["columns"]}
+        assert seed["columns"], f"seed row for {seed['table']} has no columns"
+        assert len(set(seed["columns"])) == len(seed["columns"])
+        assert set(seed["columns"]) <= columns
+        assert seed["rows"], f"seed row for {seed['table']} has no rows"
+        for row in seed["rows"]:
+            assert len(row) == len(seed["columns"])
+            for value in row:
+                assert (
+                    value is None
+                    or isinstance(value, (str, int))
+                    or (isinstance(value, dict) and set(value) == {"expression"})
+                )
     text = _read(MANIFEST)
     for marker in ("-----BEGIN", "Bearer ", "sk-"):
         assert marker not in text, f"schema manifest carries secret-like {marker!r}"
+
+
+def test_seed_rows_match_fresh_sqlite_migrations() -> None:
+    manifest = json.loads(_read(MANIFEST))
+    connection = sqlite3.connect(":memory:")
+    try:
+        paths = sorted(
+            MIGRATIONS.glob("*.sql"),
+            key=lambda item: int(item.name.split("_", 1)[0]),
+        )
+        for path in paths:
+            connection.executescript(path.read_text(encoding="utf-8"))
+        for seed in manifest["seed_rows"]:
+            table = seed["table"]
+            columns = seed["columns"]
+            count = connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()
+            assert count is not None
+            assert count[0] == len(seed["rows"]), f"seed rows for {table} drifted"
+            for seed_row in seed["rows"]:
+                predicates = []
+                parameters = []
+                for column, value in zip(columns, seed_row, strict=True):
+                    if isinstance(value, dict):
+                        continue
+                    predicates.append(f'"{column}" IS ?')
+                    parameters.append(value)
+                where = " AND ".join(predicates) if predicates else "1 = 1"
+                found = connection.execute(
+                    f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1', parameters
+                ).fetchone()
+                assert found is not None, f"missing seed row for {table}: {seed_row!r}"
+    finally:
+        connection.close()
 
 
 def test_reusable_contract_suite_is_discovered() -> None:

@@ -1,7 +1,8 @@
 //! Typed instance-budget and reservation persistence.
 //! The instance ceiling domain keeps limit math and refusal policy; this module owns SQL, row mapping, and command bodies.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::Database;
 use crate::db::contract::{
@@ -67,7 +68,7 @@ pub const fn instance_budget_operation_spec(operation: InstanceBudgetOperation) 
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::RowLock,
                 constraints: &[
-                    "conditional rule delete by model/window",
+                    "conditional rule delete by model/\"window\"",
                     "previous version and audit row in same transaction",
                 ],
             },
@@ -200,26 +201,35 @@ impl InstanceBudgetService {
         let enforcement = limits.enforcement.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
-            .database
-            .with_transaction(move |connection| {
-                let actor = if let Some(fence) = browser_admin_session.as_ref() {
+            .database.sql_transaction(move |connection| {
+                let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
-                    connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                        [&actor_id],
-                        |row| row.get(0),
-                    )?
+                    true
                 };
+                let actor_query = format!(
+                    "SELECT id FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active'{}",
+                    connection.row_lock_clause()
+                );
+                let actor = actor_authorized
+                    && connection
+                        .query_row(&actor_query, [&actor_id], |row| row.get::<_, String>(0))
+                        .optional()?
+                        .is_some();
                 if !actor {
                     return Ok(MutationResult::ActorNotAdmin);
                 }
+                let policy_query = format!(
+                    "SELECT singleton FROM policy_state WHERE singleton = 1{}",
+                    connection.row_lock_clause()
+                );
+                let _: i64 = connection.query_row(&policy_query, params![], |row| row.get(0))?;
                 connection.execute(
                     "INSERT INTO instance_budget_rules(
-                        model_id, window, max_requests, max_tokens,
+                        model_id, \"window\", max_requests, max_tokens,
                         max_microdollars, max_concurrent, enforcement, updated_by)
                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                      ON CONFLICT(ifnull(model_id, ''), window) DO UPDATE SET
+                      ON CONFLICT(ifnull(model_id, ''), \"window\") DO UPDATE SET
                          max_requests = excluded.max_requests,
                          max_tokens = excluded.max_tokens,
                          max_microdollars = excluded.max_microdollars,
@@ -227,7 +237,7 @@ impl InstanceBudgetService {
                          enforcement = excluded.enforcement,
                          version = instance_budget_rules.version + 1,
                          updated_by = excluded.updated_by,
-                         updated_at = CURRENT_TIMESTAMP",
+                         updated_at = datetime('now')",
                     params![
                         model_id,
                         window,
@@ -241,11 +251,11 @@ impl InstanceBudgetService {
                 )?;
                 connection.execute(
                     "INSERT INTO instance_budget_rule_audit(
-                        actor_id, model_id, window, action, max_requests,
+                        actor_id, model_id, \"window\", action, max_requests,
                         max_tokens, max_microdollars, max_concurrent, enforcement, rule_version)
-                      SELECT updated_by, model_id, window, 'set', max_requests,
+                      SELECT updated_by, model_id, \"window\", 'set', max_requests,
                              max_tokens, max_microdollars, max_concurrent, enforcement, version
-                      FROM instance_budget_rules WHERE model_id IS ?1 AND window = ?2",
+                      FROM instance_budget_rules WHERE model_id IS NOT DISTINCT FROM ?1 AND \"window\" = ?2",
                     params![model_id, window],
                 )?;
                 Ok(MutationResult::Updated)
@@ -270,24 +280,37 @@ impl InstanceBudgetService {
         let window = window.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
-            .database
-            .with_transaction(move |connection| {
-                let actor = if let Some(fence) = browser_admin_session.as_ref() {
+            .database.sql_transaction(move |connection| {
+                let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
-                    connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                        [&actor_id],
-                        |row| row.get(0),
-                    )?
+                    true
                 };
+                let actor_query = format!(
+                    "SELECT id FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active'{}",
+                    connection.row_lock_clause()
+                );
+                let actor = actor_authorized
+                    && connection
+                        .query_row(&actor_query, [&actor_id], |row| row.get::<_, String>(0))
+                        .optional()?
+                        .is_some();
                 if !actor {
                     return Ok(MutationResult::ActorNotAdmin);
                 }
+                let policy_query = format!(
+                    "SELECT singleton FROM policy_state WHERE singleton = 1{}",
+                    connection.row_lock_clause()
+                );
+                let _: i64 = connection.query_row(&policy_query, params![], |row| row.get(0))?;
+                let previous_query = format!(
+                    "SELECT max_requests, max_tokens, max_microdollars, max_concurrent, enforcement, version
+                     FROM instance_budget_rules WHERE model_id IS NOT DISTINCT FROM ?1 AND \"window\" = ?2{}",
+                    connection.row_lock_clause()
+                );
                 let previous = connection
                     .query_row(
-                        "SELECT max_requests, max_tokens, max_microdollars, max_concurrent, enforcement, version
-                          FROM instance_budget_rules WHERE model_id IS ?1 AND window = ?2",
+                        &previous_query,
                         params![model_id, window],
                         |row| {
                             Ok((
@@ -301,29 +324,25 @@ impl InstanceBudgetService {
                         },
                     )
                     .optional()?;
-                let removed = connection.execute(
-                    "DELETE FROM instance_budget_rules WHERE model_id IS ?1 AND window = ?2",
-                    params![model_id, window],
-                )? == 1;
-                if let Some((requests, tokens, cost, concurrent, enforcement, version)) = previous {
-                    connection.execute(
-                        "INSERT INTO instance_budget_rule_audit(
-                            actor_id, model_id, window, action, max_requests,
-                            max_tokens, max_microdollars, max_concurrent, enforcement, rule_version)
-                          VALUES (?1, ?2, ?3, 'remove', ?4, ?5, ?6, ?7, ?8, ?9)",
-                        params![
-                            actor_id,
-                            model_id,
-                            window,
-                            requests,
-                            tokens,
-                            cost,
-                            concurrent,
-                            enforcement,
-                            version + 1,
-                        ],
-                    )?;
-                }
+                let removed = if let Some((requests, tokens, cost, concurrent, enforcement, version)) = previous {
+                    let changed = connection.execute(
+                        "DELETE FROM instance_budget_rules
+                         WHERE model_id IS NOT DISTINCT FROM ?1 AND \"window\" = ?2 AND version = ?3",
+                        params![model_id, window, version],
+                    )? == 1;
+                    if changed {
+                        connection.execute(
+                            "INSERT INTO instance_budget_rule_audit(
+                                actor_id, model_id, \"window\", action, max_requests,
+                                max_tokens, max_microdollars, max_concurrent, enforcement, rule_version)
+                             VALUES (?1, ?2, ?3, 'remove', ?4, ?5, ?6, ?7, ?8, ?9)",
+                            params![actor_id, model_id, window, requests, tokens, cost, concurrent, enforcement, version + 1],
+                        )?;
+                    }
+                    changed
+                } else {
+                    false
+                };
                 Ok(MutationResult::Removed(removed))
             })
             .await
@@ -337,15 +356,15 @@ impl InstanceBudgetService {
 
     pub async fn rules(&self) -> Result<Vec<InstanceBudgetRule>, InstanceBudgetError> {
         self.database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let mut statement = connection.prepare(
-                    "SELECT id, model_id, window, max_requests, max_tokens,
+                    "SELECT id, model_id, \"window\", max_requests, max_tokens,
                             max_microdollars, max_concurrent, enforcement, version
                       FROM instance_budget_rules
-                      ORDER BY model_id IS NOT NULL, model_id, window",
+                      ORDER BY model_id IS NOT NULL, model_id, \"window\"",
                 )?;
                 statement
-                    .query_map([], |row| {
+                    .query_map(sql::params![], |row| {
                         let window: String = row.get(2)?;
                         let enforcement: String = row.get(7)?;
                         Ok(InstanceBudgetRule {
@@ -377,9 +396,9 @@ impl InstanceBudgetService {
         }
         let since_utc = since_utc.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT model_id, window, window_start, request_count, token_count,
+                    "SELECT model_id, \"window\", window_start, request_count, token_count,
                             cost_microdollars, provider_reported_microdollars,
                             local_estimated_microdollars, reservation_fallback_microdollars,
                             unknown_token_requests, unknown_cost_requests
@@ -411,22 +430,23 @@ impl InstanceBudgetService {
 }
 
 pub(crate) fn check_initial(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     model_id: &str,
     tokens: i64,
     microdollars: i64,
     proof: Option<&BudgetProof>,
-) -> Result<(BudgetCheck, Option<InstancePermit>, BudgetHold), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(BudgetCheck, Option<InstancePermit>, BudgetHold), sql::Error> {
     // One clock read per admission; the instance scope shares the same
     // instant as the user scope in the same transaction.
+    let policy_query = format!(
+        "SELECT revision, strftime('%Y-%m-%d', 'now'), strftime('%Y-%m-01', 'now'), datetime('now')
+         FROM policy_state WHERE singleton = 1{}",
+        connection.row_lock_clause()
+    );
     let (policy_version, day_start, month_start, now): (i64, String, String, String) =
-        crate::db::hot_statements::query_row(
-            connection,
-            "SELECT revision, date('now'), strftime('%Y-%m-01', 'now'), datetime('now') \
-             FROM policy_state WHERE singleton = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        crate::db::hot_statements::query_row(connection, &policy_query, sql::params![], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
     let rules = load_matching_rules(connection, model_id)?;
     if rules.is_empty() {
         return Ok((BudgetCheck::Allowed, None, BudgetHold::empty()));
@@ -486,19 +506,25 @@ pub(crate) fn check_initial(
 }
 
 pub(crate) fn check_retry(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
     tokens: i64,
     microdollars: i64,
     proof: Option<&BudgetProof>,
-) -> Result<(BudgetCheck, Option<BudgetHold>), tokio_rusqlite::rusqlite::Error> {
-    let reservation = crate::db::hot_statements::query_row(
-        connection,
+) -> Result<(BudgetCheck, Option<BudgetHold>), sql::Error> {
+    let policy_query = format!(
+        "SELECT singleton FROM policy_state WHERE singleton = 1{}",
+        connection.row_lock_clause()
+    );
+    let _: i64 = connection.query_row(&policy_query, params![], |row| row.get(0))?;
+    let reservation_query = format!(
         "SELECT model_id, policy_version, day_start, month_start,
                     five_hour_start, week_start
-             FROM instance_budget_reservations WHERE request_id = ?1 AND status = 'active'",
-        [request_id],
-        |row| {
+             FROM instance_budget_reservations WHERE request_id = ?1 AND status = 'active'{}",
+        connection.row_lock_clause()
+    );
+    let reservation =
+        crate::db::hot_statements::query_row(connection, &reservation_query, [request_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -507,9 +533,8 @@ pub(crate) fn check_retry(
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
             ))
-        },
-    )
-    .optional()?;
+        })
+        .optional()?;
     let Some((model_id, policy_version, day_start, month_start, five_hour_start, week_start)) =
         reservation
     else {
@@ -554,10 +579,10 @@ pub(crate) fn check_retry(
 }
 
 pub(crate) fn insert_reservation(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     spec: InstanceReservationSpec<'_>,
     permit: &InstancePermit,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     // Claim the anchored periods only for an admitted request.
     if let Some(start) = permit.five_hour_start.as_deref() {
         persist_period(
@@ -600,11 +625,11 @@ pub(crate) fn insert_reservation(
 }
 
 pub(crate) fn extend_reservation(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
     tokens: i64,
     microdollars: i64,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     let changed = crate::db::hot_statements::execute(
         connection,
         "UPDATE instance_budget_reservations SET held_tokens = held_tokens + ?1,
@@ -613,7 +638,7 @@ pub(crate) fn extend_reservation(
         params![tokens, microdollars, request_id],
     )?;
     if changed != 1 {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidParameterName(
+        return Err(sql::Error::InvalidParameterName(
             "active instance budget reservation missing".to_owned(),
         ));
     }
@@ -621,15 +646,17 @@ pub(crate) fn extend_reservation(
 }
 
 fn load_matching_rules(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     model_id: &str,
-) -> Result<Vec<LoadedInstanceRule>, tokio_rusqlite::rusqlite::Error> {
-    let mut statement = crate::db::hot_statements::prepare(
-        connection,
-        "SELECT model_id, window, max_requests, max_tokens, max_microdollars,
+) -> Result<Vec<LoadedInstanceRule>, sql::Error> {
+    let rules_query = format!(
+        "SELECT model_id, \"window\", max_requests, max_tokens, max_microdollars,
                 max_concurrent, enforcement
-          FROM instance_budget_rules WHERE model_id IS NULL OR model_id = ?1",
-    )?;
+          FROM instance_budget_rules WHERE model_id IS NULL OR model_id = ?1
+          ORDER BY model_id IS NOT NULL, model_id, \"window\"{}",
+        connection.row_lock_clause()
+    );
+    let mut statement = crate::db::hot_statements::prepare(connection, &rules_query)?;
     statement
         .query_map(params![model_id], |row| {
             let enforcement: String = row.get(6)?;
@@ -649,14 +676,14 @@ fn load_matching_rules(
 }
 
 fn rules_exceeded(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     permit: &InstancePermit,
     rules: &[LoadedInstanceRule],
     hold: BudgetHold,
     estimate_tokens: i64,
     estimate_microdollars: i64,
     new_request: bool,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+) -> Result<bool, sql::Error> {
     for rule in rules {
         let Some(window_start) = permit.window_start(rule.window) else {
             // No period was claimed for this window, so the ceiling cannot be
@@ -682,7 +709,7 @@ fn rules_exceeded(
                     "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),
                         coalesce(sum(cost_microdollars), 0)
                   FROM instance_budget_usage WHERE model_id = ?1
-                    AND window = ?2 AND window_start = ?3",
+                    AND \"window\" = ?2 AND window_start = ?3",
                     params![model, window, window_start],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?
@@ -691,7 +718,7 @@ fn rules_exceeded(
                     connection,
                     "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),
                         coalesce(sum(cost_microdollars), 0)
-                  FROM instance_budget_usage WHERE window = ?1 AND window_start = ?2",
+                  FROM instance_budget_usage WHERE \"window\" = ?1 AND window_start = ?2",
                     params![window, window_start],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?
@@ -770,21 +797,22 @@ fn rules_exceeded(
 }
 
 pub(crate) fn record_attempt_and_maybe_settle(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     settlement: BudgetAttemptSettlement,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     let BudgetAttemptSettlement {
         request_id,
         terminalize_request,
         ..
     } = settlement;
-    let reservation = crate::db::hot_statements::query_row(
-        connection,
+    let reservation_query = format!(
         "SELECT model_id, day_start, month_start, held_tokens,
                     held_microdollars, status, five_hour_start, week_start
-             FROM instance_budget_reservations WHERE request_id = ?1",
-        [request_id],
-        |row| {
+             FROM instance_budget_reservations WHERE request_id = ?1{}",
+        connection.row_lock_clause()
+    );
+    let reservation =
+        crate::db::hot_statements::query_row(connection, &reservation_query, [request_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -795,9 +823,8 @@ pub(crate) fn record_attempt_and_maybe_settle(
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
             ))
-        },
-    )
-    .optional()?;
+        })
+        .optional()?;
     let Some((
         model_id,
         day_start,
@@ -815,7 +842,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
         return Ok(());
     }
     if status != "active" {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidParameterName(
+        return Err(sql::Error::InvalidParameterName(
             "unknown instance budget reservation state".to_owned(),
         ));
     }
@@ -832,8 +859,8 @@ pub(crate) fn record_attempt_and_maybe_settle(
                     coalesce(sum(cost_microdollars), 0),
                     coalesce(sum(provider_reported_microdollars), 0),
                     coalesce(sum(local_estimated_microdollars), 0),
-                    coalesce(sum(CASE WHEN tokens_known = 0 THEN 1 ELSE 0 END), 0),
-                    coalesce(sum(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0)
+                    coalesce(sum(CASE WHEN tokens_known = FALSE THEN 1 ELSE 0 END), 0),
+                    coalesce(sum(CASE WHEN cost_known = FALSE THEN 1 ELSE 0 END), 0)
               FROM user_budget_attempt_usage WHERE request_id = ?1",
         [request_id],
         |row| {
@@ -871,12 +898,12 @@ pub(crate) fn record_attempt_and_maybe_settle(
     for (window, start) in windows {
         crate::db::hot_statements::execute(connection,
             "INSERT INTO instance_budget_usage(
-                model_id, window, window_start, request_count, token_count,
+                model_id, \"window\", window_start, request_count, token_count,
                 cost_microdollars, provider_reported_microdollars,
                 local_estimated_microdollars, reservation_fallback_microdollars,
                 unknown_token_requests, unknown_cost_requests)
               VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-              ON CONFLICT(model_id, window, window_start) DO UPDATE SET
+              ON CONFLICT(model_id, \"window\", window_start) DO UPDATE SET
                  request_count = instance_budget_usage.request_count + 1,
                  token_count = instance_budget_usage.token_count + excluded.token_count,
                  cost_microdollars = instance_budget_usage.cost_microdollars + excluded.cost_microdollars,
@@ -885,7 +912,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
                  reservation_fallback_microdollars = instance_budget_usage.reservation_fallback_microdollars + excluded.reservation_fallback_microdollars,
                  unknown_token_requests = instance_budget_usage.unknown_token_requests + excluded.unknown_token_requests,
                  unknown_cost_requests = instance_budget_usage.unknown_cost_requests + excluded.unknown_cost_requests,
-                 updated_at = CURRENT_TIMESTAMP",
+                 updated_at = datetime('now')",
             params![
                 model_id,
                 window.as_str(),
@@ -900,8 +927,9 @@ pub(crate) fn record_attempt_and_maybe_settle(
             ],
         )?;
     }
-    crate::db::hot_statements::execute(connection,
-        "UPDATE instance_budget_reservations SET status = 'settled', settled_at = CURRENT_TIMESTAMP,
+    crate::db::hot_statements::execute(
+        connection,
+        "UPDATE instance_budget_reservations SET status = 'settled', settled_at = datetime('now'),
               observed_tokens = ?1, observed_microdollars = ?2,
               token_usage_complete = ?3, cost_usage_complete = ?4
           WHERE request_id = ?5 AND status = 'active'",

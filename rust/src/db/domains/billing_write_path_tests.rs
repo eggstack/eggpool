@@ -6,7 +6,7 @@
 /// rows the request path later depends on.
 #[cfg(test)]
 mod write_path_tests {
-    use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+    use crate::db::sql::{self, OptionalExtension, params};
 
     use crate::db::{Database, DatabaseConfig, MigrationRunner, hot_statements};
 
@@ -49,7 +49,7 @@ mod write_path_tests {
         let (_directory, database) = migrated_database().await;
 
         let unpriced = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::query_row(
                     connection,
                     hot_statements::BILLING_TARIFF_SNAPSHOT_SQL,
@@ -81,7 +81,7 @@ mod write_path_tests {
             1,
         );
         let priced = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::query_row(
                     connection,
                     hot_statements::BILLING_TARIFF_SNAPSHOT_SQL,
@@ -115,7 +115,7 @@ mod write_path_tests {
         // A path that no revision prices stays divergently unpriced: the
         // publication path refuses to record a revision with partial prices.
         let unlisted = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::query_row(
                     connection,
                     hot_statements::BILLING_TARIFF_SNAPSHOT_SQL,
@@ -136,7 +136,7 @@ mod write_path_tests {
             2,
         );
         let (trimmed, copy_forwarded) = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let trimmed: Option<i64> = hot_statements::query_row(
                     connection,
                     hot_statements::BILLING_SETTLEMENT_PRICE_SQL,
@@ -153,7 +153,7 @@ mod write_path_tests {
                 )
                 .optional()?
                 .flatten();
-                Ok::<_, tokio_rusqlite::rusqlite::Error>((trimmed, copy_forwarded))
+                Ok::<_, sql::Error>((trimmed, copy_forwarded))
             })
             .await
             .expect("revision two prices read");
@@ -165,10 +165,10 @@ mod write_path_tests {
         );
 
         let audit: i64 = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 connection.query_row(
                     "SELECT COUNT(*) FROM user_admin_audit WHERE action = 'billing_tariff_update'",
-                    [],
+                    params![],
                     |row| row.get(0),
                 )
             })
@@ -182,27 +182,27 @@ mod write_path_tests {
     async fn the_plan_assignment_statement_reads_only_an_assigned_member() {
         let (_directory, database) = migrated_database().await;
         database
-            .call(|connection| {
+            .sql_call(|connection| {
                 connection.execute(
                     "INSERT INTO users(id, username, normalized_username, role, password_hash)
                      VALUES ('user-1', 'Member One', 'member one', 'member', 'hash')",
-                    [],
+                    params![],
                 )?;
                 connection.execute(
                     "INSERT INTO commercial_plans(id, name) VALUES ('plan-1', 'Team')",
-                    [],
+                    params![],
                 )?;
                 connection.execute(
                     "INSERT INTO user_plan_assignments(user_id, plan_id, version)
                      VALUES ('user-1', 'plan-1', 3)",
-                    [],
+                    params![],
                 )?;
                 Ok(())
             })
             .await
             .expect("plan assignment fixture");
         let assigned = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::query_row(
                     connection,
                     hot_statements::BILLING_PLAN_ASSIGNMENT_SQL,
@@ -215,7 +215,7 @@ mod write_path_tests {
             .expect("plan assignment reads");
         assert_eq!(assigned, Some(("plan-1".to_owned(), 3)));
         let unassigned = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::query_row(
                     connection,
                     hot_statements::BILLING_PLAN_ASSIGNMENT_SQL,
@@ -241,7 +241,7 @@ mod write_path_tests {
         );
 
         let applied = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::query_row(
                     connection,
                     hot_statements::BILLING_SETTLEMENT_PRICE_SQL,
@@ -267,7 +267,7 @@ mod write_path_tests {
 
         let settlement_id = "a".repeat(32);
         let duplicate_id = "b".repeat(32);
-        let insert = |connection: &tokio_rusqlite::rusqlite::Connection, id: &str| {
+        let insert = |connection: &sql::Connection<'_>, id: &str| {
             hot_statements::execute(
                 connection,
                 hot_statements::BILLING_SETTLEMENT_INSERT_SQL,
@@ -293,12 +293,12 @@ mod write_path_tests {
             )
         };
         let first = database
-            .call(move |connection| insert(connection, &settlement_id))
+            .sql_call(move |connection| insert(connection, &settlement_id))
             .await
             .expect("settlement inserts");
         assert_eq!(first, 1, "the first completion writes the settlement");
         let duplicate = database
-            .call(move |connection| insert(connection, &duplicate_id))
+            .sql_call(move |connection| insert(connection, &duplicate_id))
             .await
             .expect("duplicate settlement insert answers");
         assert_eq!(
@@ -307,11 +307,11 @@ mod write_path_tests {
         );
 
         let row: (String, i64, i64, String, i64) = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 connection.query_row(
                     "SELECT settlement_id, amount_microdollars, reasoning_tokens, currency, free
                      FROM billing_settlements",
-                    [],
+                    params![],
                     |row| {
                         Ok((
                             row.get(0)?,
@@ -332,10 +332,12 @@ mod write_path_tests {
         );
 
         let delivered_created_at: String = database
-            .call(|connection| {
-                connection.query_row("SELECT created_at FROM billing_settlements", [], |row| {
-                    row.get(0)
-                })
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT created_at FROM billing_settlements",
+                    params![],
+                    |row| row.get(0),
+                )
             })
             .await
             .expect("created_at reads");
@@ -345,7 +347,7 @@ mod write_path_tests {
         );
 
         let delivery = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::execute(
                     connection,
                     hot_statements::BILLING_DELIVERY_INSERT_SQL,
@@ -356,13 +358,13 @@ mod write_path_tests {
             .expect("delivery row inserts");
         assert_eq!(delivery, 1);
         let state: (String, i64, bool, bool) = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 connection.query_row(
                     "SELECT state, attempts,
                             cycle_started_at IS NOT NULL,
                             next_attempt_at IS NOT NULL
                      FROM billing_settlement_delivery",
-                    [],
+                    params![],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
             })
@@ -375,7 +377,7 @@ mod write_path_tests {
         );
 
         let repeated = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 hot_statements::execute(
                     connection,
                     hot_statements::BILLING_DELIVERY_INSERT_SQL,
@@ -399,15 +401,14 @@ mod write_path_tests {
     async fn a_shortfall_debits_both_buckets_to_zero_and_records_the_rest() {
         let (_directory, database) = migrated_database().await;
         seed_member_and_plan(&database).await;
-        database
-            .call(|connection| {
+        database.sql_call(|connection| {
                 connection.execute(
                     "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES ('user-2', 'Member Two', 'member two', 'member', 'hash')",
-                    [],
+                    params![],
                 )?;
                 connection.execute(
                     "INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars) VALUES ('plan-2', 'Solo', 1000000, 1000000)",
-                    [],
+                    params![],
                 )?;
                 Ok(())
             })
@@ -438,7 +439,7 @@ mod write_path_tests {
         .expect("second account prepaid credit posts");
 
         let split = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 let split = ledger::admission_split(connection, "user-2", 5_000_000, None)?;
                 ledger::write_split(connection, 2, "user-2", &split, 900)?;
                 Ok(split)
@@ -456,7 +457,7 @@ mod write_path_tests {
         );
 
         let settled = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 ledger::settle_usage(connection, 2, "user-2", 5_000_000, "request", "2")
             })
             .await
@@ -529,7 +530,7 @@ mod write_path_tests {
         .await
         .expect("opening credit posts");
         let enqueued = database
-            .with_transaction(move |connection| {
+            .sql_transaction(move |connection| {
                 let posting = ledger::insert_posting(
                     connection,
                     &account_id,
@@ -665,11 +666,10 @@ mod write_path_tests {
     async fn overflow_disabled_refuses_even_when_prepaid_could_pay() {
         let (_directory, database) = migrated_database().await;
         seed_member_and_plan(&database).await;
-        database
-            .call(|connection| {
+        database.sql_call(|connection| {
                 connection.execute(
                     "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES ('user-2', 'Member Two', 'member two', 'member', 'hash')",
-                    [],
+                    params![],
                 )?;
                 Ok(())
             })
@@ -690,7 +690,7 @@ mod write_path_tests {
             .await
             .expect("the preference stores");
         let refused = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 ledger::admission_split(connection, "user-2", 5_000_000, None)
             })
             .await
@@ -709,7 +709,7 @@ mod write_path_tests {
             .await
             .expect("the preference stores");
         let funded = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 ledger::admission_split(connection, "user-2", 5_000_000, None)
             })
             .await
@@ -727,21 +727,20 @@ mod write_path_tests {
     }
 
     async fn seed_member_and_plan(database: &Database) {
-        database
-            .call(|connection| {
+        database.sql_call(|connection| {
                 connection.execute(
                     "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES ('user-1', 'Member One', 'member one', 'member', 'hash')",
-                    [],
+                    params![],
                 )?;
                 connection.execute(
                     "INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars) VALUES ('plan-1', 'Team', 20000000, 40000000)",
-                    [],
+                    params![],
                 )?;
                 connection.execute(
                     "INSERT INTO accounts(id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                    [],
+                    params![],
                 )?;
-                connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
+                connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", params![])?;
                 for request_id in [1_i64, 2] {
                     connection.execute(
                         "INSERT INTO requests(id, account_id, model_id, status) VALUES (?1, 1, 'model-a', 'pending')",
@@ -785,7 +784,7 @@ mod write_path_tests {
         // Admission allocates the hold and writes the split without moving a
         // microdollar.
         let first = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 let split = ledger::admission_split(connection, "user-1", 5_000_000, None)?;
                 let funded = split.funded;
                 let plan = split.plan_microdollars;
@@ -810,7 +809,7 @@ mod write_path_tests {
         // Two admissions cannot spend the same microdollar: the second hold
         // sees the first one's active split.
         let contention = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 Ok(ledger::admission_split(connection, "user-1", 40_000_000, None)?.funded)
             })
             .await
@@ -822,7 +821,7 @@ mod write_path_tests {
 
         // Settlement debits exactly the hold across the snapshot split.
         let settled = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 ledger::settle_usage(connection, 1, "user-1", 5_000_000, "request", "1")
             })
             .await
@@ -838,7 +837,7 @@ mod write_path_tests {
             (5_000_000, 0, 0, true),
         );
         let replayed = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 ledger::insert_posting(
                     connection,
                     "user-1",
@@ -866,7 +865,7 @@ mod write_path_tests {
 
         // Releasing a split returns the funds without posting anything.
         database
-            .with_transaction(|connection| ledger::release_split(connection, 1))
+            .sql_transaction(|connection| ledger::release_split(connection, 1))
             .await
             .expect("release writes");
         let after_release = ledger::member_balance(&database, "user-1")
@@ -906,7 +905,7 @@ mod write_path_tests {
         .await
         .expect("consent is current, so enabling is allowed");
         let crossing = database
-            .with_transaction(|connection| {
+            .sql_transaction(|connection| {
                 Ok((
                     payment_writes::maybe_enqueue_topup(
                         connection,
@@ -937,10 +936,10 @@ mod write_path_tests {
         // The expiry pass forfeits the remaining grant once and marks the
         // period, so admission stops funding it.
         database
-            .call(|connection| {
+            .sql_call(|connection| {
                 connection.execute(
                     "UPDATE billing_plan_periods SET period_end = datetime('now', '-1 minute')",
-                    [],
+                    params![],
                 )?;
                 Ok(())
             })

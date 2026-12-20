@@ -13,6 +13,7 @@ pub struct Migration {
 }
 
 include!(concat!(env!("OUT_DIR"), "/eggpool_migrations.rs"));
+include!(concat!(env!("OUT_DIR"), "/eggpool_postgres_migrations.rs"));
 
 /// The current migration ledger state observed in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,107 @@ pub struct MigrationState {
 #[derive(Debug, Clone)]
 pub struct MigrationRunner {
     database: Database,
+}
+
+/// A session-level PostgreSQL advisory lock that always unlocks before the
+/// connection can return to the pool, including on early error or panic.
+#[cfg(feature = "postgres")]
+struct MigrationAdvisoryLock<'a> {
+    session: &'a super::sql::PgSession,
+    key: i64,
+    held: bool,
+}
+
+#[cfg(feature = "postgres")]
+impl<'a> MigrationAdvisoryLock<'a> {
+    fn acquire(session: &'a super::sql::PgSession, key: i64) -> Result<Self, super::sql::Error> {
+        use super::sql::params;
+        session.query_sql("SELECT pg_advisory_lock($1)", params![key], |_| Ok(()))?;
+        Ok(Self {
+            session,
+            key,
+            held: true,
+        })
+    }
+
+    fn release(&mut self) -> Result<(), super::sql::Error> {
+        if !self.held {
+            return Ok(());
+        }
+        self.held = false;
+        use super::sql::params;
+        self.session
+            .query_sql("SELECT pg_advisory_unlock($1)", params![self.key], |_| {
+                Ok(())
+            })
+            .map(|_| ())
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for MigrationAdvisoryLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+/// One baseline migration's transaction. Dropping an uncommitted guard rolls
+/// back; a failed rollback discards the lease so the connection cannot return
+/// to the pool with a transaction still open.
+#[cfg(feature = "postgres")]
+struct MigrationTransaction<'a> {
+    session: &'a super::sql::PgSession,
+    lease: &'a mut super::postgres::PostgresLease,
+    open: bool,
+}
+
+#[cfg(feature = "postgres")]
+impl<'a> MigrationTransaction<'a> {
+    fn begin(
+        session: &'a super::sql::PgSession,
+        lease: &'a mut super::postgres::PostgresLease,
+    ) -> Result<Self, super::sql::Error> {
+        session.batch_execute_raw("BEGIN")?;
+        Ok(Self {
+            session,
+            lease,
+            open: true,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), super::sql::Error> {
+        match self.session.batch_execute_raw("COMMIT") {
+            Ok(()) => {
+                self.open = false;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    fn rollback(&mut self) -> Result<(), super::sql::Error> {
+        if !self.open {
+            return Ok(());
+        }
+        self.open = false;
+        match self.session.batch_execute_raw("ROLLBACK") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.lease.discard();
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for MigrationTransaction<'_> {
+    fn drop(&mut self) {
+        let _ = self.rollback();
+    }
 }
 
 impl MigrationRunner {
@@ -42,6 +144,14 @@ impl MigrationRunner {
         Self::validate_checksums(MIGRATIONS)
     }
 
+    pub fn postgres_migrations() -> &'static [Migration] {
+        POSTGRES_MIGRATIONS
+    }
+
+    pub fn validate_embedded_postgres_checksums() -> Result<(), DatabaseError> {
+        Self::validate_checksums(POSTGRES_MIGRATIONS)
+    }
+
     pub fn validate_checksums(migrations: &[Migration]) -> Result<(), DatabaseError> {
         for migration in migrations {
             let actual = hex_digest(migration.sql.as_bytes());
@@ -57,6 +167,159 @@ impl MigrationRunner {
     }
 
     pub async fn run(&self) -> Result<MigrationState, DatabaseError> {
+        match self.database.backend() {
+            super::contract::BackendKind::Sqlite => self.run_sqlite().await,
+            super::contract::BackendKind::PostgreSql => {
+                #[cfg(feature = "postgres")]
+                {
+                    self.run_postgres().await
+                }
+                #[cfg(not(feature = "postgres"))]
+                {
+                    Err(DatabaseError::UnsupportedCapability {
+                        capability: "postgres feature",
+                    })
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn run_postgres(&self) -> Result<MigrationState, DatabaseError> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::connection::PostgresCancellation;
+        use super::sql;
+        use sql::params;
+
+        // A fixed session-level advisory-lock key ("EGGPOOL\x01"). Every
+        // migrator takes it on one pinned client before reading the ledger,
+        // so concurrent starters serialize and only one applies pending
+        // versions.
+        const ADVISORY_LOCK_KEY: i64 = 0x4547_4750_4f4f_4c01;
+        Self::validate_embedded_postgres_checksums()?;
+        // The lease belongs to the blocking closure for the whole migration
+        // pass. Dropping this future sets `cancelled`; the closure stops
+        // after the in-flight migration rolls back, unlocks the advisory
+        // lock, and only then lets the connection return to the pool.
+        let lease = self.database.postgres_lease("migrate").await?;
+        let handle = tokio::runtime::Handle::current();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancellation = PostgresCancellation::new(Arc::clone(&cancelled));
+        let outcome = tokio::task::spawn_blocking(move || -> Result<MigrationState, DatabaseError> {
+            let mut lease = lease;
+            let session = sql::PgSession::new(lease.client(), handle);
+            let map = |error: sql::Error| DatabaseError::MigrationFailed {
+                detail: error.to_string(),
+            };
+            let mut advisory =
+                MigrationAdvisoryLock::acquire(&session, ADVISORY_LOCK_KEY).map_err(&map)?;
+            let result = (|| -> Result<MigrationState, DatabaseError> {
+                // The generated baseline creates the `_migrations` ledger
+                // table itself, so an empty database has no ledger yet. Read
+                // the ledger only when it exists; the baseline then creates
+                // it inside the migration transaction and the ledger row is
+                // written in that same transaction.
+                let ledger_exists = session
+                    .query_sql(
+                        "SELECT to_regclass('_migrations')::text",
+                        params![],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .map_err(&map)?
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .is_some();
+                // Re-read after the lock is held: a concurrent migrator may
+                // have committed while this one waited.
+                let applied: Vec<(i64, String)> = if ledger_exists {
+                    session
+                        .query_sql(
+                            "SELECT version, name FROM _migrations ORDER BY version",
+                            params![],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(&map)?
+                } else {
+                    Vec::new()
+                };
+                let mut pending = Vec::new();
+                for migration in POSTGRES_MIGRATIONS {
+                    match applied
+                        .iter()
+                        .find(|(version, _)| *version == i64::from(migration.version))
+                    {
+                        Some((_, name)) if ledger_name_matches(name, migration.name) => {}
+                        Some((version, name)) => {
+                            return Err(DatabaseError::MigrationNameMismatch {
+                                version: *version,
+                                expected: migration.name.to_owned(),
+                                actual: name.clone(),
+                            });
+                        }
+                        None => pending.push(*migration),
+                    }
+                }
+                for (version, _) in &applied {
+                    if !POSTGRES_MIGRATIONS
+                        .iter()
+                        .any(|migration| i64::from(migration.version) == *version)
+                    {
+                        return Err(DatabaseError::UnknownMigration { version: *version });
+                    }
+                }
+                for migration in &pending {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(DatabaseError::WorkerClosed);
+                    }
+                    let mut transaction =
+                        MigrationTransaction::begin(&session, &mut lease).map_err(&map)?;
+                    let step = (|| -> Result<(), sql::Error> {
+                        session.batch_execute_raw(migration.sql)?;
+                        session.execute_sql(
+                            "INSERT INTO _migrations (version, name, applied_at) VALUES (?1, ?2, datetime('now'))",
+                            params![i64::from(migration.version), migration.name],
+                        )?;
+                        Ok(())
+                    })();
+                    if let Err(error) = step {
+                        // Dropping `transaction` rolls back before the
+                        // closure returns the lease.
+                        return Err(map(error));
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        transaction.rollback().map_err(&map)?;
+                        return Err(DatabaseError::WorkerClosed);
+                    }
+                    transaction.commit().map_err(&map)?;
+                }
+                let mut applied_versions: Vec<u32> =
+                    applied.into_iter().map(|(version, _)| version as u32).collect();
+                applied_versions.extend(pending.iter().map(|migration| migration.version));
+                Ok(MigrationState {
+                    applied_versions,
+                    applied_this_run: pending.iter().map(|migration| migration.version).collect(),
+                })
+            })();
+            match advisory.release() {
+                Ok(()) => result,
+                Err(error) => {
+                    lease.discard();
+                    match result {
+                        Err(migration_error) => Err(migration_error),
+                        Ok(_) => Err(map(error)),
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| DatabaseError::WorkerClosed)?;
+        cancellation.disarm();
+        outcome
+    }
+    async fn run_sqlite(&self) -> Result<MigrationState, DatabaseError> {
         Self::validate_embedded_checksums()?;
         self.ensure_ledger().await?;
         let applied = self.applied().await?;

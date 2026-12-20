@@ -485,6 +485,9 @@ fn deploy_backup_cron(
 ) -> Result<(), BootstrapError> {
     use crate::operations::deploy as deployment;
 
+    if let Ok(config) = config::Config::from_toml(path) {
+        refuse_sqlite_only_command(&config, "deploy backup-cron")?;
+    }
     let binary = if args.production {
         validate_production_package_authority(Path::new(deployment::PRODUCTION_BINARY_PATH))
             .map_err(deployment_error)?;
@@ -691,10 +694,33 @@ fn home_rc_files() -> Vec<PathBuf> {
         .collect()
 }
 
+fn refuse_sqlite_only_command(
+    config: &config::Config,
+    command: &str,
+) -> Result<(), BootstrapError> {
+    if config.database.backend == config::DatabaseBackend::Postgres {
+        return Err(command_error(
+            EXIT_VALIDATION,
+            format!(
+                "{command} is SQLite-only and is not available with database.backend = \"postgres\"; use PostgreSQL backup/PITR and maintenance tooling"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn open_maintenance_database(
     config: &config::Config,
     require_existing: bool,
 ) -> Result<crate::db::Database, BootstrapError> {
+    if config.database.backend == config::DatabaseBackend::Postgres {
+        // Fail closed through the PostgreSQL pool. Never resolve, create, or
+        // inspect the SQLite path when the selected backend is PostgreSQL.
+        let database_config = crate::db::DatabaseConfig::from(&config.database);
+        return crate::db::Database::open(database_config)
+            .await
+            .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()));
+    }
     let path = config::Config::runtime_path(&config.database.path);
     if require_existing && !path.is_file() {
         return Err(command_error(
@@ -725,7 +751,8 @@ async fn open_operational_database(
     require_existing: bool,
 ) -> Result<crate::db::Database, BootstrapError> {
     let path = config::Config::runtime_path(&config.database.path);
-    if path.exists()
+    if config.database.backend != config::DatabaseBackend::Postgres
+        && path.exists()
         && std::fs::symlink_metadata(&path)
             .map(|metadata| metadata.file_type().is_symlink())
             .unwrap_or(true)
@@ -2225,6 +2252,7 @@ async fn migrate(path: &Path) -> Result<(), BootstrapError> {
 
 async fn vacuum(path: &Path) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
+    refuse_sqlite_only_command(&config, "vacuum")?;
     let database = open_maintenance_database(&config, true).await?;
     let result = database.vacuum().await;
     let close = database.close().await;
@@ -2241,6 +2269,7 @@ async fn vacuum(path: &Path) -> Result<(), BootstrapError> {
 
 async fn backup(path: &Path, output_dir: Option<PathBuf>) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
+    refuse_sqlite_only_command(&config, "backup")?;
     let mut service = BackupService::from_config(path, &config);
     if let Some(output_dir) = output_dir {
         service = service.with_output_dir(output_dir);
@@ -2265,6 +2294,13 @@ async fn backup(path: &Path, output_dir: Option<PathBuf>) -> Result<(), Bootstra
 }
 
 async fn recover(path: &Path, source: Option<PathBuf>) -> Result<(), BootstrapError> {
+    // A damaged config must still be recoverable, so read it only when it is
+    // valid. A valid PostgreSQL config is refused before any archive or
+    // prompt work and never creates or inspects a local SQLite file.
+    let config = config::Config::from_toml(path).ok();
+    if let Some(config) = &config {
+        refuse_sqlite_only_command(config, "recover")?;
+    }
     let archive = match source {
         Some(source) => {
             let source =
@@ -2340,7 +2376,6 @@ async fn recover(path: &Path, source: Option<PathBuf>) -> Result<(), BootstrapEr
     if paths.pid_file.is_file() {
         stop(path, 10.0).await?;
     }
-    let config = config::Config::from_toml(path).ok();
     let service = config
         .as_ref()
         .map(|config| BackupService::from_config(path, config))
@@ -3149,6 +3184,14 @@ fn retired_configuration_check_line(config: &config::Config) -> String {
     }
 }
 
+fn warn_inert_sqlite_database_settings(config: &config::Config) {
+    if config.database.backend == config::DatabaseBackend::Postgres {
+        eprintln!(
+            "database.backend = \"postgres\": SQLite-only path, busy_timeout_ms, wal, synchronous, and journal_size_limit are ignored; SQLite checkpoint and automatic backup tasks are disabled. Use PostgreSQL backup/PITR and maintenance tooling."
+        );
+    }
+}
+
 fn warn_inert_external_model_info_sources(config: &config::Config) {
     if let Some(notice) = config.model_info.sources.external_source_notice() {
         eprintln!("{notice}");
@@ -3166,6 +3209,47 @@ fn model_info_sources_check_line(config: &config::Config) -> String {
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     config.validate_account_credentials()?;
+    if config.database.backend == config::DatabaseBackend::Postgres
+        && let Some(url_env) = config.database.url_env.as_deref()
+    {
+        match env::var(url_env) {
+            Ok(value) if !value.trim().is_empty() => {
+                #[cfg(feature = "postgres")]
+                if value
+                    .trim()
+                    .parse::<tokio_postgres::config::Config>()
+                    .is_err()
+                {
+                    return Err(command_error(
+                        EXIT_VALIDATION,
+                        format!(
+                            "database.url_env: environment variable {url_env} does not contain a valid PostgreSQL connection URL"
+                        ),
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(command_error(
+                    EXIT_VALIDATION,
+                    format!("database.url_env: environment variable {url_env} is empty"),
+                ));
+            }
+            Err(env::VarError::NotPresent) => {
+                return Err(command_error(
+                    EXIT_VALIDATION,
+                    format!("database.url_env: environment variable {url_env} is not set"),
+                ));
+            }
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(command_error(
+                    EXIT_VALIDATION,
+                    format!(
+                        "database.url_env: environment variable {url_env} is not valid Unicode"
+                    ),
+                ));
+            }
+        }
+    }
     if local {
         let keys = config::local_metadata_violations(&config);
         if !keys.is_empty() {
@@ -3234,8 +3318,18 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let payments_mode = payments_config_line(&config);
     let model_info_sources = model_info_sources_check_line(&config);
     let retired_keys = retired_configuration_check_line(&config);
+    let database_mode = match config.database.backend {
+        config::DatabaseBackend::Sqlite => format!("sqlite ({})", config.database.path),
+        config::DatabaseBackend::Postgres => {
+            let url_env = config.database.url_env.as_deref().unwrap_or("unset");
+            format!(
+                "postgres (url_env: {url_env}, pool_max_connections: {}); SQLite-only settings are inert",
+                config.database.pool_max_connections
+            )
+        }
+    };
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Enabled accounts: {enabled_accounts} of {total_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {}\n  Retired keys: {retired_keys}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Enabled accounts: {enabled_accounts} of {total_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {database_mode}\n  Retired keys: {retired_keys}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
         capacity.posture.as_str(),
@@ -3243,7 +3337,6 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         config.server.host,
         config.server.port,
         config.all_accounts().len(),
-        config.database.path,
         digest
     );
     if let Some(line) = declared_capacity_scenario_line(&config, &capacity) {
@@ -3743,6 +3836,7 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     // so it reaches an operator on the ordinary, non-verbose serve path.
     warn_inherited_capacity_posture(&config);
     warn_retired_configuration_keys(&config);
+    warn_inert_sqlite_database_settings(&config);
     if args.verbose {
         if let Ok(capacity) = config.capacity()
             && let Some(line) = declared_capacity_scenario_line(&config, &capacity)
@@ -5256,5 +5350,68 @@ mod tests {
             assert_eq!(error.exit_code(), EXIT_VALIDATION);
         }
         assert!(lifecycle_timeout(30.0).is_ok());
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn postgres_sqlite_maintenance_commands_refuse_before_local_path_access() {
+        fn assert_refusal(
+            error: &crate::BootstrapError,
+            command: &str,
+            sqlite_path: &std::path::Path,
+        ) {
+            assert_eq!(error.exit_code(), EXIT_VALIDATION);
+            let message = error.to_string();
+            assert!(message.contains(command), "{message}");
+            assert!(message.contains("SQLite-only"), "{message}");
+            assert!(
+                !message.contains(&sqlite_path.display().to_string()),
+                "{message}"
+            );
+        }
+
+        let directory = tempfile::tempdir().expect("temporary maintenance config directory");
+        let config_path = directory.path().join("config.toml");
+        let sqlite_path = directory.path().join("not-created/sqlite.sqlite3");
+        let mut config = crate::config::Config::default();
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        config.database.url_env = Some("EGGPOOL_TEST_MAINTENANCE_URL".to_owned());
+        config.database.path = sqlite_path.display().to_string();
+        fs::write(
+            &config_path,
+            toml::to_string(&config).expect("PostgreSQL config serializes"),
+        )
+        .expect("config fixture writes");
+
+        let error = super::vacuum(&config_path)
+            .await
+            .expect_err("vacuum is PostgreSQL-incompatible");
+        assert_refusal(&error, "vacuum", &sqlite_path);
+
+        let error = super::backup(&config_path, Some(directory.path().join("backup-output")))
+            .await
+            .expect_err("backup is PostgreSQL-incompatible");
+        assert_refusal(&error, "backup", &sqlite_path);
+
+        let error = super::recover(&config_path, Some(directory.path().join("missing.zip")))
+            .await
+            .expect_err("recover is PostgreSQL-incompatible");
+        assert_refusal(&error, "recover", &sqlite_path);
+
+        let error = super::deploy_backup_cron(
+            &config_path,
+            crate::cli::DeployBackupCronArgs {
+                install: false,
+                uninstall: false,
+                production: false,
+                user: None,
+            },
+        )
+        .expect_err("backup-cron is PostgreSQL-incompatible");
+        assert_refusal(&error, "deploy backup-cron", &sqlite_path);
+        assert!(
+            !sqlite_path.parent().expect("SQLite parent path").exists(),
+            "refusals must not create or inspect the SQLite path"
+        );
     }
 }

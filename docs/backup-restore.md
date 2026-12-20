@@ -38,6 +38,27 @@ The `eggpool deploy backup-cron` path remains available for operators
 who prefer external scheduling or want backups even when the server
 process is not running.
 
+## PostgreSQL deployments
+
+Everything above applies to the default SQLite backend. With
+`[database].backend = "postgres"`, `eggpool backup`, `eggpool recover`,
+`eggpool vacuum`, and `eggpool deploy backup-cron` return a typed validation
+refusal before they open a database or create a file, and the
+`automatic_backup` and `checkpoint` supervised tasks are disabled. Startup
+prints one bounded notice that `[backup]` and the SQLite maintenance settings
+are inert under PostgreSQL.
+
+PostgreSQL backup, restore, and point-in-time recovery are operator-owned.
+Use PostgreSQL's own tooling — `pg_dump`/`pg_restore`, a base backup with
+WAL archiving, or your provider's snapshot and PITR service — and keep its
+schedule and retention separate from EggPool's `[backup]` settings. Restore
+the database with that tooling, then start EggPool with
+`[database].backend = "postgres"`. Schema migrations apply at startup or with
+`eggpool migrate` from the generated baseline under an advisory lock; a binary
+that meets an unknown newer ledger fails closed. No automatic SQLite import or
+dual write exists, and a backup archive made by the SQLite path is not a
+PostgreSQL backup.
+
 ## Manual Backup
 
 | File | Description | Frequency |

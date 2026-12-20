@@ -1,9 +1,10 @@
 //! Typed dashboard read operations; SQL and row mapping stay in this domain adapter.
+use crate::db::sql;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::db::sql::params;
 use serde_json::Value;
-use tokio_rusqlite::rusqlite::{self, params};
 
 use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
 use crate::db::types::{
@@ -67,7 +68,7 @@ fn dashboard_filter(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }
 
-fn ping_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ping> {
+fn ping_from_row(row: &sql::Row<'_>) -> sql::Result<Ping> {
     Ok(Ping {
         provider_id: row.get(0)?,
         account_name: row.get(1)?,
@@ -105,10 +106,10 @@ fn dashboard_sql(sql: &str) -> String {
 }
 
 fn cache_status_breakdown(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     period: &str,
     dimension: &str,
-) -> Result<Value, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Value, sql::Error> {
     let sql = format!(
         "SELECT {dimension}, COALESCE(cache_counter_status,'not_reported'), COUNT(*), \
          COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN COALESCE(cached_input_tokens,0) ELSE 0 END),0) \
@@ -211,9 +212,9 @@ impl TranscodingSummary {
 
 /// Read the transcoding summary for the selected period.
 fn query_transcoding_summary(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     period: &str,
-) -> Result<TranscodingSummary, tokio_rusqlite::rusqlite::Error> {
+) -> Result<TranscodingSummary, sql::Error> {
     let (total, transcoded) = connection.query_row(
         &format!(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN {TRANSCODED_PREDICATE} THEN 1 ELSE 0 END),0) \
@@ -226,7 +227,7 @@ fn query_transcoding_summary(
         "SELECT protocol, upstream_protocol, COUNT(*) FROM requests \
          WHERE {TRANSCODING_PERIOD_FILTER} AND {TRANSCODED_PREDICATE} \
          GROUP BY protocol, upstream_protocol \
-         ORDER BY COUNT(*) DESC, protocol, upstream_protocol"
+         ORDER BY COUNT(*) DESC, protocol, upstream_protocol NULLS FIRST"
     ))?;
     let mut per_direction = BTreeMap::new();
     let rows = statement.query_map([period], |row| {
@@ -459,7 +460,7 @@ impl DashboardRepository {
     pub async fn transcoding_summary(&self, period: &str) -> Result<Value, DatabaseError> {
         let period = period.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 Ok(query_transcoding_summary(connection, &period)?.to_projection())
             })
             .await
@@ -477,8 +478,7 @@ impl DashboardRepository {
     ) -> Result<Vec<Value>, DatabaseError> {
         let account = dashboard_filter(account);
         let model = dashboard_filter(model);
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 let format = if bucket == "day" {
                     "%Y-%m-%d 00:00:00"
                 } else {
@@ -540,8 +540,7 @@ impl DashboardRepository {
     ) -> Result<(Vec<Value>, bool), DatabaseError> {
         let account = dashboard_filter(account);
         let model = dashboard_filter(model);
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 let format = if bucket == "day" {
                     "%Y-%m-%d 00:00:00"
                 } else {
@@ -616,7 +615,7 @@ impl DashboardRepository {
     /// stats endpoints. Raw request content and hashes are never selected.
     pub async fn observability_stats(&self, period: &str) -> Result<Value, DatabaseError> {
         let period = period.to_owned();
-        self.database.call(move |connection| {
+        self.database.sql_call(move |connection| {
             let sql = format!("SELECT COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_read_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_write_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN COALESCE(cached_input_tokens,0) ELSE 0 END),0), COALESCE(SUM(cache_counter_status='reported'),0), COALESCE(SUM(cache_counter_status='not_reported' OR cache_counter_status IS NULL),0), COALESCE(SUM(CASE WHEN cache_counter_status='unknown_format' OR (cache_counter_status IS NOT NULL AND cache_counter_status NOT IN ('reported','not_reported','unknown_format')) THEN 1 ELSE 0 END),0), COALESCE(SUM(segmentation_status='segmented'),0), COALESCE(SUM(segmentation_status='not_collected'),0), COALESCE(SUM(segmentation_status='parse_failure'),0), COALESCE(SUM(segmentation_status='empty_request'),0), COALESCE(SUM(CASE WHEN stable_prefix_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(COALESCE(stable_prefix_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(semi_stable_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(volatile_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(stable_prefix_bytes,0)),0), COALESCE(SUM(COALESCE(semi_stable_bytes,0)),0), COALESCE(SUM(COALESCE(volatile_bytes,0)),0), COALESCE(SUM(compression_status='observed'),0), COALESCE(SUM(compression_candidate_count),0), COALESCE(SUM(compression_eligible_candidate_count),0), COALESCE(SUM(compression_suppressed_candidate_count),0), COALESCE(SUM(CASE WHEN volatile_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' AND {NATIVE_PREDICATE} THEN 1 ELSE 0 END),0), COALESCE(SUM(cache_read_tokens>0),0) FROM requests WHERE {TRANSCODING_PERIOD_FILTER}");
             let values = connection.query_row(&sql, [&period], |row| (0..26).map(|index| row.get::<_, i64>(index)).collect::<Result<Vec<_>, _>>())?;
             debug_assert_eq!(values.len(), 26);
@@ -681,8 +680,7 @@ impl DashboardRepository {
 
     pub async fn load(&self, period: &str) -> Result<DashboardData, DatabaseError> {
         let period = period.to_owned();
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 let mut accounts = connection.prepare(&dashboard_sql(
                     "SELECT a.name, a.provider_id, a.enabled,\
                      COUNT(r.id),\
@@ -700,15 +698,15 @@ impl DashboardRepository {
                      COALESCE((SELECT SUM(res.reserved_microdollars) FROM reservations res WHERE res.account_id = a.id AND res.status = 'active' AND res.released_at IS NULL), 0),\
                      (SELECT COUNT(*) FROM reservations res WHERE res.account_id = a.id AND res.status = 'active' AND res.released_at IS NULL),\
                      COALESCE(SUM(r.bytes_received), 0), COALESCE(SUM(r.bytes_emitted), 0),\
-                     CASE WHEN COUNT(r.id) > 0 THEN CAST(COALESCE(SUM(CASE WHEN r.exactness = 'estimated' THEN 1 ELSE 0 END), 0) AS REAL) / COUNT(r.id) ELSE 0 END,\
+                     CASE WHEN COUNT(r.id) > 0 THEN CAST(COALESCE(SUM(CASE WHEN r.exactness = 'estimated' THEN 1 ELSE 0 END), 0) AS DOUBLE PRECISION) / COUNT(r.id) ELSE 0 END,\
                      NULL,\
-                     CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_write_tokens,0)) AS REAL) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END,\
-                     CASE WHEN SUM(COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.reasoning_tokens,0)) AS REAL) / SUM(COALESCE(r.output_tokens,0)) END,\
-                     CASE WHEN COUNT(r.id) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) / COUNT(r.id) AS INTEGER) END,\
-                     CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) AS INTEGER) END,\
-                     COALESCE((SELECT SUM(w.cost_microdollars) / 5 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-5 hours')), 0),\
-                     COALESCE((SELECT SUM(w.cost_microdollars) / 168 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-7 days')), 0),\
-                     COALESCE((SELECT SUM(w.cost_microdollars) / 720 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-30 days')), 0),\
+                     CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_write_tokens,0)) AS DOUBLE PRECISION) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END,\
+                     CASE WHEN SUM(COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.reasoning_tokens,0)) AS DOUBLE PRECISION) / SUM(COALESCE(r.output_tokens,0)) END,\
+                     CASE WHEN COUNT(r.id) > 0 THEN CAST(SUM(COALESCE(r.cost_microdollars,0)) AS DOUBLE PRECISION) / COUNT(r.id) END,\
+                     CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cost_microdollars,0)) AS DOUBLE PRECISION) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) END,\
+                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 5 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-5 hours')), 0),\
+                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 168 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-7 days')), 0),\
+                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 720 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-30 days')), 0),\
                      COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.cache_read_tokens),0)\
                      FROM accounts a\
                      LEFT JOIN requests r ON r.account_id = a.id\
@@ -745,8 +743,8 @@ impl DashboardRepository {
                             cache_read_ratio: canonical_cache_read_ratio(row.get(29)?, row.get(28)?),
                             cache_write_ratio: row.get(21)?,
                             reasoning_output_ratio: row.get(22)?,
-                            avg_cost_per_request: row.get(23)?,
-                            avg_cost_per_1k_tokens: row.get(24)?,
+                            avg_cost_per_request: row.get::<_, Option<f64>>(23)?.map(|value| value as i64),
+                            avg_cost_per_1k_tokens: row.get::<_, Option<f64>>(24)?.map(|value| value as i64),
                             utilization_5h: row.get(25)?,
                             utilization_7d: row.get(26)?,
                             utilization_30d: row.get(27)?,
@@ -770,12 +768,12 @@ impl DashboardRepository {
                      ,COALESCE(SUM(CASE WHEN r.exactness='estimated' THEN 1 ELSE 0 END),0)\
                      ,COALESCE(SUM(CASE WHEN r.exactness='unknown' THEN 1 ELSE 0 END),0)\
                      ,COALESCE(SUM(CASE WHEN r.exactness='provider_reported' THEN 1 ELSE 0 END),0)\
-                     ,CASE WHEN COUNT(r.id) > 0 THEN CAST(COALESCE(SUM(CASE WHEN r.exactness='estimated' THEN 1 ELSE 0 END), 0) AS REAL) / COUNT(r.id) ELSE 0 END\
+                     ,CASE WHEN COUNT(r.id) > 0 THEN CAST(COALESCE(SUM(CASE WHEN r.exactness='estimated' THEN 1 ELSE 0 END), 0) AS DOUBLE PRECISION) / COUNT(r.id) ELSE 0 END\
                      ,NULL\
-                     ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_write_tokens,0)) AS REAL) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END\
-                     ,CASE WHEN SUM(COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.reasoning_tokens,0)) AS REAL) / SUM(COALESCE(r.output_tokens,0)) END\
-                     ,CASE WHEN COUNT(r.id) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) / COUNT(r.id) AS INTEGER) END\
-                     ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(CAST(SUM(COALESCE(r.cost_microdollars,0)) AS REAL) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) AS INTEGER) END,\
+                     ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cache_write_tokens,0)) AS DOUBLE PRECISION) / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.cache_read_tokens,0) + COALESCE(r.cache_write_tokens,0)) END\
+                     ,CASE WHEN SUM(COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.reasoning_tokens,0)) AS DOUBLE PRECISION) / SUM(COALESCE(r.output_tokens,0)) END\
+                     ,CASE WHEN COUNT(r.id) > 0 THEN CAST(SUM(COALESCE(r.cost_microdollars,0)) AS DOUBLE PRECISION) / COUNT(r.id) END\
+                     ,CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cost_microdollars,0)) AS DOUBLE PRECISION) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) END,\
                      COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.cache_read_tokens),0)\
                      FROM models m\
                      LEFT JOIN requests r ON r.model_id = m.model_id\
@@ -811,8 +809,8 @@ impl DashboardRepository {
                             cache_read_ratio: canonical_cache_read_ratio(row.get(24)?, row.get(23)?),
                             cache_write_ratio: row.get(19)?,
                             reasoning_output_ratio: row.get(20)?,
-                            avg_cost_per_request: row.get(21)?,
-                            avg_cost_per_1k_tokens: row.get(22)?,
+                            avg_cost_per_request: row.get::<_, Option<f64>>(21)?.map(|value| value as i64),
+                            avg_cost_per_1k_tokens: row.get::<_, Option<f64>>(22)?.map(|value| value as i64),
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -901,7 +899,7 @@ impl DashboardRepository {
                      ORDER BY e.created_at DESC, e.id DESC LIMIT 100",
                 ))?;
                 let events = events
-                    .query_map([], |row| {
+                    .query_map(sql::params![], |row| {
                         Ok(DashboardEventRow {
                             created_at: row.get(0)?,
                             account_name: row.get(1)?,
@@ -992,7 +990,7 @@ impl DashboardRepository {
                        WHEN '7d' THEN datetime('now', '-7 days')\
                        WHEN '30d' THEN datetime('now', '-30 days')\
                        ELSE datetime('now', '-24 hours') END\
-                     GROUP BY model_id, provider_id ORDER BY model_id, provider_id",
+                     GROUP BY model_id, provider_id ORDER BY model_id, provider_id NULLS FIRST",
                 ))?;
                 let routing = routing
                     .query_map([&period], |row| {
@@ -1034,7 +1032,7 @@ impl DashboardRepository {
                        ELSE datetime('now', '-24 hours') END\
                        AND selected_account_name IS NOT NULL\
                      GROUP BY selected_account_name, provider_id\
-                     ORDER BY COUNT(*) DESC, selected_account_name, provider_id LIMIT 100",
+                     ORDER BY COUNT(*) DESC, selected_account_name, provider_id NULLS FIRST LIMIT 100",
                 ))?;
                 let routing_selection = routing_selection
                     .query_map([&period], |row| {
@@ -1123,12 +1121,12 @@ impl DashboardRepository {
                     .collect::<Result<Vec<_>, _>>()?;
 
                 let mut token_activity = connection.prepare(
-                    "SELECT date(bucket_start), COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0), COALESCE(SUM(request_count), 0), COALESCE(SUM(bytes_received), 0), COALESCE(SUM(bytes_emitted), 0)\
+                    "SELECT strftime('%Y-%m-%d', bucket_start), COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0), COALESCE(SUM(request_count), 0), COALESCE(SUM(bytes_received), 0), COALESCE(SUM(bytes_emitted), 0)\
                      FROM usage_rollups WHERE bucket_start >= datetime('now', '-180 days')\
-                     GROUP BY date(bucket_start) ORDER BY date(bucket_start) LIMIT 180",
+                     GROUP BY strftime('%Y-%m-%d', bucket_start) ORDER BY strftime('%Y-%m-%d', bucket_start) LIMIT 180",
                 )?;
                 let token_activity = token_activity
-                    .query_map([], |row| {
+                    .query_map(sql::params![], |row| {
                         Ok(DashboardTokenActivityRow {
                             day: row.get(0)?,
                             total_tokens: row.get(1)?,
@@ -1162,22 +1160,22 @@ impl DashboardRepository {
 
                 let pending_requests = connection.query_row(
                     "SELECT COUNT(*) FROM requests WHERE status = 'pending'",
-                    [],
+                    sql::params![],
                     |row| row.get(0),
                 )?;
                 let (active_reservations, active_reserved_microdollars) = connection.query_row(
                     "SELECT COUNT(*), COALESCE(SUM(reserved_microdollars), 0) FROM reservations WHERE status = 'active' AND released_at IS NULL",
-                    [],
+                    sql::params![],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let finalizer_cleaned_24h = connection.query_row(
                     "SELECT COALESCE(SUM(CAST(json_extract(details_json, '$.leaked_requests') AS INTEGER)), 0) FROM operational_events WHERE event_type = 'stale_request_finalizer' AND occurred_at >= datetime('now', '-24 hours')",
-                    [],
+                    sql::params![],
                     |row| row.get(0),
                 )?;
                 let crash_recovery_24h = connection.query_row(
                     "SELECT COUNT(*) FROM operational_events WHERE event_type = 'crash_recovery' AND occurred_at >= datetime('now', '-24 hours')",
-                    [],
+                    sql::params![],
                     |row| row.get(0),
                 )?;
 
@@ -1210,21 +1208,21 @@ impl DashboardRepository {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use tokio_rusqlite::rusqlite::params;
+    use crate::db::sql::{self, params};
 
     use crate::db::{Database, DatabaseError};
 
     pub(crate) async fn seed_cache_usage_fixture(database: &Database) -> Result<(), DatabaseError> {
-        database.call(|connection| {
+        database.sql_call(|connection| {
             connection.execute(
                 "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
+                sql::params![],
             )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
+            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", sql::params![])?;
             connection.execute(
                 "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_counter_status, started_at) \
                  VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, 'reported', datetime('now','-1 minute'))",
-                [],
+                sql::params![],
             )?;
             Ok(())
         }).await
@@ -1233,12 +1231,12 @@ pub(crate) mod test_support {
     pub(crate) async fn seed_grouped_timeseries_fixture(
         database: &Database,
     ) -> Result<(), DatabaseError> {
-        database.call(|connection| {
+        database.sql_call(|connection| {
             connection.execute(
                 "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
+                sql::params![],
             )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
+            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", sql::params![])?;
             // Two groups distinguish request-count weighting from first-byte-observation weighting.
             for (id, provider, streamed, first_byte_ms) in [
                 (1_i64, "provider-a", 1_i64, Some(100_i64)),

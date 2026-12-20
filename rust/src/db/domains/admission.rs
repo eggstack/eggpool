@@ -4,6 +4,7 @@
 //! acquisition and one `CredentialAdmission` read classification. Cache
 //! lookups stay in memory; the revision probes and funding statement remain
 //! the owners' statements.
+use crate::db::sql;
 
 use std::time::Instant;
 
@@ -50,12 +51,12 @@ pub(crate) struct CredentialAdmissionRead {
 
 /// Compose owner-held admission reads on an already-classified connection.
 pub(crate) fn read_with_connection(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     model_policy_service: &ModelPolicyService,
     routing_policy_service: Option<&RoutingPolicyService>,
     user_id: &str,
     accounting: bool,
-) -> Result<AdmissionFacts, tokio_rusqlite::rusqlite::Error> {
+) -> Result<AdmissionFacts, sql::Error> {
     let model_revision = crate::db::domains::model_policy::read_revision(connection)?;
     let routing_revision = if routing_policy_service.is_some() {
         Some(crate::db::domains::routing_policy::read_revision_with(
@@ -103,7 +104,7 @@ where
     F: Fn(&str) -> bool + Send + 'static,
 {
     database
-        .call_with_read_kind(ReadKind::CredentialAdmission, move |connection| {
+        .sql_call_with_read_kind(ReadKind::CredentialAdmission, move |connection| {
             let (access_state, principal) =
                 crate::db::domains::identity::access_state_and_principal_with(
                     connection,

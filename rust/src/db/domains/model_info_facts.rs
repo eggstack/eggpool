@@ -1,6 +1,7 @@
 //! Atomic model-info facts, visibility, and audit persistence.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{self, OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -78,20 +79,22 @@ where
         + Send
         + 'static,
 {
-    database
-        .with_transaction(move |connection| {
-            let exists = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM models WHERE model_id=?1)",
-                [&model_id],
-                |row| row.get::<_, bool>(0),
-            )?;
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let model_query = format!(
+                "SELECT model_id FROM models WHERE model_id=?1{lock}"
+            );
+            let exists = connection
+                .query_row(&model_query, [&model_id], |row| row.get::<_, String>(0))
+                .optional()?
+                .is_some();
             let canonical = if exists && read_canonical {
                 read_canonical_row(connection, &model_id)?
             } else {
                 None
             };
             let updated_at = if exists {
-                connection.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+                connection.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", sql::params![], |row| {
                     row.get::<_, String>(0)
                 })?
             } else {
@@ -124,29 +127,29 @@ where
 }
 
 fn read_canonical_row(
-    connection: &rusqlite::Connection,
+    connection: &sql::Connection,
     model_id: &str,
-) -> rusqlite::Result<Option<CanonicalFactsRow>> {
+) -> sql::Result<Option<CanonicalFactsRow>> {
+    let lock = connection.row_lock_clause();
+    let query = format!(
+        "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id=?1{lock}"
+    );
     connection
-        .query_row(
-            "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id=?1",
-            [model_id],
-            |row| {
-                Ok(CanonicalFactsRow {
-                    detail_json: row.get(0)?,
-                    provenance_json: row.get(1)?,
-                })
-            },
-        )
+        .query_row(&query, [model_id], |row| {
+            Ok(CanonicalFactsRow {
+                detail_json: row.get(0)?,
+                provenance_json: row.get(1)?,
+            })
+        })
         .optional()
 }
 
 fn write_canonical(
-    connection: &rusqlite::Connection,
+    connection: &sql::Connection,
     model_id: &str,
     exists: bool,
     write: &CanonicalFactsWrite,
-) -> rusqlite::Result<()> {
+) -> sql::Result<()> {
     if exists {
         connection.execute(
             "UPDATE model_info_canonical SET detail_json=?1, provenance_json=?2 WHERE model_id=?3",
@@ -154,7 +157,11 @@ fn write_canonical(
         )?;
     } else {
         connection.execute(
-            "INSERT INTO model_info_canonical (model_id, status, detail_json, provenance_json, conflicts_json, sparse) VALUES (?1, 'manual_override', ?2, ?3, '{}', 0)",
+            "INSERT INTO model_info_canonical (model_id, status, detail_json, provenance_json, conflicts_json, sparse) \
+             VALUES (?1, 'manual_override', ?2, ?3, '{}', 0) \
+             ON CONFLICT(model_id) DO UPDATE SET \
+                 status='manual_override', detail_json=excluded.detail_json, \
+                 provenance_json=excluded.provenance_json",
             params![model_id, write.detail_json, write.provenance_json],
         )?;
     }
@@ -162,35 +169,35 @@ fn write_canonical(
 }
 
 fn write_overrides(
-    connection: &rusqlite::Connection,
+    connection: &sql::Connection,
     model_id: &str,
     write: &ModelInfoOverridesWrite,
-) -> rusqlite::Result<()> {
+) -> sql::Result<()> {
     connection.execute(
-        "INSERT OR IGNORE INTO model_info_overrides (model_id) VALUES (?1)",
+        "INSERT INTO model_info_overrides (model_id) VALUES (?1) ON CONFLICT DO NOTHING",
         [model_id],
     )?;
     if let Some(value) = write.family.as_deref() {
         connection.execute(
-            "UPDATE model_info_overrides SET family=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
+            "UPDATE model_info_overrides SET family=?1, updated_at=datetime('now') WHERE model_id=?2",
             params![value, model_id],
         )?;
     }
     if let Some(value) = write.display_name.as_deref() {
         connection.execute(
-            "UPDATE model_info_overrides SET display_name=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
+            "UPDATE model_info_overrides SET display_name=?1, updated_at=datetime('now') WHERE model_id=?2",
             params![value, model_id],
         )?;
     }
     if let Some(value) = write.notes.as_deref() {
         connection.execute(
-            "UPDATE model_info_overrides SET notes=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
+            "UPDATE model_info_overrides SET notes=?1, updated_at=datetime('now') WHERE model_id=?2",
             params![value, model_id],
         )?;
     }
     if let Some(hidden) = write.hide_benchmark_sources {
         connection.execute(
-            "UPDATE model_info_overrides SET hide_benchmark_sources=?1, updated_at=CURRENT_TIMESTAMP WHERE model_id=?2",
+            "UPDATE model_info_overrides SET hide_benchmark_sources=?1, updated_at=datetime('now') WHERE model_id=?2",
             params![i64::from(hidden), model_id],
         )?;
     }

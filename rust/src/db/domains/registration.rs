@@ -3,8 +3,9 @@
 //! Validation, credential generation, throttling, delivery, and public error
 //! classification stay in crate::registration; this module owns SQL, row
 //! mapping, and transaction boundaries.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{Connection, OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -295,12 +296,12 @@ pub(crate) async fn stored_verification(
     database: &Database,
 ) -> Result<Option<bool>, DatabaseError> {
     let value = database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection
                 .query_row(
                     "SELECT registration_verification_required FROM policy_state \
                      WHERE singleton = 1",
-                    [],
+                    sql::params![],
                     |row| row.get::<_, Option<i64>>(0),
                 )
                 .optional()
@@ -315,7 +316,7 @@ pub(crate) async fn set_verification_override(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             connection.execute(
                 "UPDATE policy_state SET registration_verification_required = ?1 \
                  WHERE singleton = 1",
@@ -333,11 +334,11 @@ pub(crate) async fn set_verification_override(
 
 pub(crate) async fn pending_count(database: &Database) -> Result<i64, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.query_row(
                 "SELECT COUNT(*) FROM pending_registrations \
                  WHERE consumed_at IS NULL AND expires_at > datetime('now')",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )
         })
@@ -359,7 +360,7 @@ pub(crate) async fn issue_invitation(
         ttl_modifier,
     } = command;
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let address_taken: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
                 [&normalized_address],
@@ -419,7 +420,7 @@ pub(crate) async fn delete_issued_invitation(
     invitation_id: String,
 ) -> Result<usize, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             connection.execute(
                 "DELETE FROM member_invitations WHERE id = ?1 \
                  AND consumed_at IS NULL AND revoked_at IS NULL",
@@ -432,8 +433,7 @@ pub(crate) async fn delete_issued_invitation(
 pub(crate) async fn list_invitations(
     database: &Database,
 ) -> Result<Vec<InvitationSummary>, DatabaseError> {
-    database
-        .call(|connection| {
+    database.sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT i.id, i.address, COALESCE(u.username, i.invited_by), i.created_at, \
                  i.expires_at, CASE \
@@ -445,7 +445,7 @@ pub(crate) async fn list_invitations(
                  WHERE i.expires_at > datetime('now') OR i.created_at >= datetime('now', '-30 days') \
                  ORDER BY i.created_at DESC LIMIT 100",
             )?;
-            let rows = statement.query_map([], |row| {
+            let rows = statement.query_map(sql::params![], |row| {
                 Ok(InvitationSummary {
                     id: row.get(0)?,
                     address: row.get(1)?,
@@ -466,7 +466,7 @@ pub(crate) async fn invitation_preview(
     digest: String,
 ) -> Result<Option<InvitationPreview>, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection
                 .query_row(
                     "SELECT i.address, COALESCE(selected.name, default_profile.name) \
@@ -497,7 +497,7 @@ pub(crate) async fn revoke_invitation(
     invitation_id: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let changed = connection.execute(
                 "UPDATE member_invitations SET revoked_at = datetime('now'), revoked_by = ?1 \
                  WHERE id = ?2 AND consumed_at IS NULL AND revoked_at IS NULL \
@@ -530,14 +530,17 @@ pub(crate) async fn accept_invitation(
         user_id,
         submitted_address,
     } = command;
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let invitation_query = format!(
+                "SELECT id, address, normalized_address, profile_id \
+                 FROM member_invitations WHERE selector = ?1 AND digest = ?2 \
+                   AND consumed_at IS NULL AND revoked_at IS NULL \
+                   AND expires_at > datetime('now'){lock}"
+            );
             let invitation = connection
                 .query_row(
-                    "SELECT id, address, normalized_address, profile_id \
-                     FROM member_invitations WHERE selector = ?1 AND digest = ?2 \
-                       AND consumed_at IS NULL AND revoked_at IS NULL \
-                       AND expires_at > datetime('now')",
+                    &invitation_query,
                     params![selector, digest],
                     |row| {
                         Ok((
@@ -626,7 +629,7 @@ pub(crate) async fn accept_invitation(
                 params![&user_id, &pending_id],
             )?;
             if consumed_pending != 1 {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
+                return Err(sql::Error::QueryReturnedNoRows);
             }
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
@@ -663,7 +666,7 @@ pub(crate) async fn register(
         created_password_hash,
     } = command;
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let username_taken: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1) \
                  OR EXISTS(SELECT 1 FROM pending_registrations \
@@ -749,7 +752,7 @@ pub(crate) async fn taken(
     normalized_email: String,
 ) -> Result<i64, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection.query_row(
                 "SELECT CASE
                     WHEN EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1)
@@ -773,28 +776,28 @@ pub(crate) async fn verify(
     user_id: String,
 ) -> Result<LocalOutcome, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             // Resolve and validate before spending anything: a conflict found
             // after token consumption must not burn the visitor's only link.
+            let lock = connection.row_lock_clause();
+            let pending_query = format!(
+                "SELECT p.id, p.username, p.normalized_username, p.password_hash, t.id \
+                 FROM email_tokens t JOIN pending_registrations p \
+                   ON p.id = t.pending_registration_id \
+                 WHERE t.selector = ?1 AND t.digest = ?2 AND t.purpose = 'verify' \
+                   AND t.consumed_at IS NULL AND t.expires_at > datetime('now') \
+                   AND p.consumed_at IS NULL AND p.expires_at > datetime('now'){lock}"
+            );
             let pending = connection
-                .query_row(
-                    "SELECT p.id, p.username, p.normalized_username, p.password_hash, t.id \
-                     FROM email_tokens t JOIN pending_registrations p \
-                       ON p.id = t.pending_registration_id \
-                     WHERE t.selector = ?1 AND t.digest = ?2 AND t.purpose = 'verify' \
-                       AND t.consumed_at IS NULL AND t.expires_at > datetime('now') \
-                       AND p.consumed_at IS NULL AND p.expires_at > datetime('now')",
-                    (&selector, &digest),
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                        ))
-                    },
-                )
+                .query_row(&pending_query, (&selector, &digest), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
                 .ok();
             let Some((pending_id_stored, username, normalized_username, password_hash, token_id)) =
                 pending
@@ -849,15 +852,17 @@ pub(crate) async fn resend(
     token_digest: String,
 ) -> Result<Option<String>, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let pending_query = format!(
+                "SELECT id, email FROM pending_registrations \
+                 WHERE normalized_email = ?1 AND consumed_at IS NULL \
+                   AND expires_at > datetime('now'){lock}"
+            );
             let pending = connection
-                .query_row(
-                    "SELECT id, email FROM pending_registrations \
-                     WHERE normalized_email = ?1 AND consumed_at IS NULL \
-                       AND expires_at > datetime('now')",
-                    [&normalized_email],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
+                .query_row(&pending_query, [&normalized_email], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .ok();
             let Some((pending_id, stored_email)) = pending else {
                 return Ok(None);
@@ -903,16 +908,18 @@ pub(crate) async fn recover(
     token_digest: String,
 ) -> Result<Option<String>, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let member_query = format!(
+                "SELECT u.id, p.email FROM pending_registrations p \
+                 JOIN users u ON u.id = p.consumed_user_id \
+                 WHERE p.normalized_email = ?1 AND u.state = 'active' \
+                 ORDER BY p.created_at DESC LIMIT 1{lock}"
+            );
             let member = connection
-                .query_row(
-                    "SELECT u.id, p.email FROM pending_registrations p \
-                     JOIN users u ON u.id = p.consumed_user_id \
-                     WHERE p.normalized_email = ?1 AND u.state = 'active' \
-                     ORDER BY p.created_at DESC LIMIT 1",
-                    [&normalized_email],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
+                .query_row(&member_query, [&normalized_email], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .ok();
             let Some((user_id, stored_email)) = member else {
                 return Ok(None);
@@ -955,7 +962,7 @@ pub(crate) async fn recovery_token_exists(
     digest: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM email_tokens
                    WHERE selector = ?1 AND digest = ?2 AND purpose = 'recover'
@@ -974,7 +981,7 @@ pub(crate) async fn complete_recovery(
     password_hash: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let consumed = connection.execute(
                 "UPDATE email_tokens SET consumed_at = datetime('now') \
                  WHERE selector = ?1 AND digest = ?2 AND purpose = 'recover' \
@@ -995,8 +1002,8 @@ pub(crate) async fn complete_recovery(
                 return Ok(false);
             };
             let updated = connection.execute(
-                "UPDATE users SET password_hash = ?1, must_change_password = 0, \
-                 auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP \
+                "UPDATE users SET password_hash = ?1, must_change_password = FALSE, \
+                 auth_epoch = auth_epoch + 1, updated_at = datetime('now') \
                  WHERE id = ?2 AND state = 'active'",
                 (&password_hash, &user_id),
             )?;
@@ -1004,12 +1011,12 @@ pub(crate) async fn complete_recovery(
                 return Ok(false);
             }
             connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP \
+                "UPDATE user_credentials SET revoked_at = datetime('now') \
                  WHERE user_id = ?1 AND revoked_at IS NULL",
                 [&user_id],
             )?;
             connection.execute(
-                "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP \
+                "UPDATE web_sessions SET revoked_at = datetime('now') \
                  WHERE user_id = ?1 AND revoked_at IS NULL",
                 [&user_id],
             )?;
@@ -1029,13 +1036,13 @@ pub(crate) async fn complete_recovery(
 /// state, or a default profile; any selected profile is supplied by an
 /// invitation transaction. The audit actor is the reserved literal.
 pub(crate) fn create_member_row(
-    connection: &mut Connection,
+    connection: &mut sql::Connection<'_>,
     user_id: &str,
     username: &str,
     normalized_username: &str,
     password_hash: &str,
     selected_profile_id: Option<&str>,
-) -> Result<String, tokio_rusqlite::rusqlite::Error> {
+) -> Result<String, sql::Error> {
     let transition = crate::db::domains::identity::transition_to_managed(connection)?;
     if transition == ManagedTransition::Changed {
         connection.execute(
@@ -1046,7 +1053,7 @@ pub(crate) fn create_member_row(
     }
     connection.execute(
         "INSERT INTO users(id, username, normalized_username, role, password_hash, \
-         must_change_password) VALUES (?1, ?2, ?3, 'member', ?4, 0)",
+         must_change_password) VALUES (?1, ?2, ?3, 'member', ?4, FALSE)",
         (user_id, username, normalized_username, password_hash),
     )?;
     connection.execute(
@@ -1059,7 +1066,7 @@ pub(crate) fn create_member_row(
         None => connection
             .query_row(
                 "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )
             .unwrap_or(None),

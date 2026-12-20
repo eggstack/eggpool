@@ -1,7 +1,8 @@
 //! Typed commercial-plan persistence.
 //! Plan validation and public error mapping remain in crate::commercial_plan; this module owns SQL and atomic materialization.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::commercial_plan::*;
 use crate::db::Database;
@@ -146,7 +147,7 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .with_transaction(move |connection| {
+            .sql_transaction(move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
@@ -195,9 +196,18 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .with_transaction(move |connection| {
+            .sql_transaction(move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
+                }
+                let lock = connection.row_lock_clause();
+                let plan_query = format!("SELECT id FROM commercial_plans WHERE id = ?1{lock}");
+                if connection
+                    .query_row(&plan_query, [&plan_id], |row| row.get::<_, String>(0))
+                    .optional()?
+                    .is_none()
+                {
+                    return Ok(PlanMutation::UnknownPlan(plan_id.clone()));
                 }
                 if let Some(profile) = definition.policy_profile_id.as_deref()
                     && !profile_exists(connection, profile)?
@@ -208,7 +218,7 @@ impl CommercialPlanService {
                     "UPDATE commercial_plans SET name = ?2, description = ?3,
                             policy_profile_id = ?4, price_microdollars = ?5, interval = ?6,
                             version = version + 1, updated_by = ?7,
-                            updated_at = CURRENT_TIMESTAMP
+                            updated_at = datetime('now')
                      WHERE id = ?1",
                     params![
                         plan_id,
@@ -239,14 +249,14 @@ impl CommercialPlanService {
     /// Every stored plan, ordered by id.
     pub async fn list(&self) -> Result<Vec<CommercialPlan>, CommercialPlanError> {
         self.database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT id, name, description, policy_profile_id, price_microdollars,
                             interval, version, created_by, updated_by, created_at, updated_at
                      FROM commercial_plans ORDER BY id",
                 )?;
                 statement
-                    .query_map([], |row| {
+                    .query_map(sql::params![], |row| {
                         Ok(CommercialPlan {
                             id: row.get(0)?,
                             name: row.get(1)?,
@@ -273,7 +283,7 @@ impl CommercialPlanService {
         let requested = plan_id.clone();
         let (plan, limits) = self
             .database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let plan = read_plan(connection, &plan_id)?;
                 let limits = read_limits(connection, &plan_id)?;
                 Ok((plan, limits))
@@ -291,7 +301,7 @@ impl CommercialPlanService {
     ) -> Result<Option<PlanAssignment>, CommercialPlanError> {
         let user_id = user_id.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let assignment = read_assignment(connection, &user_id)?;
                 Ok(assignment)
             })
@@ -302,13 +312,13 @@ impl CommercialPlanService {
     /// Every plan assignment, ordered by user.
     pub async fn assignments(&self) -> Result<Vec<PlanAssignment>, CommercialPlanError> {
         self.database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT user_id, plan_id, version, assigned_by, displaced_profile_id
                      FROM user_plan_assignments ORDER BY user_id",
                 )?;
                 statement
-                    .query_map([], |row| {
+                    .query_map(sql::params![], |row| {
                         Ok(PlanAssignment {
                             user_id: row.get(0)?,
                             plan_id: row.get(1)?,
@@ -343,23 +353,25 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .with_transaction(move |connection| {
+            .sql_transaction(move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
-                let user_available: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                    [&user_id],
-                    |row| row.get(0),
-                )?;
+                let lock = connection.row_lock_clause();
+                let user_query =
+                    format!("SELECT id FROM users WHERE id = ?1 AND state = 'active'{lock}");
+                let user_available = connection
+                    .query_row(&user_query, [&user_id], |row| row.get::<_, String>(0))
+                    .optional()?
+                    .is_some();
                 if !user_available {
                     return Ok(PlanMutation::UserUnavailable);
                 }
-                let Some(plan) = read_plan(connection, &plan_id)? else {
+                let Some(plan) = read_plan_for_update(connection, &plan_id)? else {
                     return Ok(PlanMutation::UnknownPlan(plan_id.clone()));
                 };
                 let limits = read_limits(connection, &plan_id)?;
-                let previous = read_assignment(connection, &user_id)?;
+                let previous = read_assignment_for_update(connection, &user_id)?;
                 let current_version = previous.as_ref().map_or(0, |row| row.version);
                 if let Some(expected) = expected_version
                     && expected != current_version
@@ -370,12 +382,11 @@ impl CommercialPlanService {
                 // assignment that the plan overwrites. Once recorded it is
                 // kept across re-assignments, so clearing the plan restores
                 // the operator's original profile rather than the plan's.
+                let profile_query = format!(
+                    "SELECT profile_id FROM user_profile_assignments WHERE user_id = ?1{lock}"
+                );
                 let current_profile: Option<String> = connection
-                    .query_row(
-                        "SELECT profile_id FROM user_profile_assignments WHERE user_id = ?1",
-                        [&user_id],
-                        |row| row.get(0),
-                    )
+                    .query_row(&profile_query, [&user_id], |row| row.get(0))
                     .optional()?;
                 let displaced = previous
                     .as_ref()
@@ -397,11 +408,11 @@ impl CommercialPlanService {
                 for limit in &limits {
                     connection.execute(
                         "INSERT INTO user_budget_rules(
-                            user_id, model_id, window, max_requests, max_tokens,
+                            user_id, model_id, \"window\", max_requests, max_tokens,
                             max_microdollars, max_concurrent, enforcement, updated_by,
                             source, plan_id)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'plan', ?10)
-                         ON CONFLICT(user_id, ifnull(model_id, ''), window, source)
+                         ON CONFLICT(user_id, ifnull(model_id, ''), \"window\", source)
                          DO UPDATE SET
                             max_requests = excluded.max_requests,
                             max_tokens = excluded.max_tokens,
@@ -410,7 +421,7 @@ impl CommercialPlanService {
                             enforcement = excluded.enforcement,
                             version = user_budget_rules.version + 1,
                             updated_by = excluded.updated_by,
-                            updated_at = CURRENT_TIMESTAMP",
+                            updated_at = datetime('now')",
                         params![
                             user_id,
                             limit.model_id,
@@ -433,7 +444,7 @@ impl CommercialPlanService {
                             profile_id = excluded.profile_id,
                             version = user_profile_assignments.version + 1,
                             assigned_by = excluded.assigned_by,
-                            updated_at = CURRENT_TIMESTAMP",
+                            updated_at = datetime('now')",
                         params![user_id, profile, actor_id],
                     )?;
                 }
@@ -446,7 +457,7 @@ impl CommercialPlanService {
                         version = user_plan_assignments.version + 1,
                         assigned_by = excluded.assigned_by,
                         displaced_profile_id = excluded.displaced_profile_id,
-                        updated_at = CURRENT_TIMESTAMP",
+                        updated_at = datetime('now')",
                     params![user_id, plan_id, actor_id, displaced],
                 )?;
                 audit(connection, &actor_id, "plan.assign", &plan_id)?;
@@ -466,15 +477,26 @@ impl CommercialPlanService {
         let user_id = user_id.to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
-            .database
-            .with_transaction(move |connection| {
+            .database.sql_transaction(move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
-                let Some(assignment) = read_assignment(connection, &user_id)? else {
+                let lock = connection.row_lock_clause();
+                let user_query = format!("SELECT id FROM users WHERE id = ?1{lock}");
+                let _target_user: Option<String> = connection
+                    .query_row(&user_query, [&user_id], |row| row.get(0))
+                    .optional()?;
+                let Some(assignment) = read_assignment_for_update(connection, &user_id)? else {
                     return Ok(PlanMutation::UnknownPlan(String::new()));
                 };
-                let plan = read_plan(connection, &assignment.plan_id)?;
+                let plan = read_plan_for_update(connection, &assignment.plan_id)?;
+                let removed = connection.execute(
+                    "DELETE FROM user_plan_assignments WHERE user_id = ?1 AND version = ?2",
+                    params![user_id, assignment.version],
+                )?;
+                if removed != 1 {
+                    return Ok(PlanMutation::Conflict);
+                }
                 connection.execute(
                     "DELETE FROM user_budget_rules WHERE user_id = ?1 AND source = 'plan'",
                     params![user_id],
@@ -491,7 +513,7 @@ impl CommercialPlanService {
                                     profile_id = excluded.profile_id,
                                     version = user_profile_assignments.version + 1,
                                     assigned_by = excluded.assigned_by,
-                                    updated_at = CURRENT_TIMESTAMP",
+                                    updated_at = datetime('now')",
                                 params![user_id, profile, actor_id],
                             )?;
                         }
@@ -503,10 +525,6 @@ impl CommercialPlanService {
                         }
                     }
                 }
-                connection.execute(
-                    "DELETE FROM user_plan_assignments WHERE user_id = ?1",
-                    params![user_id],
-                )?;
                 audit(connection, &actor_id, "plan.unassign", &assignment.plan_id)?;
                 Ok(PlanMutation::Done)
             })
@@ -525,9 +543,18 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .with_transaction(move |connection| {
+            .sql_transaction(move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
+                }
+                let lock = connection.row_lock_clause();
+                let plan_query = format!("SELECT id FROM commercial_plans WHERE id = ?1{lock}");
+                if connection
+                    .query_row(&plan_query, [&plan_id], |row| row.get::<_, String>(0))
+                    .optional()?
+                    .is_none()
+                {
+                    return Ok(PlanMutation::UnknownPlan(plan_id.clone()));
                 }
                 let assigned: bool = connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM user_plan_assignments WHERE plan_id = ?1)",
@@ -554,10 +581,10 @@ impl CommercialPlanService {
 }
 
 fn is_admin(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     actor_id: &str,
     fence: Option<&crate::web_session::SessionFence>,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+) -> Result<bool, sql::Error> {
     if let Some(fence) = fence {
         return fence.validates_actor(connection, actor_id, true);
     }
@@ -568,10 +595,7 @@ fn is_admin(
     )
 }
 
-fn profile_exists(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-    profile_id: &str,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+fn profile_exists(connection: &sql::Connection<'_>, profile_id: &str) -> Result<bool, sql::Error> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
         [profile_id],
@@ -580,14 +604,14 @@ fn profile_exists(
 }
 
 fn write_limits(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     plan_id: &str,
     limits: &[CommercialPlanLimit],
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     for limit in limits {
         connection.execute(
             "INSERT INTO commercial_plan_limits(
-                plan_id, model_id, window, max_requests, max_tokens,
+                plan_id, model_id, \"window\", max_requests, max_tokens,
                 max_microdollars, max_concurrent, enforcement)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -606,43 +630,57 @@ fn write_limits(
 }
 
 fn read_plan(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     plan_id: &str,
-) -> Result<Option<CommercialPlan>, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Option<CommercialPlan>, sql::Error> {
+    read_plan_with_lock(connection, plan_id, "")
+}
+
+fn read_plan_for_update(
+    connection: &sql::Connection<'_>,
+    plan_id: &str,
+) -> Result<Option<CommercialPlan>, sql::Error> {
+    read_plan_with_lock(connection, plan_id, connection.row_lock_clause())
+}
+
+fn read_plan_with_lock(
+    connection: &sql::Connection<'_>,
+    plan_id: &str,
+    lock: &str,
+) -> Result<Option<CommercialPlan>, sql::Error> {
+    let query = format!(
+        "SELECT id, name, description, policy_profile_id, price_microdollars,
+                interval, version, created_by, updated_by, created_at, updated_at
+         FROM commercial_plans WHERE id = ?1{lock}"
+    );
     connection
-        .query_row(
-            "SELECT id, name, description, policy_profile_id, price_microdollars,
-                    interval, version, created_by, updated_by, created_at, updated_at
-             FROM commercial_plans WHERE id = ?1",
-            params![plan_id],
-            |row| {
-                Ok(CommercialPlan {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    description: row.get(2)?,
-                    policy_profile_id: row.get(3)?,
-                    price_microdollars: row.get(4)?,
-                    interval: row.get(5)?,
-                    version: row.get(6)?,
-                    created_by: row.get(7)?,
-                    updated_by: row.get(8)?,
-                    created_at: row.get(9)?,
-                    updated_at: row.get(10)?,
-                })
-            },
-        )
+        .query_row(&query, params![plan_id], |row| {
+            Ok(CommercialPlan {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                policy_profile_id: row.get(3)?,
+                price_microdollars: row.get(4)?,
+                interval: row.get(5)?,
+                version: row.get(6)?,
+                created_by: row.get(7)?,
+                updated_by: row.get(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })
         .optional()
 }
 
 fn read_limits(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     plan_id: &str,
-) -> Result<Vec<CommercialPlanLimit>, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Vec<CommercialPlanLimit>, sql::Error> {
     let mut statement = connection.prepare(
-        "SELECT model_id, window, max_requests, max_tokens, max_microdollars,
+        "SELECT model_id, \"window\", max_requests, max_tokens, max_microdollars,
                 max_concurrent, enforcement
          FROM commercial_plan_limits WHERE plan_id = ?1
-         ORDER BY model_id IS NOT NULL, model_id, window",
+         ORDER BY model_id IS NOT NULL, model_id, \"window\"",
     )?;
     let limits = statement
         .query_map(params![plan_id], |row| {
@@ -664,33 +702,47 @@ fn read_limits(
 }
 
 fn read_assignment(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
-) -> Result<Option<PlanAssignment>, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Option<PlanAssignment>, sql::Error> {
+    read_assignment_with_lock(connection, user_id, "")
+}
+
+fn read_assignment_for_update(
+    connection: &sql::Connection<'_>,
+    user_id: &str,
+) -> Result<Option<PlanAssignment>, sql::Error> {
+    read_assignment_with_lock(connection, user_id, connection.row_lock_clause())
+}
+
+fn read_assignment_with_lock(
+    connection: &sql::Connection<'_>,
+    user_id: &str,
+    lock: &str,
+) -> Result<Option<PlanAssignment>, sql::Error> {
+    let query = format!(
+        "SELECT user_id, plan_id, version, assigned_by, displaced_profile_id
+         FROM user_plan_assignments WHERE user_id = ?1{lock}"
+    );
     connection
-        .query_row(
-            "SELECT user_id, plan_id, version, assigned_by, displaced_profile_id
-             FROM user_plan_assignments WHERE user_id = ?1",
-            params![user_id],
-            |row| {
-                Ok(PlanAssignment {
-                    user_id: row.get(0)?,
-                    plan_id: row.get(1)?,
-                    version: row.get(2)?,
-                    assigned_by: row.get(3)?,
-                    displaced_profile_id: row.get(4)?,
-                })
-            },
-        )
+        .query_row(&query, params![user_id], |row| {
+            Ok(PlanAssignment {
+                user_id: row.get(0)?,
+                plan_id: row.get(1)?,
+                version: row.get(2)?,
+                assigned_by: row.get(3)?,
+                displaced_profile_id: row.get(4)?,
+            })
+        })
         .optional()
 }
 
 fn audit(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     actor_id: &str,
     action: &str,
     plan_id: &str,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     connection.execute(
         "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id)
          VALUES (?1, ?2, 'plan', ?3)",

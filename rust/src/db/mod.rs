@@ -8,10 +8,13 @@ pub mod contract;
 pub mod domains;
 pub(crate) mod hot_statements;
 pub mod migrations;
+#[cfg(feature = "postgres")]
+mod postgres;
 #[cfg(feature = "qualification-db-diagnostics")]
 mod qualification;
 pub mod routing_policy;
 pub mod schema_manifest;
+pub mod sql;
 mod types;
 
 pub use connection::{

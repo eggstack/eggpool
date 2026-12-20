@@ -44,7 +44,7 @@ pub(crate) async fn classify_bounded(
     batch: i64,
 ) -> Result<crate::coordinator::ReconciliationClassification, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let pending_without_attempt: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status = 'pending'
@@ -138,24 +138,20 @@ pub(crate) async fn fix_bounded(
     batch: i64,
 ) -> Result<(usize, usize, usize, usize, usize), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
             // Frozen Python `_crash_recovery` policy: every pending
             // request is definitively dead after process death. No
             // time gate, no cost/token mutation.
             let requests = connection.execute(
-                "UPDATE requests SET status = 'interrupted', completed_at = CURRENT_TIMESTAMP
-                      WHERE id IN (SELECT id FROM requests WHERE status = 'pending'
-                                    ORDER BY id LIMIT ?1)",
+                &format!("UPDATE requests SET status = 'interrupted', completed_at = datetime('now') WHERE status = 'pending' AND id IN (SELECT id FROM requests WHERE status = 'pending' ORDER BY id LIMIT ?1{lock})"),
                 [batch],
             )?;
             // Every active reservation is released with the explicit
             // crash-recovery reason. Monetary and token estimates stay
             // exactly as persisted: no double-charge path exists here.
             let reservations = connection.execute(
-                "UPDATE reservations SET status = 'released', released_at = CURRENT_TIMESTAMP,
-                      release_reason = 'crash_recovery'
-                      WHERE id IN (SELECT id FROM reservations WHERE status = 'active'
-                                    ORDER BY id LIMIT ?1)",
+                &format!("UPDATE reservations SET status = 'released', released_at = datetime('now'), release_reason = 'crash_recovery' WHERE status = 'active' AND id IN (SELECT id FROM reservations WHERE status = 'active' ORDER BY id LIMIT ?1{lock})"),
                 [batch],
             )?;
             // Every open attempt is terminalized with the explicit
@@ -163,10 +159,7 @@ pub(crate) async fn fix_bounded(
             // and no provider replay is scheduled: callers must issue a
             // brand-new proxy request id for new work.
             let attempts = connection.execute(
-                "UPDATE request_attempts SET completed_at = CURRENT_TIMESTAMP,
-                      error_class = 'process_interrupted'
-                      WHERE id IN (SELECT id FROM request_attempts WHERE completed_at IS NULL
-                                    ORDER BY id LIMIT ?1)",
+                &format!("UPDATE request_attempts SET completed_at = datetime('now'), error_class = 'process_interrupted' WHERE completed_at IS NULL AND id IN (SELECT id FROM request_attempts WHERE completed_at IS NULL ORDER BY id LIMIT ?1{lock})"),
                 [batch],
             )?;
             // Active budget holds on interrupted requests are
@@ -179,17 +172,11 @@ pub(crate) async fn fix_bounded(
             // settled. Only interrupted requests are eligible, so a
             // live pending request's hold is never touched here.
             let user_holds = connection.execute(
-                "UPDATE user_budget_reservations SET status = 'released'
-                      WHERE status = 'active' AND request_id IN
-                        (SELECT id FROM requests WHERE status = 'interrupted'
-                          ORDER BY id LIMIT ?1)",
+                &format!("UPDATE user_budget_reservations SET status = 'released' WHERE status = 'active' AND request_id IN (SELECT id FROM requests WHERE status = 'interrupted' ORDER BY id LIMIT ?1{lock})"),
                 [batch],
             )?;
             let instance_holds = connection.execute(
-                "UPDATE instance_budget_reservations SET status = 'released'
-                      WHERE status = 'active' AND request_id IN
-                        (SELECT id FROM requests WHERE status = 'interrupted'
-                          ORDER BY id LIMIT ?1)",
+                &format!("UPDATE instance_budget_reservations SET status = 'released' WHERE status = 'active' AND request_id IN (SELECT id FROM requests WHERE status = 'interrupted' ORDER BY id LIMIT ?1{lock})"),
                 [batch],
             )?;
             Ok((requests, reservations, attempts, user_holds, instance_holds))

@@ -2,10 +2,11 @@
 //!
 //! Policy validation and authorization stay in the model-policy domain module;
 //! this module owns stored rows, SQL, transaction boundaries, and row mapping.
+use crate::db::sql;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tokio_rusqlite::rusqlite::{Error as SqliteError, OptionalExtension};
+use crate::db::sql::{Error as SqliteError, OptionalExtension};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -297,12 +298,10 @@ pub(crate) struct ModelPolicySnapshotData {
 }
 
 /// Connection-level revision probe used by the fused admission read.
-pub(crate) fn read_revision(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-) -> Result<i64, tokio_rusqlite::rusqlite::Error> {
+pub(crate) fn read_revision(connection: &sql::Connection<'_>) -> Result<i64, sql::Error> {
     connection.query_row(
         "SELECT revision FROM policy_state WHERE singleton = 1",
-        [],
+        sql::params![],
         |row| row.get::<_, i64>(0),
     )
 }
@@ -325,7 +324,7 @@ fn tier_from_parts(
 }
 
 fn read_profile_rate_tier(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     profile_id: &str,
 ) -> Result<Option<ProfileRateTier>, SqliteError> {
     connection
@@ -339,7 +338,7 @@ fn read_profile_rate_tier(
 }
 
 fn validate_mutation_actor(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     actor_id: &str,
     fence: Option<&SessionFence>,
 ) -> Result<(), SqliteError> {
@@ -351,10 +350,32 @@ fn validate_mutation_actor(
     Ok(())
 }
 
+fn lock_policy_state(connection: &sql::Connection<'_>) -> Result<(), SqliteError> {
+    let lock = connection.row_lock_clause();
+    let query = format!("SELECT singleton FROM policy_state WHERE singleton = 1{lock}");
+    connection.query_row(&query, sql::params![], |_| Ok(()))?;
+    Ok(())
+}
+
+fn lock_profile(connection: &sql::Connection<'_>, profile_id: &str) -> Result<bool, SqliteError> {
+    let lock = connection.row_lock_clause();
+    let query = format!("SELECT id FROM policy_profiles WHERE id = ?1{lock}");
+    Ok(connection
+        .query_row(&query, [profile_id], |row| row.get::<_, String>(0))
+        .optional()?
+        .is_some())
+}
+
 fn is_query_returned_no_rows(error: &DatabaseError) -> bool {
     match error {
-        DatabaseError::Sqlite { source, .. } | DatabaseError::Transaction { source } => {
+        DatabaseError::Query { source, .. } => {
             matches!(source.as_ref(), SqliteError::QueryReturnedNoRows)
+        }
+        DatabaseError::Sqlite { source, .. } | DatabaseError::Transaction { source } => {
+            matches!(
+                source.as_ref(),
+                tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows
+            )
         }
         _ => false,
     }
@@ -362,8 +383,14 @@ fn is_query_returned_no_rows(error: &DatabaseError) -> bool {
 
 fn is_invalid_parameter_name(error: &DatabaseError) -> bool {
     match error {
-        DatabaseError::Sqlite { source, .. } | DatabaseError::Transaction { source } => {
+        DatabaseError::Query { source, .. } => {
             matches!(source.as_ref(), SqliteError::InvalidParameterName(_))
+        }
+        DatabaseError::Sqlite { source, .. } | DatabaseError::Transaction { source } => {
+            matches!(
+                source.as_ref(),
+                tokio_rusqlite::rusqlite::Error::InvalidParameterName(_)
+            )
         }
         _ => false,
     }
@@ -379,7 +406,7 @@ pub(crate) async fn create_profile(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             connection.execute(
                 "INSERT INTO policy_profiles(id, name, default_effect, max_concurrent, \
@@ -408,18 +435,17 @@ pub(crate) async fn create_profile(
 pub(crate) async fn list_profiles(
     database: &Database,
 ) -> Result<Vec<PolicyProfileSummary>, DatabaseError> {
-    database
-        .call(|connection| {
+    database.sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT p.id, p.name, p.default_effect, p.preferred_model_id, p.version, \
                         p.max_concurrent, p.max_requests_per_minute, p.max_tokens_per_second, \
                         (SELECT COUNT(*) FROM user_profile_assignments a WHERE a.profile_id = p.id), \
                         (SELECT COUNT(*) FROM profile_model_rules r WHERE r.profile_id = p.id), \
-                        COALESCE(p.id = (SELECT default_member_profile_id FROM policy_state WHERE singleton = 1), 0) \
-                 FROM policy_profiles p ORDER BY p.name COLLATE NOCASE, p.id LIMIT 200",
+                        COALESCE(p.id = (SELECT default_member_profile_id FROM policy_state WHERE singleton = 1), FALSE) \
+                 FROM policy_profiles p ORDER BY LOWER(p.name), p.id LIMIT 200",
             )?;
             statement
-                .query_map([], |row| {
+                .query_map(sql::params![], |row| {
                     Ok(PolicyProfileSummary {
                         id: row.get(0)?,
                         name: row.get(1)?,
@@ -441,12 +467,12 @@ pub(crate) async fn list_profile_assignments(
     database: &Database,
 ) -> Result<Vec<(String, String)>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT user_id, profile_id FROM user_profile_assignments ORDER BY user_id",
             )?;
             statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map(sql::params![], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect()
         })
         .await
@@ -456,13 +482,15 @@ pub(crate) async fn list_user_overrides(
     database: &Database,
 ) -> Result<Vec<(String, String, String)>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT user_id, model_id, effect FROM user_policy_overrides \
                  ORDER BY user_id, model_id",
             )?;
             statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .query_map(sql::params![], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
                 .collect()
         })
         .await
@@ -472,13 +500,13 @@ pub(crate) async fn list_profile_rules(
     database: &Database,
 ) -> Result<Vec<PolicyProfileRuleSummary>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT profile_id, model_id, effect FROM profile_model_rules \
                  ORDER BY profile_id, model_id LIMIT 2000",
             )?;
             statement
-                .query_map([], |row| {
+                .query_map(sql::params![], |row| {
                     Ok(PolicyProfileRuleSummary {
                         profile_id: row.get(0)?,
                         model_id: row.get(1)?,
@@ -494,10 +522,10 @@ pub(crate) async fn default_member_profile(
     database: &Database,
 ) -> Result<Option<String>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.query_row(
                 "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )
         })
@@ -506,10 +534,10 @@ pub(crate) async fn default_member_profile(
 
 pub(crate) async fn prepaid_profile(database: &Database) -> Result<Option<String>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.query_row(
                 "SELECT prepaid_profile_id FROM policy_state WHERE singleton = 1",
-                [],
+                sql::params![],
                 |row| row.get::<_, Option<String>>(0),
             )
         })
@@ -523,21 +551,17 @@ pub(crate) async fn set_prepaid_profile(
     fence: Option<SessionFence>,
 ) -> Result<DesignationOutcome, DatabaseError> {
     let result = database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
-            if let Some(profile_id) = profile_id.as_deref() {
-                let exists = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
-                    [profile_id],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                if !exists {
-                    return Err(SqliteError::QueryReturnedNoRows);
-                }
+            if let Some(profile_id) = profile_id.as_deref()
+                && !lock_profile(connection, profile_id)?
+            {
+                return Err(SqliteError::QueryReturnedNoRows);
             }
+            lock_policy_state(connection)?;
             let current: Option<String> = connection.query_row(
                 "SELECT prepaid_profile_id FROM policy_state WHERE singleton = 1",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )?;
             if current == profile_id {
@@ -582,21 +606,17 @@ pub(crate) async fn set_default_member_profile(
     fence: Option<SessionFence>,
 ) -> Result<DesignationOutcome, DatabaseError> {
     let result = database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
-            if let Some(profile_id) = profile_id.as_deref() {
-                let exists = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM policy_profiles WHERE id = ?1)",
-                    [profile_id],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                if !exists {
-                    return Err(SqliteError::QueryReturnedNoRows);
-                }
+            if let Some(profile_id) = profile_id.as_deref()
+                && !lock_profile(connection, profile_id)?
+            {
+                return Err(SqliteError::QueryReturnedNoRows);
             }
+            lock_policy_state(connection)?;
             let current: Option<String> = connection.query_row(
                 "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )?;
             if current == profile_id {
@@ -642,8 +662,12 @@ pub(crate) async fn remove_profile_rule(
     fence: Option<SessionFence>,
 ) -> Result<bool, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+            if !lock_profile(connection, &profile_id)? {
+                return Ok(false);
+            }
+            lock_policy_state(connection)?;
             let removed = connection.execute(
                 "DELETE FROM profile_model_rules WHERE profile_id = ?1 AND model_id = ?2",
                 (&profile_id, &model_id),
@@ -651,7 +675,7 @@ pub(crate) async fn remove_profile_rule(
             if removed == 1 {
                 connection.execute(
                     "UPDATE policy_profiles SET version = version + 1, updated_by = ?2, \
-                     updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                     updated_at = datetime('now') WHERE id = ?1",
                     (&profile_id, &actor_id),
                 )?;
                 connection.execute(
@@ -679,13 +703,17 @@ pub(crate) async fn update_profile(
         fence,
     } = command;
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+            if !lock_profile(connection, &id)? {
+                return Ok(false);
+            }
+            lock_policy_state(connection)?;
             let changed = connection.execute(
                 "UPDATE policy_profiles SET name = ?1, default_effect = ?2, \
                  max_concurrent = ?3, max_requests_per_minute = ?4, \
                  max_tokens_per_second = ?5, version = version + 1, updated_by = ?6, \
-                 updated_at = CURRENT_TIMESTAMP \
+                 updated_at = datetime('now') \
                  WHERE id = ?7 AND version = ?8",
                 (
                     &name,
@@ -717,9 +745,12 @@ pub(crate) async fn delete_profile(
     actor_id: String,
     fence: Option<SessionFence>,
 ) -> Result<bool, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+            if !lock_profile(connection, &id)? {
+                return Ok(false);
+            }
+            lock_policy_state(connection)?;
             let assigned: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM user_profile_assignments WHERE profile_id = ?1)",
                 [&id],
@@ -757,20 +788,23 @@ pub(crate) async fn set_profile_rule(
     actor_id: String,
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+            if !lock_profile(connection, &profile_id)? {
+                return Err(SqliteError::QueryReturnedNoRows);
+            }
+            lock_policy_state(connection)?;
             connection.execute(
                 "INSERT INTO profile_model_rules(profile_id, model_id, effect, created_by, updated_by) \
                  VALUES (?1, ?2, ?3, ?4, ?4) \
                  ON CONFLICT(profile_id, model_id) DO UPDATE SET \
                      effect = excluded.effect, updated_by = excluded.updated_by, \
-                     updated_at = CURRENT_TIMESTAMP",
+                     updated_at = datetime('now')",
                 (&profile_id, &model_id, effect, &actor_id),
             )?;
             connection.execute(
                 "UPDATE policy_profiles SET version = version + 1, updated_by = ?2, \
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                 updated_at = datetime('now') WHERE id = ?1",
                 (&profile_id, &actor_id),
             )?;
             connection.execute(
@@ -795,8 +829,12 @@ where
     F: FnOnce(&str, Option<&str>, bool) -> bool + Send + 'static,
 {
     let result = database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+            if !lock_profile(connection, &profile_id)? {
+                return Err(SqliteError::QueryReturnedNoRows);
+            }
+            lock_policy_state(connection)?;
             let default_effect = connection.query_row(
                 "SELECT default_effect FROM policy_profiles WHERE id = ?1",
                 [&profile_id],
@@ -824,7 +862,7 @@ where
             }
             connection.execute(
                 "UPDATE policy_profiles SET preferred_model_id = ?2, \
-                 version = version + 1, updated_by = ?3, updated_at = CURRENT_TIMESTAMP \
+                 version = version + 1, updated_by = ?3, updated_at = datetime('now') \
                  WHERE id = ?1",
                 (&profile_id, model_id, &actor_id),
             )?;
@@ -853,15 +891,17 @@ pub(crate) async fn assign_profile(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+            let _profile_exists = lock_profile(connection, &profile_id)?;
+            lock_policy_state(connection)?;
             connection.execute(
                 "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by) \
                  VALUES (?1, ?2, ?3) \
                  ON CONFLICT(user_id) DO UPDATE SET \
                      profile_id = excluded.profile_id, \
                      version = user_profile_assignments.version + 1, \
-                     assigned_by = excluded.assigned_by, updated_at = CURRENT_TIMESTAMP",
+                     assigned_by = excluded.assigned_by, updated_at = datetime('now')",
                 (&user_id, &profile_id, &actor_id),
             )?;
             connection.execute(
@@ -883,14 +923,14 @@ pub(crate) async fn set_user_override(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             connection.execute(
                 "INSERT INTO user_policy_overrides(user_id, model_id, effect, updated_by) \
                  VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT(user_id, model_id) DO UPDATE SET \
                      effect = excluded.effect, updated_by = excluded.updated_by, \
-                     updated_at = CURRENT_TIMESTAMP",
+                     updated_at = datetime('now')",
                 (&user_id, &model_id, effect, &actor_id),
             )?;
             connection.execute(
@@ -911,7 +951,7 @@ pub(crate) async fn remove_user_override(
     fence: Option<SessionFence>,
 ) -> Result<bool, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             let removed = connection.execute(
                 "DELETE FROM user_policy_overrides WHERE user_id = ?1 AND model_id = ?2",
@@ -937,8 +977,9 @@ pub(crate) async fn set_instance_denial(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+            lock_policy_state(connection)?;
             if denied {
                 connection.execute(
                     "INSERT INTO instance_model_denials(model_id, created_by) \
@@ -970,12 +1011,12 @@ pub(crate) async fn rebuild_snapshot(
     user_id: String,
 ) -> Result<Option<ModelPolicySnapshotData>, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let (revision, default_member_profile_id, designated_prepaid_profile_id) = connection
                 .query_row(
                 "SELECT revision, default_member_profile_id, prepaid_profile_id \
                      FROM policy_state WHERE singleton = 1",
-                [],
+                sql::params![],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -1059,7 +1100,7 @@ pub(crate) async fn rebuild_snapshot(
                 let mut statement =
                     connection.prepare("SELECT model_id FROM instance_model_denials")?;
                 statement
-                    .query_map([], |row| row.get::<_, String>(0))?
+                    .query_map(sql::params![], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
             Ok(Some(ModelPolicySnapshotData {

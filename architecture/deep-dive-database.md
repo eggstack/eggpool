@@ -1,12 +1,17 @@
-# Deep Dive: SQLite and Repositories
+# Deep Dive: Persistence and Repositories
 
 Back to [Architecture](README.md). See also [overview.md §9](overview.md), [Runtime](deep-dive-runtime.md), and [Background](deep-dive-background.md).
 
-The completed control/projection storage investigation, including the schema-54 ownership census (the schema current when the investigation ran) and the test-only transaction-shape result, is recorded in [Persistence M010](persistence-control-projection-investigation.md). It rejects a production split under the current history and bounded-outage contract; WAL/NORMAL remains the production configuration.
+`Database` has two backends behind the same persistence contract: SQLite for
+local and on-prem deployments and PostgreSQL for single-node public
+deployments (M006). Domain repositories issue backend-neutral SQL through
+`rust/src/db/sql.rs`; only `rust/src/db/` owns drivers and dialect detail.
+
+The completed control/projection storage investigation, including the schema-54 ownership census (the schema current when the investigation ran) and the test-only transaction-shape result, is recorded in [Persistence M010](persistence-control-projection-investigation.md). It rejects a production split under the current history and bounded-outage contract; WAL/NORMAL remains the SQLite production configuration.
 
 ## Ownership
 
-`rust/src/db/` owns persistence: `connection.rs` (the serialized `Database` gate and caller-owned transactions), `migrations.rs` (checksum-validated runner), `domains/` (typed repository and SQL owners for identity, session, registration, policy, account registry, reload, lifecycle, admission, budgets, plans, billing, coordinator, personal upstream, requests, catalog, models, ping, dashboard, usage, health, metrics, public statistics, read models, and retention), `types.rs` (shared persistence DTOs), `contract/` (the backend-neutral persistence contract, declaration checks, and SQLite adapter), `schema_manifest.rs` (the logical schema authority and live validator), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
+`rust/src/db/` owns persistence: `connection.rs` (the serialized SQLite `Database` gate, backend selection, caller-owned transactions, and PostgreSQL lease/cancellation ownership guards), `postgres.rs` (bounded PostgreSQL pool, pure-Rust TLS, and checked-out connection lease), `sql.rs` (backend-neutral SQL facade, `PgSession`, and the explicit PostgreSQL adapter), `migrations.rs` (checksum-validated SQLite runner and advisory-locked PostgreSQL baseline runner), `domains/` (typed repository and SQL owners for identity, session, registration, policy, account registry, reload, lifecycle, admission, budgets, plans, billing, coordinator, personal upstream, requests, catalog, models, ping, dashboard, usage, health, metrics, public statistics, read models, and retention), `types.rs` (shared persistence DTOs), `contract/` (the backend-neutral persistence contract, declaration checks, and SQLite adapter), `schema_manifest.rs` (the logical schema authority and live validator), `mod.rs` (facade), and feature-gated `qualification.rs` (dependency-free tooling-only in-memory collector — `std` + `serde` + `TransactionKind` only, no new Cargo deps — compiled only with non-default `qualification-db-diagnostics`). `db/` owns only the `backup_to` snapshot primitive; orchestration lives in `operations/backup.rs`, and crash repair lives in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation (`coordinator/reconciliation.rs`). `Database::open` is pinned to `tokio-rusqlite 0.8.0` (`bundled`, `backup` features) over `rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`. PostgreSQL uses `tokio-postgres =0.7.19` and `tokio-postgres-rustls =0.14.0` (ring provider with bundled webpki roots; no OpenSSL). `Database::open` never creates directories: server startup (`server::run_with_digest`) and CLI maintenance opens (`runtime::open_maintenance_database` when the database may be created) ensure the database parent first via `operations::paths::ensure_parent_dir`, which creates missing parents and never modifies existing directories (installers own ownership and mode).
 
 ## Shared persistence contract and schema authority (public-production M002)
 
@@ -29,46 +34,56 @@ count; M003-M005 shrink that allowance by domain.
 `rust/assets/db/schema_manifest.json` is the one logical schema authority for
 the v87 schema: every table, column, logical type, nullability, primary key,
 unique constraint, explicit index, CHECK expression, foreign key, and
-observable trigger effect, tagged with its backend scope (`shared`, `sqlite`
-for the current SQLite trigger mechanisms, or a future `postgresql`). The
+observable trigger effect, tagged with its backend scope (`shared` for all tables, `sqlite` for the 42
+SQLite trigger mechanisms, or `postgresql` for backend-only objects). The
 validator in `rust/src/db/schema_manifest.rs` introspects the live SQLite
 schema through `PRAGMA`/sqlite_master and fails closed on table, column,
 logical-type, nullability, key, unique, check, index, foreign-key, or
 trigger-effect drift; `validate_live_schema` also checks the 87-entry
-migration checksum authority and requires manifest head 87. Trigger effects are
-recorded as structured behavioral expectations (for example a conditional
-revision increment or a cache add) plus the dialect-owned mechanism, never as
-copied trigger SQL. The manifest carries no secrets or runtime data.
+migration checksum authority and requires manifest head 87. The PostgreSQL
+live validator in the same module compares the generated v87 baseline against
+the manifest, normalizing shared index direction, foreign-key actions, CHECK
+expressions, seed rows, and all 42 SQLite-authored triggers promoted to the
+shared `postgresql_trigger` mechanism; it also compares `_migrations` and
+fails closed on drift. Trigger effects remain structured behavioral
+expectations (for example a conditional revision increment or a cache add)
+plus the dialect-owned mechanism, never copied trigger SQL. The manifest
+carries no secrets or runtime data.
 
 Logical type mapping is backend-neutral: SQLite `INTEGER` maps to signed
 64-bit `integer` unless an explicit `col IN (0,1)` CHECK maps it to
 `boolean`; `REAL` maps to `real`; `TEXT` maps to `text`, with a
 `*_json` name mapping to `json` parsed in Rust; `TIMESTAMP` maps to UTC
 `timestamp` (`TEXT` UTC instants included); and `BLOB` maps to `blob`.
-PostgreSQL later maps these to `BIGINT`/`INTEGER`, `DOUBLE PRECISION`,
-`TEXT`, `BYTEA`, `BOOLEAN`, `TIMESTAMPTZ`, and `JSONB` or JSON text
-with the same Rust-side parsing; SQLite remains the only live backend in M002.
+The PostgreSQL adapter maps these to `BIGINT`/`INTEGER`, `DOUBLE PRECISION`,
+`TEXT`, `BYTEA`, `BOOLEAN`, `TIMESTAMPTZ`, and `JSONB` or JSON text with the
+same Rust-side parsing. M002 shipped SQLite only; M006 adds the PostgreSQL
+backend.
 
 Every operation that checks then mutates state must be one typed atomic command
 with its locking or constraint requirement declared in `operation.rs`; a caller
 must not split a read and a write across separate contract calls. SQLite's
-single serialized gate is not proof for PostgreSQL: M006 must run the same
-contract suite over independent concurrent sessions. The suite lives in
-`rust/tests/persistence_contract.rs`, is generic over a `ContractFixture`,
-covers logical values, null versus empty string, booleans, UTC boundaries,
-integer bounds, text/blob fidelity, unique/check/foreign-key constraints,
-generated ids, commit/rollback, idempotent conflict, trigger effects, and typed
-account operations, and includes a deliberately broken fixture that must fail.
-M005 also validates each domain's exact `ALL`/prefix/spec catalog and exercises
-empty projections, catalog merge/preserve, durable health hydration and
-fail-closed behavior, oldest-first bounded retention, and typed refusal of
-SQLite-only maintenance by a PostgreSQL capability set.
+single serialized gate is not proof for PostgreSQL: M006 runs the same
+contract suite over independent concurrent sessions through
+`rust/tests/persistence_contract.rs` (generic over a `ContractFixture`, with a
+PostgreSQL case worker in `postgres_contract_suite_runs_every_case`). The
+suite covers logical values, null versus empty string, booleans, UTC
+boundaries, integer bounds, text/blob fidelity, unique/check/foreign-key
+constraints, generated ids, commit/rollback, idempotent conflict, trigger
+effects, and typed account operations, and includes a deliberately broken
+fixture that must fail. M005 also validates each domain's exact
+`ALL`/prefix/spec catalog and exercises empty projections, catalog
+merge/preserve, durable health hydration and fail-closed behavior,
+oldest-first bounded retention, and typed refusal of SQLite-only maintenance
+by a PostgreSQL capability set.
 
-Future schema evolution under ADR-0042 updates this manifest and adds an
-append-only SQLite migration plus its paired PostgreSQL migration; the
-PostgreSQL baseline is v87. Migrations v1-v87 and `checksums.json` remain
-immutable, and no schema, config leaf, dependency, or runtime behavior changes
-in M002.
+Schema evolution under ADR-0042 updates this manifest and adds an append-only
+SQLite migration plus its paired PostgreSQL migration. The PostgreSQL v87
+baseline is generated, never hand-edited: update the manifest, run
+`uv run python scripts/generate_postgres_schema.py --write` (which also
+rewrites `rust/assets/db/postgres/checksums.json`), and never change a
+SQLite v1-v87 migration or `checksums.json`. The generated baseline is
+`rust/assets/db/postgres/087_postgres_baseline.sql`.
 
 ## Domain persistence port (public-production M003)
 
@@ -120,7 +135,7 @@ admission, and request persistence slices into typed owners under
 into `db/domains/{catalog,models,ping,dashboard,usage}.rs`, with additional
 health, metrics, public-statistics, public-read-model, and retention owners;
 shared DTOs move to `db/types.rs` and remain available through the `db` facade.
-`RequestRepository` is re-exported from its domain owner through that facade. SQL and SQLite
+`RequestRepository` is re-exported from its domain owner through that facade. SQL and
 driver access for these slices stays only under `rust/src/db/`. Callers keep
 validation, authorization, error mapping, tariff/settlement/budget math,
 policy, and sequencing. Each `OperationSpec` declares a read or atomic
@@ -162,14 +177,103 @@ in this repository split.
 - **Request completion:** condition completion on the row still being pending.
 
 SQLite tests serialize writers behind the single gate and therefore cannot
-prove cross-session concurrency. M006 must run these operations with concurrent
-PostgreSQL sessions; M009 qualifies the resulting system under load.
+prove cross-session concurrency. M006 runs these operations with concurrent
+PostgreSQL sessions across independent pooled connections in
+`rust/tests/postgres_concurrency.rs`: each case owns a disposable schema,
+runs in a subprocess worker, and observes contention through row locks,
+unique constraints, barriers, and bounded timeouts rather than fixed sleeps.
+M009 qualifies the resulting system under load.
+
+## PostgreSQL backend (public-production M006)
+
+`postgres` is a default-on Cargo feature. Building without default features
+keeps the direct/non-SSH proxy paths and makes `[database].backend =
+"postgres"` fail closed with a typed unsupported-capability error; it never
+falls back to SQLite and never creates a local SQLite file. `[database].backend`
+is `"sqlite"` (default) or `"postgres"`, and every `[database]` leaf is
+restart-required; reload never switches backends.
+
+The adapter in `rust/src/db/sql.rs` is a narrow PostgreSQL adapter, not a SQL
+transpiler: it converts `?N` placeholders to `$N` with a scanner that skips
+quoted literals, quoted identifiers, and comments, qualifies
+`public.json_object` so PostgreSQL 17 resolves the compatibility function,
+maps neutral values to driver parameters, and decodes PostgreSQL type OIDs
+with typed errors. Domain modules still issue one backend-neutral SQL text
+per operation; dialect differences are explicit and adapter-owned. Portable
+SQL uses `strftime('%Y-%m-%d', ...)` for daily buckets (PostgreSQL resolves
+the baseline's `public.strftime`), integer epoch math where supported, and
+shared forms such as `COALESCE`, `IS NOT DISTINCT FROM`, and
+`INSERT ... ON CONFLICT`; the generated baseline supplies the SQLite-shaped
+compatibility functions (`public.datetime`, `public.date`, `public.strftime`,
+`public.unixepoch`, `public.julianday`, `public.ifnull`,
+`public.eggpool_lastval`, and the JSON helpers).
+
+The pool in `rust/src/db/postgres.rs` is fail-closed: `Database::open`
+establishes the first connection before returning, never creates a local
+file, and maps a missing, empty, or unparseable `url_env` variable, a
+saturated pool, or a connect/acquire timeout to typed configuration/busy
+errors that name the operation and environment variable but never the URL or
+user information. `pool_max_connections` bounds the pool to 1-64 (default 8).
+Each lease returns a healthy client to the idle list only after the lease
+drops; a closed client or a pool close discards it.
+
+### Lease, cancellation, and transaction ownership
+
+Every blocking PostgreSQL path moves the `PostgresLease` into its
+`spawn_blocking` closure, so dropping the async future cannot return the
+connection (or release its pool permit) while the query or transaction command
+is still running. One-shot `sql_with_named_transaction` and
+`begin_transaction_after_begin` arm a drop guard that marks a cancelled
+future; the closure checks the flag before `COMMIT`, rolls back instead, and
+returns the lease only after the rollback. A transaction guard owns the lease
+and rolls back on error or unwind; a failed `ROLLBACK` marks the lease
+discarded so the connection never returns to the pool.
+
+`DatabaseTransaction` shares one `PostgresTransaction` lease slot, an async
+operation gate, and an atomic phase (`Open`, `Committing`, `Committed`,
+`RollingBack`, `RolledBack`). `call`, `commit`, and `rollback` serialize on the
+gate and move the lease into their blocking closure; `call` returns the lease
+to the slot before the gate releases, so an in-flight statement can never
+strand the connection. `commit` and `rollback` claim the phase and mark the
+holder finished before awaiting, so `Drop` cannot issue a competing
+`ROLLBACK`. Dropping an open transaction transitions `Open -> RollingBack` and
+schedules a rollback task that waits for the gate, takes the lease, rolls
+back, and only then returns it. PostgreSQL maintenance commands
+(`quick_check`, `vacuum`, `checkpoint`, `checkpoint_maintenance`, and
+SQLite backup/restore) return the typed `sqlite maintenance` refusal.
+
+The migration runner takes a fixed session-level advisory lock on one leased
+connection, validates the embedded PostgreSQL checksums first, re-reads
+`_migrations` after the lock, and applies each pending v87 baseline migration
+in its own transaction with its ledger row. It holds the lease and advisory
+lock in the blocking closure, checks cancellation between migrations, and
+rolls back the in-flight migration before releasing the lock; a failed
+unlock or rollback discards the lease. SQLite keeps its single atomic
+transaction across all pending migrations.
+
+CI runs these PostgreSQL targets in a dedicated `postgres` job with a
+`postgres:17` service: `persistence_contract`, `postgres_migrations`,
+`postgres_configuration`, `schema_manifest_postgres`, and
+`postgres_concurrency`. Tests run serially; the concurrency parent fails in
+CI when `EGGPOOL_TEST_POSTGRES_URL` is unset and skips locally.
 
 ## Connection and gate
 
-One `Database` holds one async connection behind one semaphore permit (`gate`) plus one worker. `DatabaseConfig::default` is WAL with `synchronous = "NORMAL"`; `configure` enforces `foreign_keys = ON`, the busy timeout, WAL mode (verified on file databases), synchronous level, and the optional journal-size limit. `call` runs one fenced closure; `with_transaction` runs `BEGIN IMMEDIATE` / body / `COMMIT`-or-`ROLLBACK` as one unit; `begin_transaction` returns a caller-owned `DatabaseTransaction` (`call`, `commit`, `rollback`) whose gate permit is held until finished — the primitive behind the reload acceptance window. Ordinary repository writes use `with_transaction`, never the long-lived handle.
+SQLite's `Database` holds one async connection behind one semaphore permit
+(`gate`) plus one worker. `DatabaseConfig::default` is SQLite WAL with
+`synchronous = "NORMAL"`; `configure` enforces `foreign_keys = ON`, the busy
+timeout, WAL mode (verified on file databases), synchronous level, and the
+optional journal-size limit. `call` runs one fenced closure; `with_transaction`
+runs `BEGIN IMMEDIATE` / body / `COMMIT`-or-`ROLLBACK` as one unit;
+`begin_transaction` returns a caller-owned `DatabaseTransaction` (`call`,
+`commit`, `rollback`) whose gate permit is held until finished — the primitive
+behind the reload acceptance window. Ordinary repository writes use
+`with_transaction`, never the long-lived handle. PostgreSQL reuses the same
+`Database` facade and `DatabaseTransaction` surface over a bounded pool of
+checked-out leases, with the per-operation gate and phase described above.
 
-A managed inference request acquires that gate once before publication: one
+A managed inference request acquires one boundary (the SQLite gate or one
+PostgreSQL lease) before publication: one
 `ReadKind::CredentialAdmission` acquisition composes the access state and,
 when permitted, the personal credential read from
 `db/domains/identity.rs` with the admission-facts read assembled by
@@ -194,11 +298,28 @@ requests: every value is dropped with the request that read it.
 
 ## Failure and integrity contract
 
-Commit/rollback ambiguity fails closed: body failure maps to `Transaction`/`Sqlite`, rollback failure to `RollbackFailed` (marks closed, closes the connection), commit failure to `CommitFailed` (closes only when the safety rollback also failed). `MigrationChecksumMismatch`, `UnknownMigration`, `MigrationNameMismatch`, and `ReadOnlyMigration` refuse startup before use. `quick_check` (`PRAGMA quick_check = ok`), `vacuum`, `checkpoint` (passive), `checkpoint_maintenance` (opportunistic, below), and `cleanup_retention` (a row target per tick under `RetentionCleanupPolicy`: the tick retires eligible rows until it reaches the target, the eligible set is empty, or the time budget elapses, and it never selects a pending request, a request that still holds an active reservation, or a consumed registration row - that row is the durable address-to-member link recovery follows; the request selection is ordered by `started_at` so it rides `idx_requests_started`, and `oldest_retained_request_at` is an indexed `LIMIT 1` lookup rather than a count; a tick also retires `model_info_observations` older than the configured `[model_info].known_ttl_s` seconds and `web_sessions` rows that can no longer authenticate - revoked, expired, or idle beyond the shared twelve-hour window - with each new deletion selection index-backed by migration 87) complete the surface. Repositories never store credentials, prompts, raw bodies, or cache keys, and accept no unbounded diagnostic content. Compatibility fixtures under `tests/fixtures/` are test-only.
+Commit/rollback ambiguity fails closed: on SQLite body failure maps to
+`Transaction`/`Sqlite`, rollback failure to `RollbackFailed` (marks closed,
+closes the connection), commit failure to `CommitFailed` (closes only when the
+safety rollback also failed). On PostgreSQL body and command failures map
+through the neutral SQL taxonomy to `Query`/`BackendBusy`/`Unavailable`; a
+failed commit attempts `ROLLBACK`, and a failed rollback (or failed advisory
+unlock) marks the lease discarded so the connection cannot return to the idle
+list. `MigrationChecksumMismatch`, `UnknownMigration`, `MigrationNameMismatch`, and `ReadOnlyMigration` refuse startup before use. `quick_check` (`PRAGMA quick_check = ok`), `vacuum`, `checkpoint` (passive), `checkpoint_maintenance` (opportunistic, below), and `cleanup_retention` (a row target per tick under `RetentionCleanupPolicy`: the tick retires eligible rows until it reaches the target, the eligible set is empty, or the time budget elapses, and it never selects a pending request, a request that still holds an active reservation, or a consumed registration row - that row is the durable address-to-member link recovery follows; the request selection is ordered by `started_at` so it rides `idx_requests_started`, and `oldest_retained_request_at` is an indexed `LIMIT 1` lookup rather than a count; a tick also retires `model_info_observations` older than the configured `[model_info].known_ttl_s` seconds and `web_sessions` rows that can no longer authenticate - revoked, expired, or idle beyond the shared twelve-hour window - with each new deletion selection index-backed by migration 87) complete the SQLite surface. `quick_check`, `vacuum`, `checkpoint`, and `checkpoint_maintenance` return `UnsupportedCapability { capability: "sqlite maintenance" }` under PostgreSQL, and SQLite-only backup/restore maintenance is refused the same way. Repositories never store credentials, prompts, raw bodies, or cache keys, and accept no unbounded diagnostic content. Compatibility fixtures under `tests/fixtures/` are test-only.
 
 ## Migrations
 
-Migrations are embedded from `rust/assets/db/migrations/` (zero-padded `0001_*.sql`…`0087_*.sql` = versions 1–87) with `checksums.json` (`files` map, 87 entries), validated by `MigrationRunner::validate_embedded_checksums` before any database use. Migration 55 adds downstream identity and credential storage without repurposing upstream `accounts`; migration 56 adds browser sessions and CSRF digests; migration 57 adds user/auth-epoch attribution to request rows and selector-parent linkage; migration 58 adds local model-policy profiles, exact rules, per-user overrides, instance denials, and a monotonic policy revision; migration 59 adds user budget rules, request holds, attempt usage, audit, and bounded user/model/time rollups; migration 60 adds bounded secret-free administrative audit events; migration 61 adds the hard/estimated enforcement mode, worst-case hold facts, and price provenance to the budget tables; migration 62 adds the instance-global budget scope (rules, request holds, per-model usage buckets, audit, policy-revision triggers) with no user reference; migration 63 adds one audited, instance-local default member profile without changing existing assignments; migration 64 enforces the account-backoff scope when `model_id` is NULL and removes the legacy `model_unavailable` rows that carry no model identity. Migration 65 adds scoped tool grants; migration 66 adds personal-upstream grants and bindings; migration 67 adds bounded security-event aggregates; migration 68 extends that event-code constraint for legacy shared-key refusals while preserving existing rows and indexes. Migration 69 adds the operator routing policy overlay — a singleton revision plus exposure mode, per-model enablement, and metadata overrides — where a stored row is an explicit override and absence inherits the configuration baseline and then the upstream catalog fact. Migration 70 widens the budget window vocabulary from day/month to day/five-hour/week/month by rebuilding each constrained table, adds the period tables that anchor a five-hour and a week window, and records each window start on both reservation tables. Migration 71 adds commercial plan bundles, their per-model per-window limits, and one assignment per user; assignment materializes ordinary budget rules plus a policy-profile assignment in one transaction so admission keeps exactly one evaluator. Migration 72 adds the pending registration store, the selector-plus-digest email token store, and one nullable verification override that inherits the configured baseline when it is NULL. Migration 73 rebuilds `security_events` to add the three registration event codes, copying every row and both indexes. Migration 74 adds the tariff state and revision tables, the immutable settlement record, the delivery state machine, and three nullable snapshot columns on `requests`. Migration 75 adds the prepaid ledger: append-only postings, the trigger-maintained balance cache with its non-negative floor, per-account spending settings, plan periods with one open period per account, reservation splits that snapshot an admission, and the absolute grant columns on `commercial_plans`. Migration 76 adds the payment boundary: recorded payment consent, top-up requests keyed by the posting that crossed the threshold, auto-top-up columns on the settings row, and a unique rail reference on plan periods. Migration 77 adds the three optional member rate ceilings (concurrent requests, requests per minute, requested tokens per second) to authorization profiles, where a NULL means inherit. Migration 78 adds the member spend preference with its acknowledgement instant and lazy expiry to the account settings row, the snapshotted `spend_order` on reservation splits, and the designated prepaid tier on `policy_state`. Schema history is never rewritten or renumbered. `MigrationRunner::run` keeps the `_migrations` ledger, rejects unknown versions and ledger-name mismatches, refuses read-only migration, and applies all pending migrations in one atomic transaction. Restore validation additionally checks the staged ledger against this inventory.
+Migrations are embedded from `rust/assets/db/migrations/` (zero-padded `0001_*.sql`…`0087_*.sql` = versions 1–87) with `checksums.json` (`files` map, 87 entries), validated by `MigrationRunner::validate_embedded_checksums` before any database use. Migration 55 adds downstream identity and credential storage without repurposing upstream `accounts`; migration 56 adds browser sessions and CSRF digests; migration 57 adds user/auth-epoch attribution to request rows and selector-parent linkage; migration 58 adds local model-policy profiles, exact rules, per-user overrides, instance denials, and a monotonic policy revision; migration 59 adds user budget rules, request holds, attempt usage, audit, and bounded user/model/time rollups; migration 60 adds bounded secret-free administrative audit events; migration 61 adds the hard/estimated enforcement mode, worst-case hold facts, and price provenance to the budget tables; migration 62 adds the instance-global budget scope (rules, request holds, per-model usage buckets, audit, policy-revision triggers) with no user reference; migration 63 adds one audited, instance-local default member profile without changing existing assignments; migration 64 enforces the account-backoff scope when `model_id` is NULL and removes the legacy `model_unavailable` rows that carry no model identity. Migration 65 adds scoped tool grants; migration 66 adds personal-upstream grants and bindings; migration 67 adds bounded security-event aggregates; migration 68 extends that event-code constraint for legacy shared-key refusals while preserving existing rows and indexes. Migration 69 adds the operator routing policy overlay — a singleton revision plus exposure mode, per-model enablement, and metadata overrides — where a stored row is an explicit override and absence inherits the configuration baseline and then the upstream catalog fact. Migration 70 widens the budget window vocabulary from day/month to day/five-hour/week/month by rebuilding each constrained table, adds the period tables that anchor a five-hour and a week window, and records each window start on both reservation tables. Migration 71 adds commercial plan bundles, their per-model per-window limits, and one assignment per user; assignment materializes ordinary budget rules plus a policy-profile assignment in one transaction so admission keeps exactly one evaluator. Migration 72 adds the pending registration store, the selector-plus-digest email token store, and one nullable verification override that inherits the configured baseline when it is NULL. Migration 73 rebuilds `security_events` to add the three registration event codes, copying every row and both indexes. Migration 74 adds the tariff state and revision tables, the immutable settlement record, the delivery state machine, and three nullable snapshot columns on `requests`. Migration 75 adds the prepaid ledger: append-only postings, the trigger-maintained balance cache with its non-negative floor, per-account spending settings, plan periods with one open period per account, reservation splits that snapshot an admission, and the absolute grant columns on `commercial_plans`. Migration 76 adds the payment boundary: recorded payment consent, top-up requests keyed by the posting that crossed the threshold, auto-top-up columns on the settings row, and a unique rail reference on plan periods. Migration 77 adds the three optional member rate ceilings (concurrent requests, requests per minute, requested tokens per second) to authorization profiles, where a NULL means inherit. Migration 78 adds the member spend preference with its acknowledgement instant and lazy expiry to the account settings row, the snapshotted `spend_order` on reservation splits, and the designated prepaid tier on `policy_state`. Schema history is never rewritten or renumbered, and the SQLite v1-v87
+migrations and `checksums.json` remain immutable. `MigrationRunner::run` keeps
+the `_migrations` ledger, rejects unknown versions and ledger-name mismatches,
+and refuses migration marked read-only. SQLite applies all pending migrations
+in one atomic transaction. PostgreSQL validates the embedded PostgreSQL
+checksum manifest, takes the fixed session advisory lock, re-reads
+`_migrations` after the lock, applies each pending baseline migration in its
+own transaction with its ledger row, and removes the lock before the lease
+returns. The generated v87 baseline lives under
+`rust/assets/db/postgres/` with its own `checksums.json`. Restore validation
+additionally checks the staged ledger against this inventory.
 
 Migration 79 (`0079_public_site_content.sql`) creates `public_site_state` and
 `public_site_pages`, and adds `commercial_plans.listed_publicly` with a hidden default. The

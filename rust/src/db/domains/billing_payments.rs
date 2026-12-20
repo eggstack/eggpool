@@ -8,8 +8,9 @@
 //!
 //! Nothing here runs on the request path. A top-up that cannot be requested
 //! leaves the balance unchanged and never fails a request.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{Connection, OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::billing::BillingError;
 use crate::billing::ledger::{Bucket, PostingKind, RAIL_REFERENCE_MAX};
@@ -124,10 +125,7 @@ pub const fn billing_payments_operation_spec(operation: BillingPaymentsOperation
     }
 }
 
-fn account_exists(
-    connection: &Connection,
-    account_id: &str,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+fn account_exists(connection: &sql::Connection<'_>, account_id: &str) -> Result<bool, sql::Error> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)",
         [account_id],
@@ -169,19 +167,18 @@ pub async fn apply_credit_grant(
         CheckoutPurpose::Topup => {
             let account_id = account_id.clone();
             let reference = reference.clone();
-            database
-                .with_transaction(move |connection| {
-                    if !account_exists(connection, &account_id)? {
+            database.sql_transaction(move |connection| {
+                    if !ledger::lock_account(connection, &account_id)? {
                         return Ok(Err(BillingError::UnknownAccountOrPlan));
                     }
+                    let existing_query = format!(
+                        "SELECT amount_microdollars FROM billing_ledger_postings
+                         WHERE source_kind = 'payment' AND source_id = ?1
+                           AND bucket = 'prepaid' AND kind = 'topup'{}",
+                        connection.row_lock_clause()
+                    );
                     let existing: Option<i64> = connection
-                        .query_row(
-                            "SELECT amount_microdollars FROM billing_ledger_postings
-                             WHERE source_kind = 'payment' AND source_id = ?1
-                               AND bucket = 'prepaid' AND kind = 'topup'",
-                            [&reference],
-                            |row| row.get(0),
-                        )
+                        .query_row(&existing_query, [&reference], |row| row.get(0))
                         .optional()?;
                     if let Some(credited) = existing {
                         if credited == amount_microdollars {
@@ -189,7 +186,7 @@ pub async fn apply_credit_grant(
                         }
                         return Ok(Err(BillingError::GrantConflict));
                     }
-                    ledger::insert_posting(
+                    let posted = ledger::insert_posting(
                         connection,
                         &account_id,
                         Bucket::Prepaid,
@@ -201,9 +198,24 @@ pub async fn apply_credit_grant(
                         None,
                         Some(PAYMENT_ACTOR),
                     )?;
+                    if posted.is_none() {
+                        let raced_amount: Option<i64> = connection
+                            .query_row(
+                                "SELECT amount_microdollars FROM billing_ledger_postings
+                                 WHERE source_kind = 'payment' AND source_id = ?1
+                                   AND bucket = 'prepaid' AND kind = 'topup'",
+                                [&reference],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if raced_amount == Some(amount_microdollars) {
+                            return Ok(Ok(GrantOutcome::Replayed));
+                        }
+                        return Ok(Err(BillingError::GrantConflict));
+                    }
                     connection.execute(
                         "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-                         VALUES (?1, 'billing_credit_grant', 'billing_payment', ?2, CURRENT_TIMESTAMP)",
+                         VALUES (?1, 'billing_credit_grant', 'billing_payment', ?2, datetime('now'))",
                         params![PAYMENT_ACTOR, reference],
                     )?;
                     Ok(Ok(GrantOutcome::Applied {
@@ -235,7 +247,7 @@ pub async fn apply_credit_grant(
             if outcome.replayed {
                 let reference = reference.clone();
                 let credited_amount: Option<i64> = database
-                    .call(move |connection| {
+                    .sql_call(move |connection| {
                         connection
                             .query_row(
                                 "SELECT price_microdollars FROM billing_plan_periods
@@ -266,7 +278,7 @@ async fn account_exists_pooled(
 ) -> Result<bool, BillingError> {
     let account_id = account_id.to_owned();
     Ok(database
-        .call(move |connection| account_exists(connection, &account_id))
+        .sql_call(move |connection| account_exists(connection, &account_id))
         .await?)
 }
 
@@ -284,7 +296,7 @@ pub async fn record_consent(
     let actor = actor.to_owned();
     let note = note.trim().to_owned();
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             connection.execute(
                 "INSERT INTO billing_payment_consent(account_id, terms_version, actor, note)
                  VALUES (?1, ?2, ?3, ?4)
@@ -298,9 +310,9 @@ pub async fn record_consent(
 }
 
 fn consent_is_current(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+) -> Result<bool, sql::Error> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM billing_payment_consent
                        WHERE account_id = ?1 AND terms_version = ?2)",
@@ -320,7 +332,7 @@ pub async fn member_consent(database: &Database, account_id: &str) -> Result<boo
     }
     let account_id = account_id.to_owned();
     Ok(database
-        .call(move |connection| consent_is_current(connection, &account_id))
+        .sql_call(move |connection| consent_is_current(connection, &account_id))
         .await?)
 }
 
@@ -353,7 +365,9 @@ pub async fn set_auto_topup(
     let account_id = account_id.to_owned();
     let actor = actor.to_owned();
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            let _ = ledger::lock_account(connection, &account_id)?;
+            ledger::lock_account_settings(connection, &account_id)?;
             if enabled && !consent_is_current(connection, &account_id)? {
                 return Ok(Err(BillingError::ConsentRequired));
             }
@@ -361,12 +375,12 @@ pub async fn set_auto_topup(
                 "INSERT INTO billing_account_settings
                  (account_id, auto_topup_enabled, auto_topup_amount_microdollars,
                   auto_topup_threshold_microdollars, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now'))
                  ON CONFLICT(account_id) DO UPDATE SET
                      auto_topup_enabled = ?2,
                      auto_topup_amount_microdollars = ?3,
                      auto_topup_threshold_microdollars = ?4,
-                     updated_at = CURRENT_TIMESTAMP",
+                     updated_at = datetime('now')",
                 params![
                     account_id,
                     i64::from(enabled),
@@ -376,7 +390,7 @@ pub async fn set_auto_topup(
             )?;
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-                 VALUES (?1, 'billing_auto_topup_update', 'billing_account', ?2, CURRENT_TIMESTAMP)",
+                 VALUES (?1, 'billing_auto_topup_update', 'billing_account', ?2, datetime('now'))",
                 params![actor, account_id],
             )?;
             Ok(Ok(()))
@@ -390,23 +404,27 @@ pub async fn set_auto_topup(
 /// Runs inside the finalization transaction. The crossing is the posting, so a
 /// repeated settlement cannot enqueue twice.
 pub(crate) fn maybe_enqueue_topup(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
     prepaid_posting_id: Option<i64>,
     default_amount_microdollars: i64,
     default_threshold_microdollars: i64,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+) -> Result<bool, sql::Error> {
     let Some(posting_id) = prepaid_posting_id else {
         return Ok(false);
     };
+    let _ = ledger::lock_account(connection, account_id)?;
+    ledger::lock_account_settings(connection, account_id)?;
+    let settings_query = format!(
+        "SELECT auto_topup_enabled, auto_topup_amount_microdollars,
+                auto_topup_threshold_microdollars
+         FROM billing_account_settings WHERE account_id = ?1{}",
+        connection.row_lock_clause()
+    );
     let settings: Option<(i64, Option<i64>, Option<i64>)> = connection
-        .query_row(
-            "SELECT auto_topup_enabled, auto_topup_amount_microdollars,
-                    auto_topup_threshold_microdollars
-             FROM billing_account_settings WHERE account_id = ?1",
-            [account_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        .query_row(&settings_query, [account_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
     let Some((enabled, amount, threshold)) = settings else {
         return Ok(false);
@@ -422,7 +440,7 @@ pub(crate) fn maybe_enqueue_topup(
         "INSERT INTO billing_topup_requests
          (topup_request_id, account_id, posting_id, amount_microdollars, idempotency_key,
           state, attempts, cycle_started_at, next_attempt_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, datetime('now'), datetime('now'))
          ON CONFLICT(account_id, posting_id) DO NOTHING",
         params![
             format!("topup-{posting_id}"),
@@ -440,12 +458,12 @@ pub(crate) async fn read_due_topups(
     limit: i64,
 ) -> Result<Vec<DueTopup>, BillingError> {
     Ok(database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT topup_request_id, account_id, amount_microdollars, idempotency_key,
                         attempts, created_at
                  FROM billing_topup_requests
-                 WHERE state = 'pending' AND next_attempt_at <= CURRENT_TIMESTAMP
+                 WHERE state = 'pending' AND next_attempt_at <= datetime('now')
                  ORDER BY next_attempt_at, topup_request_id LIMIT ?1",
             )?;
             let rows = statement
@@ -466,18 +484,20 @@ pub(crate) async fn read_due_topups(
 }
 
 fn disable_auto_topup(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     account_id: &str,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
+    let _ = ledger::lock_account(connection, account_id)?;
+    ledger::lock_account_settings(connection, account_id)?;
     connection.execute(
-        "UPDATE billing_account_settings SET auto_topup_enabled = 0,
-             updated_at = CURRENT_TIMESTAMP
+        "UPDATE billing_account_settings SET auto_topup_enabled = FALSE,
+             updated_at = datetime('now')
          WHERE account_id = ?1",
         [account_id],
     )?;
     connection.execute(
         "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-         VALUES ('system', 'billing_auto_topup_disabled', 'billing_account', ?1, CURRENT_TIMESTAMP)",
+         VALUES ('system', 'billing_auto_topup_disabled', 'billing_account', ?1, datetime('now'))",
         [account_id],
     )?;
     Ok(())
@@ -488,43 +508,67 @@ pub(crate) async fn record_topup_result(
     row: &DueTopup,
     result: TopupClass,
 ) -> Result<(), BillingError> {
-    let next_attempt = row.attempts.saturating_add(1);
-    let terminal_by_attempts = next_attempt >= crate::billing::delivery::DELIVERY_MAX_ATTEMPTS;
     let row = row.clone();
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            if !ledger::lock_account(connection, &row.account_id)? {
+                return Ok(());
+            }
+            let request_query = format!(
+                "SELECT state, attempts FROM billing_topup_requests
+                 WHERE topup_request_id = ?1{}",
+                connection.row_lock_clause()
+            );
+            let current: Option<(String, i64)> = connection
+                .query_row(&request_query, [&row.topup_request_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            let Some((state, attempts)) = current else {
+                return Ok(());
+            };
+            if state != "pending" || attempts != row.attempts {
+                return Ok(());
+            }
+            let next_attempt = attempts.saturating_add(1);
+            let terminal_by_attempts =
+                next_attempt >= crate::billing::delivery::DELIVERY_MAX_ATTEMPTS;
             match result {
                 TopupClass::Delivered => {
                     connection.execute(
                         "UPDATE billing_topup_requests
                          SET state = 'delivered', attempts = attempts + 1,
-                             last_outcome = 'delivered', delivered_at = CURRENT_TIMESTAMP,
-                             next_attempt_at = NULL, updated_at = CURRENT_TIMESTAMP
-                         WHERE topup_request_id = ?1 AND state = 'pending'",
-                        [&row.topup_request_id],
+                             last_outcome = 'delivered', delivered_at = datetime('now'),
+                             next_attempt_at = NULL, updated_at = datetime('now')
+                         WHERE topup_request_id = ?1 AND state = 'pending' AND attempts = ?2",
+                        params![row.topup_request_id, attempts],
                     )?;
                 }
                 TopupClass::Terminal(reason) => {
-                    connection.execute(
+                    let changed = connection.execute(
                         "UPDATE billing_topup_requests
                          SET state = 'failed', attempts = attempts + 1,
-                             last_outcome = ?2, failed_at = CURRENT_TIMESTAMP,
-                             next_attempt_at = NULL, updated_at = CURRENT_TIMESTAMP
-                         WHERE topup_request_id = ?1 AND state = 'pending'",
-                        params![row.topup_request_id, reason],
+                             last_outcome = ?2, failed_at = datetime('now'),
+                             next_attempt_at = NULL, updated_at = datetime('now')
+                         WHERE topup_request_id = ?1 AND state = 'pending' AND attempts = ?3",
+                        params![row.topup_request_id, reason, attempts],
                     )?;
-                    disable_auto_topup(connection, &row.account_id)?;
+                    if changed == 1 {
+                        disable_auto_topup(connection, &row.account_id)?;
+                    }
                 }
                 TopupClass::Retryable(reason) if terminal_by_attempts => {
-                    connection.execute(
+                    let changed = connection.execute(
                         "UPDATE billing_topup_requests
                          SET state = 'failed', attempts = attempts + 1,
-                             last_outcome = ?2, failed_at = CURRENT_TIMESTAMP,
-                             next_attempt_at = NULL, updated_at = CURRENT_TIMESTAMP
-                         WHERE topup_request_id = ?1 AND state = 'pending'",
-                        params![row.topup_request_id, reason],
+                             last_outcome = ?2, failed_at = datetime('now'),
+                             next_attempt_at = NULL, updated_at = datetime('now')
+                         WHERE topup_request_id = ?1 AND state = 'pending' AND attempts = ?3",
+                        params![row.topup_request_id, reason, attempts],
                     )?;
-                    disable_auto_topup(connection, &row.account_id)?;
+                    if changed == 1 {
+                        disable_auto_topup(connection, &row.account_id)?;
+                    }
                 }
                 TopupClass::Retryable(reason) => {
                     let delay = crate::billing::delivery::backoff(
@@ -535,9 +579,9 @@ pub(crate) async fn record_topup_result(
                         "UPDATE billing_topup_requests
                          SET attempts = attempts + 1, last_outcome = ?2,
                              next_attempt_at = datetime('now', '+' || ?3 || ' seconds'),
-                             updated_at = CURRENT_TIMESTAMP
-                         WHERE topup_request_id = ?1 AND state = 'pending'",
-                        params![row.topup_request_id, reason, delay],
+                             updated_at = datetime('now')
+                         WHERE topup_request_id = ?1 AND state = 'pending' AND attempts = ?4",
+                        params![row.topup_request_id, reason, delay, attempts],
                     )?;
                 }
             }
@@ -569,7 +613,7 @@ pub async fn topup_admin_rows(
 ) -> Result<Vec<TopupAdminRow>, BillingError> {
     let limit = i64::from(limit.clamp(1, 200));
     Ok(database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT topup_request_id, account_id, amount_microdollars, state, attempts,
                         last_outcome
@@ -606,20 +650,21 @@ pub async fn reenable_auto_topup(
     }
     let account_id = account_id.to_owned();
     let actor = actor.to_owned();
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let _ = ledger::lock_account(connection, &account_id)?;
+            ledger::lock_account_settings(connection, &account_id)?;
             if !consent_is_current(connection, &account_id)? {
                 return Ok(Err(BillingError::ConsentRequired));
             }
             connection.execute(
-                "UPDATE billing_account_settings SET auto_topup_enabled = 1,
-                     updated_at = CURRENT_TIMESTAMP
+                "UPDATE billing_account_settings SET auto_topup_enabled = TRUE,
+                     updated_at = datetime('now')
                  WHERE account_id = ?1",
                 [&account_id],
             )?;
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-                 VALUES (?1, 'billing_auto_topup_reenable', 'billing_account', ?2, CURRENT_TIMESTAMP)",
+                 VALUES (?1, 'billing_auto_topup_reenable', 'billing_account', ?2, datetime('now'))",
                 params![actor, account_id],
             )?;
             Ok(Ok(()))

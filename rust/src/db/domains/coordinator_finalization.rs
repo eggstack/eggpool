@@ -1,6 +1,7 @@
 //! Atomic finalization, settlement, reservation convergence, and compensation persistence.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::OptionalExtension;
+use crate::db::sql::OptionalExtension;
 
 use crate::{
     coordinator::{FinalizationData, FinalizationIdentity, FinalizationOutcome},
@@ -91,12 +92,17 @@ pub(crate) async fn finalize_durable(
     let identity = identity.clone();
     let data = data.clone();
     let target_status = data.outcome.request_status().to_owned();
-    let result = database.with_named_transaction(
+    let result = database.sql_with_named_transaction(
             crate::db::TransactionKind::Finalization,
             move |connection| {
+            let lock = connection.row_lock_clause();
+            let request_query = format!(
+                "{}{lock}",
+                crate::db::hot_statements::BILLING_FINALIZATION_REQUEST_SQL
+            );
             let request = crate::db::hot_statements::query_row(
                 connection,
-                    crate::db::hot_statements::BILLING_FINALIZATION_REQUEST_SQL,
+                    &request_query,
                     [identity.db_request_id],
                     |row| {
                         Ok((
@@ -174,7 +180,7 @@ pub(crate) async fn finalize_durable(
                 }
                 if !request_terminal {
                     let changed = crate::db::hot_statements::execute(connection,
-                    "UPDATE requests SET status = ?1, completed_at = CURRENT_TIMESTAMP,
+                    "UPDATE requests SET status = ?1, completed_at = datetime('now'),
                          input_tokens = ?2, output_tokens = ?3, cost_microdollars = ?4,
                          status_code = ?5, error_class = ?6, error_detail = ?7,
                          upstream_request_id = ?8, last_attempt_id = ?9,
@@ -198,7 +204,7 @@ pub(crate) async fn finalize_durable(
                          upstream_protocol = ?36 WHERE id = ?10
                          AND status NOT IN ('completed','client_error','cancelled','error',
                          'interrupted','failed','client_disconnected')",
-                        tokio_rusqlite::rusqlite::params![
+                        sql::params![
                             target_status,
                             data.input_tokens,
                             data.output_tokens,
@@ -267,9 +273,11 @@ pub(crate) async fn finalize_durable(
 
             let attempt = crate::db::hot_statements::query_row(
                 connection,
-                    "SELECT request_id, account_id, provider_id, model_id, protocol,
-                            completed_at, status_code, error_class
-                     FROM request_attempts WHERE id = ?1",
+                    &format!(
+                        "SELECT request_id, account_id, provider_id, model_id, protocol,
+                                completed_at, status_code, error_class
+                         FROM request_attempts WHERE id = ?1{lock}"
+                    ),
                     [identity.attempt_id],
                     |row| {
                         Ok((
@@ -313,13 +321,13 @@ pub(crate) async fn finalize_durable(
                 });
             }
             let attempt_changed = crate::db::hot_statements::execute(connection,
-                "UPDATE request_attempts SET completed_at = CURRENT_TIMESTAMP,
+                "UPDATE request_attempts SET completed_at = datetime('now'),
                  status_code = ?1, error_class = ?2, error_detail = ?3,
                  release_reason = ?4, bytes_received = ?5, bytes_emitted = ?6,
                  latency_ms = ?7, upstream_request_id = ?8,
                  retry_category = ?10, is_retry_outcome = ?11
                  WHERE id = ?9 AND completed_at IS NULL",
-                tokio_rusqlite::rusqlite::params![
+                sql::params![
                     data.status_code.map(i64::from), data.error_class.as_deref(), detail,
                     data.release_reason.as_deref(), data.bytes_received, data.bytes_emitted,
                     data.latency_ms, data.upstream_request_id.as_deref(), identity.attempt_id,
@@ -337,7 +345,9 @@ pub(crate) async fn finalize_durable(
 
             let reservation = crate::db::hot_statements::query_row(
                 connection,
-                    "SELECT request_id, account_id, model_id, status FROM reservations WHERE id = ?1",
+                    &format!(
+                        "SELECT request_id, account_id, model_id, status FROM reservations WHERE id = ?1{lock}"
+                    ),
                     [identity.reservation_id],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
                 )
@@ -353,9 +363,9 @@ pub(crate) async fn finalize_durable(
             }
             let reservation_changed = if reservation_status == "active" {
                 crate::db::hot_statements::execute(connection,
-                    "UPDATE reservations SET status = 'released', released_at = CURRENT_TIMESTAMP,
+                    "UPDATE reservations SET status = 'released', released_at = datetime('now'),
                      release_reason = ?1 WHERE id = ?2 AND status = 'active'",
-                    tokio_rusqlite::rusqlite::params![data.release_reason.as_deref().unwrap_or("finalized"), identity.reservation_id],
+                    sql::params![data.release_reason.as_deref().unwrap_or("finalized"), identity.reservation_id],
                 )?
             } else if reservation_status == "released" || reservation_status == "expired" {
                 0
@@ -385,7 +395,7 @@ pub(crate) async fn finalize_durable(
                     crate::db::hot_statements::query_row(
                         connection,
                         crate::db::hot_statements::BILLING_SETTLEMENT_PRICE_SQL,
-                        tokio_rusqlite::rusqlite::params![tariff_revision, provider_id, model_id],
+                        sql::params![tariff_revision, provider_id, model_id],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                     ).optional()?;
                 if let Some((input_price, output_price, cache_read_price, cache_write_price, free)) = applied {
@@ -419,13 +429,13 @@ pub(crate) async fn finalize_durable(
                         if settlement_enabled {
                             let mut id_bytes = [0_u8; 16];
                             if getrandom::fill(&mut id_bytes).is_err() {
-                                return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                                return Err(sql::Error::InvalidQuery);
                             }
                             let settlement_id = id_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
                             let inserted = crate::db::hot_statements::execute(
                                 connection,
                                 crate::db::hot_statements::BILLING_SETTLEMENT_INSERT_SQL,
-                                tokio_rusqlite::rusqlite::params![
+                                sql::params![
                                     settlement_id, identity.proxy_request_id, user_id, plan_id,
                                     plan_assignment_version, tariff_revision, tokens.input, tokens.output,
                                     tokens.cache_read, tokens.cache_write, tokens.reasoning,

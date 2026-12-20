@@ -1,9 +1,10 @@
 //! Typed catalog reads; SQL and SQLite row mapping stay in this adapter.
+use crate::db::sql;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::db::sql::params;
 use serde_json::Value;
-use tokio_rusqlite::rusqlite::{self, Connection, params};
 
 use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
 use crate::db::types::{
@@ -58,7 +59,11 @@ pub const fn catalog_operation_spec(operation: CatalogOperation) -> OperationSpe
             kind: OperationKind::Command,
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: crate::db::contract::LockingRequirement::SerializedTransaction,
-                constraints: &["catalog refresh batch is one atomic transaction"],
+                constraints: &[
+                    "PostgreSQL catalog refreshes serialize on the models table",
+                    "comparison snapshots are reread and row-locked in the write transaction",
+                    "catalog refresh batch is one atomic transaction",
+                ],
             },
         },
     }
@@ -66,21 +71,23 @@ pub const fn catalog_operation_spec(operation: CatalogOperation) -> OperationSpe
 
 pub async fn read_models(database: &Database) -> Result<Vec<CatalogModel>, DatabaseError> {
     database
-        .call(|connection| read_models_on_connection(connection))
+        .sql_call(|connection| read_models_on_connection(connection))
         .await
 }
 
 /// Read catalog rows inside a larger one-acquisition read operation.
 pub(crate) fn read_models_on_connection(
-    connection: &Connection,
-) -> rusqlite::Result<Vec<CatalogModel>> {
+    connection: &sql::Connection<'_>,
+) -> sql::Result<Vec<CatalogModel>> {
     let mut statement = connection.prepare(
         "SELECT model_id, display_name, protocol, capabilities, source_metadata, protocol_source, CAST(first_seen_at AS TEXT), CAST(last_seen_at AS TEXT), resolution_status, provider_id FROM models ORDER BY model_id",
     )?;
-    statement.query_map([], catalog_model_from_row)?.collect()
+    statement
+        .query_map(sql::params![], catalog_model_from_row)?
+        .collect()
 }
 
-fn catalog_model_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogModel> {
+fn catalog_model_from_row(row: &sql::Row<'_>) -> sql::Result<CatalogModel> {
     Ok(CatalogModel {
         model_id: row.get(0)?,
         display_name: row.get(1)?,
@@ -112,13 +119,13 @@ impl CatalogRepository {
     }
 
     pub async fn list_provider_models(&self) -> Result<Vec<ProviderModelMetadata>, DatabaseError> {
-        self.database.call(|connection| {
+        self.database.sql_call(|connection| {
             let mut statement = connection.prepare(
                     "SELECT model_id, provider_id, display_name, protocol, capabilities, source_metadata,\n\
                         protocol_source, CAST(first_seen_at AS TEXT), CAST(last_seen_at AS TEXT), resolution_status\n\
                  FROM provider_model_metadata ORDER BY model_id, provider_id",
             )?;
-            statement.query_map([], provider_model_from_row)?.collect()
+            statement.query_map(sql::params![], provider_model_from_row)?.collect()
         }).await
     }
 
@@ -126,40 +133,76 @@ impl CatalogRepository {
         &self,
     ) -> Result<Vec<AccountModelSupport>, DatabaseError> {
         self.database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT account_id, model_id, enabled FROM account_models\n\
                  ORDER BY account_id, model_id",
                 )?;
                 statement
-                    .query_map([], account_model_support_from_row)?
+                    .query_map(sql::params![], account_model_support_from_row)?
                     .collect()
             })
             .await
     }
 
     pub async fn list_refresh_state(&self) -> Result<Vec<CatalogRefreshState>, DatabaseError> {
-        self.database.call(|connection| {
+        self.database.sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT account_id, provider_id, CAST(last_successful_refresh_at AS TEXT), last_outcome, model_count\n\
                  FROM catalog_refresh_state ORDER BY account_id",
             )?;
-            statement.query_map([], refresh_state_from_row)?.collect()
+            statement.query_map(sql::params![], refresh_state_from_row)?.collect()
         }).await
     }
 
     /// Apply one catalog refresh's semantic state in a single schema-54
-    /// transaction. The caller supplies the already-hydrated durable rows so
-    /// semantic comparison remains outside the transaction while all writes
-    /// stay behind the typed catalog repository boundary.
+    /// transaction. The snapshot parameters are retained for the repository
+    /// API, but comparison uses freshly read, locked rows from this transaction
+    /// so PostgreSQL sessions cannot act on a stale preflight snapshot.
     pub async fn apply_persistence_batch(
         &self,
-        existing_models: Vec<CatalogModel>,
-        existing_provider_models: Vec<ProviderModelMetadata>,
-        existing_support: Vec<AccountModelSupport>,
+        _existing_models: Vec<CatalogModel>,
+        _existing_provider_models: Vec<ProviderModelMetadata>,
+        _existing_support: Vec<AccountModelSupport>,
         batch: CatalogPersistenceBatch,
     ) -> Result<(), DatabaseError> {
-        self.database.with_transaction(move |connection| {
+        self.database.sql_transaction(move |connection| {
+            // A row lock cannot serialize an empty catalog. The PostgreSQL
+            // table lock is transaction-scoped; SQLite retains its existing
+            // single-writer transaction behavior.
+            let row_lock = connection.row_lock_clause();
+            if !row_lock.is_empty() {
+                connection.execute_batch(
+                    "LOCK TABLE models IN SHARE ROW EXCLUSIVE MODE",
+                )?;
+            }
+            let models_sql = format!(
+                "SELECT model_id, display_name, protocol, capabilities, source_metadata, protocol_source, CAST(first_seen_at AS TEXT), CAST(last_seen_at AS TEXT), resolution_status, provider_id FROM models ORDER BY model_id{row_lock}"
+            );
+            let existing_models = {
+                let mut statement = connection.prepare(&models_sql)?;
+                statement
+                    .query_map(sql::params![], catalog_model_from_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let provider_models_sql = format!(
+                "SELECT model_id, provider_id, display_name, protocol, capabilities, source_metadata, protocol_source, CAST(first_seen_at AS TEXT), CAST(last_seen_at AS TEXT), resolution_status FROM provider_model_metadata ORDER BY model_id, provider_id{row_lock}"
+            );
+            let existing_provider_models = {
+                let mut statement = connection.prepare(&provider_models_sql)?;
+                statement
+                    .query_map(sql::params![], provider_model_from_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let support_sql = format!(
+                "SELECT account_id, model_id, enabled FROM account_models ORDER BY account_id, model_id{row_lock}"
+            );
+            let existing_support = {
+                let mut statement = connection.prepare(&support_sql)?;
+                statement
+                    .query_map(sql::params![], account_model_support_from_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let desired_model_ids: BTreeSet<String> = batch
                 .models
                 .iter()
@@ -295,8 +338,8 @@ impl CatalogRepository {
                 .collect::<Vec<_>>();
             if !stale_models.is_empty() {
                 connection.execute(
-                    "INSERT OR IGNORE INTO models (model_id, display_name, protocol, resolution_status, provider_id) VALUES ('__deprecated__', 'Deprecated models', 'openai', 'resolved', 'opencode-go')",
-                    [],
+                    "INSERT INTO models (model_id, display_name, protocol, resolution_status, provider_id) VALUES ('__deprecated__', 'Deprecated models', 'openai', 'resolved', 'opencode-go') ON CONFLICT DO NOTHING",
+                    sql::params![],
                 )?;
                 for model_id in stale_models {
                     connection.execute(
@@ -346,9 +389,7 @@ fn timestamp(value: i64) -> String {
     value.to_string()
 }
 
-fn provider_model_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<ProviderModelMetadata> {
+fn provider_model_from_row(row: &sql::Row<'_>) -> sql::Result<ProviderModelMetadata> {
     Ok(ProviderModelMetadata {
         model_id: row.get(0)?,
         provider_id: row.get(1)?,
@@ -363,9 +404,7 @@ fn provider_model_from_row(
     })
 }
 
-fn account_model_support_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<AccountModelSupport> {
+fn account_model_support_from_row(row: &sql::Row<'_>) -> sql::Result<AccountModelSupport> {
     Ok(AccountModelSupport {
         account_id: row.get(0)?,
         model_id: row.get(1)?,
@@ -373,9 +412,7 @@ fn account_model_support_from_row(
     })
 }
 
-fn refresh_state_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<CatalogRefreshState> {
+fn refresh_state_from_row(row: &sql::Row<'_>) -> sql::Result<CatalogRefreshState> {
     Ok(CatalogRefreshState {
         account_id: row.get(0)?,
         provider_id: row.get(1)?,
@@ -388,8 +425,8 @@ fn refresh_state_from_row(
 #[cfg(test)]
 mod tests {
     use super::{read_models, read_models_on_connection};
+    use crate::db::sql;
     use crate::db::{CatalogModel, CatalogRepository, Database, DatabaseConfig, MigrationRunner};
-    use tokio_rusqlite::rusqlite;
 
     #[tokio::test(flavor = "current_thread")]
     async fn connection_read_matches_the_catalog_repository_read() {
@@ -409,13 +446,13 @@ mod tests {
             .await
             .expect("schema migrates");
         database
-            .call(|connection| {
+            .sql_call(|connection| {
                 for model_id in ["zeta-model", "alpha-model"] {
                     connection.execute(
                         "INSERT INTO models(model_id, display_name, protocol, capabilities, \
                          source_metadata, first_seen_at, last_seen_at) \
                          VALUES (?1, ?2, 'openai', '{\"context\":8}', '{}', 1700, 1800)",
-                        rusqlite::params![model_id, format!("{model_id} display")],
+                        sql::params![model_id, format!("{model_id} display")],
                     )?;
                 }
                 Ok(())
@@ -429,7 +466,7 @@ mod tests {
             .expect("the repository reads");
         let direct = read_models(&database).await.expect("the domain reads");
         let composed = database
-            .call(|connection| read_models_on_connection(connection))
+            .sql_call(|connection| read_models_on_connection(connection))
             .await
             .expect("the connection reads");
 

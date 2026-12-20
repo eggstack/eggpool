@@ -1,6 +1,7 @@
 //! Typed persistence operations for public-site content and projections.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{self, OptionalExtension};
+use crate::db::sql::OptionalExtension;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -145,13 +146,13 @@ pub struct PublicSiteShellRead {
 
 pub async fn read_state(database: &Database) -> Result<PublicSiteState, DatabaseError> {
     database
-        .call(|connection| read_state_on_connection(connection))
+        .sql_call(|connection| read_state_on_connection(connection))
         .await
 }
 
 pub async fn read_pages(database: &Database) -> Result<Vec<PublicSitePage>, DatabaseError> {
     database
-        .call(|connection| read_pages_on_connection(connection))
+        .sql_call(|connection| read_pages_on_connection(connection))
         .await
 }
 
@@ -164,7 +165,7 @@ pub async fn read_page(
     }
     let slug = slug.to_owned();
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection
                 .query_row(
                     "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
@@ -183,7 +184,7 @@ pub async fn read_markdown_page(
 ) -> Result<Option<MarkdownPage>, DatabaseError> {
     let slug = slug.to_owned();
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection
                 .query_row(
                     "SELECT slug, title, summary, body, enabled, in_nav, nav_position, \
@@ -200,14 +201,14 @@ pub async fn read_markdown_page_summaries(
     database: &Database,
 ) -> Result<Vec<MarkdownPageSummary>, DatabaseError> {
     database
-        .call(|connection| read_markdown_page_summaries_on_connection(connection))
+        .sql_call(|connection| read_markdown_page_summaries_on_connection(connection))
         .await
 }
 
 /// Read the shell inputs in the single acquisition the public site uses.
 pub async fn read_shell(database: &Database) -> Result<PublicSiteShellRead, DatabaseError> {
     let (state, pages, markdown_pages) = database
-        .call(|connection| {
+        .sql_call(|connection| {
             Ok((
                 read_state_on_connection(connection).ok(),
                 read_pages_on_connection(connection).ok(),
@@ -222,6 +223,15 @@ pub async fn read_shell(database: &Database) -> Result<PublicSiteShellRead, Data
     })
 }
 
+fn lock_public_site_state(connection: &sql::Connection<'_>) -> sql::Result<()> {
+    let query = format!(
+        "SELECT singleton FROM public_site_state WHERE singleton = 1{}",
+        connection.row_lock_clause()
+    );
+    connection.query_row(&query, sql::params![], |row| row.get::<_, i64>(0))?;
+    Ok(())
+}
+
 pub async fn write_state(
     database: &Database,
     actor_id: &str,
@@ -230,16 +240,17 @@ pub async fn write_state(
     let actor_id = actor_id.to_owned();
     let update = update.clone();
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            lock_public_site_state(connection)?;
             connection.execute(
                 "UPDATE public_site_state SET stats_enabled = ?1, currency_label = ?2, \
                  brand_name = ?3, tagline = ?4, intro = ?5, pricing_copy = ?6, \
                  primary_color = ?7, accent_color = ?8, terms_url = ?9, privacy_url = ?10, \
                  theme = ?11, page_color = ?12, surface_color = ?13, \
                  surface_alt_color = ?14, text_color = ?15, muted_color = ?16, \
-                 border_color = ?17, support_contact = ?18, updated_at = CURRENT_TIMESTAMP, \
+                 border_color = ?17, support_contact = ?18, updated_at = datetime('now'), \
                  updated_by = ?19 WHERE singleton = 1",
-                rusqlite::params![
+                sql::params![
                     i64::from(update.stats_enabled),
                     update.currency_label,
                     update.brand_name,
@@ -279,12 +290,12 @@ pub async fn write_page(
     let actor_id = actor_id.to_owned();
     let update = update.clone();
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let changed = connection.execute(
                 "UPDATE public_site_pages SET title = ?2, subtitle = ?3, body = ?4, \
-                 enabled = ?5, updated_at = CURRENT_TIMESTAMP, updated_by = ?6 \
+                 enabled = ?5, updated_at = datetime('now'), updated_by = ?6 \
                  WHERE slug = ?1",
-                rusqlite::params![
+                sql::params![
                     update.slug,
                     update.title,
                     update.subtitle,
@@ -294,12 +305,12 @@ pub async fn write_page(
                 ],
             )?;
             if changed != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
+                return Err(sql::Error::QueryReturnedNoRows);
             }
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
                  VALUES (?1, 'public_site_page_update', 'public_site_page', ?2)",
-                rusqlite::params![actor_id, update.slug],
+                sql::params![actor_id, update.slug],
             )?;
             Ok(())
         })
@@ -313,17 +324,16 @@ pub async fn write_markdown_page(
 ) -> Result<(), DatabaseError> {
     let actor_id = actor_id.to_owned();
     let update = update.clone();
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             connection.execute(
                 "INSERT INTO public_site_markdown_pages \
                  (slug, title, summary, body, enabled, in_nav, nav_position, updated_at, updated_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP, ?8) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'), ?8) \
                  ON CONFLICT(slug) DO UPDATE SET title = excluded.title, \
                  summary = excluded.summary, body = excluded.body, enabled = excluded.enabled, \
                  in_nav = excluded.in_nav, nav_position = excluded.nav_position, \
-                 updated_at = CURRENT_TIMESTAMP, updated_by = excluded.updated_by",
-                rusqlite::params![
+                 updated_at = datetime('now'), updated_by = excluded.updated_by",
+                sql::params![
                     update.slug, update.title, update.summary, update.body,
                     i64::from(update.enabled), i64::from(update.in_nav),
                     update.nav_position, actor_id,
@@ -332,7 +342,7 @@ pub async fn write_markdown_page(
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
                  VALUES (?1, 'public_site_markdown_page_update', 'public_site_markdown_page', ?2)",
-                rusqlite::params![actor_id, update.slug],
+                sql::params![actor_id, update.slug],
             )?;
             Ok(())
         })
@@ -346,8 +356,7 @@ pub async fn delete_markdown_page(
 ) -> Result<bool, DatabaseError> {
     let actor_id = actor_id.to_owned();
     let slug = slug.to_owned();
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let changed = connection.execute(
                 "DELETE FROM public_site_markdown_pages WHERE slug = ?1",
                 [slug.as_str()],
@@ -356,7 +365,7 @@ pub async fn delete_markdown_page(
                 connection.execute(
                     "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
                      VALUES (?1, 'public_site_markdown_page_delete', 'public_site_markdown_page', ?2)",
-                    rusqlite::params![actor_id, slug],
+                    sql::params![actor_id, slug],
                 )?;
             }
             Ok(changed > 0)
@@ -373,17 +382,17 @@ pub async fn set_plan_listed(
     let actor_id = actor_id.to_owned();
     let plan_id = plan_id.to_owned();
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let changed = connection.execute(
                 "UPDATE commercial_plans SET listed_publicly = ?2, updated_by = ?3, \
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                rusqlite::params![plan_id.as_str(), i64::from(listed), actor_id.as_str()],
+                 updated_at = datetime('now') WHERE id = ?1",
+                sql::params![plan_id.as_str(), i64::from(listed), actor_id.as_str()],
             )?;
             if changed == 1 {
                 connection.execute(
                     "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
                      VALUES (?1, 'plan_public_listing', 'commercial_plan', ?2)",
-                    rusqlite::params![actor_id.as_str(), plan_id.as_str()],
+                    sql::params![actor_id.as_str(), plan_id.as_str()],
                 )?;
             }
             Ok(changed)
@@ -393,18 +402,18 @@ pub async fn set_plan_listed(
 
 pub async fn listed_plans(database: &Database) -> Result<Vec<PublicPlan>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT p.id, p.name, p.description, p.price_microdollars, p.interval, \
-                        l.model_id, l.window, l.max_requests, l.max_tokens, \
+                        l.model_id, l.\"window\", l.max_requests, l.max_tokens, \
                         l.max_microdollars, l.max_concurrent \
                  FROM commercial_plans AS p \
                  LEFT JOIN commercial_plan_limits AS l ON l.plan_id = p.id \
-                 WHERE p.listed_publicly = 1 \
-                 ORDER BY p.id, ifnull(l.model_id, ''), l.window",
+                 WHERE p.listed_publicly = TRUE \
+                 ORDER BY p.id, ifnull(l.model_id, ''), l.\"window\"",
             )?;
             let rows = statement
-                .query_map([], |row| {
+                .query_map(sql::params![], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -476,11 +485,11 @@ struct PublicRateRow {
 }
 
 pub(crate) fn read_public_rates_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<PublicRate>> {
+    connection: &sql::Connection,
+) -> sql::Result<Vec<PublicRate>> {
     let revision: Option<i64> = connection.query_row(
         "SELECT MAX(revision) FROM billing_tariff_revisions",
-        [],
+        sql::params![],
         |row| row.get(0),
     )?;
     let Some(revision) = revision else {
@@ -536,7 +545,7 @@ pub(crate) fn read_public_rates_on_connection(
 /// Pricing is intentionally fresh for every caller; this operation adds no cache.
 pub async fn public_rates(database: &Database) -> Result<Vec<PublicRate>, DatabaseError> {
     database
-        .call(|connection| read_public_rates_on_connection(connection))
+        .sql_call(|connection| read_public_rates_on_connection(connection))
         .await
 }
 
@@ -544,10 +553,10 @@ pub async fn plan_listing_flags(
     database: &Database,
 ) -> Result<std::collections::BTreeMap<String, bool>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection
                 .prepare("SELECT id, listed_publicly FROM commercial_plans ORDER BY id")?;
-            let rows = statement.query_map([], |row| {
+            let rows = statement.query_map(sql::params![], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
             })?;
             let mut flags = std::collections::BTreeMap::new();
@@ -560,16 +569,14 @@ pub async fn plan_listing_flags(
         .await
 }
 
-fn read_state_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<PublicSiteState> {
+fn read_state_on_connection(connection: &sql::Connection) -> sql::Result<PublicSiteState> {
     connection.query_row(
         "SELECT revision, stats_enabled, currency_label, brand_name, tagline, intro, \
                  pricing_copy, primary_color, accent_color, terms_url, privacy_url, \
                  theme, page_color, surface_color, surface_alt_color, text_color, \
                  muted_color, border_color, support_contact, updated_at, updated_by \
                  FROM public_site_state WHERE singleton = 1",
-        [],
+        sql::params![],
         |row| {
             Ok(PublicSiteState {
                 revision: row.get(0)?,
@@ -598,15 +605,13 @@ fn read_state_on_connection(
     )
 }
 
-fn read_pages_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<PublicSitePage>> {
+fn read_pages_on_connection(connection: &sql::Connection) -> sql::Result<Vec<PublicSitePage>> {
     let mut statement = connection.prepare(
         "SELECT slug, title, subtitle, body, enabled, updated_at, updated_by \
                  FROM public_site_pages",
     )?;
     let rows = statement
-        .query_map([], public_site_page_from_row)?
+        .query_map(sql::params![], public_site_page_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
     let mut pages = rows;
     pages.sort_by_key(|page| {
@@ -618,7 +623,7 @@ fn read_pages_on_connection(
     Ok(pages)
 }
 
-fn public_site_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicSitePage> {
+fn public_site_page_from_row(row: &sql::Row<'_>) -> sql::Result<PublicSitePage> {
     Ok(PublicSitePage {
         slug: row.get(0)?,
         title: row.get(1)?,
@@ -630,7 +635,7 @@ fn public_site_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Public
     })
 }
 
-fn markdown_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MarkdownPage> {
+fn markdown_page_from_row(row: &sql::Row<'_>) -> sql::Result<MarkdownPage> {
     Ok(MarkdownPage {
         slug: row.get(0)?,
         title: row.get(1)?,
@@ -645,8 +650,8 @@ fn markdown_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MarkdownP
 }
 
 fn read_markdown_page_summaries_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<MarkdownPageSummary>> {
+    connection: &sql::Connection,
+) -> sql::Result<Vec<MarkdownPageSummary>> {
     let limit = MARKDOWN_PAGE_LIMIT as i64;
     let mut statement = connection.prepare(
         "SELECT slug, title, summary, enabled, in_nav, nav_position \

@@ -26,14 +26,14 @@
       "path": "config/config.example.toml",
       "category": "configuration-template",
       "source": "rust/config.example.toml",
-      "sha256": "9061f1ff547c88bb9c437be7b61601c096dd69323fc041f2b14e8b7050ac7fe0",
+      "sha256": "36a220153ca16f782a1a2edb286116f6e33f4cf98fc0d0302bacf7892045e234",
       "identity": "exact"
     },
     {
       "path": "config/config.sbc.example.toml",
       "category": "configuration-template",
       "source": "rust/config.sbc.example.toml",
-      "sha256": "d5ff014d514f210ed77e503967135a53bc3b44e62b244b82fb840a211f1222a5",
+      "sha256": "a729848775064fcae5ef890e4f53061bb60d5d24d6a74ddea5dec692fadca499",
       "identity": "exact"
     },
     {

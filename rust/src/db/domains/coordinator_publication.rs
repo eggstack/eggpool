@@ -1,6 +1,7 @@
 //! Atomic request publication and idempotent post-commit compensation.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::{
     billing::ledger::AdmissionSplit,
@@ -79,12 +80,12 @@ pub(crate) enum TransactionOutcome {
 fn fail_sql(
     injector: Option<&PublicationFaultInjector>,
     stage: PublicationStage,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     if let Some(injector) = injector {
         injector.pause(stage);
     }
     if injector.is_some_and(|value| value.take(stage)) {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+        return Err(sql::Error::InvalidQuery);
     }
     Ok(())
 }
@@ -158,8 +159,9 @@ impl PreparedRoutingDecisionRow {
 /// it maps to the existing database-transaction error category without
 /// starting a transaction or widening the public error enum.
 fn map_precompute_failure() -> DatabaseError {
-    DatabaseError::Transaction {
-        source: Box::new(tokio_rusqlite::rusqlite::Error::InvalidQuery),
+    DatabaseError::Query {
+        operation: "transaction".to_owned(),
+        source: Box::new(sql::Error::InvalidQuery),
     }
 }
 
@@ -177,10 +179,10 @@ struct AttemptRows<'a> {
 }
 
 fn insert_attempt_rows(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     injector: Option<&PublicationFaultInjector>,
     rows: AttemptRows<'_>,
-) -> Result<TransactionOutcome, tokio_rusqlite::rusqlite::Error> {
+) -> Result<TransactionOutcome, sql::Error> {
     fail_sql(injector, PublicationStage::ReservationInsert)?;
     crate::db::hot_statements::execute(
         connection,
@@ -304,12 +306,15 @@ pub(crate) async fn publish(
     let billing_enabled = billing_is_enabled || accounting_enabled_flag;
     let accounting_enabled = accounting_enabled_flag;
     let default_topup_microdollars = default_topup;
-    let result = database
-            .with_named_transaction(crate::db::TransactionKind::Publication, move |connection| {
+    let result = database.sql_with_named_transaction(crate::db::TransactionKind::Publication, move |connection| {
+                let lock = connection.row_lock_clause();
                 if let Some(user_id) = attribution.user_id.as_deref() {
+                    let current_query = format!(
+                        "SELECT state, auth_epoch FROM users WHERE id = ?1{lock}"
+                    );
                     let current: Option<(String, i64)> = crate::db::hot_statements::query_row(
                         connection,
-                            "SELECT state, auth_epoch FROM users WHERE id = ?1",
+                            &current_query,
                             [user_id],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
@@ -321,21 +326,32 @@ pub(crate) async fn publish(
                     }
                     if let Some(credential_id) = attribution.credential_id.as_deref() {
                         let credential_active: bool = match attribution.principal_kind {
-                            crate::identity::PrincipalKind::AgentToken => crate::db::hot_statements::query_row(connection,
-                                "SELECT EXISTS(SELECT 1 FROM user_credentials \
-                                 WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL \
-                                 AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP))",
-                                (credential_id, user_id),
-                                |row| row.get(0),
-                            )?,
-                            crate::identity::PrincipalKind::BrowserSession => crate::db::hot_statements::query_row(connection,
-                                "SELECT EXISTS(SELECT 1 FROM web_sessions \
-                                 WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL \
-                                 AND expires_at > CURRENT_TIMESTAMP \
-                                 AND last_used_at > datetime('now', '-12 hours'))",
-                                (credential_id, user_id),
-                                |row| row.get(0),
-                            )?,
+                            crate::identity::PrincipalKind::AgentToken => {
+                                let query = format!(
+                                    "SELECT 1 FROM user_credentials WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > datetime('now')){lock}"
+                                );
+                                crate::db::hot_statements::query_row(
+                                    connection,
+                                    &query,
+                                    (credential_id, user_id),
+                                    |row| row.get::<_, i64>(0),
+                                )
+                                .optional()?
+                                .is_some()
+                            }
+                            crate::identity::PrincipalKind::BrowserSession => {
+                                let query = format!(
+                                    "SELECT 1 FROM web_sessions WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL AND expires_at > datetime('now') AND last_used_at > datetime('now', '-12 hours'){lock}"
+                                );
+                                crate::db::hot_statements::query_row(
+                                    connection,
+                                    &query,
+                                    (credential_id, user_id),
+                                    |row| row.get::<_, i64>(0),
+                                )
+                                .optional()?
+                                .is_some()
+                            }
                             crate::identity::PrincipalKind::LegacySharedKey => true,
                         };
                         if !credential_active {
@@ -345,9 +361,7 @@ pub(crate) async fn publish(
                 }
                 let existing = crate::db::hot_statements::query_row(
                     connection,
-                        "SELECT id, account_id, model_id, provider_id, protocol, streamed, status,\n\
-                                user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id\n\
-                         FROM requests WHERE proxy_request_id = ?1",
+                        &format!("SELECT id, account_id, model_id, provider_id, protocol, streamed, status, user_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id FROM requests WHERE proxy_request_id = ?1{lock}"),
                         [&input.proxy_request_id],
                         |row| {
                             Ok((
@@ -400,27 +414,17 @@ pub(crate) async fn publish(
                     if existing_status != "pending" {
                         return Ok(TransactionOutcome::Conflict);
                     }
-                    let existing_attempt = crate::db::hot_statements::query_row(
-                        connection,
-                            "SELECT a.id, a.account_id, a.provider_id, a.model_id,\n\
-                                    a.protocol, r.id\n\
-                             FROM request_attempts a\n\
-                             LEFT JOIN reservations r ON r.request_id = a.request_id\n\
-                                 AND r.account_id = a.account_id\n\
-                                 AND r.model_id = a.model_id\n\
-                             WHERE a.request_id = ?1 AND a.attempt_number = ?2\n\
-                             ORDER BY r.id DESC LIMIT 1",
+                    let attempt_query = format!(
+                        "SELECT id, account_id, provider_id, model_id, protocol
+                         FROM request_attempts WHERE request_id = ?1 AND attempt_number = ?2
+                         ORDER BY id DESC LIMIT 1{lock}"
+                    );
+                    let existing_attempt: Option<(i64, i64, String, String, String)> =
+                        crate::db::hot_statements::query_row(
+                            connection,
+                            &attempt_query,
                             params![request_id, input.attempt_number],
-                            |row| {
-                                Ok((
-                                    row.get::<_, i64>(0)?,
-                                    row.get::<_, i64>(1)?,
-                                    row.get::<_, String>(2)?,
-                                    row.get::<_, String>(3)?,
-                                    row.get::<_, String>(4)?,
-                                    row.get::<_, Option<i64>>(5)?,
-                                ))
-                            },
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                         )
                         .optional()?;
                     if let Some((
@@ -429,9 +433,17 @@ pub(crate) async fn publish(
                         existing_provider_id,
                         existing_model_id,
                         existing_protocol,
-                        reservation_id,
-                    )) = existing_attempt
-                    {
+                    )) = existing_attempt {
+                        let reservation_query = format!(
+                            "SELECT id FROM reservations WHERE request_id = ?1 AND account_id = ?2 AND model_id = ?3 ORDER BY id DESC LIMIT 1{lock}"
+                        );
+                        let reservation_id: Option<i64> = crate::db::hot_statements::query_row(
+                            connection,
+                            &reservation_query,
+                            params![request_id, existing_account_id, existing_model_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
                         if existing_account_id != account_id
                             || existing_provider_id != provider_id
                             || existing_model_id != model_id
@@ -469,31 +481,38 @@ pub(crate) async fn publish(
                         })));
                     }
                     if input.attempt_number > 1 {
-                        let prior_attempt = crate::db::hot_statements::query_row(
-                            connection,
-                                "SELECT a.completed_at, r.status
-                                 FROM request_attempts a
-                                 LEFT JOIN reservations r ON r.request_id = a.request_id
-                                     AND r.account_id = a.account_id
-                                     AND r.model_id = a.model_id
-                                 WHERE a.request_id = ?1 AND a.attempt_number = ?2
-                                 ORDER BY r.id DESC LIMIT 1",
+                        let prior_attempt_query = format!(
+                            "SELECT completed_at, account_id, model_id
+                             FROM request_attempts WHERE request_id = ?1 AND attempt_number = ?2
+                             ORDER BY id DESC LIMIT 1{lock}"
+                        );
+                        let prior_attempt: Option<(Option<String>, i64, String)> =
+                            crate::db::hot_statements::query_row(
+                                connection,
+                                &prior_attempt_query,
                                 params![request_id, input.attempt_number - 1],
-                                |row| {
-                                    Ok((
-                                        row.get::<_, Option<String>>(0)?,
-                                        row.get::<_, Option<String>>(1)?,
-                                    ))
-                                },
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                             )
                             .optional()?;
-                        if prior_attempt.is_none()
-                            || prior_attempt
-                                .as_ref()
-                                .is_some_and(|(completed, reservation)| {
-                                    completed.is_none() || reservation.as_deref() == Some("active")
-                                })
-                        {
+                        let prior_not_finalized = match prior_attempt {
+                            None => true,
+                            Some((completed_at, prior_account_id, prior_model_id)) => {
+                                let reservation_query = format!(
+                                    "SELECT status FROM reservations WHERE request_id = ?1 AND account_id = ?2 AND model_id = ?3 ORDER BY id DESC LIMIT 1{lock}"
+                                );
+                                let prior_reservation: Option<String> =
+                                    crate::db::hot_statements::query_row(
+                                        connection,
+                                        &reservation_query,
+                                        params![request_id, prior_account_id, prior_model_id],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?;
+                                completed_at.is_none()
+                                    || prior_reservation.as_deref() == Some("active")
+                            }
+                        };
+                        if prior_not_finalized {
                             return Ok(TransactionOutcome::PriorAttemptNotFinalized);
                         }
                     }
@@ -554,11 +573,14 @@ pub(crate) async fn publish(
                     // A retry attempt on an existing pending request is valid
                     // only after the previous attempt's durable and local
                     // release boundary has converged.
-                    crate::db::hot_statements::execute(connection,
+                    let request_changed = crate::db::hot_statements::execute(connection,
                         "UPDATE requests SET account_id = ?, reserved_microdollars = ?,\n\
                          provider_id = ? WHERE id = ? AND status = 'pending'",
                         params![account_id, projected_cost, provider_id, request_id],
                     )?;
+                    if request_changed != 1 {
+                        return Ok(TransactionOutcome::Conflict);
+                    }
                     return insert_attempt_rows(
                         connection,
                         transaction_injector.as_ref(),
@@ -636,7 +658,7 @@ pub(crate) async fn publish(
                     let prices = [input_price, output_price, cache_read_price, cache_write_price, free];
                     let priced = prices.iter().filter(|value| value.is_some()).count();
                     if priced != 0 && priced != prices.len() {
-                        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                        return Err(sql::Error::InvalidQuery);
                     }
                     let complete = priced == prices.len();
                     let tariff_free = complete && free.is_some_and(|value| value != 0);
@@ -849,19 +871,19 @@ pub(crate) async fn compensate_post_commit(
 ) -> Result<(), DatabaseError> {
     let identity = identity.clone();
     database
-        .with_named_transaction(crate::db::TransactionKind::Other, move |connection| {
+        .sql_with_named_transaction(crate::db::TransactionKind::Other, move |connection| {
             crate::db::hot_statements::execute(
                 connection,
                 "UPDATE request_attempts SET error_class = 'PublicationInterrupted',\n\
                      release_reason = 'publication_interrupted',\n\
-                     completed_at = CURRENT_TIMESTAMP\n\
+                     completed_at = datetime('now')\n\
                      WHERE id = ?1 AND completed_at IS NULL",
                 [identity.attempt_id],
             )?;
             crate::db::hot_statements::execute(
                 connection,
                 "UPDATE reservations SET status = 'released',\n\
-                     released_at = CURRENT_TIMESTAMP,\n\
+                     released_at = datetime('now'),\n\
                      release_reason = 'publication_interrupted'\n\
                      WHERE id = ?1 AND status = 'active'",
                 [identity.reservation_id],
