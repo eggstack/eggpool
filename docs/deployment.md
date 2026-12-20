@@ -365,13 +365,16 @@ The console's runtime page states how many rows the last tick retired, how old
 the oldest retained request is, and whether the tick stopped on a bound (its
 row target or the time budget) rather than on an empty eligible set.
 
-## PostgreSQL backend (single-node public deployments)
+## PostgreSQL backend and multi-instance public serving
 
-`[database].backend = "postgres"` runs a single-node public instance over the
-shared persistence contract. It requires the compiled `postgres` feature, which
-is on by default; a `--no-default-features` build rejects the setting with a
-typed error. It adds no multi-instance coordination, cluster mode, or leadership
-protocol.
+`[database].backend = "postgres"` uses the shared persistence contract. Without
+`[cluster].mode = "multi"`, it serves one node and retains process-local
+coordination. Multi-instance serving is explicit: set `[cluster].mode = "multi"`
+on an operator-public deployment. Multi mode requires the PostgreSQL backend and
+the compiled `postgres` feature; a `--no-default-features` build rejects the
+setting with a typed error. Run equivalent EggPool processes behind an
+operator-owned load balancer against one shared PostgreSQL database. PostgreSQL
+never falls back to SQLite.
 
 ```toml
 [database]
@@ -386,11 +389,14 @@ the variable name and pool size. Put the URL in the service environment or its
 protected environment file. The pool is bounded to 1–64 connections (default
 8); a saturated pool or unreachable server fails closed with a typed error
 after five seconds. PostgreSQL never falls back to SQLite and never creates a
-SQLite file. Migrations run at startup or with `eggpool migrate`: the runtime
-applies the generated v87 baseline once under an advisory lock and validates the
-ledger checksums, and a binary meeting an unknown newer ledger fails closed.
-There is no automatic SQLite import or dual write, so switching backends starts
-from an empty PostgreSQL database and moves no data.
+SQLite file. Migrations run at startup or with `eggpool migrate` under a
+PostgreSQL advisory lock. The generated v87 baseline remains the PostgreSQL
+foundation; M007 adds PostgreSQL-only v88 coordination tables while the SQLite
+schema manifest remains at v87. The migrator validates embedded checksums and
+refuses unknown/newer applied versions or migration-name mismatches, so a node
+does not serve against an unsupported schema. There is no automatic SQLite
+import or dual write, so switching backends starts from an empty PostgreSQL
+database and moves no data.
 
 The PostgreSQL client uses pure-Rust TLS (rustls with ring and the bundled
 WebPKI roots; no OpenSSL). A TCP server must present a certificate chaining to
@@ -411,6 +417,53 @@ recover`, `eggpool vacuum`, `eggpool deploy backup-cron`, the checkpoint
 task, and automatic backups refuse or disable without opening or creating a
 SQLite file. The SQLite-only steps in this guide do not apply to a PostgreSQL
 instance; see the [Backup and Restore guide](backup-restore.md).
+
+### Multi-instance operations
+
+Each process uses the same database, but EggPool does not copy TOML, provider
+credentials, or `.env` values between nodes. Provision equivalent config and
+secret references (including `[server].api_key` / `api_key_env` and
+provider/account credentials) to every node with your deployment tooling. Put
+all nodes behind an operator-owned load balancer. Drain a node there before
+restart or rolling upgrade; active streams stay on the node that accepted them.
+
+Multi mode moves selected controls to fleet-wide PostgreSQL coordination:
+
+- `[admission_fairness]` admission buckets and requested-token rate buckets,
+  per-principal raw-body reservations, and registration, login, and personal-
+  token throttles are shared across nodes.
+- With `routing.local_quota_mode = "hard_cap"`, account hard-quota requests
+  reserve against shared durable usage and reservations using the existing
+  `AccountQuota` policy. The default `score_only` mode remains advisory.
+- The raw-body aggregate byte guard is process-local. Per-principal accounting
+  is shared when the declared-public per-principal policy applies; it is not a
+  fleet-wide aggregate memory cap.
+- Health backoff/quarantine and quota projections use shared revisions, but
+  each router keeps an in-memory scoring view. During admissions, revision
+  checks occur no more often than once every five seconds, and a full durable
+  refresh is forced when 30 seconds have elapsed; a failed refresh refuses the
+  admission rather than routing on stale state.
+
+The shared capacity-permit implementation is lease-backed. During a
+PostgreSQL partition, a node may still drain already-admitted streams as
+replacement permits become available after expiry, so overlap is bounded
+rather than impossible. This port currently has no production
+provider/account/model-cap caller. The coordination layer carries no strict
+monetary or authorization state; those continue through their existing
+transactional persistence paths. Multi mode does not change runtime transport
+behavior.
+
+PostgreSQL is a shared availability dependency. Use a highly available database
+and operator-managed backups/PITR. Apply the binary's schema before routing
+traffic to it (or allow its startup migration to do so under the advisory lock);
+a node with an unknown/newer schema or migration mismatch refuses startup. The
+startup coordination diagnostic logs only cluster mode, per-process node ID,
+backend, and schema version. A process restart creates a new node ID; the old
+node lease expires after 30 seconds of database time.
+
+The PostgreSQL coordination checks in the runtime test suite use
+`EGGPOOL_TEST_POSTGRES_URL`; without it the fixture-backed cases return without
+connecting.
 
 ## Public site
 

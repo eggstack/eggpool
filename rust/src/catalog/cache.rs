@@ -954,6 +954,36 @@ impl ModelCatalogCache {
             ..CatalogPersistenceBatch::default()
         }
     }
+
+    /// Narrow the full catalog projection to the models the operator
+    /// configured statically. A multi-instance generation seeds those models
+    /// in memory without a refresh, so the shared `models` table has no row
+    /// for them and a request insert would violate `requests_fk_2`. This
+    /// projection is additive: the seed never withdraws a model another
+    /// node's refresh persisted.
+    pub(crate) fn static_persistence_projection(
+        &self,
+        config: &Config,
+        account_ids: &BTreeMap<String, i64>,
+    ) -> CatalogPersistenceBatch {
+        let static_ids: BTreeSet<String> = config
+            .providers
+            .values()
+            .flat_map(|provider| provider.static_models.iter())
+            .map(|model| model.id.clone())
+            .collect();
+        let mut batch = self.persistence_projection(account_ids);
+        batch
+            .models
+            .retain(|row| static_ids.contains(&row.model_id));
+        batch
+            .provider_models
+            .retain(|row| static_ids.contains(&row.model_id));
+        batch
+            .support
+            .retain(|(_, model_id)| static_ids.contains(model_id));
+        batch
+    }
     pub fn exposed_model_ids(&self) -> Vec<String> {
         self.models
             .keys()

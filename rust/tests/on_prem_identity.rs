@@ -278,6 +278,7 @@ async fn personal_upstream_grant_defaults_to_deny_and_a_failed_publish_is_not_sh
             secret,
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: eggpool::config::ClusterMode::Single,
             require_self_service: false,
         },
         eggpool::personal_upstream::PublishMode::Fail,
@@ -309,6 +310,7 @@ async fn personal_upstream_grant_defaults_to_deny_and_a_failed_publish_is_not_sh
             secret,
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: eggpool::config::ClusterMode::Single,
             require_self_service: false,
         },
     )
@@ -358,6 +360,7 @@ async fn personal_upstream_grant_defaults_to_deny_and_a_failed_publish_is_not_sh
             secret,
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: eggpool::config::ClusterMode::Single,
             require_self_service: false,
         },
     )
@@ -380,6 +383,149 @@ async fn personal_upstream_grant_defaults_to_deny_and_a_failed_publish_is_not_sh
         .await
         .unwrap();
     assert!(still_withdrawn.excludes("opencode-go", "personal-go", Some(&member.id)));
+    let _ = std::fs::remove_dir_all(&directory);
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_instance_member_upstream_writes_refuse_before_db_or_file_changes() {
+    let database = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M020 strong admin password")
+        .await
+        .unwrap();
+    let member = identity::create_member(
+        &database,
+        &admin.id,
+        "member",
+        "M020 strong member password",
+    )
+    .await
+    .unwrap();
+    eggpool::personal_upstream::set_instance_grant(
+        &database,
+        &admin.id,
+        eggpool::personal_upstream::GrantEffect::Allow,
+    )
+    .await
+    .unwrap();
+
+    let directory = std::env::temp_dir().join(format!(
+        "eggpool-multi-upstream-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let config_path = directory.join("config.toml");
+    let env_path = directory.join(".env");
+    let original = include_str!("../config.example.toml");
+    std::fs::write(&config_path, original).unwrap();
+    let secret = "sk-multi-member-upstream-secret";
+    let refusal = "personal upstream mutation is unavailable in multi-instance mode; configuration is operator-owned";
+
+    let add = eggpool::personal_upstream::add_personal_account(
+        &database,
+        eggpool::personal_upstream::PersonalAccountWrite {
+            actor_id: &member.id,
+            user_id: &member.id,
+            provider_id: "opencode-go",
+            account_name: "member-go",
+            secret,
+            config_path: &config_path,
+            env_path: &env_path,
+            cluster_mode: eggpool::config::ClusterMode::Multi,
+            require_self_service: true,
+        },
+    )
+    .await
+    .expect_err("multi-instance member add is refused");
+    assert!(matches!(
+        &add,
+        eggpool::personal_upstream::PersonalUpstreamError::MultiInstanceMutationUnavailable
+    ));
+    assert_eq!(add.to_string(), refusal);
+    assert!(!add.to_string().contains(secret));
+    assert!(!add.to_string().contains(config_path.to_str().unwrap()));
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    assert!(!env_path.exists());
+    assert!(
+        eggpool::personal_upstream::list_bindings(&database, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the denied add writes no binding"
+    );
+    assert_eq!(
+        eggpool::personal_upstream::instance_grant(&database)
+            .await
+            .unwrap(),
+        eggpool::personal_upstream::GrantEffect::Allow,
+        "the refused operation does not mutate grants"
+    );
+
+    eggpool::personal_upstream::add_personal_account(
+        &database,
+        eggpool::personal_upstream::PersonalAccountWrite {
+            actor_id: &admin.id,
+            user_id: &member.id,
+            provider_id: "opencode-go",
+            account_name: "operator-go",
+            secret,
+            config_path: &config_path,
+            env_path: &env_path,
+            cluster_mode: eggpool::config::ClusterMode::Multi,
+            require_self_service: false,
+        },
+    )
+    .await
+    .expect("operator provisioning remains available in multi-instance mode");
+    let operator_config = std::fs::read(&config_path).unwrap();
+    let operator_env = std::fs::read(&env_path).unwrap();
+    let before_remove = eggpool::personal_upstream::list_bindings(&database, Some(&member.id))
+        .await
+        .unwrap();
+    assert_eq!(before_remove.len(), 1);
+    assert_eq!(before_remove[0].account_name, "operator-go");
+
+    let remove = eggpool::personal_upstream::remove_personal_account(
+        &database,
+        eggpool::personal_upstream::PersonalAccountWrite {
+            actor_id: &member.id,
+            user_id: &member.id,
+            provider_id: "opencode-go",
+            account_name: "operator-go",
+            secret: "",
+            config_path: &config_path,
+            env_path: &env_path,
+            cluster_mode: eggpool::config::ClusterMode::Multi,
+            require_self_service: true,
+        },
+    )
+    .await
+    .expect_err("multi-instance member remove is refused");
+    assert!(matches!(
+        &remove,
+        eggpool::personal_upstream::PersonalUpstreamError::MultiInstanceMutationUnavailable
+    ));
+    assert_eq!(remove.to_string(), refusal);
+    assert_eq!(std::fs::read(&config_path).unwrap(), operator_config);
+    assert_eq!(std::fs::read(&env_path).unwrap(), operator_env);
+    assert_eq!(
+        eggpool::personal_upstream::list_bindings(&database, Some(&member.id))
+            .await
+            .unwrap(),
+        before_remove,
+        "the denied remove leaves the existing binding unchanged"
+    );
+    let snapshot = eggpool::personal_upstream::load_snapshot(&database)
+        .await
+        .expect("operator-provisioned bindings remain readable");
+    assert!(!snapshot.excludes("opencode-go", "operator-go", Some(&member.id)));
+    assert!(snapshot.excludes("opencode-go", "operator-go", Some("another-member")));
+
     let _ = std::fs::remove_dir_all(&directory);
     database.close().await.unwrap();
 }

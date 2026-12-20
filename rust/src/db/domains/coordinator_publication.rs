@@ -753,16 +753,17 @@ pub(crate) async fn publish(
 
                 // The second bucket is charged once per logical request,
                 // after every deterministic admission check and before any
-                // row is written. It is process-local and has no
-                // transactional rollback; a later insert failure therefore
-                // consumes this request's quantum, which only narrows the
-                // member's burst by one request.
+                // row is written. Single mode keeps the process-local bucket;
+                // shared mode charges the fleet bucket inside this same
+                // transaction, so a refusal or later failure rolls the charge
+                // back with the money and reservation rows.
                 match crate::user_budget::admit_token_rate(
+                    Some(connection),
                     resolved_rate_tier.max_tokens_per_second,
                     input.token_rate.as_ref(),
                     attribution.user_id.as_deref(),
                     input.budget_proof.as_ref(),
-                ) {
+                )? {
                     crate::user_budget::TokenRateOutcome::Allowed
                     | crate::user_budget::TokenRateOutcome::Disabled => {}
                     crate::user_budget::TokenRateOutcome::Exceeded => {

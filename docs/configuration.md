@@ -108,3 +108,32 @@ backup, restore, vacuum, cron, and qualification paths are SQLite-only and
 return a typed refusal under PostgreSQL. See the
 [Backup and Restore guide](backup-restore.md) and
 [Deployment Guide](deployment.md).
+
+## Cluster mode
+
+`[cluster].mode` selects the coordination scope for a process. The default
+`"single"` preserves existing SQLite and single-node PostgreSQL behavior.
+`"multi"` enables PostgreSQL-backed shared coordination and is
+restart-required; a live reload cannot switch between local and shared
+limiters.
+
+| Path | Type | Default | Validation |
+|---|---|---|---|
+| `cluster.mode` | string | `single` | `single` or `multi`; `multi` requires an operator-public profile, `[database].backend = "postgres"`, and the compiled `postgres` feature |
+
+```toml
+[cluster]
+mode = "multi"
+```
+
+Multi mode has no SQLite fallback and does not distribute configuration or
+secrets. Each node needs equivalent provider/account configuration and
+credentials, plus matching `[server].api_key` or `api_key_env` settings.
+Configuration leaves continue to express the policy: `[admission_fairness]`
+rates use shared buckets in multi mode;
+`routing.local_quota_mode = "hard_cap"` enables shared durable account-quota
+reservations (the default `score_only` is advisory); and
+`[registration].enabled` / `invitations_enabled` still control which public
+intake routes are mounted. Registration, login, and personal-token throttles
+are fleet-wide in multi mode. See the [Deployment Guide](deployment.md) for
+node, database, and upgrade operations.

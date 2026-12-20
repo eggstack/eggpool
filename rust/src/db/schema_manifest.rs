@@ -1,9 +1,8 @@
-//! The logical schema authority and its live-SQLite validator.
+//! The logical schema authority and its live database validators.
 //!
-//! The manifest is a backend-neutral description of the v87 logical schema.
-//! SQLite is the only live backend in this milestone; the validator compares
-//! the manifest to SQLite's introspected tables, columns, constraints, indexes,
-//! foreign keys, and observable trigger effects. No migration is created here.
+//! The manifest is a backend-neutral description of the shared v87 logical
+//! schema plus backend-scoped PostgreSQL coordination tables. SQLite compares
+//! only shared tables; PostgreSQL compares shared and PostgreSQL-scoped tables.
 
 use std::collections::BTreeMap;
 
@@ -1494,14 +1493,16 @@ mod postgres {
     ) -> Result<SchemaManifestReport, SchemaManifestError> {
         MigrationRunner::validate_embedded_postgres_checksums()
             .map_err(|error| SchemaManifestError::Migration(error.to_string()))?;
+        let expected_head = postgres_migrations_head()?;
         let (live, mut drift) = introspect(database, expected).await?;
-        if live.schema_version != expected.schema_version {
+        if live.schema_version != expected_head {
             return Err(SchemaManifestError::Migration(format!(
-                "live PostgreSQL schema head {} does not match manifest head {}",
-                live.schema_version, expected.schema_version
+                "live PostgreSQL schema head {} does not match migration head {expected_head}",
+                live.schema_version
             )));
         }
-        let expected = normalize_expected(expected);
+        let mut expected = normalize_expected(expected);
+        expected.schema_version = expected_head;
         drift.extend(collect_drift_for_backend(
             &expected,
             &live,
@@ -1511,6 +1512,21 @@ mod postgres {
             return Err(SchemaManifestError::Drift(drift.join("; ")));
         }
         Ok(report(&live))
+    }
+
+    pub(super) fn postgres_migrations_head() -> Result<i64, SchemaManifestError> {
+        let migrations = MigrationRunner::postgres_migrations();
+        let head = migrations
+            .last()
+            .map(|migration| i64::from(migration.version))
+            .unwrap_or(0);
+        if migrations.len() != 2 || head != 88 {
+            return Err(SchemaManifestError::Migration(format!(
+                "expected 2 PostgreSQL migrations with head 88, found {} with head {head}",
+                migrations.len()
+            )));
+        }
+        Ok(head)
     }
 
     async fn introspect(
@@ -3314,8 +3330,33 @@ mod tests {
         MigrationRunner::validate_embedded_checksums().expect("checksums unchanged");
         let manifest = SchemaManifest::embedded().expect("embedded manifest parses");
         assert_eq!(manifest.schema_version, 87);
-        assert_eq!(manifest.tables.len(), 83);
+        assert_eq!(manifest.tables.len(), 90);
+        assert_eq!(
+            manifest
+                .tables
+                .iter()
+                .filter(|table| table.scope == BackendScope::Shared)
+                .count(),
+            83
+        );
+        assert_eq!(
+            manifest
+                .tables
+                .iter()
+                .filter(|table| table.scope == BackendScope::PostgreSql)
+                .count(),
+            7
+        );
         assert_eq!(manifest.triggers.len(), 42);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_migration_inventory_has_v88_head() {
+        assert_eq!(
+            postgres::postgres_migrations_head().expect("PostgreSQL migration head"),
+            88
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

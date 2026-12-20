@@ -193,6 +193,41 @@ fn field_too_long(value: &str, max: usize) -> bool {
 }
 
 /// Refuse and record before any expensive work.
+/// Check one sessionless action against the selected throttle: process-local
+/// in single mode, shared per-peer in multi mode using database time. `None`
+/// means the coordination store failed closed.
+async fn check_registration_throttle(
+    state: &AppState,
+    registration: &crate::registration::RegistrationService,
+    action: ThrottleAction,
+    peer: Option<std::net::IpAddr>,
+) -> Option<ThrottleVerdict> {
+    match state.coordination.as_ref() {
+        Some(coordination) => coordination
+            .check_registration_throttle(
+                action.as_str(),
+                peer,
+                action.limit(),
+                crate::registration::REGISTRATION_WINDOW.as_secs_f64(),
+                crate::registration::REGISTRATION_BUCKET_LIMIT,
+            )
+            .await
+            .ok(),
+        None => Some(registration.throttle().check(action, peer)),
+    }
+}
+
+async fn registration_unavailable(state: &AppState) -> Response {
+    page(
+        state,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Registration is unavailable",
+        "<p class=\"status\" role=\"alert\">Registration is temporarily unavailable. Try again later.</p>\
+         <p><a href=\"/site\">Return to the site</a></p>",
+    )
+    .await
+}
+
 async fn refuse_throttled(state: &AppState, code: SecurityEventCode) -> Response {
     state.record_security_event(
         code,
@@ -270,10 +305,14 @@ pub(in crate::server) async fn site_register_submit(
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
-    match registration
-        .throttle()
-        .check(ThrottleAction::Register, peer_ip)
-    {
+    let verdict =
+        match check_registration_throttle(&state, registration, ThrottleAction::Register, peer_ip)
+            .await
+        {
+            Some(verdict) => verdict,
+            None => return registration_unavailable(&state).await,
+        };
+    match verdict {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
             return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled).await;
@@ -418,10 +457,14 @@ pub(in crate::server) async fn site_resend_submit(
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
-    match registration
-        .throttle()
-        .check(ThrottleAction::Resend, peer_ip)
-    {
+    let verdict =
+        match check_registration_throttle(&state, registration, ThrottleAction::Resend, peer_ip)
+            .await
+        {
+            Some(verdict) => verdict,
+            None => return registration_unavailable(&state).await,
+        };
+    match verdict {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
             return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled).await;
@@ -520,10 +563,14 @@ pub(in crate::server) async fn site_recover_submit(
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
-    match registration
-        .throttle()
-        .check(ThrottleAction::Recover, peer_ip)
-    {
+    let verdict =
+        match check_registration_throttle(&state, registration, ThrottleAction::Recover, peer_ip)
+            .await
+        {
+            Some(verdict) => verdict,
+            None => return registration_unavailable(&state).await,
+        };
+    match verdict {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
             return refuse_throttled(&state, SecurityEventCode::RecoveryThrottled).await;
@@ -614,10 +661,14 @@ pub(in crate::server) async fn site_reset_submit(
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
-    match registration
-        .throttle()
-        .check(ThrottleAction::Reset, peer_ip)
-    {
+    let verdict =
+        match check_registration_throttle(&state, registration, ThrottleAction::Reset, peer_ip)
+            .await
+        {
+            Some(verdict) => verdict,
+            None => return registration_unavailable(&state).await,
+        };
+    match verdict {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
             return refuse_throttled(&state, SecurityEventCode::RecoveryThrottled).await;
@@ -719,10 +770,14 @@ pub(in crate::server) async fn site_invite_submit(
     }
     let connection = peer.as_ref().map(|extension| &extension.0.0);
     let peer_ip = throttle_peer_ip(connection, &headers, &state.server);
-    match registration
-        .throttle()
-        .check(ThrottleAction::Invite, peer_ip)
-    {
+    let verdict =
+        match check_registration_throttle(&state, registration, ThrottleAction::Invite, peer_ip)
+            .await
+        {
+            Some(verdict) => verdict,
+            None => return registration_unavailable(&state).await,
+        };
+    match verdict {
         ThrottleVerdict::Admitted => {}
         ThrottleVerdict::Exceeded | ThrottleVerdict::AtCapacity => {
             return refuse_throttled(&state, SecurityEventCode::RegistrationThrottled).await;

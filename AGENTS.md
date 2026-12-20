@@ -30,7 +30,8 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   package version, `server/` thin HTTP adapters, `coordinator/` +
   `coordinator/streaming/` (`coordinator.rs`, `execution.rs`, `terminal.rs`,
   `timeout.rs`, `types.rs`, `diagnostics.rs` behind `mod.rs`) request lifecycle,
-  `request/` admission,
+  `coordination/` shared multi-instance coordination ports and their
+  PostgreSQL implementation, `request/` admission,
   `wire/` protocol codecs, `routing/` + `accounts/` +
   `catalog/` + `quota/` + `health/` selection, `model_router.rs` affinity,
   `identity.rs` + `web_session.rs` + `user_budget.rs` + `instance_budget.rs` +
@@ -56,7 +57,8 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
   `rust/assets/db/migrations/` v1–v87 immutable +
-  `rust/assets/db/postgres/` generated v87 baseline.
+  `rust/assets/db/postgres/` generated v87 baseline plus the PostgreSQL-only
+  v88 coordination schema.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
 - Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). `scripts/qualification_public_candidate_comparison.py` is non-shipping comparison tooling that drives that runner twice, refuses any config fixture that does not declare `[deployment].capacity = "public"`, and reports paired observed facts without a verdict; it authorizes no production change, and M009 ran the comparison and closed with a negative outcome, so the shipped runtime flavour and transport ceilings are unchanged. Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
@@ -151,7 +153,10 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   `scripts/generate_postgres_schema.py --write`. SQLite-only maintenance and
   backup commands must type-refuse under PostgreSQL, `[database].url_env` names
   the environment variable (never the URL), and `[database].backend` is
-  restart-required with no SQLite fallback.
+  restart-required with no SQLite fallback. `[cluster].mode = "multi"` is a
+  separate restart-required selection, valid only with an operator-public
+  profile, `[database].backend = "postgres"`, and the compiled `postgres`
+  feature; never silently downgrade it to single mode or SQLite.
 - `rust/src/config_reload_policy.rs::classify_transition` is the only
   reload-vs-restart authority. Mutation paths classify before atomic replace;
   server `rehash` reclassifies before publication. Mixed changes are wholly

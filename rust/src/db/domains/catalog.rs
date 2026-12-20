@@ -374,6 +374,45 @@ impl CatalogRepository {
             Ok(())
         }).await
     }
+
+    /// Insert configured static models additively. A multi-instance
+    /// generation builds its catalog in memory without a refresh, so this
+    /// seed supplies the durable `models` row a request insert references.
+    /// Existing rows are never updated, withdrawn, or deleted: a static seed
+    /// is not an authoritative refresh and must not rewrite another node's
+    /// persisted catalog or the refresh state.
+    pub async fn seed_static_persistence(
+        &self,
+        batch: CatalogPersistenceBatch,
+    ) -> Result<(), DatabaseError> {
+        self.database
+            .sql_transaction(move |connection| {
+                for row in &batch.models {
+                    let capabilities = canonical_json(&row.capabilities);
+                    let source_metadata = canonical_json(&row.source_metadata);
+                    connection.execute(
+                        "INSERT INTO models (model_id, display_name, protocol, capabilities, source_metadata, first_seen_at, last_seen_at, protocol_source, resolution_status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'resolved') ON CONFLICT(model_id) DO NOTHING",
+                        params![row.model_id, row.display_name, row.protocol, capabilities, source_metadata, timestamp(row.first_seen_at), timestamp(row.last_seen_at), row.protocol_source.as_deref().filter(|value| *value != "unresolved")],
+                    )?;
+                }
+                for row in &batch.provider_models {
+                    let capabilities = canonical_json(&row.capabilities);
+                    let source_metadata = canonical_json(&row.source_metadata);
+                    connection.execute(
+                        "INSERT INTO provider_model_metadata (model_id, provider_id, display_name, protocol, capabilities, source_metadata, protocol_source, first_seen_at, last_seen_at, resolution_status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(model_id, provider_id) DO NOTHING",
+                        params![row.model_id, row.provider_id, row.display_name, row.protocol, capabilities, source_metadata, row.protocol_source, timestamp(row.first_seen_at), timestamp(row.last_seen_at), row.resolution_status],
+                    )?;
+                }
+                for (account_id, model_id) in &batch.support {
+                    connection.execute(
+                        "INSERT INTO account_models (account_id, model_id, enabled) VALUES (?1, ?2, 1) ON CONFLICT(account_id, model_id) DO UPDATE SET enabled = 1",
+                        params![account_id, model_id],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
 }
 
 fn canonical_json(value: &Value) -> String {

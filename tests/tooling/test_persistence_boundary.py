@@ -234,7 +234,11 @@ def test_schema_manifest_aligns_with_v87_migration_authority() -> None:
     assert len(checksums) == 87
     assert set(checksums) == {path.name for path in migration_files}
     assert manifest["schema_version"] == 87
-    assert len(manifest["tables"]) == 83
+    assert len(manifest["tables"]) == 90
+    assert sum(1 for table in manifest["tables"] if table["scope"] == "shared") == 83
+    assert (
+        sum(1 for table in manifest["tables"] if table["scope"] == "postgre_sql") == 7
+    )
     assert len(manifest["triggers"]) == 42
     allowed_types = {
         "integer",
@@ -245,7 +249,7 @@ def test_schema_manifest_aligns_with_v87_migration_authority() -> None:
         "timestamp",
         "json",
     }
-    allowed_scopes = {"shared", "sqlite", "postgresql"}
+    allowed_scopes = {"shared", "sqlite", "postgre_sql"}
     for table in manifest["tables"]:
         assert table["scope"] in allowed_scopes
         assert table["columns"], f"table {table['name']} has no columns"

@@ -192,11 +192,12 @@ key, scope, width, anchor score, and ordered accounts for secret-free traces.
 ## Selection claim transaction
 
 `select_and_claim_with_preference` (via `select_and_claim` and the alternate-wire-only
-`select_and_claim_for_account`) holds `selection_lock` (one async mutex) across a
-synchronous critical section: snapshot active counts, build candidates, apply
-exclusions/preference, read-only probe check, fairness order, `try_acquire_request`,
-`estimate_cost`, `add_pending_claim`, and `claim::publish`. There is no `.await` and no
-provider, SQLite, or network operation after the lock is acquired.
+`select_and_claim_for_account`) holds `selection_lock` (one async mutex) across local
+snapshot, candidate, probe, fairness, and claim-publication work. In single mode and
+multi-mode `score_only`, the post-lock selection path is synchronous. In multi mode
+with `local_quota_mode = "hard_cap"`, it also awaits the shared PostgreSQL quota
+reservation before `add_pending_claim` and `claim::publish`; this is the intentional
+coordination I/O exception, not a provider call.
 
 `SelectionClaim` (`claim.rs`) is an explicit token with no `Drop` side effects. Terminal
 paths are `rollback_claim`, `convert_claim_after_durable_publication`,
@@ -254,15 +255,35 @@ Member profile rate ceilings are admission gates, not routing inputs. The
 profile concurrency ceiling is checked with matching user and instance
 concurrency ceilings in the existing `coordinator/publication.rs` transaction;
 a refusal rolls back before a request row or provider attempt is written and
-does not affect account health or backoff. The requests-per-minute ceiling
-narrows the existing process-local `admission_fairness` bucket before body
-collection, while requested tokens per second uses an additional process-local
-per-member bucket at publication, charged against the conservative token proof
-used by the budget hold. Both rate buckets reset on process restart. None of
+does not affect account health or backoff. The requests-per-minute ceiling narrows the same `admission_fairness` policy
+before body collection, while requested tokens per second uses the token-rate
+admission port at publication, charged against the conservative token proof
+used by the budget hold. In single mode both buckets are process-local and
+reset on restart; in multi mode their state is shared in PostgreSQL across
+nodes. Neither rate enters candidate scoring or changes account health/backoff. None of
 these member-level gates enters candidate scoring or changes account health or
 backoff. They provide no per-model downstream tier; upstream provider capacity
 is separate and remains an unimplemented milestone (`routing-policy-capacity
 M003`).
+
+## Shared hard quota in multi mode
+
+When `local_quota_mode = "hard_cap"`, the multi-mode router reserves durable
+account quota through `SharedCoordination::try_reserve_quota` before publishing
+the local `SelectionClaim`. The short PostgreSQL transaction reads completed
+request usage and active reservations for live node epochs under an
+account-scoped advisory lock, then evaluates the same `AccountQuota` policy
+used by local routing; there is no second quota policy. `score_only` continues
+to use quota for advisory scoring and does not acquire this shared hard-cap
+reservation.
+
+If the policy cannot be loaded or the reservation is refused, the router
+releases the half-open probe and excludes the account as `quota_exhausted`.
+A coordination/database error releases the probe and returns
+`ClaimError::CoordinationUnavailable`; it never falls back to a local hard-cap
+decision. A later claim-publication failure compensates both the pending local
+claim and the shared reservation, and terminal/cancellation paths release the
+shared reservation through the claim lifecycle.
 
 ## Invariants
 

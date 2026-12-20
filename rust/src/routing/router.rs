@@ -11,9 +11,11 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::{
     accounts::AccountRegistry,
     catalog::ModelCatalogCache,
+    coordination::SharedCoordination,
     health::{
-        AccountBackoffRecord, AccountBackoffRepository, BackoffReason, EvidenceProvenance,
-        HealthManager, ModelQuarantine, ModelQuarantineRepository, compute_backoff_seconds,
+        AccountBackoffRecord, AccountBackoffRepository, AccountBackoffRepositoryError,
+        BackoffReason, EvidenceProvenance, HealthManager, ModelQuarantine,
+        ModelQuarantineRepository, ModelQuarantineRepositoryError, compute_backoff_seconds,
         get_backoff_policy,
     },
     quota::QuotaEstimator,
@@ -23,8 +25,8 @@ use crate::{
 use super::{
     claim::{self, ClaimError, SelectionClaim},
     eligibility::{
-        self, EligibilityPolicy, FairnessMode, FairnessScope, RoutingCandidate, RoutingPlan,
-        RoutingRequestFacts, epoch_seconds,
+        self, EligibilityPolicy, FairnessMode, FairnessScope, LocalQuotaMode, RoutingCandidate,
+        RoutingPlan, RoutingRequestFacts, epoch_seconds,
     },
     fairness::{
         DeterministicFairnessRandom, FairnessDecision, FairnessKey, FairnessRandom, FairnessRotor,
@@ -78,12 +80,42 @@ pub struct DurableHealth {
     quarantine: ModelQuarantineRepository,
 }
 
+/// A shared health refresh failed closed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DurableHealthSyncError {
+    #[error("account backoff refresh failed")]
+    Backoff(#[from] AccountBackoffRepositoryError),
+    #[error("model quarantine refresh failed")]
+    Quarantine(#[from] ModelQuarantineRepositoryError),
+}
+
 impl DurableHealth {
     pub fn new(backoffs: AccountBackoffRepository, quarantine: ModelQuarantineRepository) -> Self {
         Self {
             backoffs,
             quarantine,
         }
+    }
+
+    /// Replace this generation's durable-backed health effects with the
+    /// shared durable truth.
+    ///
+    /// Startup hydration only applies rows; visibility refresh also clears
+    /// effects another node cleared or expired. A read or parse failure is
+    /// returned so the admission path fails closed rather than routing on
+    /// stale health state.
+    pub(crate) async fn sync_health(
+        &self,
+        health: &HealthManager,
+        quarantine: &ModelQuarantine,
+        account_names: &BTreeMap<i64, String>,
+        wall_now: f64,
+    ) -> Result<(), DurableHealthSyncError> {
+        self.backoffs
+            .sync_into(health, account_names, wall_now)
+            .await?;
+        self.quarantine.sync_into(quarantine, wall_now).await?;
+        Ok(())
     }
 }
 
@@ -104,6 +136,8 @@ struct RoutingState {
     recovery_min_interval_s: f64,
     recovery_callback: Option<RecoveryCallback>,
     personal_bindings: crate::personal_upstream::PersonalUpstreamSnapshot,
+    visibility: Option<Arc<super::visibility::SharedVisibility>>,
+    shared_quota: Option<Arc<SharedCoordination>>,
 }
 
 /// Owns the in-memory routing state for one migration generation.
@@ -165,6 +199,8 @@ impl RoutingRouter {
                 recovery_min_interval_s: 60.0,
                 recovery_callback: None,
                 personal_bindings: crate::personal_upstream::PersonalUpstreamSnapshot::default(),
+                visibility: None,
+                shared_quota: None,
             }),
             selection_lock: Arc::new(AsyncMutex::new(())),
         }
@@ -186,6 +222,48 @@ impl RoutingRouter {
     pub fn with_quarantine(mut self, quarantine: ModelQuarantine) -> Self {
         Arc::make_mut(&mut self.state).quarantine = Some(quarantine);
         self
+    }
+
+    /// Attach the bounded shared health/quota visibility refresher.
+    ///
+    /// Only multi-instance generations attach this; single mode keeps the
+    /// generation-local snapshot and performs no shared revision read.
+    pub(crate) fn with_shared_visibility(
+        mut self,
+        visibility: super::visibility::SharedVisibility,
+    ) -> Self {
+        Arc::make_mut(&mut self.state).visibility = Some(Arc::new(visibility));
+        self
+    }
+
+    /// Attach the shared durable hard-quota reservation store.
+    ///
+    /// Only multi-instance generations attach this; single mode keeps its
+    /// local estimator claims and performs no quota SQL.
+    pub(crate) fn with_shared_quota(mut self, coordination: Arc<SharedCoordination>) -> Self {
+        Arc::make_mut(&mut self.state).shared_quota = Some(coordination);
+        self
+    }
+
+    /// Refresh shared health/quota visibility before one admission.
+    ///
+    /// Returns a typed failure the admission path maps to its existing
+    /// coordination-unavailable response. Single mode has no visibility
+    /// refresher and returns immediately.
+    pub(crate) async fn refresh_shared_visibility(
+        &self,
+    ) -> Result<(), super::visibility::SharedVisibilityError> {
+        let Some(visibility) = self.state.visibility.as_ref() else {
+            return Ok(());
+        };
+        visibility
+            .refresh(
+                self.state.health.as_ref(),
+                self.state.quarantine.as_ref(),
+                &self.state.estimator,
+                self.state.durable.as_ref(),
+            )
+            .await
     }
 
     /// Attach the generation's durable health collaborators.
@@ -441,22 +519,24 @@ impl RoutingRouter {
         self.maybe_recover_missing_support(facts, exclude_accounts);
         let _guard = self.selection_lock.lock().await;
         let active = claim::active_snapshot(&self.state.claims);
-        let catalog = self
-            .state
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (mut candidates, mut exclusions) = eligibility::build_eligible_candidates(
-            &self.state.registry,
-            &catalog,
-            &self.state.estimator,
-            self.state.health.as_ref(),
-            self.state.quarantine.as_ref(),
-            facts,
-            &self.state.policy,
-            &active,
-            &self.state.personal_bindings,
-        );
+        let (mut candidates, mut exclusions) = {
+            let catalog = self
+                .state
+                .catalog
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            eligibility::build_eligible_candidates(
+                &self.state.registry,
+                &catalog,
+                &self.state.estimator,
+                self.state.health.as_ref(),
+                self.state.quarantine.as_ref(),
+                facts,
+                &self.state.policy,
+                &active,
+                &self.state.personal_bindings,
+            )
+        };
         candidates.retain(|candidate| !exclude_accounts.contains(&candidate.account_name));
         if let Some(preferred_account) = preferred_account {
             candidates.retain(|candidate| candidate.account_name == preferred_account);
@@ -465,6 +545,11 @@ impl RoutingRouter {
         let (ordered, fairness) = self.fairness_order(facts, &mut candidates, true);
         let mut accepted = None;
         let mut accepted_fairness = fairness;
+        let shared_hard_cap = self
+            .state
+            .shared_quota
+            .as_ref()
+            .filter(|_| self.state.policy.local_quota_mode == LocalQuotaMode::HardCap);
         for candidate in ordered {
             let Some(owns_probe) = self.acquire_probe(&candidate, facts) else {
                 exclusions.push(super::RoutingExclusion {
@@ -473,22 +558,74 @@ impl RoutingRouter {
                 });
                 continue;
             };
-            accepted = Some((candidate, owns_probe));
+            let projected_cost = self.state.estimator.estimate_cost(
+                &candidate.account_name,
+                &facts.canonical_model_id,
+                facts.projected_tokens.max(0),
+                facts.now as f64,
+            );
+            let shared_quota = match shared_hard_cap {
+                Some(coordination) => {
+                    let Some(quota) = self
+                        .state
+                        .estimator
+                        .get_account_quota(&candidate.account_name)
+                    else {
+                        self.release_probe(&candidate.account_name);
+                        exclusions.push(super::RoutingExclusion {
+                            account_name: candidate.account_name,
+                            reason_code: "quota_exhausted".into(),
+                        });
+                        continue;
+                    };
+                    let account_id = self
+                        .state
+                        .registry
+                        .get(&candidate.account_name)
+                        .map_or(0, |identity| identity.account_id);
+                    match coordination
+                        .try_reserve_quota(
+                            account_id,
+                            &candidate.account_name,
+                            facts.projected_tokens.max(0),
+                            projected_cost,
+                            quota.weight,
+                            quota.policy,
+                        )
+                        .await
+                    {
+                        Ok(Some(reservation)) => Some(reservation),
+                        Ok(None) => {
+                            self.release_probe(&candidate.account_name);
+                            exclusions.push(super::RoutingExclusion {
+                                account_name: candidate.account_name,
+                                reason_code: "quota_exhausted".into(),
+                            });
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "shared quota reservation failed");
+                            self.release_probe(&candidate.account_name);
+                            return Err(ClaimError::CoordinationUnavailable);
+                        }
+                    }
+                }
+                None => None,
+            };
+            accepted = Some((candidate, owns_probe, projected_cost, shared_quota));
             break;
         }
-        let Some((candidate, owns_probe)) = accepted else {
-            drop(catalog);
+        let Some((candidate, owns_probe, projected_cost, shared_quota)) = accepted else {
             return Ok(None);
         };
-        let projected_cost = self.state.estimator.estimate_cost(
-            &candidate.account_name,
-            &facts.canonical_model_id,
-            facts.projected_tokens.max(0),
-            facts.now as f64,
-        );
         let rejected_accounts = exclusions
             .iter()
-            .filter(|exclusion| exclusion.reason_code == "probe_unavailable")
+            .filter(|exclusion| {
+                matches!(
+                    exclusion.reason_code.as_str(),
+                    "probe_unavailable" | "quota_exhausted"
+                )
+            })
             .map(|exclusion| exclusion.account_name.as_str())
             .collect::<std::collections::BTreeSet<_>>();
         let trace_candidates = candidates
@@ -516,6 +653,9 @@ impl RoutingRouter {
             facts.projected_tokens.max(0),
             projected_cost,
         ) {
+            if let Some(reservation) = shared_quota.as_ref() {
+                reservation.release_in_background();
+            }
             if owns_probe {
                 self.release_probe(&candidate.account_name);
             }
@@ -537,6 +677,7 @@ impl RoutingRouter {
             self.state.claims.clone(),
             self.state.estimator.clone(),
             self.state.health.clone(),
+            shared_quota.map(Arc::new),
         );
         let published = match claim::publish(&self.state.claims, selection) {
             Ok(published) => published,
@@ -565,7 +706,6 @@ impl RoutingRouter {
         if let Some(fairness) = accepted_fairness.filter(|decision| decision.applied) {
             self.commit_fairness(&fairness, fairness.candidate_count);
         }
-        drop(catalog);
         Ok(Some(published))
     }
 
@@ -598,6 +738,37 @@ impl RoutingRouter {
                 claim.canonical_model_id(),
                 epoch_seconds() as f64,
             );
+        }
+    }
+
+    /// Mirror a success transition into the durable health tables.
+    ///
+    /// The in-memory success transition stays synchronous and unchanged.
+    /// The durable clear removes the model-scoped backoff row that would
+    /// restore the model disable after a restart and lifts terminal
+    /// withdrawals for the account/model. A write failure is reported and
+    /// never changes the in-memory decision.
+    pub(crate) async fn record_durable_success(&self, claim: &SelectionClaim) {
+        let Some(durable) = self.state.durable.as_ref() else {
+            return;
+        };
+        if let Err(error) = durable
+            .backoffs
+            .clear_model_scope(claim.account_id(), claim.canonical_model_id())
+            .await
+        {
+            tracing::warn!("model backoff durable clear failed: {error}");
+        }
+        if let Err(error) = durable
+            .quarantine
+            .clear_authoritative_reappearance(
+                claim.account_name(),
+                claim.canonical_model_id(),
+                epoch_seconds() as f64,
+            )
+            .await
+        {
+            tracing::warn!("model quarantine durable clear failed: {error}");
         }
     }
 

@@ -144,7 +144,14 @@ pub(super) async fn login_submit(
     // The account bucket is a hard refusal consulted before the credential
     // check, so an exhausted account budget is not broken by a correct
     // password.
-    if !crate::web_session::login_allowed(&form.username, peer_ip) {
+    let login_allowed = match state.coordination.as_ref() {
+        Some(coordination) => match coordination.login_allowed(&form.username, peer_ip).await {
+            Ok(allowed) => allowed,
+            Err(_) => return sign_in_unavailable(&state).await,
+        },
+        None => crate::web_session::login_allowed(&form.username, peer_ip),
+    };
+    if !login_allowed {
         state.record_security_event(
             crate::security_events::SecurityEventCode::SignInThrottled,
             crate::security_events::SecurityEventOutcome::Throttled,
@@ -173,7 +180,17 @@ pub(super) async fn login_submit(
         .ok()
         .flatten();
     let Some(user) = user else {
-        crate::web_session::record_login_failure(&form.username, peer_ip);
+        if let Some(coordination) = state.coordination.as_ref() {
+            if coordination
+                .record_login_failure(&form.username, peer_ip)
+                .await
+                .is_err()
+            {
+                return sign_in_unavailable(&state).await;
+            }
+        } else {
+            crate::web_session::record_login_failure(&form.username, peer_ip);
+        }
         state.record_security_event(
             crate::security_events::SecurityEventCode::SignInFailed,
             crate::security_events::SecurityEventOutcome::Refused,
@@ -193,7 +210,17 @@ pub(super) async fn login_submit(
     // alone: clearing it would let any valid account reset an address's
     // cross-account failure budget and multiply that address's brute-force
     // throughput without bound.
-    crate::web_session::clear_login_failures(&form.username);
+    if let Some(coordination) = state.coordination.as_ref() {
+        if coordination
+            .clear_login_failures(&form.username)
+            .await
+            .is_err()
+        {
+            return sign_in_unavailable(&state).await;
+        }
+    } else {
+        crate::web_session::clear_login_failures(&form.username);
+    }
     let session = match crate::web_session::issue(&state.database, &user.id).await {
         Ok(session) => session,
         Err(_) => return sign_in_unavailable(&state).await,
@@ -934,6 +961,7 @@ mod tests {
         ServerState {
             api_key: None,
             deployment_profile,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1448,6 +1476,7 @@ mod tests {
         let mut server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1498,6 +1527,7 @@ mod tests {
         let server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1543,6 +1573,7 @@ mod tests {
         let server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,

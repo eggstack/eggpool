@@ -1992,6 +1992,7 @@ pub(in crate::server) async fn remove_upstream_account(
             secret: "",
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
             require_self_service: false,
         },
     )
@@ -2028,6 +2029,7 @@ pub(in crate::server) async fn add_member_upstream(
             secret: &form.secret,
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
             require_self_service: true,
         },
     )
@@ -2064,6 +2066,7 @@ pub(in crate::server) async fn remove_member_upstream(
             secret: "",
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
             require_self_service: true,
         },
     )
@@ -2094,6 +2097,10 @@ fn upstream_paths(state: &AppState) -> Result<(std::path::PathBuf, std::path::Pa
 fn upstream_failure(error: crate::personal_upstream::PersonalUpstreamError) -> Response {
     use crate::personal_upstream::PersonalUpstreamError as Upstream;
     let (status, message) = match &error {
+        Upstream::MultiInstanceMutationUnavailable => (
+            StatusCode::CONFLICT,
+            "Personal upstream mutation is unavailable in multi-instance mode; configuration is operator-owned.",
+        ),
         Upstream::GrantDenied | Upstream::AdministratorRequired => (
             StatusCode::FORBIDDEN,
             "Personal upstream self-service is not granted.",

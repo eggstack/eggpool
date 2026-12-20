@@ -9,7 +9,7 @@ Back to [Architecture](README.md). See also the review index in [overview.md §1
 
 ## Reload policy
 
-`classify_transition` is pure and deterministic over two validated configs. It returns one redacted typed `ConfigTransition` (unchanged, live-reloadable, or restart-required) with secret-scrubbed displays. Mixed live plus restart-required changes are wholly restart-required. `[integrations].advertise_base_url` is `Live`: it changes client-facing profile output only, never the listen socket. Binding (`server.host`/`port`), database topology, `[server].threads`, proxies, and other disruptive resources are restart-required via `disposition_for` / `FIELD_DISPOSITIONS` (`rust/src/config_reload_policy.rs:523-923`), with blanket live rules for `providers.*`, `accounts.*`, `model_overrides.*`, `model_capabilities.*`, and `transcoder.*`.
+`classify_transition` is pure and deterministic over two validated configs. It returns one redacted typed `ConfigTransition` (unchanged, live-reloadable, or restart-required) with secret-scrubbed displays. Mixed live plus restart-required changes are wholly restart-required. `[integrations].advertise_base_url` is `Live`: it changes client-facing profile output only, never the listen socket. Binding (`server.host`/`port`), database topology, `cluster.mode`, `[server].threads`, proxies, and other disruptive resources are restart-required via `disposition_for` / `FIELD_DISPOSITIONS` (`rust/src/config_reload_policy.rs:523-923`), with blanket live rules for `providers.*`, `accounts.*`, `model_overrides.*`, `model_capabilities.*`, and `transcoder.*`.
 
 ## Reload service
 

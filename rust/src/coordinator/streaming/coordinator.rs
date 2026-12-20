@@ -679,6 +679,7 @@ impl StreamingCoordinator {
                                 Instant::now(),
                             );
                             self.router.record_success(&published.claim);
+                            self.router.record_durable_success(&published.claim).await;
                             let client_body = decoded
                                 .client_body
                                 .as_ref()

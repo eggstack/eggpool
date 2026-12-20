@@ -6,8 +6,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
+
+use sha2::{Digest, Sha256};
 
 pub(crate) const MIN_RAW_BODY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_RAW_BODY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -124,6 +126,32 @@ impl RawBodyBudgetContext {
         self.policy.declared_public
     }
 
+    pub(crate) fn per_principal_ceiling(&self) -> Option<usize> {
+        self.policy.per_principal_ceiling
+    }
+
+    pub(crate) fn max_tracked_principals(&self) -> usize {
+        self.policy.max_tracked_principals
+    }
+
+    /// A stable, non-reversible key for the shared per-principal reservation
+    /// table. Coordination rows never need the raw member identifier.
+    pub(crate) fn shared_principal_key(&self) -> String {
+        match &self.principal {
+            PrincipalKey::User(user_id) => {
+                let digest = Sha256::digest(user_id.as_bytes());
+                let mut key = String::with_capacity(5 + digest.len() * 2);
+                key.push_str("user:");
+                for byte in digest {
+                    use std::fmt::Write;
+                    let _ = write!(key, "{byte:02x}");
+                }
+                key
+            }
+            PrincipalKey::Unattributed => "unattributed".to_owned(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn usage_for_test(&self) -> (usize, usize) {
         let state = lock_budget_state();
@@ -172,6 +200,19 @@ pub(crate) enum RawBodyBudgetRefusal {
 pub(crate) struct RawBodyReservation {
     amount: usize,
     context: RawBodyBudgetContext,
+    shared: Option<crate::coordination::SharedRawBodyReservation>,
+}
+
+#[derive(Debug)]
+pub(crate) enum RawBodyAdmissionError {
+    Refused(RawBodyBudgetRefusal),
+    Coordination(crate::coordination::CoordinationError),
+}
+
+#[derive(Debug)]
+pub(crate) enum RawBodyGrowthError {
+    Refused(RawBodyBudgetRefusal),
+    Coordination(crate::coordination::CoordinationError),
 }
 
 impl RawBodyReservation {
@@ -199,7 +240,54 @@ impl RawBodyReservation {
         Ok(Self {
             amount,
             context: context.clone(),
+            shared: None,
         })
+    }
+
+    /// Acquire one request body reservation, using the shared per-principal
+    /// budget in multi mode while still retaining this node's aggregate guard.
+    pub(crate) async fn acquire_for_request(
+        amount: usize,
+        context: &RawBodyBudgetContext,
+        coordination: Option<&Arc<crate::coordination::SharedCoordination>>,
+    ) -> Result<Self, RawBodyAdmissionError> {
+        let mut reservation = Self::try_acquire_for_request(amount, context)
+            .map_err(RawBodyAdmissionError::Refused)?;
+        if let Some(coordination) = coordination {
+            match coordination.reserve_raw_body(context, amount).await {
+                Ok(Some(shared)) => reservation.shared = Some(shared),
+                Ok(None) => {}
+                Err(crate::coordination::SharedRawBodyReserveError::Refused(refusal)) => {
+                    return Err(RawBodyAdmissionError::Refused(refusal));
+                }
+                Err(crate::coordination::SharedRawBodyReserveError::Coordination(error)) => {
+                    return Err(RawBodyAdmissionError::Coordination(error));
+                }
+            }
+        }
+        Ok(reservation)
+    }
+
+    /// Grow the local aggregate guard and, in multi mode, the shared
+    /// per-principal lease. A shared refusal drops the extra local hold when
+    /// the caller's reservation is released on the refusal path.
+    pub(crate) async fn try_grow_for_request_async(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), RawBodyGrowthError> {
+        self.try_grow_for_request(additional)
+            .map_err(RawBodyGrowthError::Refused)?;
+        if let Some(shared) = self.shared.as_ref() {
+            shared.grow(additional).await.map_err(|error| match error {
+                crate::coordination::SharedRawBodyGrowError::Refused(refusal) => {
+                    RawBodyGrowthError::Refused(refusal)
+                }
+                crate::coordination::SharedRawBodyGrowError::Coordination(error) => {
+                    RawBodyGrowthError::Coordination(error)
+                }
+            })?;
+        }
+        Ok(())
     }
 
     /// Compatibility growth entry point for global-only callers.

@@ -97,3 +97,5 @@ jobs:
       - run: cargo test --manifest-path rust/Cargo.toml --test postgres_configuration -- --test-threads=1
       - run: cargo test --manifest-path rust/Cargo.toml --test schema_manifest_postgres -- --test-threads=1
       - run: cargo test --manifest-path rust/Cargo.toml --test postgres_concurrency -- --test-threads=1
+      - run: cargo test --manifest-path rust/Cargo.toml --test multi_instance --test cluster_mode -- --test-threads=1
+      - run: cargo test --manifest-path rust/Cargo.toml --lib coordination::postgres_tests -- --test-threads=1

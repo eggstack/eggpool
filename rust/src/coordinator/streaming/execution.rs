@@ -262,7 +262,8 @@ impl StreamingExecution {
                 .filter(|stream| stream.malformed_chunks == 0)
                 .and_then(|stream| stream.forwarded_terminal)
             {
-                return store_forwarded_terminal(parts, facts, router, wire_resolver, terminal);
+                return store_forwarded_terminal(parts, facts, router, wire_resolver, terminal)
+                    .await;
             }
             // Pull one raw provider chunk. The borrow of the stream ends
             // before any terminal helper runs, so terminal ownership can
@@ -310,7 +311,7 @@ impl StreamingExecution {
                         .await;
                 }
                 Pull::Eof => {
-                    return store_eof(parts, facts, router, wire_resolver);
+                    return store_eof(parts, facts, router, wire_resolver).await;
                 }
                 Pull::Chunk(chunk) => {
                     enum Decoded {

@@ -96,7 +96,7 @@ pub(crate) async fn credential_admission<F>(
     model_policy_service: Option<ModelPolicyService>,
     routing_policy_service: Option<RoutingPolicyService>,
     fairness_policy: AdmissionFairnessPolicy,
-    limiter: AdmissionFairnessLimiter,
+    limiter: Option<AdmissionFairnessLimiter>,
     accounting: bool,
     may_verify_credential: F,
 ) -> Result<CredentialAdmissionRead, DatabaseError>
@@ -118,8 +118,12 @@ where
             let mut admission_facts = None;
             let mut admission_read_failed = false;
             if may_admit && let Some(service) = model_policy_service.as_ref() {
-                let certified = limiter.certify_global_refusal(fairness_policy, Instant::now());
-                if certified.is_none() {
+                let certified = limiter.as_ref().is_none_or(|limiter| {
+                    limiter
+                        .certify_global_refusal(fairness_policy, Instant::now())
+                        .is_none()
+                });
+                if certified {
                     match read_with_connection(
                         connection,
                         service,

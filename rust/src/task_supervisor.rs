@@ -29,6 +29,30 @@ use crate::{
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TASK_NAME_BYTES: usize = 128;
+/// Renewal cadence while a deployment-wide task callback is running.
+const TASK_LEADER_RENEW_INTERVAL_S: u64 = 60;
+
+/// Deployment-wide task kinds: at most one node may execute a tick.
+pub const GLOBAL_TASK_NAMES: [&str; 4] = [
+    "catalog_refresh",
+    "retention_cleanup",
+    "update_checker",
+    "billing_delivery",
+];
+
+/// Node-local task kinds: every node runs its own loop.
+pub const NODE_LOCAL_TASK_NAMES: [&str; 4] = [
+    "checkpoint",
+    "metrics_flush",
+    "security_events",
+    "automatic_backup",
+];
+
+/// Whether a task kind is deployment-wide and requires a leader lease in
+/// multi mode.
+pub fn task_is_global(name: &str) -> bool {
+    GLOBAL_TASK_NAMES.contains(&name)
+}
 const MAX_CALLBACK_KIND_BYTES: usize = 128;
 
 /// Process-owned checkpoint cadence. Idle ticks inspect a transaction counter
@@ -978,6 +1002,7 @@ pub enum TaskOutcome {
     TimedOut,
     Panicked,
     GenerationUnavailable,
+    LeaderUnavailable,
     Cancelled,
 }
 
@@ -989,6 +1014,7 @@ impl TaskOutcome {
             Self::TimedOut => "timeout",
             Self::Panicked => "panic_or_join_failure",
             Self::GenerationUnavailable => "generation_unavailable",
+            Self::LeaderUnavailable => "leader_unavailable",
             Self::Cancelled => "cancelled",
         }
     }
@@ -1021,6 +1047,7 @@ struct TaskState {
     running: AtomicBool,
     in_tick: AtomicBool,
     tick_count: AtomicU64,
+    flush_sequence: AtomicU64,
     reschedule_count: AtomicU64,
     last_outcome: Mutex<Option<TaskOutcome>>,
     last_elapsed_ms: Mutex<Option<u64>>,
@@ -1044,6 +1071,7 @@ impl TaskState {
             running: AtomicBool::new(false),
             in_tick: AtomicBool::new(false),
             tick_count: AtomicU64::new(0),
+            flush_sequence: AtomicU64::new(0),
             reschedule_count: AtomicU64::new(0),
             last_outcome: Mutex::new(None),
             last_elapsed_ms: Mutex::new(None),
@@ -1109,6 +1137,7 @@ struct SupervisorInner {
     tasks: Mutex<BTreeMap<String, Arc<TaskState>>>,
     callbacks: Mutex<TaskCallbackRegistry>,
     generation_manager: Mutex<Option<RuntimeManager>>,
+    coordination: Mutex<Option<Arc<crate::coordination::SharedCoordination>>>,
     shutting_down: AtomicBool,
     transition_count: AtomicUsize,
 }
@@ -1143,6 +1172,7 @@ impl RuntimeTaskSupervisor {
                 tasks: Mutex::new(BTreeMap::new()),
                 callbacks: Mutex::new(TaskCallbackRegistry::new()),
                 generation_manager: Mutex::new(None),
+                coordination: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
                 transition_count: AtomicUsize::new(0),
             }),
@@ -1167,6 +1197,19 @@ impl RuntimeTaskSupervisor {
             .generation_manager
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(manager);
+    }
+
+    /// Attach shared coordination for multi-mode leader leases. `None` keeps
+    /// single mode unchanged.
+    pub(crate) fn set_coordination(
+        &self,
+        coordination: Option<Arc<crate::coordination::SharedCoordination>>,
+    ) {
+        *self
+            .inner
+            .coordination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = coordination;
     }
 
     pub fn register_callback(&self, callback_kind: impl Into<String>, callback: TaskCallback) {
@@ -1651,46 +1694,131 @@ async fn run_task(state: Arc<TaskState>, supervisor: Arc<SupervisorInner>) {
         }
         state.in_tick.store(true, Ordering::Release);
         let started = Instant::now();
-        let outcome = match state.spec.ownership {
-            TaskOwnership::Process => run_callback(&state, TaskTickContext::Process).await,
-            TaskOwnership::ActiveGenerationLeased => {
-                let manager = supervisor
-                    .generation_manager
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match manager.as_ref() {
-                    None => TaskOutcome::GenerationUnavailable,
-                    Some(manager) => {
-                        let lease = tokio::select! {
-                            result = manager.acquire() => result,
-                            _ = state.cancel_notify.notified() => {
-                                state.in_tick.store(false, Ordering::Release);
-                                state.running.store(false, Ordering::Release);
-                                return;
-                            }
-                        };
-                        match lease {
-                            Ok(lease) => {
-                                run_callback(&state, TaskTickContext::Generation(lease)).await
-                            }
-                            Err(GenerationAcquireError::ShuttingDown) => {
-                                state.in_tick.store(false, Ordering::Release);
-                                state.running.store(false, Ordering::Release);
-                                return;
-                            }
-                            Err(GenerationAcquireError::AdmissionClosed) => {
-                                TaskOutcome::GenerationUnavailable
-                            }
+        let coordination = supervisor
+            .coordination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(coordination) = coordination.as_ref() {
+            // Every task tick keeps the node lease alive, so a serving node
+            // needs no separate heartbeat kind. A stopped node stops ticking
+            // and its lease, permits, and raw-body reservations expire in
+            // database time. Expired coordination rows are cleaned on the
+            // same bounded maintenance cadence.
+            if let Err(error) = coordination.renew_node_lease_if_due().await {
+                tracing::warn!(%error, "shared coordination node lease renewal failed");
+            }
+            if let Err(error) = coordination.prune_expired_if_due().await {
+                tracing::warn!(%error, "shared coordination cleanup failed");
+            }
+        }
+        let leader = if let Some(coordination) = coordination {
+            if task_is_global(&state.spec.name) {
+                let acquired = tokio::select! {
+                    result = coordination.acquire_leader(
+                        &state.spec.name,
+                        crate::coordination::LEADER_LEASE_TTL_SECONDS,
+                    ) => result,
+                    _ = state.cancel_notify.notified() => {
+                        state.in_tick.store(false, Ordering::Release);
+                        state.running.store(false, Ordering::Release);
+                        return;
+                    }
+                };
+                match acquired {
+                    Ok(Some(lease)) => {
+                        tracing::debug!(
+                            task = state.spec.name.as_str(),
+                            epoch = lease.epoch(),
+                            "shared task leadership acquired"
+                        );
+                        Some(lease)
+                    }
+                    Ok(None) => {
+                        tracing::debug!(
+                            task = state.spec.name.as_str(),
+                            "shared task leadership is held by another node"
+                        );
+                        state.in_tick.store(false, Ordering::Release);
+                        let outcome = TaskOutcome::LeaderUnavailable;
+                        state.record(outcome, started.elapsed());
+                        if state.cancelled.load(Ordering::Acquire)
+                            || !wait_for_next_tick(
+                                &state,
+                                duration_from_secs_f64_saturating(state.spec.interval_s),
+                            )
+                            .await
+                        {
+                            state.running.store(false, Ordering::Release);
+                            return;
                         }
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            task = state.spec.name.as_str(),
+                            "shared task leadership acquisition failed"
+                        );
+                        state.in_tick.store(false, Ordering::Release);
+                        let outcome = TaskOutcome::LeaderUnavailable;
+                        state.record(outcome, started.elapsed());
+                        if state.cancelled.load(Ordering::Acquire)
+                            || !wait_for_next_tick(
+                                &state,
+                                duration_from_secs_f64_saturating(state.spec.interval_s),
+                            )
+                            .await
+                        {
+                            state.running.store(false, Ordering::Release);
+                            return;
+                        }
+                        continue;
                     }
                 }
+            } else {
+                None
             }
-            TaskOwnership::Unsupported => TaskOutcome::Error,
+        } else {
+            None
         };
+        let outcome = run_owned_callback(&state, &supervisor, leader).await;
         state.in_tick.store(false, Ordering::Release);
         state.record(outcome, started.elapsed());
-        if outcome == TaskOutcome::Cancelled || state.cancelled.load(Ordering::Acquire) {
+        // A node-local buffer flush records a unique per-node event
+        // identity after its batch commits. The node id is part of the
+        // durable key, so two nodes never collide on the same batch, and
+        // the sequence makes a repeated flush distinct instead of silently
+        // collapsing the second batch. A record failure is reported and
+        // never marks the flush itself failed.
+        if matches!(outcome, TaskOutcome::Success)
+            && !task_is_global(&state.spec.name)
+            && matches!(
+                state.spec.name.as_str(),
+                "metrics_flush" | "security_events"
+            )
+        {
+            let coordination = supervisor
+                .coordination
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(coordination) = coordination {
+                let sequence = state.flush_sequence.fetch_add(1, Ordering::Relaxed);
+                let event_key = format!("{}-{sequence}", state.spec.name);
+                if let Err(error) = coordination
+                    .record_flush_event(&state.spec.name, &event_key)
+                    .await
+                {
+                    tracing::warn!(
+                        %error,
+                        task = state.spec.name.as_str(),
+                        "node-local flush event identity was not recorded"
+                    );
+                }
+            }
+        }
+        if matches!(outcome, TaskOutcome::Cancelled) || state.cancelled.load(Ordering::Acquire) {
             state.running.store(false, Ordering::Release);
             return;
         }
@@ -1704,6 +1832,68 @@ async fn run_task(state: Arc<TaskState>, supervisor: Arc<SupervisorInner>) {
             return;
         }
     }
+}
+
+async fn run_owned_callback(
+    state: &Arc<TaskState>,
+    supervisor: &Arc<SupervisorInner>,
+    leader: Option<crate::coordination::LeaderLease>,
+) -> TaskOutcome {
+    if let Some(lease) = leader.as_ref()
+        && lease.verify().await.is_err()
+    {
+        let _ = lease.release().await;
+        return TaskOutcome::LeaderUnavailable;
+    }
+    let outcome = match state.spec.ownership {
+        TaskOwnership::Process => {
+            run_callback(state, TaskTickContext::Process, leader.clone()).await
+        }
+        TaskOwnership::ActiveGenerationLeased => {
+            let manager = supervisor
+                .generation_manager
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match manager.as_ref() {
+                None => TaskOutcome::GenerationUnavailable,
+                Some(manager) => {
+                    let lease = tokio::select! {
+                        result = manager.acquire() => result,
+                        _ = state.cancel_notify.notified() => {
+                            return TaskOutcome::Cancelled;
+                        }
+                    };
+                    match lease {
+                        Ok(lease) => {
+                            run_callback(state, TaskTickContext::Generation(lease), leader.clone())
+                                .await
+                        }
+                        Err(GenerationAcquireError::ShuttingDown) => TaskOutcome::Cancelled,
+                        Err(GenerationAcquireError::AdmissionClosed) => {
+                            TaskOutcome::GenerationUnavailable
+                        }
+                    }
+                }
+            }
+        }
+        TaskOwnership::Unsupported => TaskOutcome::Error,
+    };
+    if let Some(lease) = leader {
+        let epoch = lease.epoch();
+        let verified = lease.verify().await.is_ok();
+        let _ = lease.release().await;
+        tracing::debug!(
+            task = state.spec.name.as_str(),
+            epoch,
+            verified,
+            "shared task leadership released"
+        );
+        if matches!(outcome, TaskOutcome::Success) && !verified {
+            return TaskOutcome::LeaderUnavailable;
+        }
+    }
+    outcome
 }
 
 async fn wait_for_next_tick(state: &TaskState, delay: Duration) -> bool {
@@ -1736,10 +1926,35 @@ async fn wait_or_cancel(state: &TaskState, delay: Duration) -> bool {
     }
 }
 
-async fn run_callback(state: &TaskState, context: TaskTickContext) -> TaskOutcome {
+async fn run_callback(
+    state: &TaskState,
+    context: TaskTickContext,
+    leader: Option<crate::coordination::LeaderLease>,
+) -> TaskOutcome {
     let callback = Arc::clone(&state.callback);
     let mut tick = tokio::spawn(async move { (callback)(context).await });
     let notified = state.cancel_notify.notified();
+    let lease_lost = Arc::new(Notify::new());
+    let renewal = leader.as_ref().map(|lease| {
+        let lease = lease.clone();
+        let lease_lost = Arc::clone(&lease_lost);
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(TASK_LEADER_RENEW_INTERVAL_S));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if lease
+                    .renew(crate::coordination::LEADER_LEASE_TTL_SECONDS)
+                    .await
+                    .is_err()
+                {
+                    lease_lost.notify_one();
+                    return;
+                }
+            }
+        })
+    });
     let completion = async {
         if let Some(timeout_s) = state.spec.timeout_s {
             tokio::select! {
@@ -1758,6 +1973,11 @@ async fn run_callback(state: &TaskState, context: TaskTickContext) -> TaskOutcom
                     let _ = tick.await;
                     Some(TaskOutcome::Cancelled)
                 },
+                _ = lease_lost.notified() => {
+                    tick.abort();
+                    let _ = tick.await;
+                    Some(TaskOutcome::LeaderUnavailable)
+                },
             }
         } else {
             tokio::select! {
@@ -1771,10 +1991,20 @@ async fn run_callback(state: &TaskState, context: TaskTickContext) -> TaskOutcom
                     let _ = tick.await;
                     Some(TaskOutcome::Cancelled)
                 },
+                _ = lease_lost.notified() => {
+                    tick.abort();
+                    let _ = tick.await;
+                    Some(TaskOutcome::LeaderUnavailable)
+                },
             }
         }
     };
-    completion.await.unwrap_or(TaskOutcome::Cancelled)
+    let outcome = completion.await.unwrap_or(TaskOutcome::Cancelled);
+    if let Some(renewal) = renewal {
+        renewal.abort();
+        let _ = renewal.await;
+    }
+    outcome
 }
 
 fn cancel_task(task: &TaskState) {

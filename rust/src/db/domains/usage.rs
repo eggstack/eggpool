@@ -113,60 +113,151 @@ impl UsageWindowRepository {
         now_iso: &str,
     ) -> Result<BTreeMap<i64, UsageWindowSnapshot>, DatabaseError> {
         let now_iso = now_iso.to_owned();
-        self.database.sql_call(move |connection| {
-                let Some(now_seconds) = connection.query_row(
-                    "SELECT unixepoch(?1)",
-                    [&now_iso],
-                    |row| row.get::<_, Option<i64>>(0),
-                )? else {
+        self.database
+            .sql_call(move |connection| {
+                let Some(now_seconds) =
+                    connection.query_row("SELECT unixepoch(?1)", [&now_iso], |row| {
+                        row.get::<_, Option<i64>>(0)
+                    })?
+                else {
                     return Ok(BTreeMap::new());
                 };
-                let now = UtcTimestamp::from_unix_seconds(now_seconds);
-                let five_hour_start = utc_window_ending_at(now, 5 * 60 * 60).start().unix_seconds();
-                let seven_day_start = utc_window_ending_at(now, 7 * 24 * 60 * 60).start().unix_seconds();
-                let thirty_day_start = utc_window_ending_at(now, 30 * 24 * 60 * 60).start().unix_seconds();
-                let mut statement = connection.prepare(r#"
-                    SELECT account_id,
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?1, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?2, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
-                     COALESCE(SUM(CAST(cost_microdollars AS DOUBLE PRECISION)), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?3, 'unixepoch') THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?4, 'unixepoch') THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?5, 'unixepoch') THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?6, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?7, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
-                     COALESCE(SUM(CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION)), 0)
-                     FROM requests
-                     WHERE status != 'pending'
-                       AND started_at >= datetime(?8, 'unixepoch')
-                     GROUP BY account_id
-                "#)?;
-                let rows = statement.query_map(
-                    params![
-                        five_hour_start, seven_day_start, five_hour_start, seven_day_start,
-                        thirty_day_start, five_hour_start, seven_day_start, thirty_day_start,
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            UsageWindowSnapshot {
-                                cost_5h: clamp_sqlite_aggregate(row.get::<_, f64>(1)?),
-                                cost_7d: clamp_sqlite_aggregate(row.get::<_, f64>(2)?),
-                                cost_30d: clamp_sqlite_aggregate(row.get::<_, f64>(3)?),
-                                request_count_5h: clamp_sqlite_aggregate(row.get::<_, f64>(4)?),
-                                request_count_7d: clamp_sqlite_aggregate(row.get::<_, f64>(5)?),
-                                request_count_30d: clamp_sqlite_aggregate(row.get::<_, f64>(6)?),
-                                token_count_5h: clamp_sqlite_aggregate(row.get::<_, f64>(7)?),
-                                token_count_7d: clamp_sqlite_aggregate(row.get::<_, f64>(8)?),
-                                token_count_30d: clamp_sqlite_aggregate(row.get::<_, f64>(9)?),
-                            },
-                        ))
-                    },
-                )?;
-                rows.collect()
+                query_usage_windows(connection, now_seconds)
             })
             .await
     }
+
+    /// Fetch the same aggregation at the database's own wall clock.
+    ///
+    /// Bounded visibility refresh uses database time for the window
+    /// boundaries so two nodes never disagree about which requests fall
+    /// inside a horizon because their process clocks differ.
+    pub async fn get_all_usage_windows_now(
+        &self,
+    ) -> Result<BTreeMap<i64, UsageWindowSnapshot>, DatabaseError> {
+        self.database
+            .sql_call(move |connection| {
+                let now = database_utc_now(connection)?;
+                query_usage_windows(connection, now.unix_seconds())
+            })
+            .await
+    }
+}
+
+fn query_usage_windows(
+    connection: &mut sql::Connection<'_>,
+    now_seconds: i64,
+) -> Result<BTreeMap<i64, UsageWindowSnapshot>, sql::Error> {
+    let now = UtcTimestamp::from_unix_seconds(now_seconds);
+    let five_hour_start = utc_window_ending_at(now, 5 * 60 * 60)
+        .start()
+        .unix_seconds();
+    let seven_day_start = utc_window_ending_at(now, 7 * 24 * 60 * 60)
+        .start()
+        .unix_seconds();
+    let thirty_day_start = utc_window_ending_at(now, 30 * 24 * 60 * 60)
+        .start()
+        .unix_seconds();
+    let mut statement = connection.prepare(r#"
+        SELECT account_id,
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?1, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?2, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CAST(cost_microdollars AS DOUBLE PRECISION)), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?3, 'unixepoch') THEN 1 ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?4, 'unixepoch') THEN 1 ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?5, 'unixepoch') THEN 1 ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?6, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?7, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION)), 0)
+         FROM requests
+         WHERE status != 'pending'
+           AND started_at >= datetime(?8, 'unixepoch')
+         GROUP BY account_id
+    "#)?;
+    let rows = statement.query_map(
+        params![
+            five_hour_start,
+            seven_day_start,
+            five_hour_start,
+            seven_day_start,
+            thirty_day_start,
+            five_hour_start,
+            seven_day_start,
+            thirty_day_start,
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                UsageWindowSnapshot {
+                    cost_5h: clamp_sqlite_aggregate(row.get::<_, f64>(1)?),
+                    cost_7d: clamp_sqlite_aggregate(row.get::<_, f64>(2)?),
+                    cost_30d: clamp_sqlite_aggregate(row.get::<_, f64>(3)?),
+                    request_count_5h: clamp_sqlite_aggregate(row.get::<_, f64>(4)?),
+                    request_count_7d: clamp_sqlite_aggregate(row.get::<_, f64>(5)?),
+                    request_count_30d: clamp_sqlite_aggregate(row.get::<_, f64>(6)?),
+                    token_count_5h: clamp_sqlite_aggregate(row.get::<_, f64>(7)?),
+                    token_count_7d: clamp_sqlite_aggregate(row.get::<_, f64>(8)?),
+                    token_count_30d: clamp_sqlite_aggregate(row.get::<_, f64>(9)?),
+                },
+            ))
+        },
+    )?;
+    rows.collect()
+}
+
+/// Fetch one account's three horizons at a database-time snapshot.
+///
+/// `now_seconds` is supplied by the caller's database clock so a shared
+/// quota reservation check and its usage read agree on the window boundary.
+pub(crate) fn query_account_usage_windows(
+    connection: &mut sql::Connection<'_>,
+    account_id: i64,
+    now_seconds: i64,
+) -> Result<UsageWindowSnapshot, sql::Error> {
+    let now = UtcTimestamp::from_unix_seconds(now_seconds);
+    let five_hour_start = utc_window_ending_at(now, 5 * 60 * 60)
+        .start()
+        .unix_seconds();
+    let seven_day_start = utc_window_ending_at(now, 7 * 24 * 60 * 60)
+        .start()
+        .unix_seconds();
+    let thirty_day_start = utc_window_ending_at(now, 30 * 24 * 60 * 60)
+        .start()
+        .unix_seconds();
+    connection.query_row(
+        r#"SELECT
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?1, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?2, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CAST(cost_microdollars AS DOUBLE PRECISION)), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?3, 'unixepoch') THEN 1 ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?4, 'unixepoch') THEN 1 ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?5, 'unixepoch') THEN 1 ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?6, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CASE WHEN started_at >= datetime(?7, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
+         COALESCE(SUM(CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION)), 0)
+         FROM requests
+         WHERE account_id = ?9
+           AND status != 'pending'
+           AND started_at >= datetime(?8, 'unixepoch')"#,
+        params![
+            five_hour_start, seven_day_start, five_hour_start, seven_day_start,
+            thirty_day_start, five_hour_start, seven_day_start, thirty_day_start,
+            account_id,
+        ],
+        |row| {
+            Ok(UsageWindowSnapshot {
+                cost_5h: clamp_sqlite_aggregate(row.get::<_, f64>(0)?),
+                cost_7d: clamp_sqlite_aggregate(row.get::<_, f64>(1)?),
+                cost_30d: clamp_sqlite_aggregate(row.get::<_, f64>(2)?),
+                request_count_5h: clamp_sqlite_aggregate(row.get::<_, f64>(3)?),
+                request_count_7d: clamp_sqlite_aggregate(row.get::<_, f64>(4)?),
+                request_count_30d: clamp_sqlite_aggregate(row.get::<_, f64>(5)?),
+                token_count_5h: clamp_sqlite_aggregate(row.get::<_, f64>(6)?),
+                token_count_7d: clamp_sqlite_aggregate(row.get::<_, f64>(7)?),
+                token_count_30d: clamp_sqlite_aggregate(row.get::<_, f64>(8)?),
+            })
+        },
+    )
 }
 
 fn clamp_sqlite_aggregate(value: f64) -> i64 {

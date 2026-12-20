@@ -138,29 +138,30 @@ fn assert_child_test_passed(output: Output, mode: &str) {
     );
 }
 
-async fn apply_baseline(database: &Database) {
+async fn apply_postgres_migrations(database: &Database) {
     let state = MigrationRunner::new(database)
         .run()
         .await
         .expect("PostgreSQL baseline migrates");
-    assert_eq!(state.applied_versions, vec![87]);
-    assert_eq!(state.applied_this_run, vec![87]);
+    assert_eq!(state.applied_versions, vec![87, 88]);
+    assert_eq!(state.applied_this_run, vec![87, 88]);
 }
 
 async fn run_schema_manifest_case(test_name: &str, case: SchemaManifestCase) {
     let database = open_postgres(test_name, "DATABASE").await;
-    apply_baseline(&database).await;
+    apply_postgres_migrations(&database).await;
 
     match case {
         SchemaManifestCase::Parity => {
-            let report = validate_live_schema(&database)
-                .await
-                .expect("PostgreSQL v87 schema matches the embedded manifest");
-            assert_eq!(report.schema_version, 87);
-            assert_eq!(report.tables, 83);
-            assert_eq!(report.columns, 902);
+            let report = validate_live_schema(&database).await.expect(
+                "PostgreSQL v88 schema matches the shared manifest and coordination tables",
+            );
+            assert_eq!(report.schema_version, 88);
+            assert_eq!(report.tables, 90);
+            assert_eq!(report.columns, 941);
+            assert_eq!(report.unique_constraints, 16);
             assert_eq!(report.checks, 260);
-            assert_eq!(report.indexes, 135);
+            assert_eq!(report.indexes, 143);
             assert_eq!(report.foreign_keys, 61);
             assert_eq!(report.triggers, 42);
         }

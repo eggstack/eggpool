@@ -4,6 +4,7 @@ mod claim;
 mod eligibility;
 mod fairness;
 mod router;
+mod visibility;
 
 pub use claim::{ClaimError, ClaimTransition, SelectionClaim, SelectionSnapshot};
 pub use eligibility::{
@@ -15,3 +16,4 @@ pub use fairness::{
     FairnessRandom, FairnessRotor,
 };
 pub use router::{DurableHealth, RoutingDecisionTrace, RoutingRouter};
+pub(crate) use visibility::SharedVisibility;

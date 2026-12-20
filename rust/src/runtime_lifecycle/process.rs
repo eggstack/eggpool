@@ -48,6 +48,7 @@ pub struct ProcessRuntime {
     startup_recovery_report: Arc<Mutex<Option<StartupRecoveryReport>>>,
     retention_status: Arc<RetentionStatusStore>,
     diagnostics: Arc<Mutex<RuntimeDiagnosticState>>,
+    coordination: Arc<Mutex<Option<Arc<crate::coordination::SharedCoordination>>>>,
 }
 
 impl Clone for ProcessRuntime {
@@ -67,6 +68,7 @@ impl Clone for ProcessRuntime {
             startup_recovery_report: Arc::clone(&self.startup_recovery_report),
             retention_status: Arc::clone(&self.retention_status),
             diagnostics: Arc::clone(&self.diagnostics),
+            coordination: Arc::clone(&self.coordination),
         }
     }
 }
@@ -127,6 +129,7 @@ impl ProcessRuntime {
             startup_recovery_report: Arc::new(Mutex::new(None)),
             retention_status,
             diagnostics: Arc::new(Mutex::new(RuntimeDiagnosticState::default())),
+            coordination: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -176,6 +179,51 @@ impl ProcessRuntime {
 
     pub fn database(&self) -> Database {
         self.database.clone()
+    }
+
+    /// The shared coordination handle selected for this process, or `None` in
+    /// single mode (and before multi-mode startup installs it).
+    pub(crate) fn coordination(&self) -> Option<Arc<crate::coordination::SharedCoordination>> {
+        self.coordination
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Install shared coordination in multi mode. Single mode retains the
+    /// process-local limiters and performs no coordination startup.
+    pub(crate) async fn start_coordination(
+        &self,
+        config: &Config,
+    ) -> Result<(), crate::coordination::CoordinationError> {
+        if config.resolved_cluster_mode() != crate::config::ClusterMode::Multi {
+            tracing::info!(
+                cluster_mode = "single",
+                backend = ?self.database.backend(),
+                coordination = false,
+                "cluster coordination mode selected"
+            );
+            return Ok(());
+        }
+        let coordination =
+            crate::coordination::SharedCoordination::start(self.database.clone()).await?;
+        let schema_version = crate::db::MigrationRunner::postgres_migrations()
+            .last()
+            .map_or(0, |migration| migration.version);
+        tracing::info!(
+            cluster_mode = "multi",
+            node_id = coordination.node_id(),
+            backend = "postgres",
+            schema_version,
+            coordination = true,
+            "shared cluster coordination started"
+        );
+        *self
+            .coordination
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&coordination));
+        self.task_supervisor.set_coordination(Some(coordination));
+        Ok(())
     }
 
     pub fn model_router_affinity(&self) -> Arc<ModelRouterAffinity> {

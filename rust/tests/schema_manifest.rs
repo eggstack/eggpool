@@ -38,11 +38,22 @@ async fn embedded_manifest_matches_v87_sqlite_schema() {
 
     let manifest = SchemaManifest::embedded().expect("embedded manifest parses");
     assert_eq!(manifest.schema_version, 87);
-    assert!(
+    assert_eq!(manifest.tables.len(), 90);
+    assert_eq!(
         manifest
             .tables
             .iter()
-            .all(|table| table.scope == BackendScope::Shared)
+            .filter(|table| table.scope == BackendScope::Shared)
+            .count(),
+        83
+    );
+    assert_eq!(
+        manifest
+            .tables
+            .iter()
+            .filter(|table| table.scope == BackendScope::PostgreSql)
+            .count(),
+        7
     );
     assert!(
         manifest

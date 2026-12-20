@@ -178,6 +178,17 @@ the durable tables. A restart therefore observes the persisted backoff and quara
 because generation build hydrated them into the in-memory state, not because readiness
 reads them.
 
+## Shared visibility in multi mode
+
+Each generation keeps node-local health/quarantine and quota projections, but
+multi-mode routers check PostgreSQL visibility revisions before using them.
+During admissions, revision checks occur no more often than once every five
+seconds, and a complete durable refresh is forced when 30 seconds have elapsed,
+so scoring is boundedly stale rather than synchronously replicated. A revision
+or hydration failure fails admission with the existing coordination-unavailable
+path; it does not route on the stale projection. Shared hard-quota admission uses transactional reservations, not
+this advisory scoring refresh (see [Routing](deep-dive-routing.md)).
+
 ## Invariants
 
 - Model-scoped failures never advance the account circuit; transport/auth failures never

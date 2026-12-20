@@ -22,14 +22,14 @@ adapts the response, and converges durable state.
   extractor: it acquires a `GenerationLease`, reads the live
   `server.max_request_body_bytes`, and enforces it while the body streams.
   `is_inference_path()` covers exactly the four public inference routes.
-- The same middleware consults the process-local short-window fairness
-  limiter after authentication and generation acquisition but before reading
-  the body or reserving durable user/global budget. It keys buckets by
-  authenticated user ID, shares allowance across that user's credentials,
-  applies optional per-principal/global 60-second token buckets, and bounds
-  retained principal state. It never queues, writes SQLite, or changes
-  provider routing. State resets on restart; absent rules allocate no bucket.
-  Throttles are 429 with `Retry-After` and
+- The same middleware applies the short-window fairness policy after
+  authentication and generation acquisition but before reading the body or
+  reserving durable user/global budget. It keys buckets by authenticated user
+  ID, shares allowance across credentials, supports per-principal/global
+  60-second buckets, and bounds retained principal state. Single mode uses the
+  process-local limiter; multi mode uses PostgreSQL shared buckets and fails
+  closed if coordination is unavailable. It never queues or changes provider
+  routing. Throttles are 429 with `Retry-After` and
   `short_window_rate_limited`; successful admissions expose bounded remaining
   allowance headers.
 - The effective rates are resolved once, in
@@ -44,10 +44,13 @@ adapts the response, and converges durable state.
   `local` or inherited posture resolves exactly the rates it resolved before.
 - Declared `Content-Length` above the live limit is rejected before polling
   (413); malformed `Content-Length` is 400. A 32 KiB initial
-  `RawBodyReservation` is taken against `effective_ceiling()` =
-  `max(64 MiB, live limit)` capped at 256 MiB (`request/resource_budget.rs`);
-  actual bytes grow the reservation (`try_grow`) so lying declarations cannot
-  under-reserve. Exhaustion is 429 with `Retry-After: 1`, not 503.
+  `RawBodyReservation` is taken against the node-local aggregate
+  `effective_ceiling()` = `max(64 MiB, live limit)` capped at 256 MiB
+  (`request/resource_budget.rs`); actual bytes grow the reservation so lying
+  declarations cannot under-reserve. In multi mode the declared-public
+  per-principal raw-body reservation is also shared through PostgreSQL; the
+  aggregate memory guard remains per node. Exhaustion is 429 with
+  `Retry-After: 1`, and coordination failures fail closed.
 - `authenticate`/`requires_auth` enforce constant-time `Bearer`/`x-api-key`
   auth; `/api/integrations/*`, `/api/stats/runtime`, `/api/stats/update`,
   `/api/status`, and all `/v1/*` stay authenticated.

@@ -784,6 +784,7 @@ async fn open_operational_database(
 
 async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
+    let cluster_mode = config.resolved_cluster_mode();
     let database = open_operational_database(&config, false).await?;
     match command {
         crate::cli::UsersCommand::EnableManaged(args) => {
@@ -1111,6 +1112,7 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                             secret: &secret,
                             config_path: path,
                             env_path: &env_path,
+                            cluster_mode,
                             require_self_service: false,
                         },
                     )
@@ -1170,6 +1172,7 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                             secret: "",
                             config_path: path,
                             env_path: &env_path,
+                            cluster_mode,
                             require_self_service: false,
                         },
                     )
@@ -3329,9 +3332,10 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         }
     };
     println!(
-        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Enabled accounts: {enabled_accounts} of {total_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {database_mode}\n  Retired keys: {retired_keys}\n  Content digest: {}",
+        "Configuration loaded successfully from {}\n  Deployment profile: {}\n  Cluster mode: {}\n  Capacity posture: {} ({})\n  Listener: {listener_mode}\n  Enabled accounts: {enabled_accounts} of {total_accounts}\n  Public site: {public_site_mode}\n  Model-info sources: {model_info_sources}\n  Registration: {registration_mode}\n  Email: {email_mode}\n  Billing: {billing_mode}\n  Accounting: {accounting_mode}\n  Payments: {payments_mode}\n  Server: {}:{}\n  Accounts: {}\n  Database: {database_mode}\n  Retired keys: {retired_keys}\n  Content digest: {}",
         path.display(),
         config.deployment_profile().as_str(),
+        config.resolved_cluster_mode().as_str(),
         capacity.posture.as_str(),
         capacity.declaration.as_str(),
         config.server.host,
