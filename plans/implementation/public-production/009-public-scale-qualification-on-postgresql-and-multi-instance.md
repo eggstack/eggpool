@@ -34,9 +34,9 @@ The milestone records evidence and binding limits on representative Linux hardwa
 
 ## 2. Why this milestone is blocked
 
-Hard dependencies: `public-production` M007 must close (multi-instance serving over shared PostgreSQL) and `public-production` M008 must close (pending-request convergence at high concurrency). At this baseline `public-production` M007 is blocked on `public-production` M006 and ADR-0043 acceptance, and `public-production` M008 is ready but not closed. A run that measures a multi-instance fleet cannot begin meaningfully until the shared coordination and task leadership exist, and a run whose correctness assertions tolerate stranded pending reservations cannot distinguish a capacity result from the known convergence defect.
+Hard dependencies: `public-production` M008 must close (pending-request convergence at high concurrency). `public-production` M007 is closed through `plans/closure/public-production/007-status.md`, and `public-production` M006 and ADR-0043 are complete. At this baseline `public-production` M008 is conditionally closed with its Linux paced-stream condition still open. A run whose correctness assertions tolerate stranded pending reservations cannot distinguish a capacity result from the known convergence defect, and a public-scale run still needs representative Linux hardware and a real PostgreSQL service.
 
-Operational dependencies: representative Linux hardware and a real PostgreSQL service. A virtualized developer host can supply functional evidence only; it cannot support a public serving-envelope claim. `public-deployment` M008 package D is also blocked on Linux hardware, and `scripts/qualification_sbc.py` is the physical-SBC runner, not a server/PostgreSQL runner. The qualification runner and matrix are therefore designed here but cannot produce the closure evidence until the hard dependencies close and an appropriate host and database service are available.
+Operational dependencies: representative Linux hardware and a real PostgreSQL service. A virtualized developer host can supply functional evidence only; it cannot support a public serving-envelope claim. `public-deployment` M008 package D is also blocked on Linux hardware, and `scripts/qualification_sbc.py` is the physical-SBC runner, not a server/PostgreSQL runner. The qualification runner and matrix are therefore designed here but cannot produce the closure evidence until the hard dependency closes and an appropriate host and database service are available.
 
 ## 3. Current implementation evidence
 
@@ -226,7 +226,7 @@ Also run the qualification runner's own `--help` and the exact matrix invocation
 
 Stop and report rather than improvise when:
 
-- `public-production` M007 or `public-production` M008 has not closed, or `public-production` M006 or ADR-0043 is incomplete; do not qualify a missing multi-instance/fixed-convergence system.
+- `public-production` M008 has not fully closed, or `public-production` M006 or ADR-0043 is incomplete; do not qualify a missing fixed-convergence system.
 - representative Linux hardware or a PostgreSQL service is unavailable; do not present a virtualized host or loopback SQLite run as public-scale qualification.
 - a run requires a runtime flavour, transport ceiling, provider fan-in, admission default, rate default, or request-path change; write a separate ADR with a paired comparison under ADR-0039/ADR-0040 instead.
 - the solution would add a second routing/coordinator core, a qualification-only server path, a new coordination service, cross-node stream forwarding, or a SQLite fallback; do not build it into qualification tooling.
