@@ -53,6 +53,10 @@ pub enum BackupError {
     Timeout,
     #[error("restore failed and the original state was retained")]
     RestoreRollback,
+    #[error(
+        "SQLite-only backup is unavailable under the PostgreSQL backend; use PostgreSQL backup/PITR"
+    )]
+    SqliteOnlyBackend,
 }
 
 impl From<io::Error> for BackupError {
@@ -129,6 +133,9 @@ impl BackupService {
     /// The 60-second create budget covers preflight, snapshot validation, and
     /// archive assembly; backup_to retains its own existing 60-second bound.
     pub async fn create(&self, database: &Database) -> Result<BackupResult, BackupError> {
+        if database.backend() != crate::db::BackendKind::Sqlite {
+            return Err(BackupError::SqliteOnlyBackend);
+        }
         let started = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut cancellation = CancellationGuard::new(Arc::clone(&cancelled));

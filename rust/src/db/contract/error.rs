@@ -3,6 +3,7 @@ use tokio_rusqlite::rusqlite::Error as SqliteError;
 use tokio_rusqlite::rusqlite::ffi;
 
 use crate::db::DatabaseError;
+use crate::db::sql;
 
 use super::PersistenceCapability;
 
@@ -103,6 +104,66 @@ impl PersistenceError {
             DatabaseError::WorkerClosed => Self::Unavailable {
                 operation: "worker".to_owned(),
                 detail: "database worker semaphore closed".to_owned(),
+            },
+            DatabaseError::Query { operation, source } => Self::from_sql_error(operation, *source),
+            DatabaseError::BackendBusy {
+                operation,
+                busy_timeout_ms,
+                detail,
+            } => Self::Busy {
+                operation,
+                busy_timeout_ms,
+                detail,
+            },
+            DatabaseError::Unavailable { operation, detail } => {
+                Self::Unavailable { operation, detail }
+            }
+            DatabaseError::UnsupportedCapability { capability } => {
+                if capability == "sqlite maintenance" {
+                    Self::UnsupportedCapability {
+                        capability: PersistenceCapability::SqliteMaintenance,
+                    }
+                } else {
+                    Self::Unavailable {
+                        operation: "capability".to_owned(),
+                        detail: format!(
+                            "backend does not support required capability: {capability}"
+                        ),
+                    }
+                }
+            }
+            DatabaseError::Configuration { detail } => Self::Unavailable {
+                operation: "configuration".to_owned(),
+                detail,
+            },
+            DatabaseError::MigrationFailed { detail } => Self::Migration { detail },
+        }
+    }
+
+    /// Translate a neutral SQL failure into the persistence taxonomy.
+    pub fn from_sql_error(operation: String, error: sql::Error) -> Self {
+        match error {
+            sql::Error::Closed => Self::Closed,
+            sql::Error::ReadOnly => Self::ReadOnly,
+            sql::Error::Busy { detail, .. } => Self::Busy {
+                operation,
+                busy_timeout_ms: 0,
+                detail,
+            },
+            sql::Error::Unavailable { detail } => Self::Unavailable { operation, detail },
+            sql::Error::Constraint {
+                detail,
+                conflict: true,
+                ..
+            } => Self::Conflict { operation, detail },
+            sql::Error::Constraint {
+                detail,
+                conflict: false,
+                ..
+            } => Self::Constraint { operation, detail },
+            other => Self::Backend {
+                operation,
+                source: Box::new(other),
             },
         }
     }

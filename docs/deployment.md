@@ -365,6 +365,53 @@ The console's runtime page states how many rows the last tick retired, how old
 the oldest retained request is, and whether the tick stopped on a bound (its
 row target or the time budget) rather than on an empty eligible set.
 
+## PostgreSQL backend (single-node public deployments)
+
+`[database].backend = "postgres"` runs a single-node public instance over the
+shared persistence contract. It requires the compiled `postgres` feature, which
+is on by default; a `--no-default-features` build rejects the setting with a
+typed error. It adds no multi-instance coordination, cluster mode, or leadership
+protocol.
+
+```toml
+[database]
+backend = "postgres"
+url_env = "EGGPOOL_DATABASE_URL"
+pool_max_connections = 16
+```
+
+`url_env` names the environment variable holding the connection URL; the URL
+itself never belongs in `config.toml`, and `eggpool check-config` prints only
+the variable name and pool size. Put the URL in the service environment or its
+protected environment file. The pool is bounded to 1–64 connections (default
+8); a saturated pool or unreachable server fails closed with a typed error
+after five seconds. PostgreSQL never falls back to SQLite and never creates a
+SQLite file. Migrations run at startup or with `eggpool migrate`: the runtime
+applies the generated v87 baseline once under an advisory lock and validates the
+ledger checksums, and a binary meeting an unknown newer ledger fails closed.
+There is no automatic SQLite import or dual write, so switching backends starts
+from an empty PostgreSQL database and moves no data.
+
+The PostgreSQL client uses pure-Rust TLS (rustls with ring and the bundled
+WebPKI roots; no OpenSSL). A TCP server must present a certificate chaining to
+that root set; a private CA is not trusted by this build. A local server
+reached over a Unix socket may disable TLS with `sslmode=disable` in the URL.
+Create the database and its `public` schema ahead of time under a dedicated
+role; the runtime never creates a database or role. Run `eggpool migrate` as
+that owner before serving, or let the owner role apply the schema at first
+start, and restrict the runtime role to connect, schema usage, table DML, and
+the compatibility functions it calls. Certificate renewal, TLS termination,
+role passwords, and the database firewall are your responsibility.
+
+PostgreSQL backup, restore, and point-in-time recovery are operator-owned
+(`pg_dump`, base backups with WAL archiving, or your provider's snapshot/PITR
+tooling). Under PostgreSQL, `[backup]` and the SQLite maintenance settings
+are inert with one bounded startup notice; `eggpool backup`, `eggpool
+recover`, `eggpool vacuum`, `eggpool deploy backup-cron`, the checkpoint
+task, and automatic backups refuse or disable without opening or creating a
+SQLite file. The SQLite-only steps in this guide do not apply to a PostgreSQL
+instance; see the [Backup and Restore guide](backup-restore.md).
+
 ## Public site
 
 Under an operator-public deployment profile, EggPool serves eight fixed stored public pages: the

@@ -24,10 +24,15 @@ max_connections = 16
 max_keepalive = 4
 
 [database]
+# "sqlite" (default for SBC/local) or "postgres" (single-node public
+# deployment, requires the compiled `postgres` feature).
+backend = "sqlite"
 path = "usage.sqlite3"
 busy_timeout_ms = 10000
 wal = true
 synchronous = "NORMAL"
+pool_max_connections = 8
+# url_env = "EGGPOOL_DATABASE_URL"
 # One read/write SQLite connection behind one serialized gate, with one
 # worker. The console's runtime page reports that as the "Stats DB" card.
 # Bound WAL file size after checkpoints to 64 MiB.  Constrains

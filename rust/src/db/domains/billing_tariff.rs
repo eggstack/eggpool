@@ -1,6 +1,7 @@
 //! Append-only operator tariff revisions and admission snapshot reads.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::params;
+use crate::db::sql::params;
 
 use crate::billing::BillingError;
 use crate::billing::tariff::validate_price;
@@ -67,13 +68,13 @@ pub const fn billing_tariff_operation_spec(operation: BillingTariffOperation) ->
 /// machine-readable listing names the same paths the operator's catalog does.
 pub async fn catalog_pairs(database: &Database) -> Result<Vec<(String, String)>, BillingError> {
     Ok(database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT model_id, provider_id FROM provider_model_metadata
              ORDER BY model_id, provider_id",
             )?;
             let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map(sql::params![], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -100,10 +101,10 @@ pub async fn export_listing_jsonl(database: &Database) -> Result<String, Billing
 
 pub async fn list(database: &Database) -> Result<(i64, Vec<TariffPrice>), BillingError> {
     Ok(database
-        .call(|connection| {
+        .sql_call(|connection| {
             let revision: i64 = connection.query_row(
                 "SELECT revision FROM billing_tariff_state WHERE id = 1",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )?;
             let mut statement = connection.prepare(
@@ -145,32 +146,36 @@ pub async fn set_path(
         return Err(BillingError::InvalidTariff);
     }
     let actor_id = actor_id.to_owned();
-    Ok(database.with_transaction(move |connection| {
+    Ok(database.sql_transaction(move |connection| {
+        let lock = connection.row_lock_clause();
+        let revision_query = format!(
+            "SELECT revision FROM billing_tariff_state WHERE id = 1{lock}"
+        );
         let current: i64 = connection.query_row(
-            "SELECT revision FROM billing_tariff_state WHERE id = 1", [], |row| row.get(0),
+            &revision_query, sql::params![], |row| row.get(0),
         )?;
-        let next = current.checked_add(1).ok_or(tokio_rusqlite::rusqlite::Error::InvalidQuery)?;
+        let next = current.checked_add(1).ok_or(sql::Error::InvalidQuery)?;
         let existing_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM billing_tariff_revisions WHERE revision = ?1 AND NOT (provider_id = ?2 AND model_id = ?3)",
             params![current, price.provider_id, price.model_id], |row| row.get(0),
         )?;
         if existing_count >= MAX_TARIFF_PATHS as i64 {
-            return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+            return Err(sql::Error::InvalidQuery);
         }
         let changed = connection.execute(
-            "UPDATE billing_tariff_state SET revision = ?1, updated_at = CURRENT_TIMESTAMP, updated_by = ?2
+            "UPDATE billing_tariff_state SET revision = ?1, updated_at = datetime('now'), updated_by = ?2
              WHERE id = 1 AND revision = ?3",
             params![next, actor_id, current],
         )?;
         if changed != 1 {
-            return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+            return Err(sql::Error::InvalidQuery);
         }
         connection.execute(
             "INSERT INTO billing_tariff_revisions
              (revision, provider_id, model_id, input_price, output_price, cache_read_price,
               cache_write_price, free, created_at)
              SELECT ?1, provider_id, model_id, input_price, output_price, cache_read_price,
-                    cache_write_price, free, CURRENT_TIMESTAMP
+                    cache_write_price, free, datetime('now')
              FROM billing_tariff_revisions WHERE revision = ?2
                AND NOT (provider_id = ?3 AND model_id = ?4)",
             params![next, current, price.provider_id, price.model_id],
@@ -179,13 +184,13 @@ pub async fn set_path(
             "INSERT INTO billing_tariff_revisions
              (revision, provider_id, model_id, input_price, output_price, cache_read_price,
               cache_write_price, free, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))",
             params![next, price.provider_id, price.model_id, price.input_price, price.output_price,
                 price.cache_read_price, price.cache_write_price, i64::from(price.free)],
         )?;
         connection.execute(
             "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-             VALUES (?1, 'billing_tariff_update', 'billing_tariff_revision', ?2, CURRENT_TIMESTAMP)",
+             VALUES (?1, 'billing_tariff_update', 'billing_tariff_revision', ?2, datetime('now'))",
             params![actor_id, next.to_string()],
         )?;
         Ok(next)

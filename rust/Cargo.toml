@@ -18,7 +18,11 @@ members = [
 ]
 
 [features]
-default = ["ssh"]
+default = ["ssh", "postgres"]
+# Additive compiled PostgreSQL backend capability.  A build without it,
+# including --no-default-features, still compiles and refuses
+# [database].backend = "postgres" with a typed configuration error.
+postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls"]
 # Repository-only physical qualification instrumentation.  This is never
 # selected by release/package workflows and adds no dependencies.
 qualification-db-diagnostics = []
@@ -122,6 +126,14 @@ zeroize = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 tokio-rusqlite = { version = "0.8.0", features = ["bundled", "backup"] }
+# Exact-pinned PostgreSQL driver and pure-Rust TLS connector (ring provider,
+# no native OpenSSL).  The adapter owns parameter syntax and row decoding;
+# SQLite keeps its own single connection/gate/worker unchanged.
+tokio-postgres = { version = "=0.7.19", optional = true }
+tokio-postgres-rustls = { version = "=0.14.0", optional = true, default-features = false, features = [
+    "ring",
+    "webpki-roots",
+] }
 zip = { version = "9.4.1", default-features = false }
 webpki-roots = "1"
 

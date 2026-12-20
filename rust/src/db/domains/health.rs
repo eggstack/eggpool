@@ -1,6 +1,7 @@
 //! Typed durable health operations; parsing and hydration remain in health.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{self, OptionalExtension, params};
+use crate::db::sql::params;
 
 use crate::{
     db::contract::{ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec},
@@ -119,10 +120,9 @@ pub(crate) async fn read_backoffs(
     database: &Database,
     query_limit: i64,
 ) -> Result<Vec<RawBackoff>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT id,account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at FROM account_backoffs ORDER BY account_id,model_id,reason LIMIT ?1",
+                "SELECT id,account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at FROM account_backoffs ORDER BY account_id,model_id NULLS FIRST,reason LIMIT ?1",
             )?;
             statement
                 .query_map([query_limit], |row| {
@@ -150,27 +150,38 @@ pub async fn upsert_backoff(
     last_failure_at: String,
     backoff_until: Option<String>,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let reason = record.reason.as_str();
-            let existing: Option<i64> = connection
-                .query_row(
-                    "SELECT id FROM account_backoffs WHERE account_id=?1 AND model_id IS ?2 AND reason=?3",
-                    params![record.account_id, record.model_id, reason],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(id) = existing {
-                connection.execute(
-                    "UPDATE account_backoffs SET status_code=?1,error_class=?2,consecutive_failures=?3,backoff_until=?4,last_failure_at=?5,updated_at=?5 WHERE id=?6",
-                    params![record.status_code.map(i64::from), record.error_class, i64::from(record.consecutive_failures), backoff_until, last_failure_at, id],
-                )?;
+            let upsert_sql = if record.model_id.is_some() {
+                "INSERT INTO account_backoffs (account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8) \
+                 ON CONFLICT(account_id,model_id,reason) DO UPDATE SET \
+                     status_code=excluded.status_code,error_class=excluded.error_class, \
+                     consecutive_failures=excluded.consecutive_failures, \
+                     backoff_until=excluded.backoff_until,last_failure_at=excluded.last_failure_at, \
+                     updated_at=excluded.updated_at"
             } else {
-                connection.execute(
-                    "INSERT INTO account_backoffs (account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-                    params![record.account_id, record.model_id, reason, record.status_code.map(i64::from), record.error_class, i64::from(record.consecutive_failures), backoff_until, last_failure_at],
-                )?;
-            }
+                "INSERT INTO account_backoffs (account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8) \
+                 ON CONFLICT(account_id,reason) WHERE model_id IS NULL DO UPDATE SET \
+                     status_code=excluded.status_code,error_class=excluded.error_class, \
+                     consecutive_failures=excluded.consecutive_failures, \
+                     backoff_until=excluded.backoff_until,last_failure_at=excluded.last_failure_at, \
+                     updated_at=excluded.updated_at"
+            };
+            connection.execute(
+                upsert_sql,
+                params![
+                    record.account_id,
+                    record.model_id,
+                    reason,
+                    record.status_code.map(i64::from),
+                    record.error_class,
+                    i64::from(record.consecutive_failures),
+                    backoff_until,
+                    last_failure_at,
+                ],
+            )?;
             Ok(())
         })
         .await
@@ -183,9 +194,9 @@ pub async fn clear_backoffs(
     reason_names: Vec<String>,
 ) -> Result<usize, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let mut sql = String::from("DELETE FROM account_backoffs WHERE account_id = ?1");
-            let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(account_id)];
+            let mut values: Vec<Box<dyn sql::ToSql>> = vec![Box::new(account_id)];
             let reason_start = if let Some(model_id) = model_id {
                 sql.push_str(" AND (model_id IS NULL OR model_id = ?2)");
                 values.push(Box::new(model_id));
@@ -207,16 +218,14 @@ pub async fn clear_backoffs(
                     values.push(Box::new(reason));
                 }
             }
-            let refs: Vec<&dyn rusqlite::ToSql> =
-                values.iter().map(|value| value.as_ref()).collect();
+            let refs: Vec<&dyn sql::ToSql> = values.iter().map(|value| value.as_ref()).collect();
             connection.execute(&sql, refs.as_slice())
         })
         .await
 }
 
 pub async fn expire_backoffs(database: &Database, now: String) -> Result<usize, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             connection.execute(
                 "DELETE FROM account_backoffs WHERE backoff_until IS NOT NULL AND backoff_until <= ?1",
                 [now],
@@ -229,8 +238,7 @@ pub(crate) async fn read_quarantines(
     database: &Database,
     query_limit: i64,
 ) -> Result<Vec<RawQuarantine>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT id,provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class FROM model_quarantine ORDER BY last_observed DESC LIMIT ?1",
             )?;
@@ -245,27 +253,51 @@ pub async fn upsert_quarantine(
     database: &Database,
     entry: QuarantineWrite,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let key = &entry.key;
-            let existing: Option<i64> = connection
-                .query_row(
-                    "SELECT id FROM model_quarantine WHERE provider_id=?1 AND account_id=?2 AND canonical_model_id=?3 AND upstream_model_id IS ?4 AND upstream_protocol=?5",
-                    params![key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(id) = existing {
-                connection.execute(
-                    "UPDATE model_quarantine SET state=?1,evidence_provenance=?2,reason=?3,last_observed=?4,observation_count=?5,expiry=?6,cleared_at=?7,clear_reason=?8,last_status_code=?9,last_error_class=?10,updated_at=CURRENT_TIMESTAMP WHERE id=?11",
-                    params![entry.state.as_str(), entry.evidence_provenance.as_str(), entry.reason, entry.last_observed, i64::from(entry.observation_count), entry.expiry, entry.cleared_at, entry.clear_reason, entry.last_status_code.map(i64::from), entry.last_error_class, id],
-                )?;
+            let upsert_sql = if key.upstream_model_id.is_some() {
+                "INSERT INTO model_quarantine (provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
+                 ON CONFLICT(provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol) DO UPDATE SET \
+                     state=excluded.state,evidence_provenance=excluded.evidence_provenance, \
+                     reason=excluded.reason,last_observed=excluded.last_observed, \
+                     observation_count=excluded.observation_count,expiry=excluded.expiry, \
+                     cleared_at=excluded.cleared_at,clear_reason=excluded.clear_reason, \
+                     last_status_code=excluded.last_status_code,last_error_class=excluded.last_error_class, \
+                     updated_at=datetime('now')"
             } else {
-                connection.execute(
-                    "INSERT INTO model_quarantine (provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                    params![key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol, entry.state.as_str(), entry.evidence_provenance.as_str(), entry.reason, entry.first_observed, entry.last_observed, i64::from(entry.observation_count), entry.expiry, entry.cleared_at, entry.clear_reason, entry.last_status_code.map(i64::from), entry.last_error_class],
-                )?;
-            }
+                "INSERT INTO model_quarantine (provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
+                 ON CONFLICT(provider_id,account_id,canonical_model_id,upstream_protocol) \
+                 WHERE upstream_model_id IS NULL DO UPDATE SET \
+                     state=excluded.state,evidence_provenance=excluded.evidence_provenance, \
+                     reason=excluded.reason,last_observed=excluded.last_observed, \
+                     observation_count=excluded.observation_count,expiry=excluded.expiry, \
+                     cleared_at=excluded.cleared_at,clear_reason=excluded.clear_reason, \
+                     last_status_code=excluded.last_status_code,last_error_class=excluded.last_error_class, \
+                     updated_at=datetime('now')"
+            };
+            connection.execute(
+                upsert_sql,
+                params![
+                    key.provider_id,
+                    key.account_id,
+                    key.canonical_model_id,
+                    key.upstream_model_id,
+                    key.upstream_protocol,
+                    entry.state.as_str(),
+                    entry.evidence_provenance.as_str(),
+                    entry.reason,
+                    entry.first_observed,
+                    entry.last_observed,
+                    i64::from(entry.observation_count),
+                    entry.expiry,
+                    entry.cleared_at,
+                    entry.clear_reason,
+                    entry.last_status_code.map(i64::from),
+                    entry.last_error_class,
+                ],
+            )?;
             Ok(())
         })
         .await
@@ -277,10 +309,9 @@ pub async fn clear_quarantine(
     reason: String,
     now: String,
 ) -> Result<usize, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             connection.execute(
-                "UPDATE model_quarantine SET state='healthy',expiry=NULL,cleared_at=?1,clear_reason=?2,updated_at=CURRENT_TIMESTAMP WHERE provider_id=?3 AND account_id=?4 AND canonical_model_id=?5 AND upstream_model_id IS ?6 AND upstream_protocol=?7",
+                "UPDATE model_quarantine SET state='healthy',expiry=NULL,cleared_at=?1,clear_reason=?2,updated_at=datetime('now') WHERE provider_id=?3 AND account_id=?4 AND canonical_model_id=?5 AND upstream_model_id IS NOT DISTINCT FROM ?6 AND upstream_protocol=?7",
                 params![now, reason, key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol],
             )
         })
@@ -288,8 +319,7 @@ pub async fn clear_quarantine(
 }
 
 pub async fn expire_quarantines(database: &Database, now: String) -> Result<usize, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             connection.execute(
                 "DELETE FROM model_quarantine WHERE expiry IS NOT NULL AND expiry <= ?1 AND state IN ('suspected','quarantined')",
                 [now],
@@ -298,7 +328,7 @@ pub async fn expire_quarantines(database: &Database, now: String) -> Result<usiz
         .await
 }
 
-fn raw_quarantine_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawQuarantine> {
+fn raw_quarantine_from_row(row: &sql::Row<'_>) -> sql::Result<RawQuarantine> {
     Ok(RawQuarantine {
         id: row.get(0)?,
         provider_id: row.get(1)?,

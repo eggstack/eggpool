@@ -1,6 +1,7 @@
 //! Bounded push delivery for durable settlement records.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::params;
+use crate::db::sql::{OptionalExtension, params};
 
 pub use crate::billing::delivery::{
     BillingDeliveryClient, DELIVERY_BASE_BACKOFF, DELIVERY_MAX_AGE, DELIVERY_MAX_ATTEMPTS,
@@ -92,7 +93,7 @@ pub(crate) fn read_due(
     limit: i64,
 ) -> impl std::future::Future<Output = Result<Vec<StoredSettlement>, crate::db::DatabaseError>> + Send + '_
 {
-    database.call(move |connection| {
+    database.sql_call(move |connection| {
         let mut statement = connection.prepare(
             "SELECT s.settlement_id, s.request_id, s.user_id, s.plan_id,
                     s.plan_assignment_version, s.tariff_revision, s.input_tokens,
@@ -103,7 +104,7 @@ pub(crate) fn read_due(
                     CASE WHEN julianday('now') >= julianday(d.cycle_started_at, '+7 days') THEN 1 ELSE 0 END
              FROM billing_settlements AS s
              JOIN billing_settlement_delivery AS d USING (settlement_id)
-             WHERE d.state = 'pending' AND d.next_attempt_at <= CURRENT_TIMESTAMP
+             WHERE d.state = 'pending' AND d.next_attempt_at <= datetime('now')
              ORDER BY d.next_attempt_at, d.settlement_id LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| {
@@ -130,49 +131,73 @@ pub(crate) async fn record_result(
     row: &StoredSettlement,
     result: DeliveryClass,
 ) -> Result<(), crate::db::DatabaseError> {
-    let next_attempt = row.attempts.saturating_add(1);
-    let terminal_by_attempts = next_attempt >= DELIVERY_MAX_ATTEMPTS;
-    let cycle_expired = row.cycle_expired;
+    let expected_attempts = row.attempts;
     let settlement_id = row.settlement_id.clone();
-    database.with_transaction(move |connection| {
-        match result {
-            DeliveryClass::Delivered(reference) => {
-                connection.execute(
-                    "UPDATE billing_settlement_delivery SET state = 'delivered', attempts = attempts + 1,
-                     last_outcome = 'delivered', reference = COALESCE(?2, reference),
-                     delivered_at = CURRENT_TIMESTAMP, next_attempt_at = NULL
-                     WHERE settlement_id = ?1 AND state = 'pending'",
-                    params![settlement_id, reference],
-                )?;
+    database
+        .sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let query = format!(
+                "SELECT state, attempts,
+                    CASE WHEN julianday('now') >= julianday(cycle_started_at, '+7 days')
+                         THEN 1 ELSE 0 END
+             FROM billing_settlement_delivery WHERE settlement_id = ?1{lock}"
+            );
+            let current: Option<(String, i64, i64)> = connection
+                .query_row(&query, [&settlement_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()?;
+            let Some((state, attempts, cycle_expired)) = current else {
+                return Ok(());
+            };
+            // A due-row snapshot can be consumed by more than one worker. Only
+            // the result for the attempt count it observed may advance the row.
+            if state != "pending" || attempts != expected_attempts {
+                return Ok(());
             }
-            DeliveryClass::Terminal(reason) => {
-                connection.execute(
-                    "UPDATE billing_settlement_delivery SET state = 'failed', attempts = attempts + 1,
-                     last_outcome = ?2, next_attempt_at = NULL
-                     WHERE settlement_id = ?1 AND state = 'pending'",
-                    params![settlement_id, reason],
-                )?;
+            let next_attempt = attempts.saturating_add(1);
+            let terminal_by_attempts = next_attempt >= DELIVERY_MAX_ATTEMPTS;
+            let cycle_expired = cycle_expired != 0;
+            match result {
+                DeliveryClass::Delivered(reference) => {
+                    connection.execute(
+                        "UPDATE billing_settlement_delivery SET state = 'delivered', attempts = ?2,
+                     last_outcome = 'delivered', reference = COALESCE(?4, reference),
+                     delivered_at = datetime('now'), next_attempt_at = NULL
+                     WHERE settlement_id = ?1 AND state = 'pending' AND attempts = ?3",
+                        params![settlement_id, next_attempt, attempts, reference],
+                    )?;
+                }
+                DeliveryClass::Terminal(reason) => {
+                    connection.execute(
+                        "UPDATE billing_settlement_delivery SET state = 'failed', attempts = ?2,
+                     last_outcome = ?4, next_attempt_at = NULL
+                     WHERE settlement_id = ?1 AND state = 'pending' AND attempts = ?3",
+                        params![settlement_id, next_attempt, attempts, reason],
+                    )?;
+                }
+                DeliveryClass::Retryable(reason) if terminal_by_attempts || cycle_expired => {
+                    connection.execute(
+                        "UPDATE billing_settlement_delivery SET state = 'failed', attempts = ?2,
+                     last_outcome = ?4, next_attempt_at = NULL
+                     WHERE settlement_id = ?1 AND state = 'pending' AND attempts = ?3",
+                        params![settlement_id, next_attempt, attempts, reason],
+                    )?;
+                }
+                DeliveryClass::Retryable(reason) => {
+                    let delay =
+                        backoff(u32::try_from(next_attempt).unwrap_or(u32::MAX)).as_secs() as i64;
+                    connection.execute(
+                        "UPDATE billing_settlement_delivery SET attempts = ?2,
+                     last_outcome = ?5, next_attempt_at = datetime('now', '+' || ?4 || ' seconds')
+                     WHERE settlement_id = ?1 AND state = 'pending' AND attempts = ?3",
+                        params![settlement_id, next_attempt, attempts, delay, reason],
+                    )?;
+                }
             }
-            DeliveryClass::Retryable(reason) if terminal_by_attempts || cycle_expired => {
-                connection.execute(
-                    "UPDATE billing_settlement_delivery SET state = 'failed', attempts = attempts + 1,
-                     last_outcome = ?2, next_attempt_at = NULL
-                     WHERE settlement_id = ?1 AND state = 'pending'",
-                    params![settlement_id, reason],
-                )?;
-            }
-            DeliveryClass::Retryable(reason) => {
-                let delay = backoff(u32::try_from(next_attempt).unwrap_or(u32::MAX)).as_secs() as i64;
-                connection.execute(
-                    "UPDATE billing_settlement_delivery SET attempts = attempts + 1,
-                     last_outcome = ?2, next_attempt_at = datetime('now', '+' || ?3 || ' seconds')
-                     WHERE settlement_id = ?1 AND state = 'pending'",
-                    params![settlement_id, reason, delay],
-                )?;
-            }
-        }
-        Ok(())
-    }).await
+            Ok(())
+        })
+        .await
 }
 
 /// Deliver one bounded due batch. No SQLite transaction is held across network
@@ -202,25 +227,40 @@ pub async fn retry(
     let settlement_id = settlement_id.to_owned();
     let actor_id = actor_id.to_owned();
     Ok(database
-        .with_transaction(move |connection| {
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM billing_settlements WHERE settlement_id = ?1)",
-                [&settlement_id],
-                |row| row.get(0),
-            )?;
+        .sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let settlement_query = format!(
+                "SELECT settlement_id FROM billing_settlements WHERE settlement_id = ?1{lock}"
+            );
+            let exists = connection
+                .query_row(&settlement_query, [&settlement_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+                .is_some();
             if !exists {
                 return Ok(RetryOutcome::NotFound);
             }
-            let changed = connection.execute(
-                "UPDATE billing_settlement_delivery SET state = 'pending', attempts = 0,
-             cycle_started_at = CURRENT_TIMESTAMP, next_attempt_at = CURRENT_TIMESTAMP,
-             last_outcome = NULL, reference = NULL, delivered_at = NULL,
-             manual_retries = manual_retries + 1 WHERE settlement_id = ?1 AND state = 'failed'",
-                [&settlement_id],
-            )?;
+            let delivery_query = format!(
+                "SELECT state FROM billing_settlement_delivery WHERE settlement_id = ?1{lock}"
+            );
+            let state: Option<String> = connection
+                .query_row(&delivery_query, [&settlement_id], |row| row.get(0))
+                .optional()?;
+            let changed = if state.as_deref() == Some("failed") {
+                connection.execute(
+                    "UPDATE billing_settlement_delivery SET state = 'pending', attempts = 0,
+                 cycle_started_at = datetime('now'), next_attempt_at = datetime('now'),
+                 last_outcome = NULL, reference = NULL, delivered_at = NULL,
+                 manual_retries = manual_retries + 1 WHERE settlement_id = ?1 AND state = 'failed'",
+                    [&settlement_id],
+                )?
+            } else {
+                0
+            };
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
-             VALUES (?1, 'billing_settlement_retry', 'billing_settlement', ?2, CURRENT_TIMESTAMP)",
+             VALUES (?1, 'billing_settlement_retry', 'billing_settlement', ?2, datetime('now'))",
                 params![actor_id, settlement_id],
             )?;
             Ok(if changed == 1 {
@@ -234,11 +274,11 @@ pub async fn retry(
 
 pub async fn delivery_counts(database: &Database) -> Result<(i64, i64, i64), BillingError> {
     Ok(database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.query_row(
                 "SELECT COALESCE(SUM(state = 'pending'), 0), COALESCE(SUM(state = 'delivered'), 0),
                     COALESCE(SUM(state = 'failed'), 0) FROM billing_settlement_delivery",
-                [],
+                sql::params![],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
         })
@@ -266,7 +306,7 @@ pub async fn list_settlements(
     limit: u32,
 ) -> Result<Vec<SettlementAdminRow>, BillingError> {
     let limit = i64::from(limit.clamp(1, 200));
-    Ok(database.call(move |connection| {
+    Ok(database.sql_call(move |connection| {
         let mut statement = connection.prepare(
             "SELECT s.settlement_id, s.request_id, s.user_id, s.amount_microdollars,
                     s.free, s.created_at, d.state, d.attempts, d.last_outcome, d.reference, d.delivered_at
@@ -286,14 +326,14 @@ pub async fn list_settlements(
 /// Count completed logical requests without a settlement in the fixed seven-day window.
 pub async fn unbillable_request_count(database: &Database) -> Result<i64, BillingError> {
     Ok(database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.query_row(
                 "SELECT COUNT(*) FROM requests AS r
          LEFT JOIN billing_settlements AS s ON s.request_id = r.proxy_request_id
          WHERE r.status = 'completed' AND r.request_kind = 'logical'
            AND r.tariff_revision IS NOT NULL
            AND r.started_at >= datetime('now', '-7 days') AND s.settlement_id IS NULL",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )
         })
@@ -318,7 +358,7 @@ pub async fn export_jsonl_range(
     let since_check = since.clone();
     let until_check = until.clone();
     let valid_range = database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection.query_row(
                 "SELECT CASE WHEN (?1 IS NULL OR julianday(?1) IS NOT NULL)
                      AND (?2 IS NULL OR julianday(?2) IS NOT NULL)
@@ -333,7 +373,7 @@ pub async fn export_jsonl_range(
     if !valid_range {
         return Err(BillingError::InvalidExportRange);
     }
-    let rows = database.call(move |connection| {
+    let rows = database.sql_call(move |connection| {
         let mut statement = connection.prepare(
             "SELECT s.settlement_id, s.request_id, s.user_id, s.plan_id, s.plan_assignment_version,
                     s.tariff_revision, s.input_tokens, s.output_tokens, s.cache_read_tokens,

@@ -1,5 +1,155 @@
 {
   "schema_version": 87,
+  "seed_rows": [
+    {
+      "table": "billing_tariff_state",
+      "columns": [
+        "id",
+        "revision",
+        "updated_at",
+        "updated_by"
+      ],
+      "rows": [
+        [
+          1,
+          0,
+          {
+            "expression": "current_timestamp"
+          },
+          null
+        ]
+      ]
+    },
+    {
+      "table": "models",
+      "columns": [
+        "model_id",
+        "display_name",
+        "protocol",
+        "resolution_status",
+        "provider_id"
+      ],
+      "rows": [
+        [
+          "__deprecated__",
+          "Deprecated models",
+          "openai",
+          "resolved",
+          "opencode-go"
+        ]
+      ]
+    },
+    {
+      "table": "personal_upstream_grants",
+      "columns": [
+        "scope",
+        "user_id",
+        "effect"
+      ],
+      "rows": [
+        [
+          "instance",
+          "",
+          "deny"
+        ]
+      ]
+    },
+    {
+      "table": "policy_state",
+      "columns": [
+        "singleton",
+        "revision"
+      ],
+      "rows": [
+        [
+          1,
+          1
+        ]
+      ]
+    },
+    {
+      "table": "providers",
+      "columns": [
+        "provider_id",
+        "base_url",
+        "protocols"
+      ],
+      "rows": [
+        [
+          "opencode-go",
+          "https://opencode.ai/zen/go/v1",
+          "[\"openai\", \"anthropic\"]"
+        ]
+      ]
+    },
+    {
+      "table": "public_site_pages",
+      "columns": [
+        "slug"
+      ],
+      "rows": [
+        [
+          "home"
+        ],
+        [
+          "stats"
+        ],
+        [
+          "pricing"
+        ],
+        [
+          "about"
+        ],
+        [
+          "faq"
+        ],
+        [
+          "terms"
+        ],
+        [
+          "privacy"
+        ],
+        [
+          "quickstart"
+        ]
+      ]
+    },
+    {
+      "table": "public_site_state",
+      "columns": [
+        "singleton"
+      ],
+      "rows": [
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "table": "routing_policy_state",
+      "columns": [
+        "singleton"
+      ],
+      "rows": [
+        [
+          1
+        ]
+      ]
+    },
+    {
+      "table": "user_access_state",
+      "columns": [
+        "singleton",
+        "state"
+      ],
+      "rows": [
+        [
+          1,
+          "legacy_unmigrated"
+        ]
+      ]
+    }
+  ],
   "tables": [
     {
       "name": "_migrations",

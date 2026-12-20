@@ -111,7 +111,7 @@ def test_the_pricing_page_publishes_cards_and_rates():
     assert "crate::db::domains::public_read_models::published_page_inputs(" in published
     operation = _function_body(_source(PUBLIC_READ_MODELS), "published_page_inputs")
     assert "read_public_rates_on_connection(connection)" in operation
-    assert operation.count(".call(") == 1
+    assert operation.count(".sql_call(") == 1
     assert "render_plan_cards" in pricing and "render_rate_table" in pricing
     cards = _function_body(surface, "render_plan_cards")
     assert "site-plan" in cards

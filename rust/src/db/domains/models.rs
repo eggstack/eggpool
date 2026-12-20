@@ -1,6 +1,7 @@
 //! Typed model reads; SQL and SQLite row mapping stay in this adapter.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
 use crate::db::types::Model;
@@ -42,7 +43,7 @@ impl ModelRepository {
     pub async fn list(&self, provider_id: Option<&str>) -> Result<Vec<Model>, DatabaseError> {
         let provider_id = provider_id.map(str::to_owned);
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let mut statement = connection.prepare(
                     "SELECT model_id, display_name, protocol, provider_id, resolution_status\n\
                  FROM models\n\
@@ -64,7 +65,7 @@ impl ModelRepository {
         let model_id = model_id.to_owned();
         let provider_id = provider_id.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 connection
                     .query_row(
                         "SELECT model_id, display_name, protocol, provider_id, resolution_status\n\
@@ -78,9 +79,7 @@ impl ModelRepository {
     }
 }
 
-fn model_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<Model> {
+fn model_from_row(row: &sql::Row<'_>) -> sql::Result<Model> {
     Ok(Model {
         model_id: row.get(0)?,
         display_name: row.get(1)?,

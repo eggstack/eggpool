@@ -1,6 +1,7 @@
 //! Runtime lifecycle startup/recovery persistence.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::params;
+use crate::db::sql::params;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -37,13 +38,13 @@ pub const fn lifecycle_operation_spec(operation: LifecycleOperation) -> Operatio
 
 pub(crate) async fn affected_accounts(database: &Database) -> Result<i64, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.query_row(
                 "SELECT COUNT(DISTINCT account_id) FROM (\
                 SELECT account_id FROM requests WHERE status = 'pending'\
                 UNION SELECT account_id FROM reservations WHERE status = 'active'\
              )",
-                [],
+                sql::params![],
                 |row| row.get::<_, i64>(0),
             )
         })
@@ -54,8 +55,7 @@ pub(crate) async fn record_crash_recovery(
     database: &Database,
     details: String,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             connection.execute(
                 "INSERT INTO operational_events (event_type, details_json) VALUES ('crash_recovery', ?1)",
                 params![details],

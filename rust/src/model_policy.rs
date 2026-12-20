@@ -793,7 +793,7 @@ impl ModelPolicyService {
         let key = user_id.to_owned();
         let revision = self
             .database
-            .call(|connection| read_revision(connection))
+            .sql_call(|connection| read_revision(connection))
             .await?;
         if let Some(snapshot) = self.cached_snapshot(&key, revision) {
             return Ok(snapshot);

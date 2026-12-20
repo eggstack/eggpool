@@ -1,7 +1,8 @@
 //! Typed user-budget and reservation persistence.
 //! Budget arithmetic remains in crate::user_budget; this module owns SQL, row mapping, and command bodies.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::Database;
 use crate::db::contract::{
@@ -11,22 +12,21 @@ use crate::user_budget::*;
 
 const WEEK_SECONDS: i64 = 604_800;
 const PERSIST_USER_PERIOD: &str =
-    "INSERT INTO user_budget_periods(user_id, window, period_start, period_end)
+    "INSERT INTO user_budget_periods(user_id, \"window\", period_start, period_end)
                  VALUES (?1, ?2, ?3, datetime(?3, '+' || ?4 || ' seconds'))
-                 ON CONFLICT(user_id, window) DO UPDATE SET
+                 ON CONFLICT(user_id, \"window\") DO UPDATE SET
                      period_start = excluded.period_start,
                      period_end = excluded.period_end
                  WHERE excluded.period_start > user_budget_periods.period_start";
 const PERSIST_INSTANCE_PERIOD: &str =
-    "INSERT INTO instance_budget_periods(window, period_start, period_end)
+    "INSERT INTO instance_budget_periods(\"window\", period_start, period_end)
                  VALUES (?1, ?2, datetime(?2, '+' || ?3 || ' seconds'))
-                 ON CONFLICT(window) DO UPDATE SET
+                 ON CONFLICT(\"window\") DO UPDATE SET
                      period_start = excluded.period_start,
                      period_end = excluded.period_end
                  WHERE excluded.period_start > instance_budget_periods.period_start";
 const NEXT_WEEK_BOUNDARY: &str =
-    "SELECT datetime(?1, '+' || ((CAST((julianday(?2) - julianday(?1)) * 86400 / ?3
-                             AS INTEGER) + 1) * ?3) || ' seconds')";
+    "SELECT datetime(?1, '+' || ((((unixepoch(?2) - unixepoch(?1)) / ?3) + 1) * ?3) || ' seconds')";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserBudgetOperation {
@@ -244,34 +244,40 @@ impl UserBudgetService {
         let window = window.as_str().to_owned();
         let enforcement = limits.enforcement.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
-        let outcome = self.database
-            .with_transaction(move |connection| {
-                let actor = if let Some(fence) = browser_admin_session.as_ref() {
+        let outcome = self.database.sql_transaction(move |connection| {
+                let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
-                    connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                        [&actor_id],
-                        |row| row.get(0),
-                    )?
+                    true
                 };
+                let actor_lock = connection.row_lock_clause();
+                let actor_query = format!(
+                    "SELECT id FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active'{actor_lock}"
+                );
+                let actor = actor_authorized
+                    && connection
+                        .query_row(&actor_query, [&actor_id], |row| row.get::<_, String>(0))
+                        .optional()?
+                        .is_some();
                 if !actor {
                     return Ok(MutationResult::ActorNotAdmin);
                 }
-                let user_exists: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                    [&user_id],
-                    |row| row.get(0),
-                )?;
-                if !user_exists {
+                let user_lock = connection.row_lock_clause();
+                let user_query = format!(
+                    "SELECT id FROM users WHERE id = ?1 AND state = 'active'{user_lock}"
+                );
+                let user_exists = connection
+                    .query_row(&user_query, [&user_id], |row| row.get::<_, String>(0))
+                    .optional()?;
+                if user_exists.is_none() {
                     return Ok(MutationResult::UserUnavailable);
                 }
                 connection.execute(
                     "INSERT INTO user_budget_rules(
-                        user_id, model_id, window, max_requests, max_tokens,
+                        user_id, model_id, \"window\", max_requests, max_tokens,
                         max_microdollars, max_concurrent, enforcement, updated_by, source)
                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'adhoc')
-                      ON CONFLICT(user_id, ifnull(model_id, ''), window, source) DO UPDATE SET
+                      ON CONFLICT(user_id, ifnull(model_id, ''), \"window\", source) DO UPDATE SET
                          max_requests = excluded.max_requests,
                          max_tokens = excluded.max_tokens,
                          max_microdollars = excluded.max_microdollars,
@@ -279,7 +285,7 @@ impl UserBudgetService {
                          enforcement = excluded.enforcement,
                          version = user_budget_rules.version + 1,
                          updated_by = excluded.updated_by,
-                         updated_at = CURRENT_TIMESTAMP",
+                         updated_at = datetime('now')",
                     params![
                         user_id,
                         model_id,
@@ -294,11 +300,11 @@ impl UserBudgetService {
                 )?;
                 connection.execute(
                     "INSERT INTO user_budget_rule_audit(
-                        user_id, actor_id, model_id, window, action, max_requests,
+                        user_id, actor_id, model_id, \"window\", action, max_requests,
                         max_tokens, max_microdollars, max_concurrent, enforcement, rule_version)
-                      SELECT user_id, updated_by, model_id, window, 'set', max_requests,
+                      SELECT user_id, updated_by, model_id, \"window\", 'set', max_requests,
                              max_tokens, max_microdollars, max_concurrent, enforcement, version
-                      FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3 AND source = 'adhoc'",
+                      FROM user_budget_rules WHERE user_id = ?1 AND model_id IS NOT DISTINCT FROM ?2 AND \"window\" = ?3 AND source = 'adhoc'",
                     params![user_id, model_id, window],
                 )?;
                 Ok(MutationResult::Updated)
@@ -325,24 +331,39 @@ impl UserBudgetService {
         let model_id = model_id.map(str::to_owned);
         let window = window.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
-        let outcome = self.database
-            .with_transaction(move |connection| {
-                let actor = if let Some(fence) = browser_admin_session.as_ref() {
+        let outcome = self.database.sql_transaction(move |connection| {
+                let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
-                    connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                        [&actor_id],
-                        |row| row.get(0),
-                    )?
+                    true
                 };
+                let actor_lock = connection.row_lock_clause();
+                let actor_query = format!(
+                    "SELECT id FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active'{actor_lock}"
+                );
+                let actor = actor_authorized
+                    && connection
+                        .query_row(&actor_query, [&actor_id], |row| row.get::<_, String>(0))
+                        .optional()?
+                        .is_some();
                 if !actor {
                     return Ok(MutationResult::ActorNotAdmin);
                 }
+                let user_query = format!(
+                    "SELECT id FROM users WHERE id = ?1{}",
+                    connection.row_lock_clause()
+                );
+                let _ = connection
+                    .query_row(&user_query, [&user_id], |row| row.get::<_, String>(0))
+                    .optional()?;
+                let previous_query = format!(
+                    "SELECT max_requests, max_tokens, max_microdollars, max_concurrent, enforcement, version
+                     FROM user_budget_rules WHERE user_id = ?1 AND model_id IS NOT DISTINCT FROM ?2 AND \"window\" = ?3 AND source = 'adhoc'{}",
+                    connection.row_lock_clause()
+                );
                 let previous = connection
                     .query_row(
-                        "SELECT max_requests, max_tokens, max_microdollars, max_concurrent, enforcement, version
-                          FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3 AND source = 'adhoc'",
+                        &previous_query,
                         params![user_id, model_id, window],
                         |row| {
                             Ok((
@@ -356,30 +377,26 @@ impl UserBudgetService {
                         },
                     )
                     .optional()?;
-                let removed = connection.execute(
-                    "DELETE FROM user_budget_rules WHERE user_id = ?1 AND model_id IS ?2 AND window = ?3 AND source = 'adhoc'",
-                    params![user_id, model_id, window],
-                )? == 1;
-                if let Some((requests, tokens, cost, concurrent, enforcement, version)) = previous {
-                    connection.execute(
-                        "INSERT INTO user_budget_rule_audit(
-                            user_id, actor_id, model_id, window, action, max_requests,
-                            max_tokens, max_microdollars, max_concurrent, enforcement, rule_version)
-                          VALUES (?1, ?2, ?3, ?4, 'remove', ?5, ?6, ?7, ?8, ?9, ?10)",
-                        params![
-                            user_id,
-                            actor_id,
-                            model_id,
-                            window,
-                            requests,
-                            tokens,
-                            cost,
-                            concurrent,
-                            enforcement,
-                            version + 1,
-                        ],
-                    )?;
-                }
+                let removed = if let Some((requests, tokens, cost, concurrent, enforcement, version)) = previous {
+                    let changed = connection.execute(
+                        "DELETE FROM user_budget_rules
+                         WHERE user_id = ?1 AND model_id IS NOT DISTINCT FROM ?2
+                           AND \"window\" = ?3 AND source = 'adhoc' AND version = ?4",
+                        params![user_id, model_id, window, version],
+                    )? == 1;
+                    if changed {
+                        connection.execute(
+                            "INSERT INTO user_budget_rule_audit(
+                                user_id, actor_id, model_id, \"window\", action, max_requests,
+                                max_tokens, max_microdollars, max_concurrent, enforcement, rule_version)
+                             VALUES (?1, ?2, ?3, ?4, 'remove', ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![user_id, actor_id, model_id, window, requests, tokens, cost, concurrent, enforcement, version + 1],
+                        )?;
+                    }
+                    changed
+                } else {
+                    false
+                };
                 Ok(MutationResult::Removed(removed))
             })
             .await
@@ -396,12 +413,12 @@ impl UserBudgetService {
     pub async fn rules(&self, user_id: &str) -> Result<Vec<UserBudgetRule>, UserBudgetError> {
         let user_id = user_id.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT id, model_id, window, max_requests, max_tokens,
+                    "SELECT id, model_id, \"window\", max_requests, max_tokens,
                             max_microdollars, max_concurrent, enforcement, source, version
                       FROM user_budget_rules WHERE user_id = ?1
-                      ORDER BY model_id IS NOT NULL, model_id, window",
+                      ORDER BY model_id IS NOT NULL, model_id, \"window\"",
                 )?;
                 statement
                     .query_map([user_id], |row| {
@@ -441,9 +458,9 @@ impl UserBudgetService {
         let user_id = user_id.to_owned();
         let since_utc = since_utc.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT model_id, window, window_start, request_count, token_count,
+                    "SELECT model_id, \"window\", window_start, request_count, token_count,
                             cost_microdollars, provider_reported_microdollars,
                             local_estimated_microdollars, reservation_fallback_microdollars,
                             unknown_token_requests, unknown_cost_requests
@@ -483,17 +500,17 @@ impl UserBudgetService {
     ) -> Result<Vec<UserBudgetAllowance>, UserBudgetError> {
         let user_id = user_id.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let (day_start, month_start): (String, String) = connection.query_row(
-                    "SELECT date('now'), strftime('%Y-%m-01', 'now')",
-                    [],
+                    "SELECT strftime('%Y-%m-%d', 'now'), strftime('%Y-%m-01', 'now')",
+                    sql::params![],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let mut statement = connection.prepare(
-                    "SELECT model_id, window, max_requests, max_tokens,
+                    "SELECT model_id, \"window\", max_requests, max_tokens,
                             max_microdollars, max_concurrent, source
                      FROM user_budget_rules WHERE user_id = ?1
-                     ORDER BY model_id IS NOT NULL, model_id, window",
+                     ORDER BY model_id IS NOT NULL, model_id, \"window\"",
                 )?;
                 let rules = statement
                     .query_map([&user_id], |row| {
@@ -574,20 +591,19 @@ impl UserBudgetService {
         if limit == 0 || limit > USAGE_ROW_CAP as u16 {
             return Err(UserBudgetError::InvalidRule);
         }
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 let (day_start, month_start): (String, String) = connection.query_row(
-                    "SELECT date('now'), strftime('%Y-%m-01', 'now')",
-                    [],
+                    "SELECT strftime('%Y-%m-%d', 'now'), strftime('%Y-%m-01', 'now')",
+                    sql::params![],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let mut statement = connection.prepare(
-                    "SELECT u.username, COALESCE(b.model_id, '(all models)'), b.window,
+                    "SELECT u.username, COALESCE(b.model_id, '(all models)'), b.\"window\",
                             b.window_start, SUM(b.request_count), SUM(b.token_count),
                             SUM(b.cost_microdollars)
                      FROM user_budget_usage b JOIN users u ON u.id = b.user_id
-                     GROUP BY u.id, b.model_id, b.window, b.window_start
-                     ORDER BY b.window, b.window_start DESC, u.username COLLATE NOCASE, b.model_id
+                     GROUP BY u.id, b.model_id, b.\"window\", b.window_start
+                     ORDER BY b.\"window\", b.window_start DESC, LOWER(u.username), b.model_id NULLS FIRST
                      LIMIT ?1",
                 )?;
                 let rows = statement
@@ -616,11 +632,11 @@ impl UserBudgetService {
 }
 
 pub(crate) fn claimed_start(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     scope: PeriodScope<'_>,
     window: BudgetWindow,
     now: &str,
-) -> Result<Option<String>, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Option<String>, sql::Error> {
     if window.anchor_seconds().is_none() {
         return Ok(None);
     }
@@ -643,44 +659,50 @@ pub(crate) fn claimed_start(
 }
 
 fn stored_period(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     scope: PeriodScope<'_>,
     window: BudgetWindow,
-) -> Result<Option<BudgetPeriod>, tokio_rusqlite::rusqlite::Error> {
+) -> Result<Option<BudgetPeriod>, sql::Error> {
     match scope {
-        PeriodScope::User(user_id) => crate::db::hot_statements::query_row(
-            connection,
-            READ_USER_PERIOD,
-            params![user_id, window.as_str()],
-            |row| {
-                Ok(BudgetPeriod {
-                    start: row.get(0)?,
-                    end: row.get(1)?,
-                })
-            },
-        )
-        .optional(),
-        PeriodScope::Instance => crate::db::hot_statements::query_row(
-            connection,
-            READ_INSTANCE_PERIOD,
-            params![window.as_str()],
-            |row| {
-                Ok(BudgetPeriod {
-                    start: row.get(0)?,
-                    end: row.get(1)?,
-                })
-            },
-        )
-        .optional(),
+        PeriodScope::User(user_id) => {
+            let query = format!("{READ_USER_PERIOD}{}", connection.row_lock_clause());
+            crate::db::hot_statements::query_row(
+                connection,
+                &query,
+                params![user_id, window.as_str()],
+                |row| {
+                    Ok(BudgetPeriod {
+                        start: row.get(0)?,
+                        end: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+        }
+        PeriodScope::Instance => {
+            let query = format!("{READ_INSTANCE_PERIOD}{}", connection.row_lock_clause());
+            crate::db::hot_statements::query_row(
+                connection,
+                &query,
+                params![window.as_str()],
+                |row| {
+                    Ok(BudgetPeriod {
+                        start: row.get(0)?,
+                        end: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+        }
     }
 }
 
 pub(crate) fn persist_period(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     scope: PeriodScope<'_>,
     window: BudgetWindow,
     start: &str,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     let Some(seconds) = window.anchor_seconds() else {
         return Ok(());
     };
@@ -704,10 +726,10 @@ pub(crate) fn persist_period(
 }
 
 fn next_week_boundary(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     anchor: &str,
     now: &str,
-) -> Result<String, tokio_rusqlite::rusqlite::Error> {
+) -> Result<String, sql::Error> {
     crate::db::hot_statements::query_row(
         connection,
         NEXT_WEEK_BOUNDARY,
@@ -717,18 +739,18 @@ fn next_week_boundary(
 }
 
 fn settled_window(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
     model_id: Option<&str>,
     window: &str,
     window_start: &str,
-) -> Result<(i64, i64, i64), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(i64, i64, i64), sql::Error> {
     if let Some(model_id) = model_id {
         connection.query_row(
             "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),
                     coalesce(sum(cost_microdollars), 0)
              FROM user_budget_usage WHERE user_id = ?1 AND model_id = ?2
-               AND window = ?3 AND window_start = ?4",
+               AND \"window\" = ?3 AND window_start = ?4",
             params![user_id, model_id, window, window_start],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -736,7 +758,7 @@ fn settled_window(
         connection.query_row(
             "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),
                     coalesce(sum(cost_microdollars), 0)
-             FROM user_budget_usage WHERE user_id = ?1 AND window = ?2 AND window_start = ?3",
+             FROM user_budget_usage WHERE user_id = ?1 AND \"window\" = ?2 AND window_start = ?3",
             params![user_id, window, window_start],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -744,12 +766,12 @@ fn settled_window(
 }
 
 fn held_window(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
     model_id: Option<&str>,
     window: &str,
     window_start: &str,
-) -> Result<(i64, i64, i64, i64), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(i64, i64, i64, i64), sql::Error> {
     let sql = if model_id.is_some() {
         "SELECT coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
                                   OR (?3 = 'month' AND month_start = ?4)
@@ -809,21 +831,24 @@ fn held_window(
 }
 
 pub(crate) fn check_initial(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
     model_id: &str,
     tokens: i64,
     microdollars: i64,
     proof: Option<&BudgetProof>,
-) -> Result<(BudgetCheck, BudgetPermit, BudgetHold), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(BudgetCheck, BudgetPermit, BudgetHold), sql::Error> {
     // One clock read per admission: every window, anchored or calendar, is
     // evaluated against the same instant.
+    let user_lock = connection.row_lock_clause();
+    let user_query = format!("SELECT id FROM users WHERE id = ?1 AND state = 'active'{user_lock}");
+    let _: String = connection.query_row(&user_query, [user_id], |row| row.get(0))?;
     let (policy_version, day_start, month_start, now): (i64, String, String, String) =
         crate::db::hot_statements::query_row(
             connection,
-            "SELECT revision, date('now'), strftime('%Y-%m-01', 'now'), datetime('now') \
+            "SELECT revision, strftime('%Y-%m-%d', 'now'), strftime('%Y-%m-01', 'now'), datetime('now') \
              FROM policy_state WHERE singleton = 1",
-            [],
+            sql::params![],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
     let rules = load_matching_rules(connection, user_id, model_id)?;
@@ -890,19 +915,20 @@ pub(crate) fn check_initial(
 }
 
 pub(crate) fn check_retry(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
     tokens: i64,
     microdollars: i64,
     proof: Option<&BudgetProof>,
-) -> Result<(BudgetCheck, BudgetHold), tokio_rusqlite::rusqlite::Error> {
-    let reservation = crate::db::hot_statements::query_row(
-        connection,
+) -> Result<(BudgetCheck, BudgetHold), sql::Error> {
+    let reservation_query = format!(
         "SELECT user_id, model_id, policy_version, day_start, month_start,
                     five_hour_start, week_start
-             FROM user_budget_reservations WHERE request_id = ?1 AND status = 'active'",
-        [request_id],
-        |row| {
+             FROM user_budget_reservations WHERE request_id = ?1 AND status = 'active'{}",
+        connection.row_lock_clause()
+    );
+    let reservation =
+        crate::db::hot_statements::query_row(connection, &reservation_query, [request_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -912,9 +938,8 @@ pub(crate) fn check_retry(
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
             ))
-        },
-    )
-    .optional()?;
+        })
+        .optional()?;
     let Some((
         user_id,
         model_id,
@@ -973,10 +998,10 @@ pub(crate) fn check_retry(
 }
 
 pub(crate) fn insert_reservation(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     spec: BudgetReservationSpec<'_>,
     permit: &BudgetPermit,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     // Claim the anchored periods in this transaction, immediately before the
     // hold that depends on them. The claim is written only for an admitted
     // request: a denied request never starts a session.
@@ -1027,11 +1052,11 @@ pub(crate) fn insert_reservation(
 }
 
 pub(crate) fn extend_reservation(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
     tokens: i64,
     microdollars: i64,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     let changed = crate::db::hot_statements::execute(
         connection,
         "UPDATE user_budget_reservations SET held_tokens = held_tokens + ?1,
@@ -1040,7 +1065,7 @@ pub(crate) fn extend_reservation(
         params![tokens, microdollars, request_id],
     )?;
     if changed != 1 {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidParameterName(
+        return Err(sql::Error::InvalidParameterName(
             "active user budget reservation missing".to_owned(),
         ));
     }
@@ -1048,16 +1073,18 @@ pub(crate) fn extend_reservation(
 }
 
 fn load_matching_rules(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
     model_id: &str,
-) -> Result<Vec<LoadedBudgetRule>, tokio_rusqlite::rusqlite::Error> {
-    let mut statement = crate::db::hot_statements::prepare(
-        connection,
-        "SELECT model_id, window, max_requests, max_tokens, max_microdollars,
+) -> Result<Vec<LoadedBudgetRule>, sql::Error> {
+    let rules_query = format!(
+        "SELECT model_id, \"window\", max_requests, max_tokens, max_microdollars,
                 max_concurrent, enforcement
-          FROM user_budget_rules WHERE user_id = ?1 AND (model_id IS NULL OR model_id = ?2)",
-    )?;
+          FROM user_budget_rules WHERE user_id = ?1 AND (model_id IS NULL OR model_id = ?2)
+          ORDER BY model_id IS NOT NULL, model_id, \"window\", source{}",
+        connection.row_lock_clause()
+    );
+    let mut statement = crate::db::hot_statements::prepare(connection, &rules_query)?;
     statement
         .query_map(params![user_id, model_id], |row| {
             let enforcement: String = row.get(6)?;
@@ -1077,13 +1104,13 @@ fn load_matching_rules(
 }
 
 fn rules_exceeded(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     check: BudgetCheckRequest<'_>,
     rules: &[LoadedBudgetRule],
     hold: BudgetHold,
     estimate_tokens: i64,
     estimate_microdollars: i64,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+) -> Result<bool, sql::Error> {
     for rule in rules {
         let Some(window_start) = check.permit.window_start(rule.window) else {
             // This admission claimed no period for the rule's window, so the
@@ -1107,27 +1134,28 @@ fn rules_exceeded(
             estimate_microdollars.max(0)
         };
         let model_filter = rule.scope_model.as_deref();
-        let (used_requests, used_tokens, used_cost): (i64, i64, i64) =
-            if let Some(model) = model_filter {
-                crate::db::hot_statements::query_row(
-                    connection,
-                    "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),
+        let (used_requests, used_tokens, used_cost): (i64, i64, i64) = if let Some(model) =
+            model_filter
+        {
+            crate::db::hot_statements::query_row(
+                connection,
+                "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),
                         coalesce(sum(cost_microdollars), 0)
                  FROM user_budget_usage WHERE user_id = ?1 AND model_id = ?2
-                   AND window = ?3 AND window_start = ?4",
-                    params![check.user_id, model, window, window_start],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?
-            } else {
-                crate::db::hot_statements::query_row(
+                   AND \"window\" = ?3 AND window_start = ?4",
+                params![check.user_id, model, window, window_start],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+        } else {
+            crate::db::hot_statements::query_row(
                     connection,
                     "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),
                         coalesce(sum(cost_microdollars), 0)
-                 FROM user_budget_usage WHERE user_id = ?1 AND window = ?2 AND window_start = ?3",
+                 FROM user_budget_usage WHERE user_id = ?1 AND \"window\" = ?2 AND window_start = ?3",
                     params![check.user_id, window, window_start],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?
-            };
+        };
         let (held_requests, held_tokens, held_cost, active_count): (i64, i64, i64, i64) =
             if let Some(model) = model_filter {
                 crate::db::hot_statements::query_row(
@@ -1196,13 +1224,16 @@ fn rules_exceeded(
 }
 
 pub(crate) fn profile_concurrency_exceeded(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
     limit: Option<i64>,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+) -> Result<bool, sql::Error> {
     let Some(limit) = limit else {
         return Ok(false);
     };
+    let user_lock = connection.row_lock_clause();
+    let user_query = format!("SELECT id FROM users WHERE id = ?1{user_lock}");
+    let _: String = connection.query_row(&user_query, [user_id], |row| row.get(0))?;
     let active_count: i64 = crate::db::hot_statements::query_row(
         connection,
         "SELECT COUNT(*) FROM user_budget_reservations \
@@ -1215,7 +1246,7 @@ pub(crate) fn profile_concurrency_exceeded(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_attempt_usage(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     request_id: i64,
     attempt_id: i64,
     input_tokens: i64,
@@ -1225,7 +1256,7 @@ pub(crate) fn record_attempt_usage(
     local_estimated_microdollars: Option<i64>,
     tokens_known: bool,
     cost_known: bool,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     let provider_cost = provider_reported_microdollars.unwrap_or(0).max(0);
     let local_cost = local_estimated_microdollars
         .or_else(|| {
@@ -1243,11 +1274,12 @@ pub(crate) fn record_attempt_usage(
     };
     crate::db::hot_statements::execute(
         connection,
-        "INSERT OR IGNORE INTO user_budget_attempt_usage(
+        "INSERT INTO user_budget_attempt_usage(
             attempt_id, request_id, input_tokens, output_tokens, cost_microdollars,
             provider_reported_microdollars, local_estimated_microdollars,
             cost_source, tokens_known, cost_known)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+          ON CONFLICT DO NOTHING",
         params![
             attempt_id,
             request_id,
@@ -1265,9 +1297,9 @@ pub(crate) fn record_attempt_usage(
 }
 
 pub(crate) fn record_attempt_and_maybe_settle(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
     settlement: BudgetAttemptSettlement,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     let BudgetAttemptSettlement {
         request_id,
         attempt_id,
@@ -1298,13 +1330,14 @@ pub(crate) fn record_attempt_and_maybe_settle(
             cost_known,
         )?;
     }
-    let reservation = crate::db::hot_statements::query_row(
-        connection,
+    let reservation_query = format!(
         "SELECT user_id, model_id, day_start, month_start, held_tokens,
                     held_microdollars, status, five_hour_start, week_start
-             FROM user_budget_reservations WHERE request_id = ?1",
-        [request_id],
-        |row| {
+             FROM user_budget_reservations WHERE request_id = ?1{}",
+        connection.row_lock_clause()
+    );
+    let reservation =
+        crate::db::hot_statements::query_row(connection, &reservation_query, [request_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1316,9 +1349,8 @@ pub(crate) fn record_attempt_and_maybe_settle(
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
             ))
-        },
-    )
-    .optional()?;
+        })
+        .optional()?;
     let Some((
         user_id,
         model_id,
@@ -1337,7 +1369,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
         return Ok(());
     }
     if status != "active" {
-        return Err(tokio_rusqlite::rusqlite::Error::InvalidParameterName(
+        return Err(sql::Error::InvalidParameterName(
             "unknown user budget reservation state".to_owned(),
         ));
     }
@@ -1354,8 +1386,8 @@ pub(crate) fn record_attempt_and_maybe_settle(
                     coalesce(sum(cost_microdollars), 0),
                     coalesce(sum(provider_reported_microdollars), 0),
                     coalesce(sum(local_estimated_microdollars), 0),
-                    coalesce(sum(CASE WHEN tokens_known = 0 THEN 1 ELSE 0 END), 0),
-                    coalesce(sum(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0)
+                    coalesce(sum(CASE WHEN tokens_known = FALSE THEN 1 ELSE 0 END), 0),
+                    coalesce(sum(CASE WHEN cost_known = FALSE THEN 1 ELSE 0 END), 0)
              FROM user_budget_attempt_usage WHERE request_id = ?1",
         [request_id],
         |row| {
@@ -1396,12 +1428,12 @@ pub(crate) fn record_attempt_and_maybe_settle(
     for (window, start) in windows {
         crate::db::hot_statements::execute(connection,
             "INSERT INTO user_budget_usage(
-                user_id, model_id, window, window_start, request_count, token_count,
+                user_id, model_id, \"window\", window_start, request_count, token_count,
                 cost_microdollars, provider_reported_microdollars,
                 local_estimated_microdollars, reservation_fallback_microdollars,
                 unknown_token_requests, unknown_cost_requests)
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(user_id, model_id, window, window_start) DO UPDATE SET
+             ON CONFLICT(user_id, model_id, \"window\", window_start) DO UPDATE SET
                 request_count = user_budget_usage.request_count + 1,
                 token_count = user_budget_usage.token_count + excluded.token_count,
                 cost_microdollars = user_budget_usage.cost_microdollars + excluded.cost_microdollars,
@@ -1410,7 +1442,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
                 reservation_fallback_microdollars = user_budget_usage.reservation_fallback_microdollars + excluded.reservation_fallback_microdollars,
                 unknown_token_requests = user_budget_usage.unknown_token_requests + excluded.unknown_token_requests,
                 unknown_cost_requests = user_budget_usage.unknown_cost_requests + excluded.unknown_cost_requests,
-                updated_at = CURRENT_TIMESTAMP",
+                updated_at = datetime('now')",
             params![
                 user_id,
                 model_id,
@@ -1428,7 +1460,7 @@ pub(crate) fn record_attempt_and_maybe_settle(
     }
     crate::db::hot_statements::execute(
         connection,
-        "UPDATE user_budget_reservations SET status = 'settled', settled_at = CURRENT_TIMESTAMP,
+        "UPDATE user_budget_reservations SET status = 'settled', settled_at = datetime('now'),
              observed_tokens = ?1, observed_microdollars = ?2,
              token_usage_complete = ?3, cost_usage_complete = ?4
          WHERE request_id = ?5 AND status = 'active'",
@@ -1470,7 +1502,7 @@ struct LoadedBudgetRule {
 }
 
 const READ_USER_PERIOD: &str = "SELECT period_start, period_end FROM user_budget_periods
-                 WHERE user_id = ?1 AND window = ?2";
+                 WHERE user_id = ?1 AND \"window\" = ?2";
 
 const READ_INSTANCE_PERIOD: &str =
-    "SELECT period_start, period_end FROM instance_budget_periods WHERE window = ?1";
+    "SELECT period_start, period_end FROM instance_budget_periods WHERE \"window\" = ?1";

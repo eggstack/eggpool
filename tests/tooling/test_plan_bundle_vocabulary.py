@@ -51,12 +51,15 @@ def test_only_the_plan_module_inserts_plan_sourced_rules() -> None:
 def test_the_admission_evaluator_reads_every_source() -> None:
     hot = HOT.read_text(encoding="utf-8")
     entry = re.search(
-        r'"SELECT model_id, window, max_requests.*?user_budget_rules[^"]*"',
+        r'"SELECT model_id, \\"window\\", max_requests(?:[^"\\]|\\.)*?'
+        r'user_budget_rules(?:[^"\\]|\\.)*?"',
         hot,
         re.DOTALL,
     )
     assert entry, "the admission rule loader must stay in the hot-statement census"
-    assert "source" not in entry.group(0), (
+    statement = entry.group(0)[1:-1].replace('\\"', '"').replace("\\n", "\n")
+    where = statement.split(" WHERE ", 1)[1].split(" ORDER BY ", 1)[0]
+    assert "source" not in where, (
         "the evaluator must read every applicable rule, not filter by source"
     )
     budget = BUDGET.read_text(encoding="utf-8")
@@ -72,7 +75,7 @@ def test_the_plan_module_is_the_only_materialization_authority() -> None:
     assert "pub struct CommercialPlanService" in plan
     assert "pub async fn assign(" in persistence
     assert "pub async fn unassign(" in persistence
-    assert "with_transaction" in persistence, "materialization must be one transaction"
+    assert "sql_transaction" in persistence, "materialization must be one transaction"
     assert "source = 'plan'" in persistence
     assert "user_admin_audit" in persistence, "every plan mutation must be audited"
 

@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # EggPool CI
 #
-# Single job: Rust qualification plus retained tooling checks.
+# Rust qualification, PostgreSQL dual-backend tests, and retained tooling checks.
 # ---------------------------------------------------------------------------
 
 name: CI
@@ -68,3 +68,32 @@ jobs:
       - run: uv run ruff check scripts/ tests/tooling/
       - run: uv run pyright scripts/
       - run: uv run pytest tests/tooling/ -q --tb=short --maxfail=1
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      EGGPOOL_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - run: test -n "$EGGPOOL_TEST_POSTGRES_URL"
+      - run: cargo test --manifest-path rust/Cargo.toml --test persistence_contract -- --test-threads=1
+      - run: cargo test --manifest-path rust/Cargo.toml --test postgres_migrations -- --test-threads=1
+      - run: cargo test --manifest-path rust/Cargo.toml --test postgres_configuration -- --test-threads=1
+      - run: cargo test --manifest-path rust/Cargo.toml --test schema_manifest_postgres -- --test-threads=1
+      - run: cargo test --manifest-path rust/Cargo.toml --test postgres_concurrency -- --test-threads=1

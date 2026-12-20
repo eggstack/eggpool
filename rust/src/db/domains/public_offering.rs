@@ -1,8 +1,9 @@
 //! Typed persistence operations for the declared public model offering.
+use crate::db::sql;
 
 use std::collections::BTreeSet;
 
-use tokio_rusqlite::rusqlite::{self, params};
+use crate::db::sql::params;
 
 use crate::db::Database;
 use crate::db::contract::{
@@ -60,7 +61,7 @@ pub const fn public_offering_operation_spec(operation: PublicOfferingOperation) 
 
 pub async fn read_declared(database: &Database) -> Result<Vec<String>, PublicOfferingError> {
     let model_ids = database
-        .call(|connection| read_declared_on_connection(connection))
+        .sql_call(|connection| read_declared_on_connection(connection))
         .await?;
     ensure_within_bound(model_ids.len())?;
     Ok(model_ids)
@@ -74,8 +75,9 @@ pub async fn add_model(
     let actor_id = actor_id.to_owned();
     let model_id = model_id.to_owned();
     database
-        .with_transaction(
-            move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
+        .sql_transaction(
+            move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
+                lock_offering_state(connection)?;
                 let ids = read_declared_on_connection(connection)?;
                 if ids.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
@@ -116,8 +118,9 @@ pub async fn remove_model(
     let actor_id = actor_id.to_owned();
     let model_id = model_id.to_owned();
     database
-        .with_transaction(
-            move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
+        .sql_transaction(
+            move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
+                lock_offering_state(connection)?;
                 let mut ids = read_declared_on_connection(connection)?;
                 if ids.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
@@ -161,8 +164,9 @@ pub async fn set_order(
     let actor_id = actor_id.to_owned();
     let model_ids = model_ids.to_vec();
     database
-        .with_transaction(
-            move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
+        .sql_transaction(
+            move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
+                lock_offering_state(connection)?;
                 let current_ids = read_declared_on_connection(connection)?;
                 if current_ids.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
@@ -201,8 +205,9 @@ pub async fn add_all_served(
         .collect::<Vec<_>>();
     let actor_id = actor_id.to_owned();
     database
-        .with_transaction(
-            move |connection| -> rusqlite::Result<Result<(), PublicOfferingError>> {
+        .sql_transaction(
+            move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
+                lock_offering_state(connection)?;
                 let mut declared = read_declared_on_connection(connection)?;
                 if declared.len() > PUBLIC_OFFERING_MODEL_LIMIT {
                     return Ok(Err(PublicOfferingError::TooManyModels {
@@ -245,9 +250,18 @@ pub async fn add_all_served(
         .await?
 }
 
+fn lock_offering_state(connection: &sql::Connection<'_>) -> sql::Result<()> {
+    let query = format!(
+        "SELECT singleton FROM public_site_state WHERE singleton = 1{}",
+        connection.row_lock_clause()
+    );
+    connection.query_row(&query, sql::params![], |row| row.get::<_, i64>(0))?;
+    Ok(())
+}
+
 pub(crate) fn read_declared_on_connection(
-    connection: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<String>> {
+    connection: &sql::Connection,
+) -> sql::Result<Vec<String>> {
     let read_limit = (PUBLIC_OFFERING_MODEL_LIMIT + 1) as i64;
     let mut statement = connection.prepare(
         "SELECT model_id FROM public_model_offering ORDER BY position, model_id LIMIT ?1",
@@ -267,10 +281,7 @@ fn ensure_within_bound(count: usize) -> Result<(), PublicOfferingError> {
     Ok(())
 }
 
-fn write_positions(
-    connection: &mut rusqlite::Connection,
-    model_ids: &[String],
-) -> rusqlite::Result<()> {
+fn write_positions(connection: &mut sql::Connection, model_ids: &[String]) -> sql::Result<()> {
     for (position, model_id) in model_ids.iter().enumerate() {
         connection.execute(
             "UPDATE public_model_offering SET position = ?1 WHERE model_id = ?2",
@@ -281,11 +292,11 @@ fn write_positions(
 }
 
 fn write_audit(
-    connection: &rusqlite::Connection,
+    connection: &sql::Connection,
     actor_id: &str,
     action: &str,
     target_id: &str,
-) -> rusqlite::Result<()> {
+) -> sql::Result<()> {
     connection.execute(
         "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) VALUES (?1, ?2, 'public_model_offering', ?3)",
         params![actor_id, action, target_id],

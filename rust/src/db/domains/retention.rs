@@ -2,10 +2,11 @@
 //!
 //! Retention policy and bounds stay explicit at this persistence boundary;
 //! SQLite owns the date expression and indexed, ordered delete statements.
+use crate::db::sql;
 
 use std::time::{Duration, Instant};
 
-use tokio_rusqlite::rusqlite::{Connection as SqliteConnection, Error as SqliteError};
+use crate::db::sql::Error as SqliteError;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec, UtcTimestamp,
@@ -63,9 +64,11 @@ impl RetentionWindow {
     }
 }
 
-fn database_utc_now(connection: &SqliteConnection) -> Result<UtcTimestamp, SqliteError> {
+fn database_utc_now(connection: &sql::Connection<'_>) -> Result<UtcTimestamp, SqliteError> {
     connection
-        .query_row("SELECT unixepoch('now')", [], |row| row.get::<_, i64>(0))
+        .query_row("SELECT unixepoch('now')", sql::params![], |row| {
+            row.get::<_, i64>(0)
+        })
         .map(UtcTimestamp::from_unix_seconds)
 }
 
@@ -95,8 +98,7 @@ pub async fn cleanup_retention(
         {
             break;
         }
-        let changed = database
-                .with_transaction(move |connection| {
+        let changed = database.sql_transaction(move |connection| {
                     let mut changed = 0_u64;
                     changed += delete_old(
                         connection,
@@ -157,11 +159,8 @@ pub async fn cleanup_retention(
                         RetentionWindow::Days(policy.routing_decision_days),
                         row_limit,
                     )?;
-                    changed += delete_old(
+                    changed += delete_old_usage_rollups(
                         connection,
-                        "usage_rollups",
-                        "rowid",
-                        "bucket_start < datetime(?1, 'unixepoch')",
                         RetentionWindow::Days(policy.rollup_days),
                         row_limit,
                     )?;
@@ -256,7 +255,7 @@ fn retention_batch_limit(policy: &RetentionCleanupPolicy) -> u32 {
 }
 
 fn delete_old(
-    connection: &mut SqliteConnection,
+    connection: &mut sql::Connection<'_>,
     table: &str,
     id_column: &str,
     predicate: &str,
@@ -297,7 +296,7 @@ pub(crate) const REQUEST_RETIREMENT_PREDICATE: &str = "status != 'pending' AND s
 /// order `idx_requests_started` already carries: the oldest history goes
 /// first, and the row identifier keeps the order stable within one instant.
 fn delete_old_ordered(
-    connection: &mut SqliteConnection,
+    connection: &mut sql::Connection<'_>,
     table: &str,
     id_column: &str,
     order_column: &str,
@@ -307,10 +306,30 @@ fn delete_old_ordered(
 ) -> Result<u64, SqliteError> {
     let cutoff = window.cutoff(database_utc_now(connection)?);
     let sql = delete_old_ordered_sql(table, id_column, order_column, predicate);
-    let changed = connection.execute(
-        &sql,
-        tokio_rusqlite::rusqlite::params![cutoff.unix_seconds(), limit],
-    )?;
+    let changed = connection.execute(&sql, sql::params![cutoff.unix_seconds(), limit])?;
+    Ok(changed as u64)
+}
+
+/// The aggregate rollup table's composite primary key.
+const USAGE_ROLLUP_KEY: &str =
+    "bucket_start, bucket_size_s, provider_id, model_id, account_id, protocol, streamed, status";
+
+/// Delete aged aggregate rows by their primary key.
+///
+/// The rollup table has no hidden row identifier on PostgreSQL, so the
+/// selection and the delete both use the composite key tuple. Every key
+/// column is part of the primary key, which keeps the selection bounded and
+/// deterministic on both backends.
+fn delete_old_usage_rollups(
+    connection: &mut sql::Connection<'_>,
+    window: RetentionWindow,
+    limit: i64,
+) -> Result<u64, SqliteError> {
+    let cutoff = window.cutoff(database_utc_now(connection)?);
+    let sql = format!(
+        "DELETE FROM usage_rollups WHERE ({USAGE_ROLLUP_KEY}) IN (SELECT {USAGE_ROLLUP_KEY} FROM usage_rollups WHERE bucket_start < datetime(?1, 'unixepoch') ORDER BY {USAGE_ROLLUP_KEY} LIMIT ?2)"
+    );
+    let changed = connection.execute(&sql, sql::params![cutoff.unix_seconds(), limit])?;
     Ok(changed as u64)
 }
 
@@ -341,7 +360,7 @@ pub(crate) fn delete_old_ordered_sql(
 /// all disposable — a consumed pending registration keeps the address-to-member
 /// link that recovery depends on.
 fn delete_expired(
-    connection: &mut SqliteConnection,
+    connection: &mut sql::Connection<'_>,
     table: &str,
     id_column: &str,
     expiry_column: &str,
@@ -352,10 +371,7 @@ fn delete_expired(
     let sql = format!(
         "DELETE FROM {table} WHERE {id_column} IN (SELECT {id_column} FROM {table} WHERE {expiry_column} < datetime(?1, 'unixepoch') {extra_predicate} ORDER BY {expiry_column} LIMIT ?2)"
     );
-    let changed = connection.execute(
-        &sql,
-        tokio_rusqlite::rusqlite::params![now.unix_seconds(), limit],
-    )?;
+    let changed = connection.execute(&sql, sql::params![now.unix_seconds(), limit])?;
     Ok(changed as u64)
 }
 
@@ -387,30 +403,24 @@ pub(crate) const WEB_SESSION_IDLE_RETIREMENT: &str = "DELETE FROM web_sessions W
 /// failures. A row that still authenticates matches none of them, and each
 /// selection is bounded by the batch row limit.
 fn delete_unusable_web_sessions(
-    connection: &mut SqliteConnection,
+    connection: &mut sql::Connection<'_>,
     limit: i64,
 ) -> Result<u64, SqliteError> {
     let now = database_utc_now(connection)?;
     let idle_cutoff = connection.query_row(
         "SELECT unixepoch(datetime(?1, 'unixepoch', ?2))",
-        tokio_rusqlite::rusqlite::params![
-            now.unix_seconds(),
-            crate::web_session::SESSION_IDLE_WINDOW,
-        ],
+        sql::params![now.unix_seconds(), crate::web_session::SESSION_IDLE_WINDOW,],
         |row| row.get::<_, i64>(0),
     )?;
     let mut changed = 0_u64;
-    changed += connection.execute(
-        WEB_SESSION_REVOKED_RETIREMENT,
-        tokio_rusqlite::rusqlite::params![limit],
-    )? as u64;
+    changed += connection.execute(WEB_SESSION_REVOKED_RETIREMENT, sql::params![limit])? as u64;
     changed += connection.execute(
         WEB_SESSION_EXPIRED_RETIREMENT,
-        tokio_rusqlite::rusqlite::params![now.unix_seconds(), limit],
+        sql::params![now.unix_seconds(), limit],
     )? as u64;
     changed += connection.execute(
         WEB_SESSION_IDLE_RETIREMENT,
-        tokio_rusqlite::rusqlite::params![idle_cutoff, limit],
+        sql::params![idle_cutoff, limit],
     )? as u64;
     Ok(changed)
 }

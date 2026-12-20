@@ -73,6 +73,66 @@ fn main() {
         process::exit(1);
     });
 
+    // PostgreSQL migration assets are a second embedded owner with their own
+    // checksum ledger. The SQLite chain above stays immutable and untouched.
+    let postgres_dir = manifest_dir.join("assets/db/postgres");
+    let postgres_checksum_path = postgres_dir.join("checksums.json");
+    println!(
+        "cargo:rerun-if-changed={}",
+        postgres_checksum_path.display()
+    );
+    let postgres_checksums = build_support::parse_checksums(
+        &fs::read_to_string(&postgres_checksum_path).unwrap_or_else(|error| {
+            panic!("cannot read canonical PostgreSQL migration checksums: {error}")
+        }),
+    );
+    let mut postgres_migrations = Vec::new();
+    let mut postgres_versions = BTreeMap::new();
+    let mut postgres_paths: Vec<_> = fs::read_dir(&postgres_dir)
+        .unwrap_or_else(|error| {
+            panic!("cannot read canonical PostgreSQL schema directory: {error}")
+        })
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "sql"))
+        .collect();
+    postgres_paths.sort();
+    for path in postgres_paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let version = name
+            .split_once('_')
+            .and_then(|(prefix, _)| prefix.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("canonical PostgreSQL migration has invalid name: {name}"));
+        if postgres_versions.insert(version, name.clone()).is_some() {
+            panic!("canonical PostgreSQL migrations contain duplicate version {version}");
+        }
+        let expected = postgres_checksums.get(&name).unwrap_or_else(|| {
+            panic!("canonical PostgreSQL migration is absent from checksums.json: {name}")
+        });
+        println!("cargo:rerun-if-changed={}", path.display());
+        postgres_migrations.push((version, name, path, expected.clone()));
+    }
+    if postgres_migrations.len() != postgres_checksums.len() {
+        panic!(
+            "canonical PostgreSQL migration/checksum inventory differs: {} SQL files, {} checksums",
+            postgres_migrations.len(),
+            postgres_checksums.len()
+        );
+    }
+    let postgres_generated_path = out_dir.join("eggpool_postgres_migrations.rs");
+    let mut postgres_generated =
+        String::from("pub(crate) static POSTGRES_MIGRATIONS: &[Migration] = &[\n");
+    for (version, name, path, checksum) in postgres_migrations {
+        let include_path = path.to_str().unwrap();
+        postgres_generated.push_str(&format!(
+            "    Migration {{ version: {version}, name: {name:?}, sql: include_str!({include_path:?}), expected_sha256: {checksum:?} }},\n"
+        ));
+    }
+    postgres_generated.push_str("];");
+    fs::write(postgres_generated_path, postgres_generated).unwrap_or_else(|error| {
+        eprintln!("cannot write generated PostgreSQL migration inventory: {error}");
+        process::exit(1);
+    });
+
     let default_config_path = manifest_dir.join("config.example.toml");
     let config_generated = format!(
         "pub(crate) const DEFAULT_CONFIG: &str = include_str!({:?});\n",

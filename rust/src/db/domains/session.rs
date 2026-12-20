@@ -2,8 +2,9 @@
 //!
 //! Token generation, digest checks, and in-memory login throttling stay in
 //! `crate::web_session`; this module owns the stored rows only.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -55,10 +56,10 @@ impl SessionFence {
 
     pub(crate) fn validates_actor(
         &self,
-        connection: &tokio_rusqlite::rusqlite::Connection,
+        connection: &sql::Connection<'_>,
         actor_id: &str,
         require_admin: bool,
-    ) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+    ) -> Result<bool, sql::Error> {
         if self.must_change_password
             || actor_id != self.user_id
             || (require_admin && self.role != "admin")
@@ -70,30 +71,45 @@ impl SessionFence {
 
     pub(crate) fn validates_current_session(
         &self,
-        connection: &tokio_rusqlite::rusqlite::Connection,
+        connection: &sql::Connection<'_>,
         actor_id: &str,
-    ) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
+    ) -> Result<bool, sql::Error> {
         if actor_id != self.user_id {
             return Ok(false);
         }
-        connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM web_sessions s \
-             JOIN users u ON u.id = s.user_id \
-             WHERE s.id = ?1 AND s.user_id = ?2 AND s.revoked_at IS NULL \
-             AND s.expires_at > CURRENT_TIMESTAMP \
-             AND s.last_used_at > datetime('now', ?6) \
-             AND u.state = 'active' AND u.role = ?3 \
-             AND u.must_change_password = ?4 AND u.auth_epoch = ?5)",
-            (
-                &self.session_id,
-                &self.user_id,
-                &self.role,
-                i64::from(self.must_change_password),
-                self.auth_epoch,
-                SESSION_IDLE_WINDOW,
-            ),
-            |row| row.get(0),
-        )
+        let lock = connection.row_lock_clause();
+        let user_query = format!(
+            "SELECT id FROM users WHERE id = ?1 AND state = 'active' AND role = ?2 \
+             AND must_change_password = ?3 AND auth_epoch = ?4{lock}"
+        );
+        let current_user = connection
+            .query_row(
+                &user_query,
+                (
+                    &self.user_id,
+                    &self.role,
+                    self.must_change_password,
+                    self.auth_epoch,
+                ),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if current_user.is_none() {
+            return Ok(false);
+        }
+        let session_query = format!(
+            "SELECT id FROM web_sessions WHERE id = ?1 AND user_id = ?2 \
+             AND revoked_at IS NULL AND expires_at > datetime('now') \
+             AND last_used_at > datetime('now', ?3){lock}"
+        );
+        connection
+            .query_row(
+                &session_query,
+                (&self.session_id, &self.user_id, SESSION_IDLE_WINDOW),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map(|session| session.is_some())
     }
 
     pub(crate) fn user_id(&self) -> &str {
@@ -197,15 +213,24 @@ pub async fn issue_session(
     let digest = digest.to_owned();
     let csrf_digest = csrf_digest.to_owned();
     let user_id = user_id.to_owned();
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let query = format!(
+                "SELECT id FROM users WHERE id = ?1 AND state = 'active'{lock}"
+            );
+            let active_user = connection
+                .query_row(&query, [&user_id], |row| row.get::<_, String>(0))
+                .optional()?;
+            if active_user.is_none() {
+                return Err(sql::Error::QueryReturnedNoRows);
+            }
             connection.execute(
                 "INSERT INTO web_sessions(id, user_id, selector, digest, csrf_digest, expires_at) \
                  SELECT ?1, id, ?2, ?3, ?4, datetime('now', '+7 days') FROM users WHERE id = ?5 AND state = 'active'",
                 (&id, &selector, &digest, &csrf_digest, &user_id),
             )?;
             if connection.changes() != 1 {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
+                return Err(sql::Error::QueryReturnedNoRows);
             }
             Ok(())
         })
@@ -217,7 +242,7 @@ pub(crate) async fn load_session_for_auth(
     selector: String,
 ) -> Result<Option<AuthenticatedSession>, DatabaseError> {
     database
-        .call_with_read_kind(ReadKind::Session, move |connection| {
+        .sql_call_with_read_kind(ReadKind::Session, move |connection| {
             connection
                 .query_row(
                     "SELECT s.id, u.id, u.username, u.role, u.must_change_password, u.auth_epoch, \
@@ -225,7 +250,7 @@ pub(crate) async fn load_session_for_auth(
                         CASE WHEN s.last_used_at < datetime('now', ?3) THEN 1 ELSE 0 END \
                  FROM web_sessions s JOIN users u ON u.id = s.user_id \
                  WHERE s.selector = ?1 AND s.revoked_at IS NULL \
-                 AND s.expires_at > CURRENT_TIMESTAMP \
+                 AND s.expires_at > datetime('now') \
                  AND s.last_used_at > datetime('now', ?2) AND u.state = 'active'",
                     params![selector, SESSION_IDLE_WINDOW, SESSION_REFRESH_WINDOW],
                     |row| {
@@ -249,9 +274,9 @@ pub(crate) async fn load_session_for_auth(
 
 pub async fn refresh_last_used(database: &Database, selector: String) -> Result<(), DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection.execute(
-                "UPDATE web_sessions SET last_used_at = CURRENT_TIMESTAMP \
+                "UPDATE web_sessions SET last_used_at = datetime('now') \
                  WHERE selector = ?1 AND last_used_at < datetime('now', ?2)",
                 params![selector, SESSION_REFRESH_WINDOW],
             )?;
@@ -268,18 +293,17 @@ pub async fn revoke_session<F>(
 where
     F: FnOnce(&str) -> bool + Send + 'static,
 {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let query = format!(
+                "SELECT digest FROM web_sessions WHERE selector = ?1 AND revoked_at IS NULL{lock}"
+            );
             let stored: Option<String> = connection
-                .query_row(
-                    "SELECT digest FROM web_sessions WHERE selector = ?1 AND revoked_at IS NULL",
-                    [&selector],
-                    |row| row.get(0),
-                )
+                .query_row(&query, [&selector], |row| row.get(0))
                 .optional()?;
             if stored.as_deref().is_some_and(verify) {
                 connection.execute(
-                    "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND revoked_at IS NULL",
+                    "UPDATE web_sessions SET revoked_at = datetime('now') WHERE selector = ?1 AND revoked_at IS NULL",
                     [&selector],
                 )?;
             }
@@ -290,10 +314,9 @@ where
 
 pub async fn revoke_user_sessions(database: &Database, user_id: &str) -> Result<(), DatabaseError> {
     let user_id = user_id.to_owned();
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             connection.execute(
-                "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
+                "UPDATE web_sessions SET revoked_at = datetime('now') WHERE user_id = ?1 AND revoked_at IS NULL",
                 [&user_id],
             )?;
             Ok(())
@@ -308,7 +331,7 @@ pub(crate) async fn insert_session_probe_user(
 ) -> Result<(), DatabaseError> {
     let id = id.to_owned();
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection.execute(
                 "INSERT INTO users(id, username, normalized_username, role, password_hash) \
                  VALUES (?1, ?1, ?1, 'admin', 'test-hash')",

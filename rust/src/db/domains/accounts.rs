@@ -2,8 +2,9 @@
 //!
 //! Account identity types remain in the shared repository module; this module
 //! owns the account statements used by the account registry and reload.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params, params_from_iter};
+use crate::db::sql::{OptionalExtension, params, params_from_iter};
 
 use crate::db::{Account, AccountConfig, Database, DatabaseError};
 
@@ -22,7 +23,7 @@ impl AccountRepository {
     pub async fn get_by_name(&self, name: &str) -> Result<Option<Account>, DatabaseError> {
         let name = name.to_owned();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 connection
                     .query_row(
                         "SELECT id, name, api_key_env, enabled, weight, provider_id\n\
@@ -37,12 +38,14 @@ impl AccountRepository {
 
     pub async fn list_enabled(&self) -> Result<Vec<Account>, DatabaseError> {
         self.database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT id, name, api_key_env, enabled, weight, provider_id\n\
                  FROM accounts WHERE enabled = 1 ORDER BY id",
                 )?;
-                statement.query_map([], account_from_row)?.collect()
+                statement
+                    .query_map(sql::params![], account_from_row)?
+                    .collect()
             })
             .await
     }
@@ -50,12 +53,14 @@ impl AccountRepository {
     /// Return every durable account in stable id order, including disabled rows.
     pub async fn list_all(&self) -> Result<Vec<Account>, DatabaseError> {
         self.database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT id, name, api_key_env, enabled, weight, provider_id\n\
                      FROM accounts ORDER BY id",
                 )?;
-                statement.query_map([], account_from_row)?.collect()
+                statement
+                    .query_map(sql::params![], account_from_row)?
+                    .collect()
             })
             .await
     }
@@ -64,7 +69,14 @@ impl AccountRepository {
         &self,
         accounts: Vec<AccountConfig>,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
-        self.database.with_transaction(move |connection| {
+        self.database.sql_transaction(move |connection| {
+            // Account sync reconciles the whole table. Serialize even when it
+            // is empty, where a row-level lock cannot provide an anchor.
+            if !connection.row_lock_clause().is_empty() {
+                connection.execute_batch(
+                    "LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE",
+                )?;
+            }
             for account in &accounts {
                 connection.execute(
                     "INSERT INTO accounts (name, api_key_env, enabled, weight, provider_id)\n\
@@ -82,7 +94,7 @@ impl AccountRepository {
                 )?;
             }
             if accounts.is_empty() {
-                connection.execute("UPDATE accounts SET enabled = 0 WHERE enabled = 1", [])?;
+                connection.execute("UPDATE accounts SET enabled = 0 WHERE enabled = 1", sql::params![])?;
             } else {
                 let placeholders = (1..=accounts.len())
                     .map(|index| format!("?{index}"))
@@ -117,9 +129,7 @@ impl AccountRepository {
     }
 }
 
-fn account_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<Account> {
+fn account_from_row(row: &sql::Row<'_>) -> sql::Result<Account> {
     Ok(Account {
         id: row.get(0)?,
         name: row.get(1)?,

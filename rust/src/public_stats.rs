@@ -1594,7 +1594,7 @@ mod tests {
             "the preceding week accepts only its internally generated bounds"
         );
         assert!(PUBLIC_WEEK_MODELS_SQL.contains("GROUP BY model_id"));
-        assert!(PUBLIC_WEEK_SERIES_SQL.contains("date(u.bucket_start)"));
+        assert!(PUBLIC_WEEK_SERIES_SQL.contains("strftime('%Y-%m-%d', u.bucket_start)"));
         // The page states the model coverage of the published series, so the
         // sentence a reader sees and the bound the query carries are one
         // number and cannot drift apart. The per-model rows publish the same
@@ -1695,7 +1695,7 @@ mod tests {
         }
         assert_eq!(super::PUBLIC_MONTH_WINDOW_SECONDS, 30 * 24 * 60 * 60);
         assert!(PUBLIC_MONTH_MODELS_SQL.contains("GROUP BY model_id"));
-        assert!(PUBLIC_MONTH_SERIES_SQL.contains("date(u.bucket_start)"));
+        assert!(PUBLIC_MONTH_SERIES_SQL.contains("strftime('%Y-%m-%d', u.bucket_start)"));
         // The month covers the same models the published series covers, so
         // the stated coverage and the query's own bound stay one number.
         assert_eq!(

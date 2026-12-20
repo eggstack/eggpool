@@ -1,8 +1,9 @@
 //! Typed public-statistics read operations and bounded benchmark inputs.
+use crate::db::sql;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tokio_rusqlite::rusqlite::{self, params_from_iter};
+use crate::db::sql::params_from_iter;
 
 use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
 use crate::db::{Database, DatabaseError, UsageRollupRepository};
@@ -78,7 +79,7 @@ pub async fn read_benchmark_inputs(
     let model_ids = model_ids.to_vec();
     let configured_hidden = configured_hidden.clone();
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             Ok(read_benchmark_inputs_on_connection(
                 connection,
                 &model_ids,
@@ -89,7 +90,7 @@ pub async fn read_benchmark_inputs(
 }
 
 pub(crate) fn read_benchmark_inputs_on_connection(
-    connection: &rusqlite::Connection,
+    connection: &sql::Connection,
     model_ids: &[String],
     configured_hidden: &BTreeSet<String>,
 ) -> Option<PublicBenchmarkRows> {
@@ -98,7 +99,7 @@ pub(crate) fn read_benchmark_inputs_on_connection(
         return Some(result);
     }
     let override_sql = model_id_query(PUBLIC_BENCHMARK_OVERRIDE_SQL, model_ids.len());
-    let stored_hidden = (|| -> rusqlite::Result<BTreeSet<String>> {
+    let stored_hidden = (|| -> sql::Result<BTreeSet<String>> {
         let mut statement = connection.prepare(&override_sql)?;
         let rows = statement.query_map(params_from_iter(model_ids.iter()), |row| {
             row.get::<_, String>(0)
@@ -199,7 +200,7 @@ mod tests {
                     [],
                 )?;
                 connection.execute(
-                    "INSERT OR IGNORE INTO models(model_id, display_name, provider_id) VALUES ('__deprecated__', 'Deprecated models', 'm015-secret-provider')",
+                    "INSERT INTO models(model_id, display_name, provider_id) VALUES ('__deprecated__', 'Deprecated models', 'm015-secret-provider') ON CONFLICT DO NOTHING",
                     [],
                 )?;
                 connection.execute(

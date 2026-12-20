@@ -350,10 +350,17 @@ pub fn runtime_task_specs_for_config(
             "update_checker" => {
                 task.enabled = include_update_checker && config.update_checker.enabled;
             }
+            "checkpoint" => {
+                // SQLite WAL checkpoint maintenance has no PostgreSQL
+                // equivalent; the row stays in the inventory but is disabled.
+                task.enabled = config.database.backend != crate::config::DatabaseBackend::Postgres;
+            }
             "automatic_backup" => {
                 task.interval_s = config.backup.interval_s as f64;
                 task.initial_delay_s = Some(config.backup.startup_delay_s as f64);
-                task.enabled = config.backup.enabled && task.interval_s > 0.0;
+                task.enabled = config.database.backend != crate::config::DatabaseBackend::Postgres
+                    && config.backup.enabled
+                    && task.interval_s > 0.0;
             }
             "billing_delivery" => {
                 // The same leased loop expires plan periods and delivers
@@ -538,6 +545,12 @@ impl TaskCallbackRegistry {
     /// foreground work owns the database gate. Diagnostics retain only
     /// scalar outcome categories.
     pub fn with_checkpoint(database: Database) -> Self {
+        if database.backend() == crate::db::BackendKind::PostgreSql {
+            tracing::warn!(
+                "SQLite checkpoint maintenance is disabled under the PostgreSQL backend"
+            );
+            return Self::new();
+        }
         let observed = Arc::new(AtomicU64::new(database.transaction_count()));
         let policy = crate::db::CheckpointMaintenancePolicy::effective();
         #[cfg(feature = "qualification-dedicated-checkpointer")]
@@ -762,6 +775,12 @@ impl TaskCallbackRegistry {
         database: Database,
         config_path: std::path::PathBuf,
     ) {
+        if database.backend() == crate::db::BackendKind::PostgreSql {
+            tracing::warn!(
+                "automatic SQLite backup is disabled under the PostgreSQL backend; use PostgreSQL backup/PITR"
+            );
+            return;
+        }
         self.register(
             "automatic_backup",
             task_callback(move |context| {
@@ -1860,5 +1879,199 @@ mod dedicated_checkpointer_task_tests {
             .filter(|candidate| candidate.name == "checkpoint")
             .count();
         assert_eq!(checkpoint_tasks, 1, "M007 adds no scheduler task");
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod postgres_maintenance_tests {
+    use super::*;
+    use std::{
+        env,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(1);
+
+    fn tls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS protocol versions are supported")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_postgres_rustls::MakeRustlsConnect::new(tls)
+    }
+
+    fn url_for_schema(base_url: &str, schema: &str) -> String {
+        let (base, query) = base_url.split_once('?').unwrap_or((base_url, ""));
+        let mut parameters = query
+            .split('&')
+            .filter(|parameter| {
+                !parameter.is_empty() && !parameter.to_ascii_lowercase().starts_with("options=")
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        parameters.push(format!("options=-c%20search_path%3D{schema}"));
+        format!("{base}?{}", parameters.join("&"))
+    }
+
+    #[test]
+    fn postgres_maintenance_child_checks() {
+        let Ok(url_env) = env::var("EGGPOOL_M006_TEST_URL_ENV") else {
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("PostgreSQL test runtime builds");
+        runtime.block_on(async move {
+            let database = crate::db::Database::open(crate::db::DatabaseConfig {
+                backend: crate::config::DatabaseBackend::Postgres,
+                url_env: Some(url_env),
+                pool_max_connections: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("disposable PostgreSQL schema opens");
+
+            let capability = database
+                .capabilities()
+                .require(crate::db::PersistenceCapability::SqliteMaintenance)
+                .expect_err("PostgreSQL lacks SQLite maintenance capability");
+            assert!(matches!(
+                capability,
+                crate::db::PersistenceError::UnsupportedCapability {
+                    capability: crate::db::PersistenceCapability::SqliteMaintenance
+                }
+            ));
+            assert!(matches!(
+                database.vacuum().await,
+                Err(crate::db::DatabaseError::UnsupportedCapability {
+                    capability: "sqlite maintenance"
+                })
+            ));
+
+            let directory = tempfile::tempdir().expect("temporary maintenance fixture");
+            let backup_target = directory.path().join("must-not-be-created.sqlite3");
+            assert!(matches!(
+                database.backup_to(backup_target.clone()).await,
+                Err(crate::db::DatabaseError::UnsupportedCapability {
+                    capability: "sqlite maintenance"
+                })
+            ));
+            assert!(!backup_target.exists());
+            let checkpoint = database
+                .checkpoint_maintenance(
+                    crate::db::CheckpointMaintenancePolicy::effective(),
+                    &AtomicU64::new(0),
+                )
+                .await;
+            assert!(matches!(
+                checkpoint,
+                Err(crate::db::DatabaseError::UnsupportedCapability {
+                    capability: "sqlite maintenance"
+                })
+            ));
+
+            let mut config = crate::Config::default();
+            config.database.backend = crate::config::DatabaseBackend::Postgres;
+            config.database.url_env = Some("unused-in-spec-only-test".to_owned());
+            let specs = runtime_task_specs_for_config(&config, false);
+            for name in ["checkpoint", "automatic_backup"] {
+                let task = specs
+                    .iter()
+                    .find(|task| task.name == name)
+                    .expect("maintenance task remains in inventory");
+                assert!(!task.enabled, "{name} must be disabled for PostgreSQL");
+            }
+
+            let checkpoint_callbacks = TaskCallbackRegistry::with_checkpoint(database.clone());
+            assert!(
+                !checkpoint_callbacks
+                    .available_kinds()
+                    .iter()
+                    .any(|kind| kind == "checkpoint")
+            );
+            let config_path = directory.path().join("missing-config.toml");
+            let mut backup_callbacks = TaskCallbackRegistry::new();
+            backup_callbacks.register_automatic_backup(database.clone(), config_path.clone());
+            assert!(
+                !backup_callbacks
+                    .available_kinds()
+                    .iter()
+                    .any(|kind| kind == "automatic_backup")
+            );
+
+            let output_dir = directory.path().join("backup-output");
+            let service = crate::operations::backup::BackupService::from_config(
+                &config_path,
+                &crate::Config::default(),
+            )
+            .with_output_dir(output_dir.clone());
+            assert!(matches!(
+                service.create(&database).await,
+                Err(crate::operations::backup::BackupError::SqliteOnlyBackend)
+            ));
+            assert!(!output_dir.exists());
+            database.close().await.expect("PostgreSQL fixture closes");
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env() {
+        let Ok(base_url) = env::var("EGGPOOL_TEST_POSTGRES_URL") else {
+            return;
+        };
+        if base_url.trim().is_empty() {
+            return;
+        }
+
+        let fixture_id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let unique = format!("{}_{}", std::process::id(), fixture_id);
+        let schema = format!("eggpool_m006_test_{unique}");
+        let url_env = format!("EGGPOOL_TEST_POSTGRES_URL_M006_{unique}");
+        let admin_config = base_url
+            .parse::<tokio_postgres::Config>()
+            .expect("test PostgreSQL URL parses");
+        let (admin, connection) = admin_config
+            .connect(tls_connector())
+            .await
+            .expect("test PostgreSQL URL connects");
+        let connection_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        admin
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("disposable PostgreSQL schema is created");
+
+        let child_result = Command::new(std::env::current_exe().expect("test executable path"))
+            .arg("postgres_maintenance_child_checks")
+            .arg("--nocapture")
+            .env("EGGPOOL_M006_TEST_URL_ENV", &url_env)
+            .env(&url_env, url_for_schema(&base_url, &schema))
+            .output();
+        let cleanup_result = admin
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await;
+        drop(admin);
+        connection_task.abort();
+        cleanup_result.expect("disposable PostgreSQL schema is dropped");
+
+        let output = child_result.expect("PostgreSQL maintenance child process runs");
+        assert!(
+            output.status.success(),
+            "child test failed; stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("postgres_maintenance_child_checks"),
+            "{stdout}"
+        );
     }
 }

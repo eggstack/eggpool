@@ -146,7 +146,7 @@ def test_the_pricing_page_reads_both_projections_on_every_request() -> None:
     assert "read_public_rates_on_connection(connection)" in read, (
         "the active rate projection is composed into the per-request read"
     )
-    assert read.count(".call(") == 1, (
+    assert read.count(".sql_call(") == 1, (
         "the pricing page reads its published set and rates in one acquisition"
     )
     assert "conditional_public_html_response(" not in body, (
@@ -191,7 +191,9 @@ def test_the_published_set_is_read_inside_one_acquisition() -> None:
         "read_public_rates_on_connection",
     ):
         assert name in body, f"the published set must compose {name} in one acquisition"
-    assert body.count(".call(") == 1, "the published set must take one gate acquisition"
+    assert body.count(".sql_call(") == 1, (
+        "the published set must take one gate acquisition"
+    )
     assert "crate::db::domains::public_read_models::published_page_inputs(" in surface
     page = _function_body(surface, "published_models", SURFACE)
     assert "list_models(" not in page and "read_published(" not in page, (
@@ -218,7 +220,7 @@ def test_the_published_set_is_read_inside_one_acquisition() -> None:
     ), "the public shell must use its typed persistence operation"
     repository = PUBLIC_SITE_CONTENT.read_text(encoding="utf-8")
     read_shell = _function_body(repository, "read_shell", PUBLIC_SITE_CONTENT)
-    assert read_shell.count(".call(") == 1, (
+    assert read_shell.count(".sql_call(") == 1, (
         "the stored site content must take one gate acquisition"
     )
 

@@ -2,8 +2,9 @@
 //!
 //! Config and environment file mutation remains in crate::personal_upstream;
 //! this module owns the database statements, row mapping, and transactions.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{Connection, OptionalExtension};
+use crate::db::sql::OptionalExtension;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -89,8 +90,10 @@ pub const fn personal_upstream_operation_spec(
             name: "personal_upstream.insert_binding",
             kind: OperationKind::Command,
             concurrency: ConcurrencyRequirement::AtomicCommand {
-                locking: LockingRequirement::UniqueConstraint,
+                locking: LockingRequirement::SerializedTransaction,
                 constraints: &[
+                    "PostgreSQL SHARE ROW EXCLUSIVE lock serializes the global account_name check and insert",
+                    "account_name is rechecked for any existing binding inside the write transaction",
                     "personal_upstream_bindings PRIMARY KEY (provider_id, account_name) enforces binding identity",
                     "binding insert and user_admin_audit insert share one transaction",
                 ],
@@ -154,11 +157,10 @@ pub struct PersonalBindingRecord {
 }
 
 pub async fn instance_grant(database: &Database) -> Result<String, DatabaseError> {
-    database
-        .call(|connection| {
+    database.sql_call(|connection| {
             connection.query_row(
                 "SELECT effect FROM personal_upstream_grants WHERE scope = 'instance' AND user_id = ''",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )
         })
@@ -169,8 +171,7 @@ pub async fn effective_grant(
     database: &Database,
     user_id: String,
 ) -> Result<(Option<String>, String), DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let user: Option<String> = connection
                 .query_row(
                     "SELECT effect FROM personal_upstream_grants WHERE scope = 'user' AND user_id = ?1",
@@ -180,7 +181,7 @@ pub async fn effective_grant(
                 .optional()?;
             let instance: String = connection.query_row(
                 "SELECT effect FROM personal_upstream_grants WHERE scope = 'instance' AND user_id = ''",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )?;
             Ok((user, instance))
@@ -192,8 +193,7 @@ pub async fn stored_user_grant(
     database: &Database,
     user_id: String,
 ) -> Result<Option<String>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection
                 .query_row(
                     "SELECT effect FROM personal_upstream_grants WHERE scope = 'user' AND user_id = ?1",
@@ -238,21 +238,20 @@ async fn write_grant(
     effect: String,
     audit_target: String,
 ) -> Result<GrantWriteOutcome, DatabaseError> {
-    let outcome = database
-        .with_transaction(move |connection| {
-            if !actor_is_admin(connection, &actor_id)? {
+    let outcome = database.sql_transaction(move |connection| {
+            if !actor_is_admin(connection, &actor_id, true)? {
                 return Ok(GrantWriteOutcome::AdministratorRequired);
             }
-            if scope == "user" && !user_exists(connection, &user_id)? {
+            if scope == "user" && !user_exists(connection, &user_id, true)? {
                 return Ok(GrantWriteOutcome::UserNotFound);
             }
             connection.execute(
                 "INSERT INTO personal_upstream_grants(scope, user_id, effect, updated_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now'))
                  ON CONFLICT(scope, user_id) DO UPDATE SET
                     effect = excluded.effect,
                     updated_by = excluded.updated_by,
-                    updated_at = CURRENT_TIMESTAMP",
+                    updated_at = datetime('now')",
                 (&scope, &user_id, &effect, &actor_id),
             )?;
             connection.execute(
@@ -271,41 +270,53 @@ pub async fn authorization_facts(
     actor_id: String,
     user_id: String,
 ) -> Result<AuthorizationFacts, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             Ok(AuthorizationFacts {
-                administrator: actor_is_admin(connection, &actor_id)?,
+                administrator: actor_is_admin(connection, &actor_id, false)?,
                 actor_is_active_user: connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND id = ?2 AND state = 'active')",
                     (&actor_id, &user_id),
                     |row| row.get(0),
                 )?,
-                target_exists: user_exists(connection, &user_id)?,
+                target_exists: user_exists(connection, &user_id, false)?,
             })
         })
         .await
 }
 
 fn actor_is_admin(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     actor_id: &str,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-        [actor_id],
-        |row| row.get(0),
-    )
+    for_update: bool,
+) -> Result<bool, sql::Error> {
+    let lock = if for_update {
+        connection.row_lock_clause()
+    } else {
+        ""
+    };
+    let query =
+        format!("SELECT id FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active'{lock}");
+    let actor: Option<String> = connection
+        .query_row(&query, [actor_id], |row| row.get(0))
+        .optional()?;
+    Ok(actor.is_some())
 }
 
 fn user_exists(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
-) -> Result<bool, tokio_rusqlite::rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1)",
-        [user_id],
-        |row| row.get(0),
-    )
+    for_update: bool,
+) -> Result<bool, sql::Error> {
+    let lock = if for_update {
+        connection.row_lock_clause()
+    } else {
+        ""
+    };
+    let query = format!("SELECT id FROM users WHERE id = ?1{lock}");
+    let user: Option<String> = connection
+        .query_row(&query, [user_id], |row| row.get(0))
+        .optional()?;
+    Ok(user.is_some())
 }
 
 pub async fn list_bindings(
@@ -313,7 +324,7 @@ pub async fn list_bindings(
     user_id: Option<String>,
 ) -> Result<Vec<PersonalBindingRecord>, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT provider_id, account_name, user_id, state
                  FROM personal_upstream_bindings
@@ -337,11 +348,11 @@ pub async fn load_snapshot(
     database: &Database,
 ) -> Result<Vec<PersonalBindingRecord>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT provider_id, account_name, user_id, state FROM personal_upstream_bindings",
             )?;
-            let mapped = statement.query_map([], |row| {
+            let mapped = statement.query_map(sql::params![], |row| {
                 Ok(PersonalBindingRecord {
                     provider_id: row.get(0)?,
                     account_name: row.get(1)?,
@@ -360,7 +371,7 @@ pub async fn name_is_bound(
     account_name: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM personal_upstream_bindings
@@ -379,8 +390,7 @@ pub async fn binding_is_active(
     account_name: String,
     user_id: String,
 ) -> Result<bool, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM personal_upstream_bindings
@@ -403,7 +413,29 @@ pub async fn insert_binding(
     action: String,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            // The global account-name invariant has no database unique key.
+            // Serialize PostgreSQL writers even when no matching row exists,
+            // then recheck inside this transaction before inserting.
+            if !connection.row_lock_clause().is_empty() {
+                connection.execute_batch(
+                    "LOCK TABLE personal_upstream_bindings IN SHARE ROW EXCLUSIVE MODE",
+                )?;
+            }
+            let name_is_bound: bool = connection.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM personal_upstream_bindings WHERE account_name = ?1
+                 )",
+                [&account_name],
+                |row| row.get(0),
+            )?;
+            if name_is_bound {
+                return Err(sql::Error::Constraint {
+                    operation: "personal_upstream.insert_binding".to_owned(),
+                    detail: "account name is already bound".to_owned(),
+                    conflict: true,
+                });
+            }
             connection.execute(
                 "INSERT INTO personal_upstream_bindings(
                     provider_id, account_name, user_id, state, actor_id
@@ -427,10 +459,10 @@ pub async fn withdraw_binding(
     account_name: String,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             connection.execute(
                 "UPDATE personal_upstream_bindings
-                 SET state = 'withdrawn', actor_id = ?1, updated_at = CURRENT_TIMESTAMP
+                 SET state = 'withdrawn', actor_id = ?1, updated_at = datetime('now')
                  WHERE provider_id = ?2 AND account_name = ?3 AND state = 'active'",
                 (&actor_id, &provider_id, &account_name),
             )?;
@@ -449,8 +481,7 @@ pub async fn delete_binding(
     provider_id: String,
     account_name: String,
 ) -> Result<(), DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection.execute(
                 "DELETE FROM personal_upstream_bindings WHERE provider_id = ?1 AND account_name = ?2",
                 (&provider_id, &account_name),
@@ -461,12 +492,12 @@ pub async fn delete_binding(
 }
 
 pub(crate) fn withdraw_user_bindings(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     user_id: &str,
-) -> Result<(), tokio_rusqlite::rusqlite::Error> {
+) -> Result<(), sql::Error> {
     connection.execute(
         "UPDATE personal_upstream_bindings
-         SET state = 'withdrawn', updated_at = CURRENT_TIMESTAMP
+         SET state = 'withdrawn', updated_at = datetime('now')
          WHERE user_id = ?1 AND state = 'active'",
         [user_id],
     )?;

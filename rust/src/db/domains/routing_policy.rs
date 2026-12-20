@@ -3,6 +3,7 @@
 //! Validation, snapshot immutability, and cache freshness stay in
 //! `crate::routing_policy`; this module owns the durable statements and
 //! keeps each policy mutation and its audit row in one transaction.
+use crate::db::sql;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -56,7 +57,7 @@ pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) ->
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::SerializedTransaction,
                 constraints: &[
-                    "routing_policy_state singleton row",
+                    "lock routing_policy_state singleton before revision mutation",
                     "routing_policy_state revision increments atomically",
                     "routing_policy_audit insert same transaction",
                 ],
@@ -68,6 +69,7 @@ pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) ->
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::SerializedTransaction,
                 constraints: &[
+                    "routing_policy_state singleton lock serializes policy upserts",
                     "provider_model_policy primary key upsert",
                     "routing_policy_audit insert same transaction",
                 ],
@@ -79,6 +81,7 @@ pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) ->
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::SerializedTransaction,
                 constraints: &[
+                    "routing_policy_state singleton lock serializes policy deletion",
                     "provider_model_policy delete condition",
                     "routing_policy_audit insert same transaction when removed",
                 ],
@@ -90,6 +93,7 @@ pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) ->
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::SerializedTransaction,
                 constraints: &[
+                    "routing_policy_state singleton lock serializes metadata upsert",
                     "model_metadata_override scope upsert",
                     "routing_policy_audit insert same transaction",
                 ],
@@ -101,6 +105,7 @@ pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) ->
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::SerializedTransaction,
                 constraints: &[
+                    "routing_policy_state singleton lock serializes metadata deletion",
                     "model_metadata_override delete condition",
                     "routing_policy_audit insert same transaction when removed",
                 ],
@@ -114,22 +119,32 @@ pub const fn routing_policy_operation_spec(operation: RoutingPolicyOperation) ->
     }
 }
 
+fn lock_policy_state(connection: &sql::Connection<'_>) -> Result<(), sql::Error> {
+    let query = format!(
+        "SELECT singleton FROM routing_policy_state WHERE singleton = 1{}",
+        connection.row_lock_clause()
+    );
+    connection.query_row(&query, sql::params![], |row| row.get::<_, i64>(0))?;
+    Ok(())
+}
+
 /// Connection-level revision probe for a fused admission snapshot.
-pub(crate) fn read_revision_with(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-) -> Result<i64, tokio_rusqlite::rusqlite::Error> {
+pub(crate) fn read_revision_with(connection: &sql::Connection<'_>) -> Result<i64, sql::Error> {
     repository::read_revision(connection)
 }
 
 pub(crate) async fn read_revision(database: &Database) -> Result<i64, DatabaseError> {
     database
-        .call(|connection| repository::read_revision(connection))
+        .sql_call(|connection| repository::read_revision(connection))
         .await
 }
 
 pub(crate) async fn load_rows(database: &Database) -> Result<RoutingPolicyRows, DatabaseError> {
     database
-        .with_transaction(|connection| repository::load_rows(connection))
+        .sql_transaction(|connection| {
+            lock_policy_state(connection)?;
+            repository::load_rows(connection)
+        })
         .await
 }
 
@@ -139,7 +154,8 @@ pub(crate) async fn set_exposure_mode(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            lock_policy_state(connection)?;
             repository::write_mode(connection, mode, &actor_id)?;
             repository::insert_audit(
                 connection,
@@ -162,7 +178,8 @@ pub(crate) async fn set_model_policy(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            lock_policy_state(connection)?;
             repository::upsert_model_policy(
                 connection,
                 &provider_id,
@@ -194,7 +211,8 @@ pub(crate) async fn remove_model_policy(
     actor_id: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            lock_policy_state(connection)?;
             let removed = repository::delete_model_policy(connection, &provider_id, &model_id)?;
             if removed {
                 repository::insert_audit(
@@ -219,7 +237,8 @@ pub(crate) async fn set_metadata(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            lock_policy_state(connection)?;
             repository::upsert_metadata(
                 connection,
                 &model_id,
@@ -247,7 +266,8 @@ pub(crate) async fn remove_metadata(
     actor_id: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
+            lock_policy_state(connection)?;
             let removed =
                 repository::delete_metadata(connection, &model_id, provider_id.as_deref())?;
             if removed {
@@ -270,6 +290,6 @@ pub(crate) async fn recent_audit(
     limit: i64,
 ) -> Result<Vec<RoutingPolicyAuditRow>, DatabaseError> {
     database
-        .call(move |connection| repository::recent_audit(connection, limit))
+        .sql_call(move |connection| repository::recent_audit(connection, limit))
         .await
 }

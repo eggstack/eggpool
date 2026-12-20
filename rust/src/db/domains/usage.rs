@@ -1,8 +1,9 @@
 //! Typed usage-window and dashboard summary reads.
+use crate::db::sql;
 
 use std::collections::BTreeMap;
 
-use tokio_rusqlite::rusqlite::params;
+use crate::db::sql::params;
 
 use crate::db::contract::{
     ConcurrencyRequirement, OperationKind, OperationSpec, UtcTimestamp, UtcWindow,
@@ -10,13 +11,12 @@ use crate::db::contract::{
 use crate::db::types::{DashboardSummary, UsageSummary};
 use crate::db::{Database, DatabaseError};
 use crate::public_latency::LATENCY_BUCKET_COUNT;
-use tokio_rusqlite::rusqlite::Connection as SqliteConnection;
 
-fn database_utc_now(
-    connection: &SqliteConnection,
-) -> Result<UtcTimestamp, tokio_rusqlite::rusqlite::Error> {
+fn database_utc_now(connection: &sql::Connection<'_>) -> Result<UtcTimestamp, sql::Error> {
     connection
-        .query_row("SELECT unixepoch('now')", [], |row| row.get::<_, i64>(0))
+        .query_row("SELECT unixepoch('now')", sql::params![], |row| {
+            row.get::<_, i64>(0)
+        })
         .map(UtcTimestamp::from_unix_seconds)
 }
 
@@ -113,8 +113,7 @@ impl UsageWindowRepository {
         now_iso: &str,
     ) -> Result<BTreeMap<i64, UsageWindowSnapshot>, DatabaseError> {
         let now_iso = now_iso.to_owned();
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 let Some(now_seconds) = connection.query_row(
                     "SELECT unixepoch(?1)",
                     [&now_iso],
@@ -128,15 +127,15 @@ impl UsageWindowRepository {
                 let thirty_day_start = utc_window_ending_at(now, 30 * 24 * 60 * 60).start().unix_seconds();
                 let mut statement = connection.prepare(r#"
                     SELECT account_id,
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?1, 'unixepoch') THEN CAST(cost_microdollars AS REAL) ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?2, 'unixepoch') THEN CAST(cost_microdollars AS REAL) ELSE 0 END), 0),
-                     COALESCE(SUM(CAST(cost_microdollars AS REAL)), 0),
+                     COALESCE(SUM(CASE WHEN started_at >= datetime(?1, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN started_at >= datetime(?2, 'unixepoch') THEN CAST(cost_microdollars AS DOUBLE PRECISION) ELSE 0 END), 0),
+                     COALESCE(SUM(CAST(cost_microdollars AS DOUBLE PRECISION)), 0),
                      COALESCE(SUM(CASE WHEN started_at >= datetime(?3, 'unixepoch') THEN 1 ELSE 0 END), 0),
                      COALESCE(SUM(CASE WHEN started_at >= datetime(?4, 'unixepoch') THEN 1 ELSE 0 END), 0),
                      COALESCE(SUM(CASE WHEN started_at >= datetime(?5, 'unixepoch') THEN 1 ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?6, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS REAL) ELSE 0 END), 0),
-                     COALESCE(SUM(CASE WHEN started_at >= datetime(?7, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS REAL) ELSE 0 END), 0),
-                     COALESCE(SUM(CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS REAL)), 0)
+                     COALESCE(SUM(CASE WHEN started_at >= datetime(?6, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN started_at >= datetime(?7, 'unixepoch') THEN CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION) ELSE 0 END), 0),
+                     COALESCE(SUM(CAST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) AS DOUBLE PRECISION)), 0)
                      FROM requests
                      WHERE status != 'pending'
                        AND started_at >= datetime(?8, 'unixepoch')
@@ -205,7 +204,7 @@ SELECT datetime(?2, 'unixepoch'),
   COALESCE(ttft_summary.p99_ttft_ms, 0.0),
   CASE
     WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0
-    THEN CAST(SUM(CASE WHEN status != 'pending' THEN COALESCE(output_tokens, 0) ELSE 0 END) AS REAL) * 1000.0
+    THEN CAST(SUM(CASE WHEN status != 'pending' THEN COALESCE(output_tokens, 0) ELSE 0 END) AS DOUBLE PRECISION) * 1000.0
       / SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END)
     ELSE 0.0
   END,
@@ -293,7 +292,7 @@ SELECT datetime(?2, 'unixepoch'),
   COALESCE(SUM(cache_write_tokens), 0),
   CASE
     WHEN COALESCE(SUM(latency_ms_sum), 0) > 0
-    THEN CAST(SUM(output_tokens) AS REAL) * 1000.0 / SUM(latency_ms_sum)
+    THEN CAST(SUM(output_tokens) AS DOUBLE PRECISION) * 1000.0 / SUM(latency_ms_sum)
     ELSE 0.0
   END,
   COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
@@ -357,7 +356,7 @@ GROUP BY u.model_id
 
 /// The public daily series over the week.
 ///
-/// A daily bucket is derived from `bucket_start` with `date()`, so the
+/// A daily bucket is derived from `bucket_start` with `strftime('%Y-%m-%d', ...)`, so the
 /// writer's bucket size is never assumed. The series is bounded by the same
 /// busiest-model set the per-model rows publish.
 pub(crate) const PUBLIC_WEEK_SERIES_SQL: &str = r#"
@@ -371,7 +370,7 @@ WITH top_models AS (
   ORDER BY SUM(request_count) DESC
   LIMIT 25
 )
-SELECT date(u.bucket_start), u.model_id,
+SELECT strftime('%Y-%m-%d', u.bucket_start), u.model_id,
   COALESCE(SUM(u.request_count), 0),
   COALESCE(SUM(u.error_count), 0),
   COALESCE(SUM(u.input_tokens), 0),
@@ -380,8 +379,8 @@ FROM usage_rollups AS u
 JOIN top_models ON top_models.model_id = u.model_id
 WHERE u.bucket_start >= datetime(?1, 'unixepoch')
   AND u.bucket_start < datetime(?2, 'unixepoch')
-GROUP BY date(u.bucket_start), u.model_id
-ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
+GROUP BY strftime('%Y-%m-%d', u.bucket_start), u.model_id
+ORDER BY strftime('%Y-%m-%d', u.bucket_start), SUM(u.request_count) DESC
 "#;
 /// The public month's totals, read from the aggregate store.
 ///
@@ -398,7 +397,7 @@ SELECT datetime(?2, 'unixepoch'),
   COALESCE(SUM(cache_write_tokens), 0),
   CASE
     WHEN COALESCE(SUM(latency_ms_sum), 0) > 0
-    THEN CAST(SUM(output_tokens) AS REAL) * 1000.0 / SUM(latency_ms_sum)
+    THEN CAST(SUM(output_tokens) AS DOUBLE PRECISION) * 1000.0 / SUM(latency_ms_sum)
     ELSE 0.0
   END,
   COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
@@ -433,7 +432,7 @@ LIMIT 25
 
 /// The public daily series over the month.
 ///
-/// A daily bucket is derived from `bucket_start` with `date()`, so the
+/// A daily bucket is derived from `bucket_start` with `strftime('%Y-%m-%d', ...)`, so the
 /// writer's bucket size is never assumed. The series is bounded by the same
 /// busiest-model set the per-model rows publish.
 pub(crate) const PUBLIC_MONTH_SERIES_SQL: &str = r#"
@@ -447,7 +446,7 @@ WITH top_models AS (
   ORDER BY SUM(request_count) DESC
   LIMIT 25
 )
-SELECT date(u.bucket_start), u.model_id,
+SELECT strftime('%Y-%m-%d', u.bucket_start), u.model_id,
   COALESCE(SUM(u.request_count), 0),
   COALESCE(SUM(u.error_count), 0),
   COALESCE(SUM(u.input_tokens), 0),
@@ -456,8 +455,8 @@ FROM usage_rollups AS u
 JOIN top_models ON top_models.model_id = u.model_id
 WHERE u.bucket_start >= datetime(?1, 'unixepoch')
   AND u.bucket_start < datetime(?2, 'unixepoch')
-GROUP BY date(u.bucket_start), u.model_id
-ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
+GROUP BY strftime('%Y-%m-%d', u.bucket_start), u.model_id
+ORDER BY strftime('%Y-%m-%d', u.bucket_start), SUM(u.request_count) DESC
 "#;
 
 /// Public period query over requests. The modifier is always bound after typed parsing.
@@ -488,7 +487,7 @@ SELECT datetime(?2, 'unixepoch'), COUNT(*),
   COALESCE(ttft_summary.p99_ttft_ms, 0.0),
   CASE
     WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0
-    THEN CAST(SUM(CASE WHEN status != 'pending' THEN COALESCE(output_tokens, 0) ELSE 0 END) AS REAL) * 1000.0
+    THEN CAST(SUM(CASE WHEN status != 'pending' THEN COALESCE(output_tokens, 0) ELSE 0 END) AS DOUBLE PRECISION) * 1000.0
       / SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END)
     ELSE 0.0
   END,
@@ -558,10 +557,10 @@ SELECT datetime(?2, 'unixepoch'), COALESCE(SUM(request_count), 0),
   COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
   COALESCE(SUM(cache_write_tokens), 0),
   CASE WHEN COALESCE(SUM(request_count), 0) > 0
-    THEN CAST(SUM(latency_ms_sum) AS REAL) / SUM(request_count) ELSE 0.0 END,
+    THEN CAST(SUM(latency_ms_sum) AS DOUBLE PRECISION) / SUM(request_count) ELSE 0.0 END,
   0.0, 0.0,
   CASE WHEN COALESCE(SUM(latency_ms_sum), 0) > 0
-    THEN CAST(SUM(output_tokens) AS REAL) * 1000.0 / SUM(latency_ms_sum) ELSE 0.0 END,
+    THEN CAST(SUM(output_tokens) AS DOUBLE PRECISION) * 1000.0 / SUM(latency_ms_sum) ELSE 0.0 END,
   COUNT(DISTINCT CASE WHEN model_id != '__deprecated__' THEN model_id END)
 FROM usage_rollups
 WHERE bucket_start >= datetime(?1, 'unixepoch')
@@ -574,7 +573,7 @@ SELECT model_id, COALESCE(SUM(request_count), 0), COALESCE(SUM(error_count), 0),
   COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
   COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
   CASE WHEN COALESCE(SUM(request_count), 0) > 0
-    THEN CAST(SUM(latency_ms_sum) AS REAL) / SUM(request_count) ELSE 0.0 END,
+    THEN CAST(SUM(latency_ms_sum) AS DOUBLE PRECISION) / SUM(request_count) ELSE 0.0 END,
   0.0, 0.0
 FROM usage_rollups
 WHERE bucket_start >= datetime(?1, 'unixepoch')
@@ -643,14 +642,14 @@ WITH top_models AS (
     AND model_id != '__deprecated__'
   GROUP BY model_id ORDER BY SUM(request_count) DESC LIMIT 25
 )
-SELECT date(u.bucket_start), u.model_id, COALESCE(SUM(u.request_count), 0),
+SELECT strftime('%Y-%m-%d', u.bucket_start), u.model_id, COALESCE(SUM(u.request_count), 0),
   COALESCE(SUM(u.error_count), 0), COALESCE(SUM(u.input_tokens), 0),
   COALESCE(SUM(u.output_tokens), 0)
 FROM usage_rollups AS u JOIN top_models ON top_models.model_id = u.model_id
 WHERE u.bucket_start >= datetime(?1, 'unixepoch')
   AND u.bucket_start < datetime(?2, 'unixepoch')
-GROUP BY date(u.bucket_start), u.model_id
-ORDER BY date(u.bucket_start), SUM(u.request_count) DESC
+GROUP BY strftime('%Y-%m-%d', u.bucket_start), u.model_id
+ORDER BY strftime('%Y-%m-%d', u.bucket_start), SUM(u.request_count) DESC
 "#;
 
 /// The sole public query selecting provider_id; results are aggregate shares only.
@@ -888,7 +887,7 @@ impl UsageRollupRepository {
     /// Read the disclosure-safe aggregate for the fixed trailing 24 hours.
     pub async fn public_stats(&self) -> Result<crate::public_stats::PublicStats, DatabaseError> {
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let now = database_utc_now(connection)?;
                 let day_window =
                     utc_window_ending_at(now, crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS);
@@ -1259,7 +1258,7 @@ impl UsageRollupRepository {
     ) -> Result<crate::public_stats::PublicPeriodStats, DatabaseError> {
         let model_authors = model_authors.clone();
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let now = database_utc_now(connection)?;
                 let window = utc_window_ending_at(now, period.span().as_secs());
                 let previous_window = utc_window_ending_at(window.start(), period.span().as_secs());
@@ -1647,15 +1646,14 @@ impl UsageRollupRepository {
     }
 
     pub async fn summary(&self, window: UtcWindow) -> Result<UsageSummary, DatabaseError> {
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 connection.query_row(
                     "SELECT COALESCE(SUM(request_count), 0), COALESCE(SUM(error_count), 0),\n\
                  COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),\n\
                  COALESCE(SUM(cost_microdollars), 0),\n\
                  COALESCE(SUM(CASE WHEN streamed = 1 THEN request_count ELSE 0 END), 0),\n\
                  CASE WHEN COALESCE(SUM(request_count), 0) > 0\n\
-                   THEN CAST(SUM(latency_ms_sum) AS REAL) / SUM(request_count) ELSE 0 END\n\
+                   THEN CAST(SUM(latency_ms_sum) AS DOUBLE PRECISION) / SUM(request_count) ELSE 0 END\n\
                  FROM usage_rollups WHERE bucket_start >= datetime(?1, 'unixepoch') AND bucket_start < datetime(?2, 'unixepoch')",
                     params![window.start().unix_seconds(), window.end().unix_seconds()],
                     |row| {
@@ -1678,8 +1676,7 @@ impl UsageRollupRepository {
         &self,
         window: UtcWindow,
     ) -> Result<DashboardSummary, DatabaseError> {
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 connection.query_row(
                     "SELECT COUNT(*),\
                      COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),\
@@ -1715,7 +1712,7 @@ impl UsageRollupRepository {
                      (SELECT COUNT(DISTINCT provider_id) FROM accounts),\
                      COALESCE(AVG(CASE WHEN streamed = 1 THEN first_byte_ms END), 0),\
                      CASE WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0\
-                       THEN CAST(SUM(CASE WHEN status != 'pending' THEN output_tokens ELSE 0 END) AS REAL) * 1000.0\
+                       THEN CAST(SUM(CASE WHEN status != 'pending' THEN output_tokens ELSE 0 END) AS DOUBLE PRECISION) * 1000.0\
                          / SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END)\
                        ELSE 0 END, 0, 0\
                      FROM requests\n\
@@ -1773,8 +1770,7 @@ impl UsageRollupRepository {
         period: &str,
     ) -> Result<DashboardSummary, DatabaseError> {
         let period = period.to_owned();
-        self.database
-            .call(move |connection| {
+        self.database.sql_call(move |connection| {
                 let now = database_utc_now(connection)?;
                 let window = utc_window_ending_at(now, dashboard_period_seconds(&period));
                 let (window_start, window_end) = utc_window_bounds(window);
@@ -1790,7 +1786,7 @@ impl UsageRollupRepository {
                         Option<f64>,
                         Option<f64>,
                     ) = connection.query_row(
-                        "WITH histogram AS (SELECT first_byte_ms, COUNT(*) AS frequency FROM requests WHERE streamed = 1 AND first_byte_ms IS NOT NULL AND started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch') GROUP BY first_byte_ms), ranked AS (SELECT first_byte_ms, frequency, SUM(frequency) OVER (ORDER BY first_byte_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative_count, SUM(frequency) OVER () AS total_count FROM histogram) SELECT MAX(CASE WHEN cumulative_count >= (total_count + 1) / 2 AND cumulative_count - frequency < (total_count + 1) / 2 THEN first_byte_ms END), MAX(CASE WHEN cumulative_count >= (total_count + 2) / 2 AND cumulative_count - frequency < (total_count + 2) / 2 THEN first_byte_ms END), MAX(CASE WHEN cumulative_count >= (99 * total_count + 99) / 100 AND cumulative_count - frequency < (99 * total_count + 99) / 100 THEN first_byte_ms END) FROM ranked",
+                        "WITH histogram AS (SELECT first_byte_ms, COUNT(*) AS frequency FROM requests WHERE streamed = 1 AND first_byte_ms IS NOT NULL AND started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch') GROUP BY first_byte_ms), ranked AS (SELECT first_byte_ms, frequency, CAST(SUM(frequency) OVER (ORDER BY first_byte_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS BIGINT) AS cumulative_count, CAST(SUM(frequency) OVER () AS BIGINT) AS total_count FROM histogram) SELECT MAX(CASE WHEN cumulative_count >= (total_count + 1) / 2 AND cumulative_count - frequency < (total_count + 1) / 2 THEN first_byte_ms END), MAX(CASE WHEN cumulative_count >= (total_count + 2) / 2 AND cumulative_count - frequency < (total_count + 2) / 2 THEN first_byte_ms END), MAX(CASE WHEN cumulative_count >= (99 * total_count + 99) / 100 AND cumulative_count - frequency < (99 * total_count + 99) / 100 THEN first_byte_ms END) FROM ranked",
                         params![window_start, window_end],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )?;
@@ -1803,7 +1799,7 @@ impl UsageRollupRepository {
                 } else if ttft_count == 0 {
                     (0.0, 0.0)
                 } else {
-                    let at = |offset: i64| -> Result<f64, tokio_rusqlite::rusqlite::Error> {
+                    let at = |offset: i64| -> Result<f64, sql::Error> {
                         connection.query_row(
                             &format!("SELECT first_byte_ms FROM requests WHERE {ttft_predicate} ORDER BY first_byte_ms LIMIT 1 OFFSET ?3"),
                             params![window_start, window_end, offset],
@@ -1816,7 +1812,7 @@ impl UsageRollupRepository {
                     (f64::midpoint(lower, upper), at(p99_offset)?)
                 };
                 connection.query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_microdollars), 0), COALESCE(AVG(upstream_latency_ms), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(CASE WHEN streamed = 1 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN streamed = 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'exact' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'derived' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'partial' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'unknown' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'provider_reported' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'provider_reported' THEN cost_microdollars ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' THEN cost_microdollars ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' AND reserved_microdollars IS NOT NULL AND cost_microdollars = reserved_microdollars AND local_cost_microdollars IS NOT NULL AND local_cost_microdollars > 0 AND local_cost_microdollars < cost_microdollars THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' AND reserved_microdollars IS NOT NULL AND cost_microdollars = reserved_microdollars AND local_cost_microdollars IS NOT NULL AND local_cost_microdollars > 0 AND local_cost_microdollars < cost_microdollars THEN cost_microdollars - local_cost_microdollars ELSE 0 END), 0), COALESCE(SUM(bytes_received), 0), COALESCE(SUM(bytes_emitted), 0), (SELECT COUNT(DISTINCT provider_id) FROM accounts), COALESCE(AVG(CASE WHEN streamed = 1 THEN first_byte_ms END), 0), CASE WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0 THEN CAST(SUM(CASE WHEN status != 'pending' THEN output_tokens ELSE 0 END) AS REAL) * 1000.0 / SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END) ELSE 0 END, ?3, ?4 FROM requests WHERE started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch')",
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_microdollars), 0), COALESCE(AVG(upstream_latency_ms), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(CASE WHEN streamed = 1 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN streamed = 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'exact' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'derived' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'partial' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'unknown' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'provider_reported' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'provider_reported' THEN cost_microdollars ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' THEN cost_microdollars ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' AND reserved_microdollars IS NOT NULL AND cost_microdollars = reserved_microdollars AND local_cost_microdollars IS NOT NULL AND local_cost_microdollars > 0 AND local_cost_microdollars < cost_microdollars THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN exactness = 'estimated' AND reserved_microdollars IS NOT NULL AND cost_microdollars = reserved_microdollars AND local_cost_microdollars IS NOT NULL AND local_cost_microdollars > 0 AND local_cost_microdollars < cost_microdollars THEN cost_microdollars - local_cost_microdollars ELSE 0 END), 0), COALESCE(SUM(bytes_received), 0), COALESCE(SUM(bytes_emitted), 0), (SELECT COUNT(DISTINCT provider_id) FROM accounts), COALESCE(AVG(CASE WHEN streamed = 1 THEN first_byte_ms END), 0), CASE WHEN COALESCE(SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END), 0) > 0 THEN CAST(SUM(CASE WHEN status != 'pending' THEN output_tokens ELSE 0 END) AS DOUBLE PRECISION) * 1000.0 / SUM(CASE WHEN status != 'pending' THEN upstream_latency_ms ELSE 0 END) ELSE 0 END, ?3, ?4 FROM requests WHERE started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch')",
                     params![window_start, window_end, p50_ttft_ms, p99_ttft_ms],
                     |row| {
                         Ok(DashboardSummary {
@@ -2254,7 +2250,7 @@ mod public_stats_repository_tests {
 
     #[tokio::test]
     async fn public_stats_returns_zero_totals_and_percentiles_when_requests_are_empty() {
-        use tokio_rusqlite::rusqlite::params;
+        use crate::db::sql::params;
 
         let directory = tempfile::tempdir().expect("temporary directory");
         let database = Database::open(DatabaseConfig {
@@ -2300,7 +2296,7 @@ mod public_stats_repository_tests {
         assert!(stats.week.series.is_empty());
 
         let totals = database
-            .call(|connection| {
+            .sql_call(|connection| {
                 let now = database_utc_now(connection)?;
                 let window =
                     utc_window_ending_at(now, crate::public_stats::PUBLIC_STATS_WINDOW_SECONDS);

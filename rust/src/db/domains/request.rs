@@ -1,6 +1,7 @@
 //! Request lifecycle repository compatibility facade and SQL adapter.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
+use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -89,7 +90,7 @@ impl RequestRepository {
 
     pub async fn get_by_id(&self, id: i64) -> Result<Option<Request>, DatabaseError> {
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 connection
                     .query_row(&request_sql("WHERE id = ?1"), [id], request_from_row)
                     .optional()
@@ -100,7 +101,7 @@ impl RequestRepository {
     pub async fn list_recent(&self, limit: u32) -> Result<Vec<Request>, DatabaseError> {
         let limit = i64::from(limit.min(1_000));
         self.database
-            .call(move |connection| {
+            .sql_call(move |connection| {
                 let mut statement = connection.prepare(&format!(
                     "{} ORDER BY started_at DESC, id DESC LIMIT ?1",
                     request_sql("")
@@ -119,7 +120,7 @@ impl RequestRepository {
         proxy_request_id: String,
         streamed: bool,
     ) -> Result<i64, DatabaseError> {
-        self.database.with_transaction(move |connection| {
+        self.database.sql_transaction(move |connection| {
             connection.execute(
                 "INSERT INTO requests\n\
                  (account_id, model_id, status, protocol, streamed, proxy_request_id, provider_id)\n\
@@ -139,9 +140,9 @@ impl RequestRepository {
         cost_microdollars: i64,
     ) -> Result<bool, DatabaseError> {
         self.database
-            .with_transaction(move |connection| {
+            .sql_transaction(move |connection| {
                 let changed = connection.execute(
-                    "UPDATE requests SET status = ?1, completed_at = CURRENT_TIMESTAMP,\n\
+                    "UPDATE requests SET status = ?1, completed_at = datetime('now'),\n\
                  input_tokens = ?2, output_tokens = ?3, cost_microdollars = ?4\n\
                  WHERE id = ?5 AND status = 'pending'",
                     params![status, input_tokens, output_tokens, cost_microdollars, id],
@@ -160,9 +161,7 @@ fn request_sql(condition: &str) -> String {
     )
 }
 
-fn request_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<Request> {
+fn request_from_row(row: &sql::Row<'_>) -> sql::Result<Request> {
     Ok(Request {
         id: row.get(0)?,
         proxy_request_id: row.get(1)?,

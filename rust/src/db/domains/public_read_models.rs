@@ -1,8 +1,7 @@
 //! One-acquisition read model for public directory, model, sitemap, and comparison pages.
+use crate::db::sql;
 
 use std::collections::BTreeSet;
-
-use tokio_rusqlite::rusqlite::Connection;
 
 use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
 use crate::db::{CatalogModel, Database, DatabaseError};
@@ -58,7 +57,7 @@ pub(crate) async fn published_page_inputs(
     let servable_model_ids = servable_model_ids.to_vec();
     let hidden_sources = hidden_sources.clone();
     let (declared_model_ids, catalog_models, rates, benchmark_read) = database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let declared = public_offering::read_declared_on_connection(connection).ok();
             let catalog_models =
                 crate::db::domains::catalog::read_models_on_connection(connection).ok();
@@ -93,7 +92,7 @@ pub(crate) async fn published_page_inputs(
 }
 
 fn read_benchmarks(
-    connection: &Connection,
+    connection: &sql::Connection<'_>,
     read: &PublishedRead,
     offering: &PublishedOffering,
     hidden_sources: &BTreeSet<String>,

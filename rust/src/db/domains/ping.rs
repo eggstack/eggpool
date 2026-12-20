@@ -1,8 +1,9 @@
 //! Typed provider-ping reads and writes.
+use crate::db::sql;
 
 use std::collections::BTreeMap;
 
-use tokio_rusqlite::rusqlite::params;
+use crate::db::sql::params;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -63,7 +64,7 @@ impl PingRepository {
     ) -> Result<Vec<Ping>, DatabaseError> {
         let provider_id = provider_id.map(str::to_owned);
         let limit = i64::from(limit.min(1_000));
-        self.database.call(move |connection| {
+        self.database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT provider_id, account_name, probed_at, latency_ms, status_code, error, model_count\n\
                  FROM provider_pings WHERE (?1 IS NULL OR provider_id = ?1)\n\
@@ -79,14 +80,13 @@ impl PingRepository {
     /// must be classified to a bounded category before display.
     pub async fn latest_grouped(&self) -> Result<BTreeMap<(String, String), Ping>, DatabaseError> {
         let rows: Vec<Ping> = self
-            .database
-            .call(|connection| {
+            .database.sql_call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT provider_id, account_name, probed_at, latency_ms, status_code, error, model_count\n\
                      FROM provider_pings WHERE id IN\n\
                      (SELECT MAX(id) FROM provider_pings GROUP BY provider_id, account_name)",
                 )?;
-                statement.query_map([], ping_from_row)?.collect()
+                statement.query_map(sql::params![], ping_from_row)?.collect()
             })
             .await?;
         Ok(rows
@@ -105,7 +105,7 @@ impl PingRepository {
         model_count: i64,
     ) -> Result<i64, DatabaseError> {
         self.database
-            .with_transaction(move |connection| {
+            .sql_transaction(move |connection| {
                 connection.execute(
                     "INSERT INTO provider_pings\n\
                  (provider_id, account_name, latency_ms, status_code, error, model_count)\n\
@@ -125,9 +125,7 @@ impl PingRepository {
     }
 }
 
-fn ping_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<Ping> {
+fn ping_from_row(row: &sql::Row<'_>) -> sql::Result<Ping> {
     Ok(Ping {
         provider_id: row.get(0)?,
         account_name: row.get(1)?,

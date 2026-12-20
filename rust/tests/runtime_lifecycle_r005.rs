@@ -86,7 +86,7 @@ fn exact_r001_field_dispositions_are_ported() {
         .map(|(path, disposition)| ((*path).to_owned(), disposition.to_string()))
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
-    assert_eq!(actual.len(), 199);
+    assert_eq!(actual.len(), 202);
     assert_eq!(
         actual
             .iter()
@@ -99,7 +99,7 @@ fn exact_r001_field_dispositions_are_ported() {
             .iter()
             .filter(|(_, disposition)| disposition == "restart_required")
             .count(),
-        134
+        137
     );
     assert_eq!(
         actual

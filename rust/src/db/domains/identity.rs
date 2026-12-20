@@ -3,8 +3,9 @@
 //! Password hashing, token generation, constant-time digest comparison,
 //! failure throttling, and error classification stay in `crate::identity`;
 //! this module owns SQL and typed command outcomes.
+use crate::db::sql;
 
-use tokio_rusqlite::rusqlite::{Error as SqliteError, OptionalExtension, types::Type};
+use crate::db::sql::{Error as SqliteError, OptionalExtension, Type};
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
@@ -25,6 +26,32 @@ pub(crate) enum IdentityMutation<T> {
     Conflict,
     LastAdmin,
     InvalidTransition,
+}
+
+fn lock_access_state(connection: &sql::Connection<'_>) -> Result<(), SqliteError> {
+    let lock = connection.row_lock_clause();
+    let query = format!("SELECT singleton FROM user_access_state WHERE singleton = 1{lock}");
+    connection.query_row(&query, sql::params![], |_| Ok(()))?;
+    Ok(())
+}
+
+fn lock_active_user(connection: &sql::Connection<'_>, user_id: &str) -> Result<bool, SqliteError> {
+    let lock = connection.row_lock_clause();
+    let query = format!("SELECT id FROM users WHERE id = ?1 AND state = 'active'{lock}");
+    Ok(connection
+        .query_row(&query, [user_id], |row| row.get::<_, String>(0))
+        .optional()?
+        .is_some())
+}
+
+fn lock_active_admin(connection: &sql::Connection<'_>, user_id: &str) -> Result<bool, SqliteError> {
+    let lock = connection.row_lock_clause();
+    let query =
+        format!("SELECT id FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active'{lock}");
+    Ok(connection
+        .query_row(&query, [user_id], |row| row.get::<_, String>(0))
+        .optional()?
+        .is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,7 +353,7 @@ pub(crate) async fn recent_user_requests(
     cursor: Option<(String, i64)>,
 ) -> Result<Vec<UserRequestSummary>, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let sql = if cursor.is_some() {
                 r#"SELECT r.id, r.proxy_request_id, r.model_id, user_credentials.label,
                           r.status, r.status_code, r.error_class, r.started_at,
@@ -354,8 +381,7 @@ pub(crate) async fn recent_user_requests(
                    ORDER BY r.started_at DESC, r.id DESC LIMIT ?2"#
             };
             let mut statement = connection.prepare(sql)?;
-            let map_row = |row: &tokio_rusqlite::rusqlite::Row<'_>|
-                -> tokio_rusqlite::rusqlite::Result<UserRequestSummary> {
+            let map_row = |row: &sql::Row<'_>| -> sql::Result<UserRequestSummary> {
                 Ok(UserRequestSummary {
                     id: row.get(0)?,
                     proxy_request_id: row.get(1)?,
@@ -399,7 +425,7 @@ pub(crate) async fn gateway_audit_export(
     fetch: i64,
 ) -> Result<GatewayAuditExport, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut administration_statement = connection.prepare(
                 "SELECT actor_id, action, target_kind, target_id, created_at FROM ( \
                    SELECT actor_id, action, target_kind, target_id, created_at, id AS row_id \
@@ -476,9 +502,9 @@ pub(crate) async fn bootstrap_admin(
     digest: String,
 ) -> Result<BootstrapAdminOutcome, DatabaseError> {
     let normalized = username.to_ascii_lowercase();
-    let transaction_result = database
-        .with_transaction(move |connection| {
-            let user_count: i64 = connection.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+    let transaction_result = database.sql_transaction(move |connection| {
+            lock_access_state(connection)?;
+            let user_count: i64 = connection.query_row("SELECT COUNT(*) FROM users", sql::params![], |row| row.get(0))?;
             if user_count != 0 {
                 return Err(SqliteError::QueryReturnedNoRows);
             }
@@ -491,18 +517,20 @@ pub(crate) async fn bootstrap_admin(
                 (&credential_id, &id, &selector, &digest),
             )?;
             connection.execute(
-                "UPDATE user_access_state SET state = 'admin_initialized', updated_at = CURRENT_TIMESTAMP WHERE singleton = 1",
-                [],
+                "UPDATE user_access_state SET state = 'admin_initialized', updated_at = datetime('now') WHERE singleton = 1",
+                sql::params![],
             )?;
             Ok(())
         })
         .await;
     if let Err(error) = transaction_result {
         let initialized = database
-            .call(|connection| {
-                connection.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| {
-                    row.get::<_, bool>(0)
-                })
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users)",
+                    sql::params![],
+                    |row| row.get::<_, bool>(0),
+                )
             })
             .await
             .unwrap_or(false);
@@ -516,12 +544,12 @@ pub(crate) async fn bootstrap_admin(
 
 pub(crate) async fn list_users(database: &Database) -> Result<Vec<UserSummary>, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
                 "SELECT id, username, role, state, must_change_password FROM users \
-                 ORDER BY username COLLATE NOCASE, id LIMIT 500",
+                 ORDER BY LOWER(username), id LIMIT 500",
             )?;
-            let rows = statement.query_map([], |row| {
+            let rows = statement.query_map(sql::params![], |row| {
                 Ok(UserSummary {
                     id: row.get(0)?,
                     username: row.get(1)?,
@@ -540,7 +568,7 @@ pub(crate) async fn get_user_by_name(
     username: String,
 ) -> Result<Option<UserSummary>, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             connection
                 .query_row(
                     "SELECT id, username, role, state, must_change_password FROM users \
@@ -574,16 +602,11 @@ pub(crate) async fn create_member_with_fence(
     profile_id: Option<String>,
     use_default_profile: bool,
 ) -> Result<IdentityMutation<UserSummary>, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
             } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                    [&actor_id],
-                    |row| row.get(0),
-                )?
+                lock_active_admin(connection, &actor_id)?
             };
             if !actor_is_admin {
                 return Ok(IdentityMutation::Forbidden);
@@ -612,7 +635,7 @@ pub(crate) async fn create_member_with_fence(
             } else if use_default_profile {
                 connection.query_row(
                     "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                    [],
+                    sql::params![],
                     |row| row.get::<_, Option<String>>(0),
                 )?
             } else {
@@ -620,7 +643,7 @@ pub(crate) async fn create_member_with_fence(
             };
             connection.execute(
                 "INSERT INTO users(id, username, normalized_username, role, password_hash, must_change_password) \
-                 VALUES (?1, ?2, ?3, 'member', ?4, 1)",
+                 VALUES (?1, ?2, ?3, 'member', ?4, TRUE)",
                 (&id, &username, &normalized, &password_hash),
             )?;
             connection.execute(
@@ -658,23 +681,20 @@ pub(crate) async fn set_user_enabled_with_fence(
     enabled: bool,
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
             } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                    [&actor_id],
-                    |row| row.get(0),
-                )?
+                lock_active_admin(connection, &actor_id)?
             };
             if !actor_is_admin {
                 return Ok(IdentityMutation::Forbidden);
             }
+            let lock = connection.row_lock_clause();
+            let target_query = format!("SELECT role, state FROM users WHERE id = ?1{lock}");
             let target: Option<(String, String)> = connection
                 .query_row(
-                    "SELECT role, state FROM users WHERE id = ?1",
+                    &target_query,
                     [&target_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -687,9 +707,10 @@ pub(crate) async fn set_user_enabled_with_fence(
                 return Ok(IdentityMutation::Done(()));
             }
             if !enabled && role == "admin" {
+                lock_access_state(connection)?;
                 let active_admins: i64 = connection.query_row(
                     "SELECT COUNT(*) FROM users WHERE role = 'admin' AND state = 'active'",
-                    [],
+                    sql::params![],
                     |row| row.get(0),
                 )?;
                 if active_admins <= 1 {
@@ -697,16 +718,16 @@ pub(crate) async fn set_user_enabled_with_fence(
                 }
             }
             connection.execute(
-                "UPDATE users SET state = ?1, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+                "UPDATE users SET state = ?1, auth_epoch = auth_epoch + 1, updated_at = datetime('now') WHERE id = ?2",
                 (next_state, &target_id),
             )?;
             if !enabled {
                 connection.execute(
-                    "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
+                    "UPDATE user_credentials SET revoked_at = datetime('now') WHERE user_id = ?1 AND revoked_at IS NULL",
                     [&target_id],
                 )?;
                 connection.execute(
-                    "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
+                    "UPDATE web_sessions SET revoked_at = datetime('now') WHERE user_id = ?1 AND revoked_at IS NULL",
                     [&target_id],
                 )?;
                 crate::db::domains::personal_upstream::withdraw_user_bindings(connection, &target_id)?;
@@ -727,33 +748,28 @@ pub(crate) async fn admin_reset_password_with_fence(
     password_hash: String,
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
             } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                    [&actor_id],
-                    |row| row.get(0),
-                )?
+                lock_active_admin(connection, &actor_id)?
             };
             if !actor_is_admin {
                 return Ok(IdentityMutation::Forbidden);
             }
             let changed = connection.execute(
-                "UPDATE users SET password_hash = ?1, must_change_password = 1, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND state = 'active'",
+                "UPDATE users SET password_hash = ?1, must_change_password = TRUE, auth_epoch = auth_epoch + 1, updated_at = datetime('now') WHERE id = ?2 AND state = 'active'",
                 (&password_hash, &target_id),
             )?;
             if changed == 0 {
                 return Ok(IdentityMutation::Missing);
             }
             connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
+                "UPDATE user_credentials SET revoked_at = datetime('now') WHERE user_id = ?1 AND revoked_at IS NULL",
                 [&target_id],
             )?;
             connection.execute(
-                "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
+                "UPDATE web_sessions SET revoked_at = datetime('now') WHERE user_id = ?1 AND revoked_at IS NULL",
                 [&target_id],
             )?;
             connection.execute(
@@ -769,8 +785,7 @@ pub(crate) async fn list_user_credentials(
     database: &Database,
     user_id: String,
 ) -> Result<Vec<CredentialSummary>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT id, label, created_at, last_used_at, expires_at FROM user_credentials \
                  WHERE user_id = ?1 AND revoked_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 100",
@@ -798,28 +813,19 @@ pub(crate) async fn revoke_user_credential_with_fence(
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let authorized = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, actor_id != user_id)?
-                    && connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                        [&user_id],
-                        |row| row.get(0),
-                    )?
+                    && lock_active_user(connection, &user_id)?
             } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users actor JOIN users target \
-                     ON actor.id = ?1 AND actor.state = 'active' AND target.id = ?2 AND target.state = 'active' \
-                     WHERE actor.role = 'admin' OR actor.id = target.id)",
-                    (&actor_id, &user_id),
-                    |row| row.get(0),
-                )?
+                (lock_active_admin(connection, &actor_id)? || actor_id == user_id)
+                    && lock_active_user(connection, &user_id)?
             };
             if !authorized {
                 return Ok(IdentityMutation::Forbidden);
             }
             let changed = connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP \
+                "UPDATE user_credentials SET revoked_at = datetime('now') \
                  WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL",
                 (&credential_id, &user_id),
             )?;
@@ -837,20 +843,20 @@ pub(crate) async fn revoke_user_credential_with_fence(
 }
 
 pub(crate) fn transition_to_managed(
-    connection: &tokio_rusqlite::rusqlite::Connection,
+    connection: &sql::Connection<'_>,
 ) -> Result<ManagedTransition, SqliteError> {
     let changed = connection.execute(
-        "UPDATE user_access_state SET state = 'managed', updated_at = CURRENT_TIMESTAMP \
+        "UPDATE user_access_state SET state = 'managed', updated_at = datetime('now') \
          WHERE singleton = 1 AND state = 'admin_initialized' \
          AND EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND state = 'active')",
-        [],
+        sql::params![],
     )?;
     if changed == 1 {
         return Ok(ManagedTransition::Changed);
     }
     let state: String = connection.query_row(
         "SELECT state FROM user_access_state WHERE singleton = 1",
-        [],
+        sql::params![],
         |row| row.get(0),
     )?;
     Ok(if state == "managed" {
@@ -865,7 +871,7 @@ pub(crate) async fn admin_audit(
     limit: i64,
 ) -> Result<Vec<AdminAuditEntry>, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT actor_id, action, target_kind, target_id, created_at FROM ( \
                    SELECT actor_id, action, target_kind, target_id, created_at, id AS row_id \
@@ -897,7 +903,7 @@ pub(crate) async fn security_event_audit(
     use crate::security_events::{SecurityEventCode, SecurityEventOutcome, SecurityPrincipalKind};
 
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT strftime('%Y-%m-%d %H:%M:00', event.window_start, 'unixepoch'), \
                         event.event_code, event.outcome, event.principal_kind, \
@@ -952,22 +958,13 @@ pub(crate) async fn issue_api_token_as(
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let authorized = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, actor_id != user_id)?
-                    && connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                        [&user_id],
-                        |row| row.get(0),
-                    )?
+                    && lock_active_user(connection, &user_id)?
             } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users actor JOIN users target \
-                     ON actor.id = ?1 AND actor.state = 'active' AND target.id = ?2 AND target.state = 'active' \
-                     WHERE actor.role = 'admin' OR actor.id = target.id)",
-                    (&actor_id, &user_id),
-                    |row| row.get(0),
-                )?
+                (lock_active_admin(connection, &actor_id)? || actor_id == user_id)
+                    && lock_active_user(connection, &user_id)?
             };
             if !authorized {
                 return Ok(IdentityMutation::Forbidden);
@@ -994,28 +991,18 @@ pub(crate) async fn revoke_user_api_tokens_with_fence(
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<u64>, DatabaseError> {
     database
-        .with_transaction(move |connection| {
+        .sql_transaction(move |connection| {
             let authorized = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
-                    && connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                        [&user_id],
-                        |row| row.get(0),
-                    )?
+                    && lock_active_user(connection, &user_id)?
             } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users actor JOIN users target \
-                     ON actor.id = ?1 AND actor.role = 'admin' AND actor.state = 'active' \
-                        AND target.id = ?2 AND target.state = 'active')",
-                    (&actor_id, &user_id),
-                    |row| row.get(0),
-                )?
+                lock_active_admin(connection, &actor_id)? && lock_active_user(connection, &user_id)?
             };
             if !authorized {
                 return Ok(IdentityMutation::Forbidden);
             }
             let revoked = connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP \
+                "UPDATE user_credentials SET revoked_at = datetime('now') \
                  WHERE user_id = ?1 AND revoked_at IS NULL",
                 [&user_id],
             )? as u64;
@@ -1031,10 +1018,10 @@ pub(crate) async fn revoke_user_api_tokens_with_fence(
 
 pub(crate) async fn access_state(database: &Database) -> Result<String, DatabaseError> {
     database
-        .call(|connection| {
+        .sql_call(|connection| {
             connection.query_row(
                 "SELECT state FROM user_access_state WHERE singleton = 1",
-                [],
+                sql::params![],
                 |row| row.get(0),
             )
         })
@@ -1042,14 +1029,14 @@ pub(crate) async fn access_state(database: &Database) -> Result<String, Database
 }
 
 pub(crate) fn access_state_and_principal_with(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     token: Option<&str>,
     may_verify_credential: impl Fn(&str) -> bool,
 ) -> Result<(String, Option<AuthenticatedPrincipal>), SqliteError> {
     let candidate = token.and_then(crate::identity::personal_token_candidate);
     let access_state: String = connection.query_row(
         "SELECT state FROM user_access_state WHERE singleton = 1",
-        [],
+        sql::params![],
         |row| row.get(0),
     )?;
     let principal = match candidate {
@@ -1071,7 +1058,7 @@ pub(crate) async fn access_state_and_principal(
     may_verify_credential: impl Fn(&str) -> bool + Send + 'static,
 ) -> Result<(String, Option<AuthenticatedPrincipal>), DatabaseError> {
     database
-        .call_with_read_kind(ReadKind::Credential, move |connection| {
+        .sql_call_with_read_kind(ReadKind::Credential, move |connection| {
             access_state_and_principal_with(connection, token.as_deref(), may_verify_credential)
         })
         .await
@@ -1082,12 +1069,8 @@ pub(crate) async fn enable_managed(
     actor_id: String,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
     database
-        .with_transaction(move |connection| {
-            let actor_is_admin: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                [&actor_id],
-                |row| row.get(0),
-            )?;
+        .sql_transaction(move |connection| {
+            let actor_is_admin = lock_active_admin(connection, &actor_id)?;
             if !actor_is_admin {
                 return Ok(IdentityMutation::Forbidden);
             }
@@ -1109,11 +1092,10 @@ pub(crate) async fn enable_managed(
 }
 
 pub(crate) async fn mark_fresh_uninitialized(database: &Database) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(|connection| {
+    database.sql_transaction(|connection| {
             connection.execute(
-                "UPDATE user_access_state SET state = 'fresh_uninitialized', updated_at = CURRENT_TIMESTAMP WHERE singleton = 1 AND state = 'legacy_unmigrated' AND NOT EXISTS (SELECT 1 FROM users)",
-                [],
+                "UPDATE user_access_state SET state = 'fresh_uninitialized', updated_at = datetime('now') WHERE singleton = 1 AND state = 'legacy_unmigrated' AND NOT EXISTS (SELECT 1 FROM users)",
+                sql::params![],
             )?;
             Ok(())
         })
@@ -1126,19 +1108,18 @@ pub(crate) async fn reset_password_with_fence(
     password_hash: String,
     session_fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
             let changed = if let Some(fence) = session_fence.as_ref() {
                 if !fence.validates_current_session(connection, fence.user_id())? {
                     return Err(SqliteError::QueryReturnedNoRows);
                 }
                 connection.execute(
-                    "UPDATE users SET password_hash = ?1, must_change_password = 0, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND normalized_username = ?3 AND state = 'active'",
+                    "UPDATE users SET password_hash = ?1, must_change_password = FALSE, auth_epoch = auth_epoch + 1, updated_at = datetime('now') WHERE id = ?2 AND normalized_username = ?3 AND state = 'active'",
                     (&password_hash, fence.user_id(), &normalized),
                 )?
             } else {
                 connection.execute(
-                    "UPDATE users SET password_hash = ?1, must_change_password = 0, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE normalized_username = ?2 AND state = 'active'",
+                    "UPDATE users SET password_hash = ?1, must_change_password = FALSE, auth_epoch = auth_epoch + 1, updated_at = datetime('now') WHERE normalized_username = ?2 AND state = 'active'",
                     (&password_hash, &normalized),
                 )?
             };
@@ -1146,11 +1127,11 @@ pub(crate) async fn reset_password_with_fence(
                 return Err(SqliteError::QueryReturnedNoRows);
             }
             connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
+                "UPDATE user_credentials SET revoked_at = datetime('now') WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
                 [&normalized],
             )?;
             connection.execute(
-                "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
+                "UPDATE web_sessions SET revoked_at = datetime('now') WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
                 [&normalized],
             )?;
             Ok(())
@@ -1167,14 +1148,13 @@ pub(crate) async fn issue_api_token(
     digest: String,
     scopes: String,
 ) -> Result<String, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let query = format!(
+                "SELECT id FROM users WHERE normalized_username = ?1 AND state = 'active'{lock}"
+            );
             let user_id: Option<String> = connection
-                .query_row(
-                    "SELECT id FROM users WHERE normalized_username = ?1 AND state = 'active'",
-                    [&normalized],
-                    |row| row.get(0),
-                )
+                .query_row(&query, [&normalized], |row| row.get(0))
                 .optional()?;
             let Some(user_id) = user_id else {
                 return Err(SqliteError::QueryReturnedNoRows);
@@ -1196,19 +1176,18 @@ pub(crate) async fn revoke_api_tokens(
     database: &Database,
     normalized: String,
 ) -> Result<u64, DatabaseError> {
-    database
-        .with_transaction(move |connection| {
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1)",
-                [&normalized],
-                |row| row.get(0),
-            )?;
-            if !exists {
+    database.sql_transaction(move |connection| {
+            let lock = connection.row_lock_clause();
+            let query = format!("SELECT id FROM users WHERE normalized_username = ?1{lock}");
+            let user_id: Option<String> = connection
+                .query_row(&query, [&normalized], |row| row.get(0))
+                .optional()?;
+            let Some(user_id) = user_id else {
                 return Err(SqliteError::QueryReturnedNoRows);
-            }
+            };
             let changed = connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
-                [&normalized],
+                "UPDATE user_credentials SET revoked_at = datetime('now') WHERE user_id = ?1 AND revoked_at IS NULL",
+                [&user_id],
             )?;
             Ok(changed as u64)
         })
@@ -1219,8 +1198,7 @@ pub(crate) async fn active_user_exists(
     database: &Database,
     normalized: String,
 ) -> Result<bool, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1 AND state = 'active')",
                 [&normalized],
@@ -1234,8 +1212,7 @@ pub(crate) async fn load_password_account(
     database: &Database,
     normalized: String,
 ) -> Result<Option<(String, UserSummary)>, DatabaseError> {
-    database
-        .call(move |connection| {
+    database.sql_call(move |connection| {
             connection
                 .query_row(
                     "SELECT id, username, role, state, must_change_password, password_hash FROM users WHERE normalized_username = ?1",
@@ -1262,20 +1239,20 @@ pub(crate) async fn verify_personal_token(
     expected_digest: String,
 ) -> Result<Option<AuthenticatedPrincipal>, DatabaseError> {
     database
-        .call(move |connection| {
+        .sql_call(move |connection| {
             verify_api_token_principal_with(connection, &selector, &expected_digest)
         })
         .await
 }
 
 pub(crate) fn verify_api_token_principal_with(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
+    connection: &mut sql::Connection<'_>,
     selector: &str,
     expected_digest: &str,
 ) -> Result<Option<AuthenticatedPrincipal>, SqliteError> {
     let stored: Option<(String, String, String, String, i64)> = connection
         .query_row(
-            "SELECT c.digest, c.id, c.user_id, c.scopes, u.auth_epoch FROM user_credentials c JOIN users u ON u.id = c.user_id WHERE c.selector = ?1 AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > CURRENT_TIMESTAMP) AND u.state = 'active'",
+            "SELECT c.digest, c.id, c.user_id, c.scopes, u.auth_epoch FROM user_credentials c JOIN users u ON u.id = c.user_id WHERE c.selector = ?1 AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > datetime('now')) AND u.state = 'active'",
             [selector],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
@@ -1286,7 +1263,7 @@ pub(crate) fn verify_api_token_principal_with(
     };
     if crate::identity::credential_digest_matches(&stored, expected_digest) {
         connection.execute(
-            "UPDATE user_credentials SET last_used_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-15 minutes'))",
+            "UPDATE user_credentials SET last_used_at = datetime('now') WHERE selector = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-15 minutes'))",
             [selector],
         )?;
         Ok(Some(crate::identity::agent_principal_from_stored(

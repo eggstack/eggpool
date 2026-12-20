@@ -606,6 +606,7 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     // Deprecated unused key (embedded dashboard assets); changing it is a
     // no-op and never requires a restart.
     ("dashboard.themes_dir", ReloadDisposition::Live),
+    ("database.backend", ReloadDisposition::RestartRequired),
     (
         "database.busy_timeout_ms",
         ReloadDisposition::RestartRequired,
@@ -615,7 +616,12 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
         ReloadDisposition::RestartRequired,
     ),
     ("database.path", ReloadDisposition::RestartRequired),
+    (
+        "database.pool_max_connections",
+        ReloadDisposition::RestartRequired,
+    ),
     ("database.synchronous", ReloadDisposition::RestartRequired),
+    ("database.url_env", ReloadDisposition::RestartRequired),
     ("database.wal", ReloadDisposition::RestartRequired),
     // Exposure posture is a startup decision: the published generation
     // carries the resolved profile and server adapters read it from there, so

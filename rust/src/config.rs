@@ -152,9 +152,30 @@ pub const RETIRED_REDISTRIBUTION_APPROVED_KEY: &str =
 /// The release in which the retired attestation key stops being accepted.
 pub const RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
 
+/// The persistence backend an instance uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseBackend {
+    /// Local/on-prem SQLite: the single connection, gate, and worker.
+    #[default]
+    Sqlite,
+    /// Single-node PostgreSQL: bounded pool over the async driver.
+    Postgres,
+}
+
+impl DatabaseBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DatabaseConfig {
+    pub backend: DatabaseBackend,
     pub path: String,
     pub busy_timeout_ms: u32,
     pub wal: bool,
@@ -165,16 +186,24 @@ pub struct DatabaseConfig {
     #[serde(skip_serializing, rename = "worker_threads")]
     pub retired_worker_threads: Option<u8>,
     pub journal_size_limit: Option<u64>,
+    /// The environment variable name holding the PostgreSQL connection URL.
+    /// It is a name only; the value never enters the configuration model.
+    pub url_env: Option<String>,
+    /// Bounded PostgreSQL pool capacity.
+    pub pool_max_connections: u32,
 }
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
+            backend: DatabaseBackend::Sqlite,
             path: default_database_path(),
             busy_timeout_ms: 5000,
             wal: true,
             synchronous: "NORMAL".into(),
             retired_worker_threads: None,
             journal_size_limit: None,
+            url_env: None,
+            pool_max_connections: 8,
         }
     }
 }
@@ -3002,10 +3031,47 @@ impl Config {
                 "readiness_probe.freshness_s must be greater than readiness_probe.interval_s",
             ));
         }
-        if self.database.busy_timeout_ms == 0 {
+        if !(1..=64).contains(&self.database.pool_max_connections) {
             return Err(ConfigError::validation(
-                "database.busy_timeout_ms must be greater than zero",
+                "database.pool_max_connections must be between 1 and 64",
             ));
+        }
+        match self.database.backend {
+            DatabaseBackend::Sqlite => {
+                if self.database.busy_timeout_ms == 0 {
+                    return Err(ConfigError::validation(
+                        "database.busy_timeout_ms must be greater than zero",
+                    ));
+                }
+            }
+            DatabaseBackend::Postgres => {
+                #[cfg(not(feature = "postgres"))]
+                {
+                    return Err(ConfigError::validation(
+                        "database.backend = \"postgres\" requires the 'postgres' feature",
+                    ));
+                }
+                #[cfg(feature = "postgres")]
+                {
+                    let Some(url_env) = self.database.url_env.as_deref() else {
+                        return Err(ConfigError::validation(
+                            "database.backend = \"postgres\" requires database.url_env to name the environment variable holding the PostgreSQL URL",
+                        ));
+                    };
+                    let url_env = url_env.trim();
+                    let valid_name = !url_env.is_empty()
+                        && url_env.len() <= 128
+                        && !url_env.as_bytes()[0].is_ascii_digit()
+                        && url_env
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                    if !valid_name {
+                        return Err(ConfigError::validation(
+                            "database.url_env must name an environment variable, never a connection URL or value",
+                        ));
+                    }
+                }
+            }
         }
         if self.limits.five_hour_microdollars == 0
             || self.limits.weekly_microdollars == 0
@@ -4469,5 +4535,100 @@ mod tests {
         );
         assert!(message.contains("model_info.sources.openrouter.enabled"));
         assert!(!message.contains("sk-local-doctor-secret"));
+    }
+
+    #[test]
+    fn database_backend_defaults_to_sqlite_and_pool_capacity_is_bounded() {
+        let mut config = Config::default();
+        assert_eq!(config.database.backend, DatabaseBackend::Sqlite);
+        assert_eq!(config.database.pool_max_connections, 8);
+        config
+            .validate()
+            .expect("default SQLite database config validates");
+
+        for capacity in [1, 64] {
+            let mut bounded = Config::default();
+            bounded.database.pool_max_connections = capacity;
+            bounded
+                .validate()
+                .expect("pool capacity boundary validates");
+        }
+        for capacity in [0, 65] {
+            let mut invalid = Config::default();
+            invalid.database.pool_max_connections = capacity;
+            let error = invalid.validate().expect_err("out-of-range pool capacity");
+            assert!(error.to_string().contains("database.pool_max_connections"));
+        }
+    }
+
+    #[test]
+    fn sqlite_backend_does_not_validate_the_inert_postgres_url_environment_name() {
+        for url_env in [
+            None,
+            Some(String::new()),
+            Some("not a variable name".to_owned()),
+        ] {
+            let mut config = Config::default();
+            config.database.url_env = url_env;
+            config
+                .validate()
+                .expect("PostgreSQL URL environment setting is inert for SQLite");
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_requires_a_bounded_environment_variable_name_not_a_connection_value() {
+        let mut valid = Config::default();
+        valid.database.backend = DatabaseBackend::Postgres;
+        valid.database.url_env = Some("POSTGRES_URL_1".to_owned());
+        valid
+            .validate()
+            .expect("environment variable name validates");
+
+        for url_env in [
+            None,
+            Some(String::new()),
+            Some(" \t ".to_owned()),
+            Some("1POSTGRES_URL".to_owned()),
+            Some("postgresql://user:secret@db.invalid/app".to_owned()),
+            Some("POSTGRES-URL".to_owned()),
+            Some("A".repeat(129)),
+        ] {
+            let mut invalid = Config::default();
+            invalid.database.backend = DatabaseBackend::Postgres;
+            invalid.database.url_env = url_env;
+            let error = invalid.validate().expect_err("invalid PostgreSQL env name");
+            assert!(error.to_string().contains("database.url_env"));
+            assert!(!error.to_string().contains("secret"));
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_accepts_sqlite_only_settings_as_inert_values() {
+        let mut config = Config::default();
+        config.database.backend = DatabaseBackend::Postgres;
+        config.database.url_env = Some("POSTGRES_URL".to_owned());
+        config.database.path = "unused-sqlite-path".to_owned();
+        config.database.busy_timeout_ms = 0;
+        config.database.wal = false;
+        config.database.synchronous = "FULL".to_owned();
+        config.database.journal_size_limit = Some(4096);
+        config
+            .validate()
+            .expect("SQLite maintenance settings do not constrain PostgreSQL");
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn postgres_backend_without_feature_returns_typed_configuration_refusal() {
+        let mut config = Config::default();
+        config.database.backend = DatabaseBackend::Postgres;
+        let error = config.validate().expect_err("PostgreSQL feature is absent");
+        let ConfigError::Validation { detail } = error else {
+            panic!("feature refusal must remain a typed configuration validation error");
+        };
+        assert!(detail.contains("requires the 'postgres' feature"));
     }
 }
