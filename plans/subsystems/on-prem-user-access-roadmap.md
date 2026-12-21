@@ -1,6 +1,6 @@
 # On-Prem User Access Roadmap
 
-Status: active
+Status: closed
 
 Long-term references:
 
@@ -397,7 +397,7 @@ hardware, because the recorded evidence must come from a real run.
 
 #### M025 — Operator account surface presentation corrective
 
-Class: polish. Blocked on Dashboard M016. The operator account page an
+Class: polish. Dashboard M016 is closed. The operator account page an
 administrator reaches after sign-in renders as a bare `<main class="panel">`
 document with no console topbar or navigation, and its password form uses
 inline labels, native buttons, no visible length rule, and a clipped
@@ -415,8 +415,21 @@ Exit: the admin `/account` page renders inside the console shell; the visible
 rule and aligned fields hold at 390 with no clipped label; no stylesheet,
 route, query, field, schema, configuration leaf, or stored value changes;
 M024's behavior and its tests stay green; the focused on-prem tests, tooling
-guards, full serial suite, and browser measurements pass. Not ready for
-handoff until Dashboard M016 closes.
+guards, full serial suite, and browser measurements pass. The Dashboard M016
+hard dependency closed at `b4c0eeba`.
+
+Closure: `plans/closure/on-prem-user-access/025-status.md` (`closed`).
+The admin `/account` page renders inside the console shell through Dashboard
+M016's narrow `dashboard_standalone_page` exposure with the configured theme,
+topbar, navigation, and shared console styles; the shared `.form-stack` and
+`.form-field` layout, the visible `Use at least 12 characters.` rule tied to
+`new_password`, and the 44px themed buttons hold with no confirmation field;
+the public-member and non-admin branches, M024's CSRF delivery,
+account-scoped throttle, no-store sign-in, landing pages, redirects, field
+names, and validation bounds are unchanged; no stylesheet, route, query,
+field, schema, configuration leaf, stored value, or dependency changes; and
+browser measurement at 390x844 and 1280x800 records zero page overflow,
+unclipped labels, aligned fields, and 44px buttons.
 
 ### Post-merge dependency and hardware policy
 
@@ -523,11 +536,12 @@ operator account page that M024 left as a bare document: the page gains the
 console shell and shared form and button styles, aligned password fields, a
 visible 12-character rule, and no confirmation field, while M024's CSRF
 delivery, account-scoped throttle, no-store sign-in response, landing pages,
-redirects, field names, and validation bounds stay. It is blocked on
+redirects, field names, and validation bounds stay. It was blocked on
 Dashboard M016, which owns the narrow `dashboard_standalone_page` exposure
 and the shared styles; no stylesheet, route, query, field, schema,
-configuration leaf, or stored value changes. The subsystem stays active until
-that dependency closes.
+configuration leaf, or stored value changes. The subsystem closed when that
+dependency closed at `b4c0eeba` and this milestone's closure record was
+written.
 
 ## 12. Milestone status
 
@@ -557,4 +571,4 @@ that dependency closes.
 | M022 | closed | `plans/implementation/on-prem-user-access/022-hard-budget-agent-compatibility.md` | `plans/closure/on-prem-user-access/022-status.md` | Captured Codex/OpenCode output-cap behavior; preserved hard proof-or-reject semantics and added actionable error codes. |
 | M023 | closed | `plans/implementation/on-prem-user-access/023-short-window-fairness-controls.md` | `plans/closure/on-prem-user-access/023-performance-qualification.md` | Modified-binary no-rule matrix and active-throttle measurements pass on ordinary Linux/NVMe. No successor is registered; no universal capacity claim. |
 | M024 | closed | `plans/implementation/on-prem-user-access/024-browser-session-csrf-delivery-and-member-account-surface-corrective.md` | `plans/closure/on-prem-user-access/024-status.md` | ADR-0004 accepted 2026-10-23. No hard dependency on any earlier milestone. |
-| M025 | implemented | `plans/implementation/on-prem-user-access/025-operator-account-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Dashboard M016 is implemented on the working tree, not yet closed. The admin `/account` page renders in the console shell through the narrow `dashboard_standalone_page` exposure with the shared form styles and the visible 12-character rule, and no confirmation field; not closed (closure needs a commit and a closure record). |
+| M025 | closed | `plans/implementation/on-prem-user-access/025-operator-account-surface-presentation-corrective.md` | `plans/closure/on-prem-user-access/025-status.md` | — |
