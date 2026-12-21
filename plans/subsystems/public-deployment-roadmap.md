@@ -3123,6 +3123,13 @@ pass; browser measurement at 390x844 and 1280x800 records the resolved labels
 and zero page overflow; the public palette digest, 52-variable vocabulary,
 stylesheets, manifest, routes, queries, and stored data are unchanged.
 
+Closure: `plans/closure/public-deployment/064-status.md` (`closed`).
+The statistics daily-chart aligned-table headers, legend names, tooltip
+lines, and bucket aria-label descriptions now use `published_model_label`
+for the published offering while non-published identifiers keep their
+identifier; the focused fixture, public-surface targets, tooling guards, and
+390x844 and 1280x800 browser measurements pass.
+
 Deferred work: any chart behaviour, figure, window, methodology, disclosure,
 route, query, or storage change, and any public stylesheet, palette, font,
 script, or third-party asset change.
@@ -3378,5 +3385,5 @@ invariant in §2 regressed.
 | 61 | implemented | `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; not closed (closure needs a commit and a closure record). None. No hard dependency; Public deployment M060 and the earlier public-surface presentation milestones are closed and ADR-0017 to ADR-0036 stay accepted. A polish milestone: presentation fixes across the public site, a code-owned presentation revision for public validators, narrow `group_digits` exposure, shared `.form-field`/`.form-stack`/`.field-help` rules, a public palette digest pin, and new rendered and tooling guards. |
 | 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |
 | 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |
-| 64 | implemented | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | — | Implemented at baseline `922c5fd6`; not closed (closure record pending). None. Corrective over Public deployment M061, which is implemented and waits on this closure; M012 is closure-only and registers this corrective instead of editing the public renderer during its sweep. Applies `published_model_label` to the statistics daily chart aligned-table headers, legend, tooltips, and bucket aria-labels; no figure, window, route, query, palette, stylesheet, manifest, stored data, or schema change. |
+| 64 | closed | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | `plans/closure/public-deployment/064-status.md` | — |
 | 65 | ready | `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md` | — | None. Corrective over Public deployment M061, which waits on this closure; M012 is closure-only and registers the classic-scrollbar shortfall instead of editing the public stylesheet during its sweep. Adds `scrollbar-width:thin` to `.site-nav` so the member shell stays within 220px while remaining horizontally scrollable; no destination, target size, content, route, query, palette, asset, script, stored value, schema, migration, configuration leaf, or dependency change. |
