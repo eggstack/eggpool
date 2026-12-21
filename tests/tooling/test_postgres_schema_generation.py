@@ -53,8 +53,7 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
         == hashlib.sha256(COORDINATION.read_bytes()).hexdigest()
     )
     assert (
-        files[EVENT_CODES.name]
-        == hashlib.sha256(EVENT_CODES.read_bytes()).hexdigest()
+        files[EVENT_CODES.name] == hashlib.sha256(EVENT_CODES.read_bytes()).hexdigest()
     )
 
     postgres_migrations = sorted(POSTGRES_DIR.glob("*.sql"))

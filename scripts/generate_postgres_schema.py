@@ -1307,8 +1307,7 @@ def render_security_event_payment_codes(manifest: dict[str, Any]) -> str:
         (
             table
             for table in all_tables
-            if table.get("name") == "security_events"
-            and table.get("scope") == "shared"
+            if table.get("name") == "security_events" and table.get("scope") == "shared"
         ),
         None,
     )
@@ -1342,8 +1341,7 @@ def render_security_event_payment_codes(manifest: dict[str, Any]) -> str:
         expression = translate_expression(current, column_names, bool_columns)
         constraint = f"{table_name}_chk_{index}"
         statements.append(
-            f"ALTER TABLE {sql_identifier(table_name)} "
-            f"DROP CONSTRAINT {constraint};"
+            f"ALTER TABLE {sql_identifier(table_name)} DROP CONSTRAINT {constraint};"
         )
         statements.append(
             f"ALTER TABLE {sql_identifier(table_name)} "

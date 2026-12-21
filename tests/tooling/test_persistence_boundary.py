@@ -291,7 +291,9 @@ def test_security_event_manifest_allows_the_payment_boundary_vocabulary() -> Non
     security_events = next(
         table for table in manifest["tables"] if table["name"] == "security_events"
     )
-    checks = {check["column"]: check["expression"] for check in security_events["checks"]}
+    checks = {
+        check["column"]: check["expression"] for check in security_events["checks"]
+    }
     assert "payment_grant_rejected" in checks["event_code"]
     assert "operator_service" in checks["principal_kind"]
 
