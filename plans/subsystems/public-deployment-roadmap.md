@@ -3071,6 +3071,62 @@ Deferred work: live PostgreSQL migration execution where no service is
 available; any new event code, principal kind, schema object, or payment
 behavior.
 
+### Milestone 64 — Public statistics model-label corrective
+
+Class: polish
+
+Objective: apply the existing `published_model_label` resolver to the public
+statistics daily-traffic chart series so the aligned table's column headers,
+the chart legend's names, the bucket tooltip lines, and the bucket aria-label
+descriptions read the display name for an already-published model and the
+identifier otherwise, matching the leaderboard, *By model* table, model
+directory, model page, comparison page, and pricing rates — without changing
+any figure, window, methodology sentence, disclosure boundary, offering,
+route, query, palette colour, stylesheet, script, asset, or schema.
+
+Dependencies: none hard. Public deployment M061 is implemented and supplied
+the shared resolver and published-offering projection; its closure waits on
+this corrective, so M061 stays implemented until this milestone closes.
+M012 is closure-only and records the finding instead of editing the public
+renderer during its sweep. ADR-0019, ADR-0029, ADR-0036, ADR-0022, and the
+other accepted public-surface decisions remain unchanged.
+
+Deliverable boundary: thread the already-loaded `Option<&PublishedModels>`
+through `render_period_traffic` and the chart helpers, use
+`published_model_label` only in the aligned-table column headers, legend
+names, tooltip lines, and bucket aria-label descriptions, and keep raw model
+identifiers for series matching, segment classes, and ordering. Add focused
+tests for a display name, a published model with no display name, and a
+non-published identifier; update `PUBLIC_PRESENTATION_REVISION` and the
+tooling digest; update the display-name bullet in
+`architecture/deep-dive-dashboard.md`. No public stylesheet, palette,
+52-variable vocabulary, asset manifest, route, query parameter, stored data,
+migration, configuration leaf, or dependency changes.
+
+Identifier: `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md`.
+
+User or operator value: a reader of the public statistics page sees one
+consistent model name in the daily chart's aligned table, legend, tooltip, and
+spoken description for every model whose offering is published, while an
+unpublished identifier still shows its identifier and never reveals a hidden
+mapping.
+
+Exit conditions: every published model with a display name reads that display
+name in the aligned table column headers, legend, tooltip lines, and bucket
+aria-label descriptions; a published model without a display name and a
+non-published identifier both read the identifier; every figure, caption,
+window, methodology sentence, chart geometry, series order, segment class,
+and disclosure boundary is unchanged; `PUBLIC_PRESENTATION_REVISION` matches
+the tooling digest and the unchanged-revision `304` and code-change `200`
+behaviour holds; the focused statistics, public-surface, and tooling guards
+pass; browser measurement at 390x844 and 1280x800 records the resolved labels
+and zero page overflow; the public palette digest, 52-variable vocabulary,
+stylesheets, manifest, routes, queries, and stored data are unchanged.
+
+Deferred work: any chart behaviour, figure, window, methodology, disclosure,
+route, query, or storage change, and any public stylesheet, palette, font,
+script, or third-party asset change.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -3279,3 +3335,4 @@ invariant in §2 regressed.
 | 61 | implemented | `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; not closed (closure needs a commit and a closure record). None. No hard dependency; Public deployment M060 and the earlier public-surface presentation milestones are closed and ADR-0017 to ADR-0036 stay accepted. A polish milestone: presentation fixes across the public site, a code-owned presentation revision for public validators, narrow `group_digits` exposure, shared `.form-field`/`.form-stack`/`.field-help` rules, a public palette digest pin, and new rendered and tooling guards. |
 | 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |
 | 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |
+| 64 | ready | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | — | None. Corrective over Public deployment M061, which is implemented and waits on this closure; M012 is closure-only and registers this corrective instead of editing the public renderer during its sweep. Applies `published_model_label` to the statistics daily chart aligned-table headers, legend, tooltips, and bucket aria-labels; no figure, window, route, query, palette, stylesheet, manifest, stored data, or schema change. |
