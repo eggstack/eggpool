@@ -143,8 +143,8 @@ async fn apply_postgres_migrations(database: &Database) {
         .run()
         .await
         .expect("PostgreSQL baseline migrates");
-    assert_eq!(state.applied_versions, vec![87, 88]);
-    assert_eq!(state.applied_this_run, vec![87, 88]);
+    assert_eq!(state.applied_versions, vec![87, 88, 89]);
+    assert_eq!(state.applied_this_run, vec![87, 88, 89]);
 }
 
 async fn run_schema_manifest_case(test_name: &str, case: SchemaManifestCase) {
@@ -154,9 +154,9 @@ async fn run_schema_manifest_case(test_name: &str, case: SchemaManifestCase) {
     match case {
         SchemaManifestCase::Parity => {
             let report = validate_live_schema(&database).await.expect(
-                "PostgreSQL v88 schema matches the shared manifest and coordination tables",
+                "PostgreSQL v89 schema matches the shared manifest and coordination tables",
             );
-            assert_eq!(report.schema_version, 88);
+            assert_eq!(report.schema_version, 89);
             assert_eq!(report.tables, 90);
             assert_eq!(report.columns, 941);
             assert_eq!(report.unique_constraints, 16);

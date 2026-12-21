@@ -1,5 +1,5 @@
 {
-  "schema_version": 87,
+  "schema_version": 88,
   "seed_rows": [
     {
       "table": "billing_tariff_state",
@@ -7444,7 +7444,7 @@
       "checks": [
         {
           "column": "event_code",
-          "expression": "event_code in('sign_in_succeeded','sign_in_failed','sign_in_throttled','session_rejected','legacy_shared_key_rejected','agent_token_rejected','agent_token_throttled','csrf_rejected','origin_rejected','transport_rejected','admin_access_denied','scope_denied','registration_throttled','verification_rejected','recovery_throttled')"
+          "expression": "event_code in('sign_in_succeeded','sign_in_failed','sign_in_throttled','session_rejected','legacy_shared_key_rejected','agent_token_rejected','agent_token_throttled','csrf_rejected','origin_rejected','transport_rejected','admin_access_denied','scope_denied','registration_throttled','verification_rejected','recovery_throttled','payment_grant_rejected')"
         },
         {
           "column": "event_count",
@@ -7456,7 +7456,7 @@
         },
         {
           "column": "principal_kind",
-          "expression": "principal_kind in('anonymous','agent_token','browser_session','legacy_shared_key')"
+          "expression": "principal_kind in('anonymous','agent_token','browser_session','legacy_shared_key','operator_service')"
         },
         {
           "column": "window_start",

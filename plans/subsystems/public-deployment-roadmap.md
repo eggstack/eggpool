@@ -387,6 +387,12 @@ envelope and needs its own decision.
   supply can land before or after it; neither gates the other's closure.
 - M041 → M051 (soft): the benchmark store, its projection, and its panel are
   the consumer and the renderer the supply writes for.
+- ADR-0042 → M063 (decision, accepted): the shared persistence contract
+  requires paired SQLite and PostgreSQL schema changes and one logical schema
+  authority.
+- public-production M011 → M063 (soft): the payment route's 401 evidence
+  exposed the missing security-event vocabulary; the corrective is scoped
+  independently and gates no route work.
 
 ## 7. Milestones
 
@@ -3026,11 +3032,52 @@ deployment M061), operator console presentation (Dashboard M016), upstream
 request-log filtering or sorting, scripted controls or copy buttons, and new
 client targets.
 
+### Milestone 63 — Security-event payment-code schema corrective
+
+Class: invariant
+
+Objective: close the paired-schema gap the payment boundary exposed. The
+inbound credit route records `payment_grant_rejected` with principal
+`operator_service`, but the SQLite v88 `security_events` CHECK vocabularies and
+the frozen v87 PostgreSQL baseline's CHECK constraints admit neither, so the
+bounded flush fails and no event persists. Add paired SQLite migration v88
+and generated PostgreSQL migration v89 without rewriting history.
+
+Dependencies: none hard. Public production M011's route evidence exposed the
+gap; ADR-0042 is accepted and ADR-0014/ADR-0015 stand unamended. Public
+deployment M006 and M007 and the security-hardening event store are closed.
+
+Deliverable boundary: SQLite v88 table rebuild and checksums entry; generated
+PostgreSQL v89 CHECK replacement and checksums entry; frozen v87 baseline
+CHECK overrides plus the incremental renderer; schema manifest v88, runtime
+manifest, migration inventories and tests, tooling guards, route payment
+evidence, and documentation. No new event code, principal kind, column,
+table, index, trigger, route, field, configuration leaf, or dependency.
+
+Identifier: `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md`.
+
+User or operator value: a refused operator credential on the credit route
+leaves the durable security-event row the audit view expects on both SQLite
+and PostgreSQL, instead of failing the flush and dropping the batch.
+
+Exit conditions: both CHECK vocabularies admit the two values; SQLite v88 and
+PostgreSQL v89 preserve rows, ids, and indexes and 087/088 are byte-identical;
+manifest v88 validates the live SQLite schema and the PostgreSQL head is 89
+with matching checksums; the route test persists two rejected events;
+focused, tooling, and full matrix gates pass; PostgreSQL live migration
+results are recorded truthfully as not run where no service exists.
+
+Deferred work: live PostgreSQL migration execution where no service is
+available; any new event code, principal kind, schema object, or payment
+behavior.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
-vocabularies change by table rebuild following `0068`. Every new migration
-needs its checksums entry. No edit to v1–v69.
+vocabularies change by table rebuild following `0068`, and migration `0088`
+rebuilds `security_events` for the payment-boundary vocabulary following the
+`0073` pattern. Every new migration needs its checksums entry. No edit to
+v1–v69 or the frozen PostgreSQL 087/088 history.
 
 **Protocol and compatibility.** Public `FiniteRequest`/`CompactAdmittedRequest`
 shapes and the `/v1/models` response are unchanged. Inference surfaces stay as
@@ -3231,3 +3278,4 @@ invariant in §2 regressed.
 | 60 | closed | `plans/implementation/public-deployment/060-public-page-read-consolidation-and-validators.md` | `plans/closure/public-deployment/060-status.md` | None. No hard dependency; ADR-0017, ADR-0019, ADR-0024, ADR-0028, and ADR-0032 are accepted and the pricing projections are not cached. A polish milestone: consolidated site-content and published-model reads, on-demand catalog parsing, and fresh ETag/304 support for visitor-independent public HTML; no script, route, stored value, migration, or configuration leaf changes. Implemented and closed at baseline `595db2e4`: `site_content` and `published_models` take one acquisition each, directory/model/comparison pages two, catalog JSON is parsed only for page-bounded rows, eligible public HTML carries fresh ETag/304 and `Cache-Control: no-cache` with session-bearing responses excluded, and both pricing projections are read fresh on every request. |
 | 61 | implemented | `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; not closed (closure needs a commit and a closure record). None. No hard dependency; Public deployment M060 and the earlier public-surface presentation milestones are closed and ADR-0017 to ADR-0036 stay accepted. A polish milestone: presentation fixes across the public site, a code-owned presentation revision for public validators, narrow `group_digits` exposure, shared `.form-field`/`.form-stack`/`.field-help` rules, a public palette digest pin, and new rendered and tooling guards. |
 | 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |
+| 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |

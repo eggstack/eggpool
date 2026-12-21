@@ -86,6 +86,7 @@
     "0084_usage_rollup_latency_histogram.sql": "63c26fb75bc7b88febf086cc4d3092d95c2c5c1fddee446fa37cd17d6a35e693",
     "0085_public_model_offering.sql": "318591b48da508fa8dc25b23251f740d2aadcdbae8a8463270f192f9232dd27d",
     "0086_public_site_support_contact.sql": "72fd67e48c389efc51464c81c6be1168c53ddd4ebe0fa4ac9548b2c7637dbc95",
-    "0087_retention_retirement_indexes.sql": "1a0dc90bf24d2930aa2f7d7eaeb7e560c9c730acc2d58258f8bd059e7fa3c893"
+    "0087_retention_retirement_indexes.sql": "1a0dc90bf24d2930aa2f7d7eaeb7e560c9c730acc2d58258f8bd059e7fa3c893",
+    "0088_security_event_payment_codes.sql": "bd929fdcbbaaec7135026c41968c554277bc22484ecd6db98039e870675705fd"
   }
 }
