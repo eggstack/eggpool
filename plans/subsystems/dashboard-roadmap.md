@@ -1,6 +1,6 @@
 # Dashboard Parity Roadmap
 
-Status: active
+Status: closed
 
 Long-term references:
 
@@ -584,7 +584,7 @@ Dependencies: none hard. Dashboard M001–M015 are closed, the console theme
 system, standalone page builders, table constants, asset manifest, parity
 oracle corrections, and markup guards all exist, and the audit at
 `/tmp/eggpool-visual-audit/REPORT.md` supplies the evidence and affected
-routes. ADR-0020, ADR-0022, and ADR-0037 are accepted and unchanged. On-prem-user-access M025 is blocked on this milestone's closure.
+routes. ADR-0020, ADR-0022, and ADR-0037 are accepted and unchanged. On-prem-user-access M025's hard dependency is satisfied by this milestone's closure.
 
 Deliverable boundary: generic themed buttons and focus ring, console-only
 text projection served by `/static/theme.css`, removal of `body::before`
@@ -620,6 +620,17 @@ the shared opening constant and `.table-scroll` wrapper and the extended
 guard covers all 16 render modules; the manifest matches the working-tree CSS
 bytes and each new oracle divergence has its reason; on-prem-user-access M025
 can import the narrow standalone page; full matrix passes.
+
+Closure: `plans/closure/dashboard/016-status.md` (`closed`).
+The themed 44px button rule, the console-only 4.5:1 text projection served
+by `/static/theme.css`, the removal of the scanline and watermark, the
+two-column phone cards with the odd-last span, the native disclosures, the
+four `/admin/billing` empty rows, the zero 390px overflow across 25 operator
+routes, the one-row scrollable top navigation with 44px targets, the sticky
+first column, and the 16-source table guard pass; Dashboard M017 closed the
+one unwrapped `/admin/registration` table; the 54-entry asset set, the
+52-variable theme table, and every bundled public palette digest are
+unchanged, and browser measurement at 390x844 and 1280x800 passes.
 
 Deferred work: public-site and member-surface presentation (public-deployment M061/M062), operator `/account` rendering (on-prem-user-access M025),
 new chart behaviour or JavaScript features, and any console change outside the
@@ -697,7 +708,7 @@ public-surface or member-surface presentation work.
 | 013 | closed | plans/implementation/dashboard/013-observation-projection-derivation-reconciliation.md | plans/closure/dashboard/013-status.md | none |
 | 014 | closed | plans/implementation/dashboard/014-operator-surface-presentation-and-accessibility-corrective.md | plans/closure/dashboard/014-status.md | None. The intentional frontend change the asset-stability invariant requires; the oracle divergence record stays accurate with a reason per divergence. |
 | 015 | closed | plans/implementation/dashboard/015-console-cache-read-share-unification.md | plans/closure/dashboard/015-status.md | None. ADR-0037 is accepted and decides the convention and the denominator; the audit at baseline `b407ea6c` is the evidence the milestone is written against. Implemented and closed at baseline `3e8fea4a`. |
-| 016 | implemented | plans/implementation/dashboard/016-operator-surface-presentation-and-accessibility-corrective.md | — | Implemented on the working tree at baseline `595db2e4`; not closed (closure needs a commit and a closure record). None. No hard dependency; Dashboard M001–M015 are closed, ADR-0020, ADR-0022, and ADR-0037 are accepted, and the browser audit supplies the evidence. A polish milestone: themed buttons, one console-only text-contrast projection with every bundled public palette digest and the 52-variable count unchanged, removal of the scanline and watermark, two-column mobile cards, disclosures, textual empty states for all four `/admin/billing` tables, the four 390px overflow fixes, one-row scrollable top navigation, sticky first column, guard coverage for the five omitted render modules, the manifest hash with one distinct oracle-divergence reason per new difference, and narrow `dashboard_standalone_page` exposure for on-prem-user-access M025. |
+| 016 | closed | plans/implementation/dashboard/016-operator-surface-presentation-and-accessibility-corrective.md | plans/closure/dashboard/016-status.md | — |
 | 017 | closed | plans/implementation/dashboard/017-operator-registration-table-scroll-region-corrective.md | plans/closure/dashboard/017-status.md | — |
 
 M001-M013 are closed. M008 corrected the post-merge strict-CI failure without
