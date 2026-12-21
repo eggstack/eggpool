@@ -3127,6 +3127,49 @@ Deferred work: any chart behaviour, figure, window, methodology, disclosure,
 route, query, or storage change, and any public stylesheet, palette, font,
 script, or third-party asset change.
 
+### Milestone 65 — Member-shell scroll-gutter corrective
+
+Class: polish
+
+Objective: keep the member-shell navigation horizontally scrollable and its
+destinations at least 44px high while preventing a classic scrollbar gutter from
+adding 48px to the header-plus-navigation height at 390x844, so the measured
+shell stays within the 220px bound of M061 on both overlay-scrollbar and
+classic-scrollbar hosts.
+
+Dependencies: none hard. Public deployment M061 is implemented and supplied the
+compact shell, shared `.site-nav` rule, 44px link height, and 220px acceptance
+criterion; its closure waits on this corrective. M062 waits on M061. M012 is
+closure-only and records the finding instead of editing the public stylesheet
+during its sweep. ADR-0019, ADR-0022, and ADR-0026 remain unchanged.
+
+Deliverable boundary: add `scrollbar-width:thin` to the base `.site-nav` rule,
+keep `overflow-x:auto` and every destination unchanged, update
+`PUBLIC_PRESENTATION_REVISION`, extend the member-surface tooling guard, and
+record current browser geometry at 390x844, 1280x800, 1600x900, and 1920x1080.
+No navigation destination, 44px target, public content, figure, window, route,
+query, palette, asset, script, stored value, schema, migration, configuration
+leaf, or dependency changes.
+
+Identifier: `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md`.
+
+User or operator value: a member on a host that draws classic scrollbars gets
+the compact shell M061 promised, can still reach every destination, and reads
+the page without a 10px shortfall in the first 844px.
+
+Exit conditions: the member landing at 390x844 measures no more than 220px for
+the header plus both navigation rows and still scrolls horizontally; every
+destination remains at least 44px high; public and member routes keep zero page
+overflow at all four measured viewports; the tooling guard passes and fails on a
+deliberate removal; `PUBLIC_PRESENTATION_REVISION` matches the digest; M060's
+validator and 304 behavior, the 52-variable public palette, and all assets stay
+unchanged.
+
+Deferred work: any change to navigation destinations, labels, routes, 44px
+targets, public/member content, figures, windows, queries, stored data, schema,
+migration, configuration, dependency, script, font, third-party asset, or palette
+colour.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -3336,3 +3379,4 @@ invariant in §2 regressed.
 | 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |
 | 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |
 | 64 | implemented | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | — | Implemented at baseline `922c5fd6`; not closed (closure record pending). None. Corrective over Public deployment M061, which is implemented and waits on this closure; M012 is closure-only and registers this corrective instead of editing the public renderer during its sweep. Applies `published_model_label` to the statistics daily chart aligned-table headers, legend, tooltips, and bucket aria-labels; no figure, window, route, query, palette, stylesheet, manifest, stored data, or schema change. |
+| 65 | ready | `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md` | — | None. Corrective over Public deployment M061, which waits on this closure; M012 is closure-only and registers the classic-scrollbar shortfall instead of editing the public stylesheet during its sweep. Adds `scrollbar-width:thin` to `.site-nav` so the member shell stays within 220px while remaining horizontally scrollable; no destination, target size, content, route, query, palette, asset, script, stored value, schema, migration, configuration leaf, or dependency change. |
