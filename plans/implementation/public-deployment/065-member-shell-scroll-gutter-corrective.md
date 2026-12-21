@@ -1,6 +1,6 @@
 # Public Deployment Milestone 65 — Member-shell scroll-gutter corrective
 
-Status: ready
+Status: implemented
 
 Repository baseline: `0ec511a44bedb666971f10032990305ab6a55d1d` (branch `feat-auto-20261217-281a7a49`).
 

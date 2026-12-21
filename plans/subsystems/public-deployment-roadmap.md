@@ -3172,6 +3172,12 @@ deliberate removal; `PUBLIC_PRESENTATION_REVISION` matches the digest; M060's
 validator and 304 behavior, the 52-variable public palette, and all assets stay
 unchanged.
 
+Closure: `plans/closure/public-deployment/065-status.md` (`closed`).
+`.site-nav` now carries `scrollbar-width:thin` beside `overflow-x:auto`; the
+member shell measures 217.03px at 390x844 (inside the 220px bound) with both
+rows scrollable and every destination 44px high, and all measured public and
+member routes keep zero page overflow.
+
 Deferred work: any change to navigation destinations, labels, routes, 44px
 targets, public/member content, figures, windows, queries, stored data, schema,
 migration, configuration, dependency, script, font, third-party asset, or palette
@@ -3386,4 +3392,4 @@ invariant in §2 regressed.
 | 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |
 | 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |
 | 64 | closed | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | `plans/closure/public-deployment/064-status.md` | — |
-| 65 | ready | `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md` | — | None. Corrective over Public deployment M061, which waits on this closure; M012 is closure-only and registers the classic-scrollbar shortfall instead of editing the public stylesheet during its sweep. Adds `scrollbar-width:thin` to `.site-nav` so the member shell stays within 220px while remaining horizontally scrollable; no destination, target size, content, route, query, palette, asset, script, stored value, schema, migration, configuration leaf, or dependency change. |
+| 65 | closed | `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md` | `plans/closure/public-deployment/065-status.md` | — |
