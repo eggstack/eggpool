@@ -1,6 +1,6 @@
 # Security Hardening Milestone 001 — Provider request credential-header exclusion
 
-Status: active
+Status: implemented
 
 Repository baseline: `dcbd820e9b978d47bd43d237eded1f488d3449ee`
 

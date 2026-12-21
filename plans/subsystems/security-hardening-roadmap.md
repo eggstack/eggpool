@@ -2,6 +2,9 @@
 
 Status: active
 
+Disposition: M001–M005 and M009 closed; M007 conditionally closed;
+M006 and M008 blocked.
+
 Long-term references:
 
 - `plans/000-long-term-specification.md#2-end-state-invariants-normative` —
@@ -489,12 +492,12 @@ weakened an invariant owned by another roadmap.
 
 | Milestone | Status | Implementation plan | Closure record | Blockers |
 |---|---|---|---|---|
-| 1 | active | [001](../implementation/security-hardening/001-provider-request-credential-header-exclusion.md) | — | — |
-| 2 | active | [002](../implementation/security-hardening/002-security-configuration-truthfulness.md) | — | — |
-| 3 | active | [003](../implementation/security-hardening/003-authentication-event-audit.md) | — | — |
-| 4 | active | [004](../implementation/security-hardening/004-personal-credential-scope-enforcement.md) | — | — |
-| 5 | active | [005](../implementation/security-hardening/005-ci-workflow-pinning-and-least-privilege.md) | — | — |
-| 6 | blocked | [006](../implementation/security-hardening/006-release-artifact-signature-authority.md) | — | Signature-authority ADR acceptance and signing-key custody |
-| 7 | active | [007](../implementation/security-hardening/007-service-unit-and-http-response-hardening.md) | — | — |
-| 8 | blocked | [008](../implementation/security-hardening/008-russh-advisory-resolution.md) | — | Eggress release permitting `russh >=0.65`, or an accepted vendoring/no-SSH ADR |
-| 9 | active | [009](../implementation/security-hardening/009-credential-memory-hygiene.md) | — | — |
+| 1 | closed | [001](../implementation/security-hardening/001-provider-request-credential-header-exclusion.md) | [001](../closure/security-hardening/001-status.md) | — |
+| 2 | closed | [002](../implementation/security-hardening/002-security-configuration-truthfulness.md) | [002](../closure/security-hardening/002-status.md) | — |
+| 3 | closed | [003](../implementation/security-hardening/003-authentication-event-audit.md) | [003](../closure/security-hardening/003-status.md) | — |
+| 4 | closed | [004](../implementation/security-hardening/004-personal-credential-scope-enforcement.md) | [004](../closure/security-hardening/004-status.md) | — |
+| 5 | closed | [005](../implementation/security-hardening/005-ci-workflow-pinning-and-least-privilege.md) | [005](../closure/security-hardening/005-status.md) | — |
+| 6 | blocked | [006](../implementation/security-hardening/006-release-artifact-signature-authority.md) | [decision brief](../closure/security-hardening/006-decision-brief.md) | Signature-authority ADR acceptance and signing-key custody |
+| 7 | conditionally closed | [007](../implementation/security-hardening/007-service-unit-and-http-response-hardening.md) | [007](../closure/security-hardening/007-status.md) | Disposable Linux systemd host service-start and served-request evidence |
+| 8 | blocked | [008](../implementation/security-hardening/008-russh-advisory-resolution.md) | [decision brief](../closure/security-hardening/008-decision-brief.md) | Eggress release permitting `russh >=0.65`, or an accepted vendoring/no-SSH ADR |
+| 9 | closed | [009](../implementation/security-hardening/009-credential-memory-hygiene.md) | [009](../closure/security-hardening/009-status.md) | — |
