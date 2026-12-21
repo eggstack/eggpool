@@ -466,9 +466,9 @@ mod tests {
     #[test]
     fn canonical_inventory_is_complete_and_immutable() {
         MigrationRunner::validate_embedded_checksums().expect("canonical checksums match");
-        assert_eq!(MigrationRunner::migrations().len(), 87);
+        assert_eq!(MigrationRunner::migrations().len(), 88);
         assert_eq!(MigrationRunner::migrations().first().unwrap().version, 1);
-        assert_eq!(MigrationRunner::migrations().last().unwrap().version, 87);
+        assert_eq!(MigrationRunner::migrations().last().unwrap().version, 88);
     }
 
     #[test]

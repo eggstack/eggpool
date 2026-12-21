@@ -16,6 +16,7 @@ MANIFEST = ROOT / "rust/assets/db/schema_manifest.json"
 POSTGRES_DIR = ROOT / "rust/assets/db/postgres"
 BASELINE = POSTGRES_DIR / "087_postgres_baseline.sql"
 COORDINATION = POSTGRES_DIR / "088_coordination_tables.sql"
+EVENT_CODES = POSTGRES_DIR / "089_security_event_payment_codes.sql"
 CHECKSUMS = POSTGRES_DIR / "checksums.json"
 
 
@@ -36,24 +37,31 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert BASELINE.is_file()
     assert COORDINATION.is_file()
+    assert EVENT_CODES.is_file()
     assert CHECKSUMS.is_file()
 
     baseline = BASELINE.read_text(encoding="utf-8")
     coordination = COORDINATION.read_text(encoding="utf-8")
+    event_codes = EVENT_CODES.read_text(encoding="utf-8")
     manifest = _read_json(MANIFEST)
     ledger = _read_json(CHECKSUMS)
     files = cast("dict[str, str]", ledger["files"])
-    assert set(files) == {BASELINE.name, COORDINATION.name}
+    assert set(files) == {BASELINE.name, COORDINATION.name, EVENT_CODES.name}
     assert files[BASELINE.name] == hashlib.sha256(BASELINE.read_bytes()).hexdigest()
     assert (
         files[COORDINATION.name]
         == hashlib.sha256(COORDINATION.read_bytes()).hexdigest()
+    )
+    assert (
+        files[EVENT_CODES.name]
+        == hashlib.sha256(EVENT_CODES.read_bytes()).hexdigest()
     )
 
     postgres_migrations = sorted(POSTGRES_DIR.glob("*.sql"))
     assert [path.name for path in postgres_migrations] == [
         BASELINE.name,
         COORDINATION.name,
+        EVENT_CODES.name,
     ]
 
     shared_tables = [
@@ -126,7 +134,13 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     assert set(
         re.findall(r"(?m)^INSERT INTO ([A-Za-z_][A-Za-z0-9_]*)\s*\(", baseline)
     ) == {str(seed["table"]) for seed in seed_rows}
-    for sql in (baseline, coordination):
+    assert "DROP CONSTRAINT security_events_chk_1" in event_codes
+    assert "DROP CONSTRAINT security_events_chk_4" in event_codes
+    assert "payment_grant_rejected" in event_codes
+    assert "operator_service" in event_codes
+    assert "payment_grant_rejected" not in baseline
+    assert "operator_service" not in baseline
+    for sql in (baseline, coordination, event_codes):
         assert not re.search(r"(?im)^\s*(?:BEGIN|COMMIT)\s*;", sql)
         for marker in ("-----BEGIN", "Bearer ", "sk-"):
             assert marker not in sql

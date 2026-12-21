@@ -32,17 +32,18 @@ explicit unported-module allowance and fails on a new offender or a higher
 count; M003-M005 shrink that allowance by domain.
 
 `rust/assets/db/schema_manifest.json` is the one logical schema authority for
-the v87 schema: every table, column, logical type, nullability, primary key,
+the v88 schema: every table, column, logical type, nullability, primary key,
 unique constraint, explicit index, CHECK expression, foreign key, and
 observable trigger effect, tagged with its backend scope (`shared` for all tables, `sqlite` for the 42
 SQLite trigger mechanisms, or `postgresql` for backend-only objects). The
 validator in `rust/src/db/schema_manifest.rs` introspects the live SQLite
 schema through `PRAGMA`/sqlite_master and fails closed on table, column,
 logical-type, nullability, key, unique, check, index, foreign-key, or
-trigger-effect drift; `validate_live_schema` also checks the 87-entry
-migration checksum authority and requires manifest head 87. The PostgreSQL
-live validator in the same module compares the generated v87 baseline against
-the manifest, normalizing shared index direction, foreign-key actions, CHECK
+trigger-effect drift; `validate_live_schema` also checks the 88-entry
+migration checksum authority and requires manifest head 88. The PostgreSQL
+live validator in the same module compares the migrated PostgreSQL schema (the
+frozen v87 baseline plus paired migrations through v89) against the manifest,
+normalizing shared index direction, foreign-key actions, CHECK
 expressions, seed rows, and all 42 SQLite-authored triggers promoted to the
 shared `postgresql_trigger` mechanism; it also compares `_migrations` and
 fails closed on drift. Trigger effects remain structured behavioral
@@ -79,11 +80,14 @@ by a PostgreSQL capability set.
 
 Schema evolution under ADR-0042 updates this manifest and adds an append-only
 SQLite migration plus its paired PostgreSQL migration. The PostgreSQL v87
-baseline is generated, never hand-edited: update the manifest, run
+baseline is frozen history, generated from the frozen v87 CHECK expressions and
+never hand-edited: update the manifest, run
 `uv run python scripts/generate_postgres_schema.py --write` (which also
 rewrites `rust/assets/db/postgres/checksums.json`), and never change a
-SQLite v1-v87 migration or `checksums.json`. The generated baseline is
-`rust/assets/db/postgres/087_postgres_baseline.sql`.
+SQLite v1-v88 migration or either checksum ledger. The generated baseline is
+`rust/assets/db/postgres/087_postgres_baseline.sql`; later shared changes
+are incremental migrations derived from the same manifest, currently
+`089_security_event_payment_codes.sql`.
 
 ## Domain persistence port (public-production M003)
 
@@ -249,7 +253,7 @@ SQLite backup/restore) return the typed `sqlite maintenance` refusal.
 
 The migration runner takes a fixed session-level advisory lock on one leased
 connection, validates the embedded PostgreSQL checksums first, re-reads
-`_migrations` after the lock, and applies each pending v87 baseline migration
+`_migrations` after the lock, and applies each pending PostgreSQL migration
 in its own transaction with its ledger row. It holds the lease and advisory
 lock in the blocking closure, checks cancellation between migrations, and
 rolls back the in-flight migration before releasing the lock; a failed
@@ -264,12 +268,15 @@ CI when `EGGPOOL_TEST_POSTGRES_URL` is unset and skips locally.
 
 ## Multi-instance coordination (M007)
 
-SQLite remains at schema v87: `rust/assets/db/schema_manifest.json` is still
-the SQLite authority and M007 adds no SQLite migration. PostgreSQL adds
-migration v88 (`rust/assets/db/postgres/088_coordination_tables.sql`) for
-shared coordination buckets, capacity permits, flush-event identities,
-node/leader leases, raw-body reservations, throttles, and visibility
-revisions.
+M007 added no SQLite migration and left SQLite at the then-current v87
+schema. PostgreSQL adds migration v88
+(`rust/assets/db/postgres/088_coordination_tables.sql`) for shared
+coordination buckets, capacity permits, flush-event identities, node/leader
+leases, raw-body reservations, throttles, and visibility revisions. The later
+shared schema change adds SQLite migration 88 and its paired PostgreSQL
+migration v89 (`rust/assets/db/postgres/089_security_event_payment_codes.sql`)
+to widen the shared `security_events` event-code and principal-kind CHECK
+vocabularies for the operator payment boundary.
 
 `rust/src/coordination/mod.rs::SharedCoordination` is the one PostgreSQL
 implementation of the coordination ports. It uses PostgreSQL database time,
@@ -331,7 +338,7 @@ list. `MigrationChecksumMismatch`, `UnknownMigration`, `MigrationNameMismatch`, 
 
 ## Migrations
 
-Migrations are embedded from `rust/assets/db/migrations/` (zero-padded `0001_*.sql`…`0087_*.sql` = versions 1–87) with `checksums.json` (`files` map, 87 entries), validated by `MigrationRunner::validate_embedded_checksums` before any database use. Migration 55 adds downstream identity and credential storage without repurposing upstream `accounts`; migration 56 adds browser sessions and CSRF digests; migration 57 adds user/auth-epoch attribution to request rows and selector-parent linkage; migration 58 adds local model-policy profiles, exact rules, per-user overrides, instance denials, and a monotonic policy revision; migration 59 adds user budget rules, request holds, attempt usage, audit, and bounded user/model/time rollups; migration 60 adds bounded secret-free administrative audit events; migration 61 adds the hard/estimated enforcement mode, worst-case hold facts, and price provenance to the budget tables; migration 62 adds the instance-global budget scope (rules, request holds, per-model usage buckets, audit, policy-revision triggers) with no user reference; migration 63 adds one audited, instance-local default member profile without changing existing assignments; migration 64 enforces the account-backoff scope when `model_id` is NULL and removes the legacy `model_unavailable` rows that carry no model identity. Migration 65 adds scoped tool grants; migration 66 adds personal-upstream grants and bindings; migration 67 adds bounded security-event aggregates; migration 68 extends that event-code constraint for legacy shared-key refusals while preserving existing rows and indexes. Migration 69 adds the operator routing policy overlay — a singleton revision plus exposure mode, per-model enablement, and metadata overrides — where a stored row is an explicit override and absence inherits the configuration baseline and then the upstream catalog fact. Migration 70 widens the budget window vocabulary from day/month to day/five-hour/week/month by rebuilding each constrained table, adds the period tables that anchor a five-hour and a week window, and records each window start on both reservation tables. Migration 71 adds commercial plan bundles, their per-model per-window limits, and one assignment per user; assignment materializes ordinary budget rules plus a policy-profile assignment in one transaction so admission keeps exactly one evaluator. Migration 72 adds the pending registration store, the selector-plus-digest email token store, and one nullable verification override that inherits the configured baseline when it is NULL. Migration 73 rebuilds `security_events` to add the three registration event codes, copying every row and both indexes. Migration 74 adds the tariff state and revision tables, the immutable settlement record, the delivery state machine, and three nullable snapshot columns on `requests`. Migration 75 adds the prepaid ledger: append-only postings, the trigger-maintained balance cache with its non-negative floor, per-account spending settings, plan periods with one open period per account, reservation splits that snapshot an admission, and the absolute grant columns on `commercial_plans`. Migration 76 adds the payment boundary: recorded payment consent, top-up requests keyed by the posting that crossed the threshold, auto-top-up columns on the settings row, and a unique rail reference on plan periods. Migration 77 adds the three optional member rate ceilings (concurrent requests, requests per minute, requested tokens per second) to authorization profiles, where a NULL means inherit. Migration 78 adds the member spend preference with its acknowledgement instant and lazy expiry to the account settings row, the snapshotted `spend_order` on reservation splits, and the designated prepaid tier on `policy_state`. Schema history is never rewritten or renumbered, and the SQLite v1-v87
+Migrations are embedded from `rust/assets/db/migrations/` (zero-padded `0001_*.sql`…`0088_*.sql` = versions 1–88) with `checksums.json` (`files` map, 88 entries), validated by `MigrationRunner::validate_embedded_checksums` before any database use. Migration 55 adds downstream identity and credential storage without repurposing upstream `accounts`; migration 56 adds browser sessions and CSRF digests; migration 57 adds user/auth-epoch attribution to request rows and selector-parent linkage; migration 58 adds local model-policy profiles, exact rules, per-user overrides, instance denials, and a monotonic policy revision; migration 59 adds user budget rules, request holds, attempt usage, audit, and bounded user/model/time rollups; migration 60 adds bounded secret-free administrative audit events; migration 61 adds the hard/estimated enforcement mode, worst-case hold facts, and price provenance to the budget tables; migration 62 adds the instance-global budget scope (rules, request holds, per-model usage buckets, audit, policy-revision triggers) with no user reference; migration 63 adds one audited, instance-local default member profile without changing existing assignments; migration 64 enforces the account-backoff scope when `model_id` is NULL and removes the legacy `model_unavailable` rows that carry no model identity. Migration 65 adds scoped tool grants; migration 66 adds personal-upstream grants and bindings; migration 67 adds bounded security-event aggregates; migration 68 extends that event-code constraint for legacy shared-key refusals while preserving existing rows and indexes. Migration 69 adds the operator routing policy overlay — a singleton revision plus exposure mode, per-model enablement, and metadata overrides — where a stored row is an explicit override and absence inherits the configuration baseline and then the upstream catalog fact. Migration 70 widens the budget window vocabulary from day/month to day/five-hour/week/month by rebuilding each constrained table, adds the period tables that anchor a five-hour and a week window, and records each window start on both reservation tables. Migration 71 adds commercial plan bundles, their per-model per-window limits, and one assignment per user; assignment materializes ordinary budget rules plus a policy-profile assignment in one transaction so admission keeps exactly one evaluator. Migration 72 adds the pending registration store, the selector-plus-digest email token store, and one nullable verification override that inherits the configured baseline when it is NULL. Migration 73 rebuilds `security_events` to add the three registration event codes, copying every row and both indexes. Migration 74 adds the tariff state and revision tables, the immutable settlement record, the delivery state machine, and three nullable snapshot columns on `requests`. Migration 75 adds the prepaid ledger: append-only postings, the trigger-maintained balance cache with its non-negative floor, per-account spending settings, plan periods with one open period per account, reservation splits that snapshot an admission, and the absolute grant columns on `commercial_plans`. Migration 76 adds the payment boundary: recorded payment consent, top-up requests keyed by the posting that crossed the threshold, auto-top-up columns on the settings row, and a unique rail reference on plan periods. Migration 77 adds the three optional member rate ceilings (concurrent requests, requests per minute, requested tokens per second) to authorization profiles, where a NULL means inherit. Migration 78 adds the member spend preference with its acknowledgement instant and lazy expiry to the account settings row, the snapshotted `spend_order` on reservation splits, and the designated prepaid tier on `policy_state`. Migration 88 rebuilds `security_events` to add `payment_grant_rejected` and `operator_service` to its event-code and principal-kind vocabularies, copying every row and both indexes. Schema history is never rewritten or renumbered, and the SQLite v1-v88
 migrations and `checksums.json` remain immutable. `MigrationRunner::run` keeps
 the `_migrations` ledger, rejects unknown versions and ledger-name mismatches,
 and refuses migration marked read-only. SQLite applies all pending migrations
@@ -339,9 +346,9 @@ in one atomic transaction. PostgreSQL validates the embedded PostgreSQL
 checksum manifest, takes the fixed session advisory lock, re-reads
 `_migrations` after the lock, applies each pending PostgreSQL migration in its
 own transaction with its ledger row, and removes the lock before the lease
-returns. The generated v87 baseline and the PostgreSQL-only v88 coordination
-migration live under `rust/assets/db/postgres/` with the PostgreSQL
-`checksums.json`. Restore validation additionally checks the staged ledger
+returns. The frozen v87 baseline, the PostgreSQL-only v88 coordination
+migration, and the paired v89 security-event CHECK migration live under
+`rust/assets/db/postgres/` with the PostgreSQL `checksums.json`. Restore validation additionally checks the staged ledger
 against this inventory.
 
 Migration 79 (`0079_public_site_content.sql`) creates `public_site_state` and

@@ -404,9 +404,10 @@ protected environment file. The pool is bounded to 1–64 connections (default
 8); a saturated pool or unreachable server fails closed with a typed error
 after five seconds. PostgreSQL never falls back to SQLite and never creates a
 SQLite file. Migrations run at startup or with `eggpool migrate` under a
-PostgreSQL advisory lock. The generated v87 baseline remains the PostgreSQL
-foundation; M007 adds PostgreSQL-only v88 coordination tables while the SQLite
-schema manifest remains at v87. The migrator validates embedded checksums and
+PostgreSQL advisory lock. The frozen v87 baseline remains the PostgreSQL
+foundation; PostgreSQL-only v88 coordination tables and the paired v89
+security-event CHECK migration apply over it, and the current SQLite schema
+manifest is v88. The migrator validates embedded checksums and
 refuses unknown/newer applied versions or migration-name mismatches, so a node
 does not serve against an unsupported schema. There is no automatic SQLite
 import or dual write, so switching backends starts from an empty PostgreSQL

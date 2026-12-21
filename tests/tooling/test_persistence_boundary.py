@@ -224,16 +224,16 @@ def test_select_keyword_heuristic_distinguishes_prose_from_sql() -> None:
     assert _scan_text('let sql = "select * from users";') == (1, 0)
 
 
-def test_schema_manifest_aligns_with_v87_migration_authority() -> None:
+def test_schema_manifest_aligns_with_v88_migration_authority() -> None:
     manifest = json.loads(_read(MANIFEST))
     migration_files = sorted(MIGRATIONS.glob("*.sql"))
     versions = [int(path.name.split("_", 1)[0]) for path in migration_files]
     checksums = json.loads(_read(MIGRATIONS / "checksums.json"))["files"]
-    assert len(migration_files) == 87
-    assert max(versions) == 87
-    assert len(checksums) == 87
+    assert len(migration_files) == 88
+    assert max(versions) == 88
+    assert len(checksums) == 88
     assert set(checksums) == {path.name for path in migration_files}
-    assert manifest["schema_version"] == 87
+    assert manifest["schema_version"] == 88
     assert len(manifest["tables"]) == 90
     assert sum(1 for table in manifest["tables"] if table["scope"] == "shared") == 83
     assert (
@@ -284,6 +284,16 @@ def test_schema_manifest_aligns_with_v87_migration_authority() -> None:
     text = _read(MANIFEST)
     for marker in ("-----BEGIN", "Bearer ", "sk-"):
         assert marker not in text, f"schema manifest carries secret-like {marker!r}"
+
+
+def test_security_event_manifest_allows_the_payment_boundary_vocabulary() -> None:
+    manifest = json.loads(_read(MANIFEST))
+    security_events = next(
+        table for table in manifest["tables"] if table["name"] == "security_events"
+    )
+    checks = {check["column"]: check["expression"] for check in security_events["checks"]}
+    assert "payment_grant_rejected" in checks["event_code"]
+    assert "operator_service" in checks["principal_kind"]
 
 
 def test_seed_rows_match_fresh_sqlite_migrations() -> None:

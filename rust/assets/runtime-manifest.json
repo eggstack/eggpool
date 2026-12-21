@@ -5,7 +5,7 @@
       "path": "db/migrations/checksums.json",
       "category": "sqlite-migrations",
       "source": "rust/assets/db/migrations/checksums.json",
-      "sha256": "1334741b22ed2e1e8065e0eba2e23b9e25ae5415ea3d315044328fbb3c41a1fe",
+      "sha256": "2be6dd9c7ea59b1ff7fa6e34292d6660c0082e9c659375ef23f0b3ae6da1a801",
       "identity": "exact"
     },
     {
@@ -58,7 +58,7 @@
       "identity": "exact"
     }
   ],
-  "schema_migration_count": 87,
+  "schema_migration_count": 88,
   "schema_change": true,
   "ownership": "Rust build/runtime embeds these assets; source paths are canonical repository inputs",
   "rollback": "restore the source tree from Git history"

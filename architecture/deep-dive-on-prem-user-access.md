@@ -571,6 +571,7 @@ Identity, session, policy, budget, upstream, and security-event tables are addit
 | 70 `anchored_budget_windows` | `window` CHECK widened on `user_budget_rules`, `user_budget_usage`, `user_budget_rule_audit`, `instance_budget_rules`, `instance_budget_usage`, `instance_budget_rule_audit`; `user_budget_periods`, `instance_budget_periods`; `five_hour_start` and `week_start` on both reservation tables |
 | 72 `registration` | `policy_state.registration_verification_required`, `pending_registrations`, `email_tokens` |
 | 73 `security_event_registration_codes` | `security_events` rebuilt to add `registration_throttled`, `verification_rejected`, `recovery_throttled` |
+| 88 `security_event_payment_codes` | `security_events` rebuilt to add `payment_grant_rejected` and `operator_service` |
 
 Anchored budget windows keep their start in `user_budget_periods` and
 `instance_budget_periods` rather than deriving it from the clock. `BudgetWindow`
