@@ -1162,7 +1162,9 @@ credential, runs no processor SDK, and serves no card form: the browser leaves
 for your checkout URL, and money becomes balance only when your service
 confirms the credit on `POST /payments/credit`. A redirect is never evidence of
 payment. [The payment boundary](payment-boundary.md) is the contract your
-service implements; the summary is here.
+service implements; the summary is here. The [operator qualification
+procedure](payment-boundary.md#operator-qualification-procedure) records the
+sanitized evidence a live run collects.
 
 | Key | Bound |
 |---|---|
