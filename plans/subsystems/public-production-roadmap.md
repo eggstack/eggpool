@@ -233,13 +233,15 @@ Repository baseline for the evidence below is `6f0b158c`.
   explicitly process-local/out of cross-process scope.
 - **Existing evidence and closure gaps remain.** `public-deployment` M008 is
   blocked on representative Linux hardware; `public-deployment` M010 is
-  conditionally closed on a real operator-side billing run and records missing
-  route-level HTTP negative tests; `public-deployment` M061 and
+  conditionally closed on a real operator-side billing run, while
+  `public-production` M011 is closed through
+  `plans/closure/public-production/011-status.md` with route-level HTTP evidence
+  and the sanitized operator procedure; `public-deployment` M061 and
   `public-deployment` M062, `dashboard` M016, and `on-prem-user-access`
-  M025 are implemented but not closed; the security-hardening roadmap still shows
-  its implemented milestones active without closure records, while
-  `security-hardening` M006 needs a signature-authority ADR and
-  `security-hardening` M008 is blocked on the russh advisory resolution.
+  M025 are implemented but not closed; `security-hardening` M001–M005 and M009
+  are closed, M007 is conditionally closed, and `security-hardening` M006 needs
+  a signature-authority ADR and `security-hardening` M008 is blocked on the
+  russh advisory resolution.
 
 ## 5. Target architecture
 
@@ -906,5 +908,5 @@ This roadmap closes only when:
 | public-production M008 — pending-request convergence at high concurrency | conditionally closed | [008](implementation/public-production/008-pending-request-convergence-at-high-concurrency.md) | [008](closure/public-production/008-status.md) | Conditional: Linux paced-stream 1,024/1,025 reproduction and exact historical attribution unavailable on this macOS host; deterministic regression and ownership fix landed |
 | public-production M009 — public-scale qualification on PostgreSQL and multi-instance | blocked | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | — | Hard: public-production M008; operational representative Linux hardware and PostgreSQL service |
 | public-production M010 — security hardening closure and decision gates | ready | [010](implementation/public-production/010-security-hardening-closure-and-decision-gates.md) | — | None hard; operational systemd host for security-hardening M007 evidence; security-hardening M006/M008 remain blocked |
-| public-production M011 — payment-boundary qualification evidence | ready | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | — | None hard; external operator live run remains the condition of public-deployment M010 |
+| public-production M011 — payment-boundary qualification evidence | closed | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | [011](closure/public-production/011-status.md) | — |
 | public-production M012 — public presentation milestone closure | ready | [012](implementation/public-production/012-public-presentation-milestone-closure.md) | — | None hard; depends on implementation commits being present |
