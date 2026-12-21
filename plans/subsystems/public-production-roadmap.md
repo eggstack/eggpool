@@ -54,7 +54,7 @@ installations. It owns:
 - high-concurrency request-convergence correctness and public-scale
   qualification on SQLite (regression), PostgreSQL, and multi-instance topology;
 - repository-side qualification and closure of the security-hardening, payment-
-  boundary, and presentation milestones that are implemented but not yet closed,
+  boundary, and presentation milestones that were implemented but not yet closed,
   without pretending upstream-blocked decisions are resolved.
 
 It consumes, and does not own:
@@ -151,7 +151,7 @@ or a new public route, public figure, or disclosure.
   behavior.
 - Reproducible qualification procedure and evidence templates; closure records
   for already-implemented security, billing, and presentation milestones that
-  are not yet closed.
+  were not yet closed.
 
 ## 3. Non-goals
 
@@ -328,8 +328,8 @@ Repository baseline for the evidence below is `6f0b158c`.
   `deployment-capacity` M009.
 - `public-production` M010 consumes the nine security-hardening plans and their
   current evidence; `public-production` M011 consumes the payment-boundary
-  plan/closure; `public-production` M012 consumes the four implemented
-  presentation milestones.
+  plan/closure; `public-production` M012 consumed the four implemented
+  presentation milestones, which are now closed.
 
 ### Soft dependencies
 
@@ -351,9 +351,9 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `public-production` M011's operator qualification procedure requires an
   operator-provided external billing service for the live run; the repository
   work itself is not blocked on it.
-- `public-production` M012 needs the implementation commits for its four
-  milestones to be present (they are reported implemented on the working tree at
-  baseline); closure cannot precede a committed tree.
+- `public-production` M012's implementation commits for its four milestones
+  were present on the committed tree, and its closure followed the four closure
+  records; closure did not precede a committed tree.
 
 ## 7. Milestones
 
@@ -746,6 +746,19 @@ and registry updates are consistent; dependent closures respect order; all
 focused/tooling/full gates pass as required by each plan; historical records are
 not rewritten.
 
+Closure: `plans/closure/public-production/012-status.md` (`closed`).
+The four presentation corrective milestones are closed with validated closure
+records in dependency order: `public-deployment` M061 at `e32c3c2a`,
+`public-deployment` M062 at `643ea116`, `dashboard` M016 at `b4c0eeba`, and
+`on-prem-user-access` M025 at `7cfe998c`. Each record passes the shape,
+citation, outside-repository, result, severity, unresolved-finding, and
+open-corrective-plan checks, and names its dependency closure baseline. The
+focused tests, guards, browser measurements, full isolated serial workspace
+suite, full tooling suite, release-document validation, and `git diff --check`
+pass. No code, stylesheet, renderer, route, query, field, schema, configuration
+leaf, migration, dependency, palette, or asset changed in this milestone, and
+no historical closure record was rewritten.
+
 Deferred work: future presentation improvements are new milestones, not part of
 this closure.
 
@@ -910,4 +923,4 @@ This roadmap closes only when:
 | public-production M009 — public-scale qualification on PostgreSQL and multi-instance | blocked | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | — | Hard: public-production M008; operational representative Linux hardware and PostgreSQL service |
 | public-production M010 — security hardening closure and decision gates | closed | [010](implementation/public-production/010-security-hardening-closure-and-decision-gates.md) | [010](closure/public-production/010-status.md) | — |
 | public-production M011 — payment-boundary qualification evidence | closed | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | [011](closure/public-production/011-status.md) | — |
-| public-production M012 — public presentation milestone closure | ready | [012](implementation/public-production/012-public-presentation-milestone-closure.md) | — | None hard; depends on implementation commits being present |
+| public-production M012 — public presentation milestone closure | closed | [012](implementation/public-production/012-public-presentation-milestone-closure.md) | [012](closure/public-production/012-status.md) | — |
