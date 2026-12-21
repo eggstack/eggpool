@@ -3037,6 +3037,13 @@ same snippets; zero page-level overflow at 390 on all eight member routes; no
 member response carries a public validator or console stylesheet; full matrix
 passes.
 
+Closure: `plans/closure/public-deployment/062-status.md` (`closed`).
+The member counts, USD labels, 25-row request log with the same cursor link
+above and below the table, visible 12-character password rule, and eleven
+client-configuration disclosures pass; browser measurement at 390x844 and
+1280x800 on all eight member routes for both members records zero page
+overflow, and the focused, full serial workspace, and tooling gates pass.
+
 Deferred work: public stylesheet and public renderer changes (Public
 deployment M061), operator console presentation (Dashboard M016), upstream
 request-log filtering or sorting, scripted controls or copy buttons, and new
@@ -3399,7 +3406,7 @@ invariant in §2 regressed.
 | 59 | closed | `plans/implementation/public-deployment/059-the-response-request-identifier-corrective.md` | `plans/closure/public-deployment/059-status.md` | None. Corrective over M057, which is closed; ADR-0019 and ADR-0032 are accepted and no hard dependency is open. An invariant milestone: one owner writes the member-facing `x-eggpool-request-id` and the pre-existing `x-proxy-request-id` from one bounded value on every post-admission response, the published documentation states the relationship, and the M057 plan's false sentences are corrected. No header is withdrawn, and the request path's writes are unchanged. Implemented and closed at baseline `6a4c49e1`: the one owner that writes both names, the ingress block for the alias, the published documentation's statement of the relationship, and the three corrected sentences of the M057 plan landed. |
 | 60 | closed | `plans/implementation/public-deployment/060-public-page-read-consolidation-and-validators.md` | `plans/closure/public-deployment/060-status.md` | None. No hard dependency; ADR-0017, ADR-0019, ADR-0024, ADR-0028, and ADR-0032 are accepted and the pricing projections are not cached. A polish milestone: consolidated site-content and published-model reads, on-demand catalog parsing, and fresh ETag/304 support for visitor-independent public HTML; no script, route, stored value, migration, or configuration leaf changes. Implemented and closed at baseline `595db2e4`: `site_content` and `published_models` take one acquisition each, directory/model/comparison pages two, catalog JSON is parsed only for page-bounded rows, eligible public HTML carries fresh ETag/304 and `Cache-Control: no-cache` with session-bearing responses excluded, and both pricing projections are read fresh on every request. |
 | 61 | closed | `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md` | `plans/closure/public-deployment/061-status.md` | — |
-| 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |
+| 62 | closed | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | `plans/closure/public-deployment/062-status.md` | — |
 | 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |
 | 64 | closed | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | `plans/closure/public-deployment/064-status.md` | — |
 | 65 | closed | `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md` | `plans/closure/public-deployment/065-status.md` | — |
