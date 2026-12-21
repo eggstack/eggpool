@@ -1723,6 +1723,62 @@ fn the_stylesheet_declares_no_custom_property_of_its_own() {
     }
 }
 
+/// Every raw `<table` opening outside the two shared-constant declarations
+/// must sit inside a `.table-scroll` region or be handed to `scroll_table`.
+fn table_scroll_violation(source: &str) -> Option<String> {
+    // The only raw table openings that are not emitted markup are the two
+    // shared opening constants in `render/layout.rs`; every other source's
+    // raw opening is rendered and must be wrapped.
+    if source.contains("const DASHBOARD_TABLE_OPEN:") {
+        assert_eq!(
+            source.matches("<table").count(),
+            2,
+            "the layout source opens raw tables only in the two shared constants"
+        );
+        assert_eq!(
+            source.matches("const DASHBOARD_TABLE_OPEN:").count(),
+            1,
+            "the layout source has one full table-opening declaration"
+        );
+        assert_eq!(
+            source
+                .matches("const DASHBOARD_TABLE_OPEN_COMPACT:")
+                .count(),
+            1,
+            "the layout source has one compact table-opening declaration"
+        );
+        return None;
+    }
+    let mut offset = 0;
+    while let Some(index) = source[offset..].find("<table") {
+        let absolute = offset + index;
+        let start = absolute.saturating_sub(200);
+        let window = &source[start..absolute];
+        let inline = window.contains("table-scroll");
+        let helper = window.contains("scroll_table(");
+        if !(inline || helper) {
+            return Some(format!(
+                "a table is opened outside a .table-scroll wrapper: {}",
+                &source[absolute..(absolute + 120).min(source.len())]
+            ));
+        }
+        if inline {
+            let tail = &source[absolute..];
+            let Some(close) = tail.find("</table>") else {
+                return Some("a table opening has no close".to_owned());
+            };
+            if !tail[close..].starts_with("</table></div>") {
+                return Some(format!(
+                    "a table opened in its own scroll region is not closed inside it: {}",
+                    &tail[..close.min(120)]
+                ));
+            }
+        }
+        offset = absolute + "<table".len();
+    }
+    None
+}
+
 /// Every table is wrapped in the shared scroll region: the renderers either
 /// open the wrapper around the table in the same string, or hand the table to
 /// `scroll_table`, which supplies the wrapper itself.
@@ -1734,6 +1790,9 @@ fn every_emitted_table_sits_in_a_scroll_region() {
         "the scroll_table helper does not wrap the table it is given"
     );
     for source in DASHBOARD_MARKUP_SOURCES {
+        if let Some(violation) = table_scroll_violation(source) {
+            panic!("{violation}");
+        }
         for marker in ["{DASHBOARD_TABLE_OPEN}", "{DASHBOARD_TABLE_OPEN_COMPACT}"] {
             let mut offset = 0;
             while let Some(index) = source[offset..].find(marker) {
@@ -1760,6 +1819,20 @@ fn every_emitted_table_sits_in_a_scroll_region() {
             }
         }
     }
+}
+
+#[test]
+fn the_scroll_region_guard_rejects_a_bare_raw_table() {
+    let bare = r#"let body = "<table class=\"data\"><tbody></tbody></table>";"#;
+    assert!(
+        table_scroll_violation(bare).is_some(),
+        "a bare raw table must be rejected by the scroll-region guard"
+    );
+    let wrapped = r#"let body = "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Example\"><table class=\"data\"><tbody></tbody></table></div>";"#;
+    assert!(
+        table_scroll_violation(wrapped).is_none(),
+        "a raw table inside its own scroll region must be accepted"
+    );
 }
 
 #[test]
