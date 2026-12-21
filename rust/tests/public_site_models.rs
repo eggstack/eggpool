@@ -1095,3 +1095,85 @@ async fn the_directory_and_the_comparison_lead_with_a_display_title() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn the_statistics_chart_labels_published_models_and_keeps_unpublished_identifiers() {
+    const UNLISTED: &str = "m064-unlisted";
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B, UNLISTED]).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE models SET display_name = 'Northstar Sonnet' WHERE model_id = ?1",
+                params![MODEL_A],
+            )?;
+            connection.execute(
+                "UPDATE models SET display_name = NULL WHERE model_id = ?1",
+                params![MODEL_B],
+            )?;
+            connection.execute(
+                "UPDATE models SET display_name = 'Hidden Label' WHERE model_id = ?1",
+                params![UNLISTED],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the model labels update");
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    public_offering::add_model(&database, "operator", MODEL_B)
+        .await
+        .expect("the offering accepts a known model");
+    publish_statistics(&database).await;
+    insert_daily_traffic(&database, MODEL_A, &[("-2 days", 400, 1_200, 340)]).await;
+    insert_daily_traffic(&database, MODEL_B, &[("-2 days", 100, 400, 100)]).await;
+    insert_daily_traffic(&database, UNLISTED, &[("-2 days", 50, 200, 50)]).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE usage_rollups SET error_count = 1 WHERE model_id = ?1",
+                params![MODEL_A],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the error count sets");
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+    // Every metric panel resolves the published display name in its aligned
+    // table headers and legend, and falls back to the identifier for a
+    // published model without a name and for a non-published identifier.
+    for (segment, label) in [(0, "Northstar Sonnet"), (1, MODEL_B), (2, UNLISTED)] {
+        let header = format!(r#"<th scope="col" class="site-aligned-col-{segment}">{label}</th>"#);
+        assert_eq!(
+            body.matches(&header).count(),
+            4,
+            "the four aligned tables name {label} in column {segment}: {body}"
+        );
+        let legend = format!(r#"<span class="site-legend-name">{label}</span>"#);
+        assert_eq!(
+            body.matches(&legend).count(),
+            4,
+            "the four chart legends name {label}: {body}"
+        );
+    }
+    // The tooltip and the spoken bucket description repeat the same
+    // display names and figures as the aligned table.
+    assert!(
+        body.contains(">Northstar Sonnet 400</text>")
+            && body.contains(">model-b 100</text>")
+            && body.contains(">m064-unlisted 50</text>"),
+        "the request tooltip resolves the names: {body}"
+    );
+    assert!(
+        body.contains("requests; Northstar Sonnet 400; model-b 100; m064-unlisted 50"),
+        "the spoken bucket description resolves the names: {body}"
+    );
+    assert!(
+        !body.contains("Hidden Label"),
+        "a non-published identifier never exposes a catalog display name: {body}"
+    );
+}

@@ -1063,7 +1063,16 @@ async fn public_server_checks_csrf_throttle_enumeration_and_admin_registration_s
     )
     .await;
     assert_eq!(response_status(&admin_page), 200);
-    assert!(response_body(&admin_page).contains("not configured"));
+    let admin_page_body = response_body(&admin_page);
+    assert!(admin_page_body.contains("not configured"));
+    assert_eq!(admin_page_body.matches("<table").count(), 1);
+    assert!(admin_page_body.contains(
+        "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Self-service registration\"><table class=\"data\"><tbody>"
+    ));
+    assert_eq!(admin_page_body.matches("<tr>").count(), 4);
+    assert!(admin_page_body.contains("action=\"/admin/registration\""));
+    assert!(admin_page_body.contains("name=\"csrf\""));
+    assert!(admin_page_body.contains(">Save</button>"));
 
     let admin_without_csrf = http_request(
         address,

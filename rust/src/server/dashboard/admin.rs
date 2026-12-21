@@ -2184,12 +2184,12 @@ pub(in crate::server) async fn registration_page(
          <p>Registration is mounted because the deployment profile is operator-public and \
          <code>[registration].enabled</code> is true. Links are built from \
          <code>{base}</code>, never from the request's Host header.</p>\
-         <table class=\"data\"><tbody>\
+         <div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Self-service registration\">{DASHBOARD_TABLE_OPEN}<tbody>\
          <tr><th>Effective verification</th><td>{effective}</td></tr>\
          <tr><th>Configured baseline</th><td>{baseline}</td></tr>\
          <tr><th>Email</th><td>{mail}</td></tr>\
          <tr><th>Pending registrations</th><td>{pending}</td></tr>\
-         </tbody></table>\
+         </tbody></table></div>\
          <h3>Verification policy</h3>\
          <p>The stored override wins. Inherit uses the configured baseline \
          (<code>[registration].verification_required</code>). Turning verification on requires \

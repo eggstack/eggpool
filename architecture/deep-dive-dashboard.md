@@ -262,7 +262,10 @@ Public presentation rules:
 - **Display names.** `published_model_label` returns a display name only for
   an identifier in the current published offering and otherwise returns the
   identifier. The directory, model page, comparison page, statistics
-  leaderboard, and pricing rates read it, and the published set never changes.
+  leaderboard, statistics daily-chart aligned table headers, legend names,
+  tooltip lines, and bucket aria-label descriptions, and pricing rates read
+  it, and the published set never changes. The chart keeps raw identifiers
+  for series matching, segment classes, and ordering.
 
 Legacy auth posture: `[dashboard].public` defaults to `true`, so ordinary
 pages and non-sensitive stats data in `legacy_unmigrated` deployments render
@@ -330,9 +333,14 @@ page, not a fragment.
   My account, My models, Usage, and Password. An administrator viewing those
   same pages keeps the operator set.
 - **Table chrome.** The stylesheet scopes the table chrome to `table.data`.
-  Every table the renderers emit is opened through `DASHBOARD_TABLE_OPEN` or
-  `DASHBOARD_TABLE_OPEN_COMPACT`, and a source-level guard fails if a table is
-  opened any other way.
+  Every emitted dashboard table — including the `/admin/registration` summary
+  table — is opened through `DASHBOARD_TABLE_OPEN` or
+  `DASHBOARD_TABLE_OPEN_COMPACT` inside a `.table-scroll` region, or handed to
+  `scroll_table`, which supplies that region. A source-level guard scans all 16
+  dashboard markup sources, checks both the shared opening markers and raw
+  `<table` opening literals, and fails on a table outside a scroll region or a
+  table opened any other way; only the two shared-constant declarations are
+  exempt from the raw-opening scan.
 - **Status pills.** The pill foregrounds are theme-derived: `--pill-neutral`,
   `--pill-success`, `--pill-info`, `--pill-warning`, `--pill-sparse` and
   `--pill-error` are computed in `theme_variables()` from the theme's own

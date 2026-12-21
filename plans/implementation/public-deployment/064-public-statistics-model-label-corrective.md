@@ -1,6 +1,6 @@
 # Public Deployment Milestone 64 — Public statistics model-label corrective
 
-Status: ready
+Status: implemented
 
 Repository baseline: `7d55460e` (branch `feat-auto-20261217-281a7a49`), schema head v88.
 

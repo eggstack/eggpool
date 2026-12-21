@@ -3975,7 +3975,7 @@ fn render_stats_sections(
         html.push_str(&render_period_geography(stats));
     }
     html.push_str(&render_period_leaderboard(stats, published));
-    html.push_str(&render_period_traffic(stats));
+    html.push_str(&render_period_traffic(stats, published));
     html.push_str(&render_period_models(stats, published));
     html.push_str(&render_period_benchmarks(stats, benchmarks));
     html.push_str(&render_stats_methodology());
@@ -4291,7 +4291,10 @@ fn render_period_geography(stats: &crate::public_stats::PublicPeriodStats) -> St
     html
 }
 
-fn render_period_traffic(stats: &crate::public_stats::PublicPeriodStats) -> String {
+fn render_period_traffic(
+    stats: &crate::public_stats::PublicPeriodStats,
+    published: Option<&PublishedModels>,
+) -> String {
     let series = stats
         .series
         .iter()
@@ -4333,7 +4336,7 @@ fn render_period_traffic(stats: &crate::public_stats::PublicPeriodStats) -> Stri
             bucket_lower,
             period_name(stats.period)
         );
-        match build_stats_chart(&series, metric, &aria_label, label, true) {
+        match build_stats_chart(&series, metric, &aria_label, label, true, published) {
             Some(chart) => {
                 html.push_str(&chart);
                 html.push_str(&render_aligned_table(
@@ -4342,6 +4345,7 @@ fn render_period_traffic(stats: &crate::public_stats::PublicPeriodStats) -> Stri
                     bucket,
                     bucket_lower,
                     label,
+                    published,
                 ));
             }
             None => html.push_str(&format!(
@@ -4635,6 +4639,7 @@ fn render_aligned_table(
     bucket_noun: &str,
     bucket_noun_lower: &str,
     label: fn(&str) -> String,
+    published: Option<&PublishedModels>,
 ) -> String {
     let mut buckets: Vec<&str> = Vec::new();
     for point in series {
@@ -4659,7 +4664,7 @@ fn render_aligned_table(
         html.push_str(&format!(
             r#"<th scope="col" class="site-aligned-col-{}">{}</th>"#,
             index,
-            html_escape(model)
+            html_escape(&published_model_label(published, model))
         ));
     }
     if has_other {
@@ -4720,6 +4725,7 @@ fn build_stats_chart(
     aria_label: &str,
     label: fn(&str) -> String,
     interactive: bool,
+    published: Option<&PublishedModels>,
 ) -> Option<String> {
     let mut buckets: Vec<&str> = Vec::new();
     for point in series {
@@ -4817,7 +4823,7 @@ fn build_stats_chart(
             ));
             drawn += height;
             stack_top = stack_top.min(baseline - drawn);
-            breakdown.push(((*model).to_owned(), group_digits(value)));
+            breakdown.push((published_model_label(published, model), group_digits(value)));
         }
         let named_total: i64 = named
             .iter()
@@ -4872,7 +4878,7 @@ fn build_stats_chart(
         svg.push_str("</g>");
     }
     svg.push_str("</svg></div>");
-    svg.push_str(&render_chart_legend(&named, metric, series));
+    svg.push_str(&render_chart_legend(&named, metric, series, published));
     Some(svg)
 }
 
@@ -4971,6 +4977,7 @@ fn render_chart_legend(
     named: &[&str],
     metric: TrafficMetric,
     series: &[crate::public_stats::PublicSeriesPoint],
+    published: Option<&PublishedModels>,
 ) -> String {
     let mut legend = String::from(r#"<ul class="site-legend">"#);
     for (segment, model) in named.iter().enumerate() {
@@ -4983,7 +4990,7 @@ fn render_chart_legend(
             r#"<li class="site-legend-item-{}"><span class="site-swatch site-swatch-{}"></span><span class="site-legend-name">{}</span><span class="site-legend-value">{}</span></li>"#,
             segment,
             segment,
-            html_escape(model),
+            html_escape(&published_model_label(published, model)),
             group_digits(total)
         ));
     }
