@@ -60,7 +60,7 @@ const DEFAULT_PRICING_COPY: &str = "This deployment does not publish plan prices
 ///
 /// It is a Rust constant rather than a file under the runtime asset tree so
 /// the public surface introduces no second asset-manifest scheme.
-pub(crate) const PUBLIC_PRESENTATION_REVISION: &str = "dc433eca7d637d1a";
+pub(crate) const PUBLIC_PRESENTATION_REVISION: &str = "fe5b2e8c1ea8e4d7";
 
 pub const SITE_CSS: &str = r#":root{
 --site-page:#101213;
@@ -118,7 +118,7 @@ border:1px solid var(--site-border);background:var(--site-surface);object-fit:co
 .site-tagline{margin:.05rem 0 0;color:var(--site-muted);font-size:.82rem}
 .site-main{display:block;min-width:0}
 .site-nav{display:flex;align-items:center;gap:.15rem;min-width:0;margin:0 0 2.5rem;padding:0 0 .35rem;
-border-bottom:1px solid var(--site-border);overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
+border-bottom:1px solid var(--site-border);overflow-x:auto;scrollbar-width:thin;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch}
 .site-nav a{display:inline-flex;align-items:center;flex:0 0 auto;min-height:44px;padding:0 .7rem;
 color:var(--site-muted);font-size:.9rem;font-weight:500;text-decoration:none;white-space:nowrap;
 border-radius:var(--site-radius-sm)}

@@ -261,11 +261,15 @@ Public presentation rules:
   and only the standalone prompt carries `.site-block-link`.
 - **Display names.** `published_model_label` returns a display name only for
   an identifier in the current published offering and otherwise returns the
-  identifier. The directory, model page, comparison page, statistics
-  leaderboard, statistics daily-chart aligned table headers, legend names,
-  tooltip lines, and bucket aria-label descriptions, and pricing rates read
-  it, and the published set never changes. The chart keeps raw identifiers
-  for series matching, segment classes, and ordering.
+  identifier. The directory, model page, comparison page's fact row,
+  statistics leaderboard, statistics daily-chart aligned table headers, legend
+  names, tooltip lines, and bucket aria-label descriptions, and pricing rates
+  read the same published display name, and the published set never changes.
+  The chart and comparison selector keep raw identifiers for series matching,
+  segment classes, ordering, and selection keys.
+- **Scrollable rows.** `.site-nav` scrolls horizontally and uses a thin
+  scrollbar gutter, so the public and member navigation rows stay compact on
+  classic-scrollbar hosts while every destination remains a 44px target.
 
 Legacy auth posture: `[dashboard].public` defaults to `true`, so ordinary
 pages and non-sensitive stats data in `legacy_unmigrated` deployments render

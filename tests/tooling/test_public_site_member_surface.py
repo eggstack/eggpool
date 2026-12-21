@@ -164,6 +164,9 @@ def test_the_member_navigation_is_reachable_on_a_phone() -> None:
     css = BRANDING.read_text(encoding="utf-8")
     nav = _rule_body(css, ".site-nav")
     assert "overflow-x:auto" in nav, "a narrow viewport scrolls the navigation"
+    assert "scrollbar-width:thin" in nav, (
+        "a classic scrollbar gutter stays thin so the member shell keeps its height"
+    )
     assert "display:none" not in _rule_body(css, ".site-member-nav"), (
         "the member navigation is never hidden"
     )
