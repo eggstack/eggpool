@@ -511,7 +511,7 @@ pub enum TaskCallbackError {
 }
 
 /// Callback capabilities are prepared before publication.  Missing entries
-/// are a typed error, making deferred M9 business callbacks visible instead
+/// are a typed error, making deferred business callbacks visible instead
 /// of silently registering a no-op.
 #[derive(Clone, Default)]
 pub struct TaskCallbackRegistry {
@@ -890,11 +890,13 @@ impl TaskCallbackRegistry {
                     (None, None)
                 } else {
                     let owner = match spec.name.as_str() {
-                        "metrics_flush" => "M9 metrics/background integration",
-                        "security_events" => "M003 authentication event audit",
-                        "update_checker" => "M9 operational update capability",
-                        "automatic_backup" => "M9 backup/recovery capability",
-                        "billing_delivery" => "M007 billing settlement delivery, M009 ledger expiry, M010 top-up delivery",
+                        "metrics_flush" => "metrics/background integration",
+                        "security_events" => "authentication event audit",
+                        "update_checker" => "operational update capability",
+                        "automatic_backup" => "backup/recovery capability",
+                        "billing_delivery" => {
+                            "billing settlement delivery, ledger expiry, and top-up delivery"
+                        }
                         _ => "future runtime maintenance plan",
                     };
                     (
@@ -1301,8 +1303,8 @@ impl RuntimeTaskSupervisor {
     }
 
     /// Return callback capabilities available to the current process. Reload
-    /// preflight uses this to keep deferred R008/M9 business callbacks
-    /// explicit rather than silently installing no-op loops.
+    /// preflight uses this to keep deferred business callbacks explicit
+    /// rather than silently installing no-op loops.
     pub fn available_callback_kinds(&self) -> Vec<String> {
         self.inner
             .callbacks
@@ -2169,7 +2171,7 @@ mod dedicated_checkpointer_task_tests {
             .into_iter()
             .filter(|candidate| candidate.name == "checkpoint")
             .count();
-        assert_eq!(checkpoint_tasks, 1, "M007 adds no scheduler task");
+        assert_eq!(checkpoint_tasks, 1, "maintenance adds no scheduler task");
     }
 }
 
@@ -2483,10 +2485,10 @@ mod postgres_maintenance_tests {
     }
 
     #[test]
-    #[ignore = "requires EGGPOOL_M006_TEST_URL_ENV from the EGGPOOL_TEST_POSTGRES_URL parent"]
+    #[ignore = "requires EGGPOOL_MAINTENANCE_TEST_URL_ENV from the EGGPOOL_TEST_POSTGRES_URL parent"]
     fn postgres_maintenance_child_checks() {
-        let url_env = env::var("EGGPOOL_M006_TEST_URL_ENV")
-            .expect("postgres_maintenance_child_checks requires EGGPOOL_M006_TEST_URL_ENV");
+        let url_env = env::var("EGGPOOL_MAINTENANCE_TEST_URL_ENV")
+            .expect("postgres_maintenance_child_checks requires EGGPOOL_MAINTENANCE_TEST_URL_ENV");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2619,7 +2621,7 @@ mod postgres_maintenance_tests {
             .arg("--ignored")
             .arg("--exact")
             .arg("--nocapture")
-            .env("EGGPOOL_M006_TEST_URL_ENV", &url_env)
+            .env("EGGPOOL_MAINTENANCE_TEST_URL_ENV", &url_env)
             .env(&url_env, url_for_schema(&base_url, &schema))
             .output();
         let cleanup_result = admin

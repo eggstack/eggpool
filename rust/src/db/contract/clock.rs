@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::db::sql;
 
-pub(crate) const DATABASE_UTC_NOW_SQL: &str = "SELECT unixepoch('now')";
+const DATABASE_UTC_NOW_SQL: &str = "SELECT unixepoch('now')";
 
 /// Read one UTC instant from the current database connection.
 pub fn database_utc_now(connection: &mut sql::Connection<'_>) -> Result<UtcTimestamp, sql::Error> {

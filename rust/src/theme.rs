@@ -883,8 +883,8 @@ pub(crate) const PUBLIC_DEFAULT_PALETTE: &str = "Public default";
 
 /// The stored value that asks the public surface to match the console theme.
 ///
-/// M019 made this inheritance implicit for every instance; ADR-0022 makes it
-/// an explicit choice, so an operator who wants the console's palette says so.
+/// ADR-0022 makes this inheritance an explicit choice, so an operator who
+/// wants the console's palette says so.
 pub(crate) const PUBLIC_CONSOLE_THEME_ALIAS: &str = "console";
 
 /// The most saturated a theme-projected neutral role may render here.
@@ -996,8 +996,8 @@ pub struct PublicPaletteOverrides {
 ///
 /// * empty — the code-owned public default (ADR-0022). An instance that was
 ///   never edited still ships a composed public face.
-/// * [`PUBLIC_CONSOLE_THEME_ALIAS`] — match the console's theme. This is what
-///   M019 did for every instance; it is now an explicit choice.
+/// * [`PUBLIC_CONSOLE_THEME_ALIAS`] — match the console's theme. This is now
+///   an explicit choice.
 /// * a bundled theme name — that theme, with its neutrals capped by
 ///   [`cap_public_neutral_saturation`] when it is projected.
 ///

@@ -519,9 +519,8 @@ impl Database {
             }
             if !persist_journal_candidate && !config.wal {
                 return Err(DatabaseError::Integrity {
-                    detail:
-                        "worker I/O attribution requires the M008 WAL control or PERSIST candidate"
-                            .to_owned(),
+                    detail: "worker I/O attribution requires the WAL control or PERSIST candidate"
+                        .to_owned(),
                 });
             }
             #[cfg(not(target_os = "linux"))]
@@ -4751,7 +4750,7 @@ mod maintenance_tests {
         assert_ne!(
             outcome,
             CheckpointMaintenanceOutcome::GateBusy,
-            "M007 maintenance must never acquire or wait on the primary gate"
+            "maintenance must never acquire or wait on the primary gate"
         );
         assert_ne!(outcome, CheckpointMaintenanceOutcome::NotDue);
         assert_eq!(

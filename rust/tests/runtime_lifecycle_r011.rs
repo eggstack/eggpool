@@ -473,8 +473,8 @@ async fn axum_live_authority_uses_reloaded_body_limit_before_buffering() {
 async fn task_inventory_is_real_or_explicitly_deferred_and_never_duplicates() {
     let fixture = fixture(true).await;
     let inventory = fixture.process.task_capability_inventory();
-    // Eight task capabilities exist: the seven R001 ones plus the
-    // generation-leased billing delivery pass M007 added.
+    // Eight task capabilities exist: the seven baseline capabilities plus the
+    // generation-leased billing delivery pass.
     assert_eq!(inventory.len(), 8);
     let billing = inventory
         .iter()

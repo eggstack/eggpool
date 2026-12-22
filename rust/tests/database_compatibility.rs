@@ -728,7 +728,7 @@ async fn schema54_image_upgrades_with_legacy_state_preserved() {
         .archive;
     BackupService::validate_archive(&archive).expect("pre-upgrade archive validates");
 
-    // Forward-only production upgrade: migrations 55 through 89 inclusive.
+    // Forward-only production upgrade.
     let state = MigrationRunner::new(&database)
         .run()
         .await

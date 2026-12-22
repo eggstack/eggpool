@@ -75,7 +75,7 @@ async fn postgres_coordination_fixture_uses_a_disposable_schema() {
             "coordination::postgres_tests::postgres_coordination_child_checks",
             "--nocapture",
         ])
-        .env("EGGPOOL_M007_TEST_URL_ENV", &url_env)
+        .env("EGGPOOL_COORDINATION_TEST_URL_ENV", &url_env)
         .env(&url_env, url_for_schema(&base_url, &schema))
         .output();
     let cleanup_result = admin
@@ -97,13 +97,13 @@ async fn postgres_coordination_fixture_uses_a_disposable_schema() {
 #[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
 #[test]
 fn postgres_coordination_child_checks() {
-    let url_env = env::var("EGGPOOL_M007_TEST_URL_ENV")
-        .unwrap_or_else(|_| panic!("EGGPOOL_M007_TEST_URL_ENV is required for this EGGPOOL_TEST_POSTGRES_URL subprocess helper"));
-    let scoped_url = env::var(&url_env)
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| panic!("{url_env} must be set and non-empty for the EGGPOOL_TEST_POSTGRES_URL subprocess helper"));
-    assert!(!scoped_url.trim().is_empty());
+    let url_env = env::var("EGGPOOL_COORDINATION_TEST_URL_ENV")
+        .unwrap_or_else(|_| panic!("EGGPOOL_COORDINATION_TEST_URL_ENV is required for this EGGPOOL_TEST_POSTGRES_URL subprocess helper"));
+    if !env::var(&url_env).is_ok_and(|url| !url.trim().is_empty()) {
+        panic!(
+            "{url_env} must be set and non-empty for the EGGPOOL_TEST_POSTGRES_URL subprocess helper"
+        );
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

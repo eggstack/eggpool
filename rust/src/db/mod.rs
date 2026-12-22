@@ -12,8 +12,7 @@ pub mod operation_catalog;
 #[cfg(feature = "postgres")]
 mod postgres;
 #[cfg(feature = "postgres")]
-#[allow(unused_imports)] // Exported for the M016 check-config consumer.
-pub(crate) use postgres::{PostgresUrlError, validate_postgres_url};
+pub(crate) use postgres::validate_postgres_url;
 #[cfg(feature = "qualification-db-diagnostics")]
 mod qualification;
 pub mod routing_policy;
