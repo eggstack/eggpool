@@ -60,10 +60,8 @@ JOIN_IDENTS = frozenset(
 )
 JOIN_PUNCT = frozenset("+!,()&.[]")
 
-# Unported modules allowed to keep their existing SQL and driver references
-# until public-production M003-M005 port them by domain. Each entry is
-# (SQL occurrences, driver references). A new offender or a higher count
-# fails; porting removes entries in later milestones.
+# The porting allowance is empty: every domain owns its SQL and driver access
+# through the persistence contract. Any new unported reference fails the guard.
 ALLOWED_UNPORTED: dict[str, tuple[int, int]] = {}
 
 

@@ -1,4 +1,4 @@
-//! Conservative process and health observations for M9 lifecycle commands.
+//! Conservative process and health observations for lifecycle commands.
 //!
 //! A PID is advisory state.  A TERM is permitted only when the PID file still
 //! names the target and a separate health/control observation proves that the

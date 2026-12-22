@@ -6,24 +6,13 @@ reproduced by the next reviewer; malformed sections or vocabulary likewise
 make the evidence ambiguous. Keep these checks here so every new closure record
 uses repository-resolvable evidence and the documented template vocabulary.
 
-The records covered are the public deployment closure records from milestone 35
-through milestone 59, plus the records written by the routing-selection M010,
-request-admission-wire M011 and M012, public-production M013–M016,
-coordinator-lifecycle M001, dashboard M015, operations-cli M004, and
-planning-governance M003 corrective milestones, so a
-record written by a later corrective milestone is held to the same rules as the
-ones it corrects.
-
-The deployment-capacity M008 record is covered because its two scenario-
-arithmetic citations resolved to lines that name neither test: the guard
-checked that a cited line exists and never what it contains.
-
-Two closure-claim rules apply to every closure record in the tree, not only to
-the ones listed above: a `closed` record may not carry a high or critical
-finding that is still unresolved, and it may not name a corrective plan that is
-still open. Both rules exist because a record that claims more than its
-evidence supports, or that stays closed while work is outstanding, misdirects
-the next reader.
+`CLOSURE_RECORDS` names the records this guard covers, so a later corrective
+record is held to the same rules as the records it corrects. Two closure-claim
+rules apply to every closure record in the tree: a `closed` record may not
+carry a high or critical finding that is still unresolved, and it may not name
+a corrective plan that is still open. Both rules exist because a record that
+claims more than its evidence supports, or that stays closed while work is
+outstanding, misdirects the next reader.
 """
 
 from __future__ import annotations

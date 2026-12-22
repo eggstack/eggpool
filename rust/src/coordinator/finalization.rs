@@ -466,7 +466,7 @@ fn release_claim_after_durable_error(
     error
 }
 
-pub(crate) fn release_claim(claim: Option<&SelectionClaim>) -> Result<bool, FinalizationError> {
+fn release_claim(claim: Option<&SelectionClaim>) -> Result<bool, FinalizationError> {
     let Some(claim) = claim else { return Ok(false) };
     // Active-count ownership is released first, matching `release_all` and
     // the post-commit compensation path. The active decrement is what gates
@@ -1635,10 +1635,8 @@ impl FinalizationSupervisor {
         let _ = self.drain_with_timeout(Duration::from_secs(30)).await;
     }
 
-    /// Drain retained terminal work while preserving a typed worker failure.
-    /// The lifecycle manager supplies its own short deadline; the compatibility
-    /// `drain` method above intentionally retains its historical unbounded
-    /// behavior for existing M7 callers.
+    /// Drain retained terminal work within `timeout_duration` while
+    /// preserving a typed worker failure.
     pub async fn drain_with_timeout(
         &self,
         timeout_duration: Duration,
@@ -1670,9 +1668,9 @@ impl FinalizationSupervisor {
     }
 
     /// Re-drive every command already retained by this supervisor once, then
-    /// return the truthful active/pending counts. This is not a database scan;
-    /// startup reconciliation remains responsible for durable rows after a
-    /// process restart.
+    /// return the current snapshot. This is not a database scan; startup
+    /// reconciliation remains responsible for durable rows after a process
+    /// restart.
     pub async fn reconcile_once(&self) -> SupervisorSnapshot {
         let keys = self
             .inner

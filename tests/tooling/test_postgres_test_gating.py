@@ -12,18 +12,6 @@ ROOT = Path(__file__).parents[2]
 POSTGRES_URL_ENV = "EGGPOOL_TEST_POSTGRES_URL"
 WORKFLOW_PATH = ROOT / ".github/workflows/ci.yml"
 
-# Keep this exact-name list mirrored by the PostgreSQL job's `--skip` arguments.
-POSTGRES_HELPER_TESTS = (
-    "postgres_contract_case_worker",
-    "postgres_concurrency_case_worker",
-    "postgres_coordination_child_checks",
-    "postgres_maintenance_child_checks",
-    "postgres_migrations_case_worker",
-    "postgres_migrations_case_cleanup",
-    "postgres_schema_manifest_case_worker",
-    "postgres_schema_manifest_case_cleanup",
-)
-
 POSTGRES_GATE_TESTS = {
     "rust/tests/persistence_contract.rs": ("postgres_contract_suite_runs_every_case",),
     "rust/tests/postgres_concurrency.rs": (
@@ -88,6 +76,11 @@ POSTGRES_HELPERS_BY_FILE = {
         "postgres_schema_manifest_case_cleanup",
     ),
 }
+
+# Keep this exact-name list mirrored by the PostgreSQL job's `--skip` arguments.
+POSTGRES_HELPER_TESTS = tuple(
+    helper for helpers in POSTGRES_HELPERS_BY_FILE.values() for helper in helpers
+)
 
 URL_ABSENT_RETURN_PATTERNS = (
     re.compile(
@@ -215,8 +208,6 @@ def test_postgres_gates_and_ci_helpers_are_explicit() -> None:
         _assert_no_silent_url_return(source, relative_path)
 
     for relative_path, test_names in POSTGRES_GATE_TESTS.items():
-        if relative_path == "rust/tests/postgres_migrations.rs":
-            continue
         for test_name in test_names:
             _assert_ignored_test(sources[relative_path], test_name)
 
@@ -262,6 +253,13 @@ def test_postgres_gates_and_ci_helpers_are_explicit() -> None:
     assert "dashboard_ttft_qualification" not in job
 
 
+def _sample_parent_fixture() -> str:
+    return (
+        '#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
+        "#[test]\nfn sample_parent() {}"
+    )
+
+
 def test_guard_rejects_silent_return_fixture() -> None:
     source = 'let Ok(url) = env::var("EGGPOOL_TEST_POSTGRES_URL") else { return; };'
     with pytest.raises(AssertionError, match="can return successfully"):
@@ -269,30 +267,21 @@ def test_guard_rejects_silent_return_fixture() -> None:
 
 
 def test_guard_rejects_missing_ignored_ci_invocation_fixture() -> None:
-    source = (
-        '#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
-        "#[test]\nfn sample_parent() {}"
-    )
+    source = _sample_parent_fixture()
     workflow = _correct_fixture_workflow().replace("--ignored ", "")
     with pytest.raises(AssertionError, match="must use --ignored"):
         _validate_fixture(source, workflow)
 
 
 def test_guard_rejects_unexcluded_worker_fixture() -> None:
-    source = (
-        '#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
-        "#[test]\nfn sample_parent() {}"
-    )
+    source = _sample_parent_fixture()
     workflow = _correct_fixture_workflow().replace(" --skip sample_worker", "")
     with pytest.raises(AssertionError, match="exclude exact subprocess helper"):
         _validate_fixture(source, workflow)
 
 
 def test_guard_accepts_correct_fixture() -> None:
-    source = (
-        '#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
-        "#[test]\nfn sample_parent() {}"
-    )
+    source = _sample_parent_fixture()
     _validate_fixture(source, _correct_fixture_workflow())
 
 

@@ -378,9 +378,9 @@ mod tests {
     use std::process::Command;
 
     use crate::config::DatabaseBackend;
-    use crate::db::{DatabaseConfig, DatabaseError, PostgresUrlError, validate_postgres_url};
+    use crate::db::{DatabaseConfig, DatabaseError, validate_postgres_url};
 
-    use super::{PostgresPool, SslMode};
+    use super::{PostgresPool, PostgresUrlError, SslMode};
 
     const POOL_OPEN_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL_VALIDATION_POOL_OPEN";
     const UNSAFE_TCP_URL: &str =

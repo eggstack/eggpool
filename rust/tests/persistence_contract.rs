@@ -2913,11 +2913,11 @@ async fn postgres_contract_suite_runs_every_case() {
 async fn postgres_contract_case_worker() {
     let url_env = std::env::var("EGGPOOL_TEST_POSTGRES_URL_ENV")
         .unwrap_or_else(|_| panic!("EGGPOOL_TEST_POSTGRES_URL_ENV must be supplied by the parent; it names an EGGPOOL_TEST_POSTGRES_URL-scoped variable"));
-    let scoped_url = std::env::var(&url_env)
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| panic!("{url_env} must be set and non-empty for the EGGPOOL_TEST_POSTGRES_URL subprocess worker"));
-    assert!(!scoped_url.trim().is_empty());
+    if !std::env::var(&url_env).is_ok_and(|url| !url.trim().is_empty()) {
+        panic!(
+            "{url_env} must be set and non-empty for the EGGPOOL_TEST_POSTGRES_URL subprocess worker"
+        );
+    }
     let index = std::env::var("EGGPOOL_TEST_POSTGRES_CASE_INDEX")
         .expect("parent supplies contract case index")
         .parse::<usize>()

@@ -1650,7 +1650,6 @@ async fn generated_ids(fixture: &Fixture) {
 }
 
 async fn checked_locking_primitives(fixture: &Fixture) {
-    // UniqueConstraint: this request insert executes through its catalogued command.
     let requests = RequestRepository::new(&fixture.database);
     let request_id = requests
         .create_pending(
@@ -1664,7 +1663,6 @@ async fn checked_locking_primitives(fixture: &Fixture) {
         .await
         .expect("checked unique-constraint request insert succeeds");
 
-    // RowLock: the checked conditional terminal update must observe its row.
     assert!(
         requests
             .complete(request_id, "completed".to_owned(), 0, 0, 0)
@@ -1673,7 +1671,6 @@ async fn checked_locking_primitives(fixture: &Fixture) {
         "pending request transitions once"
     );
 
-    // OptimisticVersion: the tariff writer compares and advances its revision.
     let revision = tariff::set_path(
         &fixture.database,
         TariffPrice {
@@ -1691,8 +1688,6 @@ async fn checked_locking_primitives(fixture: &Fixture) {
     .expect("checked optimistic tariff revision advances");
     assert!(revision > 0);
 
-    // SerializedTransaction: the named command is wrapped in SERIALIZABLE and
-    // its execution trace is checked before commit.
     let value = fixture
         .database
         .sql_transaction_by_name("coordination.login_allowed", |connection| {

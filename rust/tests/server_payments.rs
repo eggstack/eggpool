@@ -532,8 +532,6 @@ async fn payment_replay_keys_are_account_and_purpose_scoped() {
         assert_eq!(response["status"], "replayed");
     }
 
-    // The same rail reference in the same account is a separate plan purpose,
-    // and the plan reference is independently scoped to the second account.
     for account_id in ["user-1", "user-2"] {
         let body = plan_grant_body(reference, account_id, 20_000_000);
         let (status, response_body) =

@@ -755,11 +755,11 @@ mod write_path_tests {
 
     /// The ledger write path, end to end, at the statement level.
     ///
-    /// This is the census for the M009 and M010 statements: every posting
-    /// helper, the split lifecycle, the expiry pass, the adjustment floor, and
-    /// the threshold crossing run against a migrated database and assert the
-    /// rows the request path later depends on. The public-surface behaviour
-    /// lives in tests/billing_ledger.rs and tests/billing_payments.rs.
+    /// This is the statement-level census for the ledger write paths: every
+    /// posting helper, the split lifecycle, the expiry pass, the adjustment
+    /// floor, and the threshold crossing run against a migrated database and
+    /// assert the rows the request path later depends on. The public-surface
+    /// behaviour lives in tests/billing_ledger.rs and tests/billing_payments.rs.
     #[tokio::test(flavor = "current_thread")]
     async fn the_ledger_write_paths_are_idempotent_and_debit_the_snapshot_split() {
         let (_directory, database) = migrated_database().await;
