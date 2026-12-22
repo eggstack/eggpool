@@ -934,7 +934,13 @@ struct FixtureServer {
 
 impl FixtureServer {
     fn http(mode: ResponseMode, expected_requests: usize) -> Self {
-        Self::start(mode, expected_requests, false, false, Duration::from_secs(2))
+        Self::start(
+            mode,
+            expected_requests,
+            false,
+            false,
+            Duration::from_secs(2),
+        )
     }
 
     fn http_with_idle_timeout(
