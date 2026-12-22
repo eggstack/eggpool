@@ -49,7 +49,9 @@ def test_the_supply_writes_are_audited_and_bounded() -> None:
     assert "model_info_db::mutate(" in facts, (
         "writes must use the typed persistence operation"
     )
-    assert "sql_transaction(" in persistence, "the mutation stays atomic"
+    assert 'sql_transaction_by_name("model_info_facts.mutate"' in persistence, (
+        "the mutation stays atomic"
+    )
     assert "INSERT INTO user_admin_audit" in persistence, (
         "the write path must be audited"
     )

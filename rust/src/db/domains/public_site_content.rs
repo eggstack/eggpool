@@ -240,7 +240,7 @@ pub async fn write_state(
     let actor_id = actor_id.to_owned();
     let update = update.clone();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("public_site_content.write_state", move |connection| {
             lock_public_site_state(connection)?;
             connection.execute(
                 "UPDATE public_site_state SET stats_enabled = ?1, currency_label = ?2, \
@@ -290,7 +290,7 @@ pub async fn write_page(
     let actor_id = actor_id.to_owned();
     let update = update.clone();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("public_site_content.write_page", move |connection| {
             let changed = connection.execute(
                 "UPDATE public_site_pages SET title = ?2, subtitle = ?3, body = ?4, \
                  enabled = ?5, updated_at = datetime('now'), updated_by = ?6 \
@@ -324,7 +324,7 @@ pub async fn write_markdown_page(
 ) -> Result<(), DatabaseError> {
     let actor_id = actor_id.to_owned();
     let update = update.clone();
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("public_site_content.write_markdown_page",move |connection| {
             connection.execute(
                 "INSERT INTO public_site_markdown_pages \
                  (slug, title, summary, body, enabled, in_nav, nav_position, updated_at, updated_by) \
@@ -356,7 +356,7 @@ pub async fn delete_markdown_page(
 ) -> Result<bool, DatabaseError> {
     let actor_id = actor_id.to_owned();
     let slug = slug.to_owned();
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("public_site_content.delete_markdown_page",move |connection| {
             let changed = connection.execute(
                 "DELETE FROM public_site_markdown_pages WHERE slug = ?1",
                 [slug.as_str()],
@@ -382,7 +382,7 @@ pub async fn set_plan_listed(
     let actor_id = actor_id.to_owned();
     let plan_id = plan_id.to_owned();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("public_site_content.set_plan_listed", move |connection| {
             let changed = connection.execute(
                 "UPDATE commercial_plans SET listed_publicly = ?2, updated_by = ?3, \
                  updated_at = datetime('now') WHERE id = ?1",

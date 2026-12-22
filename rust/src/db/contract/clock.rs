@@ -3,6 +3,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
+use crate::db::sql;
+
+pub(crate) const DATABASE_UTC_NOW_SQL: &str = "SELECT unixepoch('now')";
+
+/// Read one UTC instant from the current database connection.
+pub fn database_utc_now(connection: &mut sql::Connection<'_>) -> Result<UtcTimestamp, sql::Error> {
+    connection
+        .query_row(DATABASE_UTC_NOW_SQL, sql::params![], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(UtcTimestamp::from_unix_seconds)
+}
+
 /// An explicit UTC instant with microsecond precision.
 ///
 /// Ordinary timestamps use explicit UTC semantics. Shared coordination windows

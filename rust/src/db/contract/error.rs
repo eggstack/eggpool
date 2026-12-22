@@ -105,6 +105,10 @@ impl PersistenceError {
                 operation: "worker".to_owned(),
                 detail: "database worker semaphore closed".to_owned(),
             },
+            DatabaseError::LeaseLost => Self::Unavailable {
+                operation: "task leadership".to_owned(),
+                detail: "shared task leadership lease is no longer held".to_owned(),
+            },
             DatabaseError::Query { operation, source } => Self::from_sql_error(operation, *source),
             DatabaseError::BackendBusy {
                 operation,
@@ -135,6 +139,13 @@ impl PersistenceError {
             DatabaseError::Configuration { detail } => Self::Unavailable {
                 operation: "configuration".to_owned(),
                 detail,
+            },
+            DatabaseError::OperationContract { operation, reason } => Self::Backend {
+                operation,
+                source: Box::new(DatabaseError::OperationContract {
+                    operation: "persistence".to_owned(),
+                    reason,
+                }),
             },
             DatabaseError::MigrationFailed { detail } => Self::Migration { detail },
         }

@@ -6,19 +6,11 @@ use std::collections::BTreeMap;
 use crate::db::sql::params;
 
 use crate::db::contract::{
-    ConcurrencyRequirement, OperationKind, OperationSpec, UtcTimestamp, UtcWindow,
+    ConcurrencyRequirement, OperationKind, OperationSpec, UtcTimestamp, UtcWindow, database_utc_now,
 };
 use crate::db::types::{DashboardSummary, UsageSummary};
 use crate::db::{Database, DatabaseError};
 use crate::public_latency::LATENCY_BUCKET_COUNT;
-
-fn database_utc_now(connection: &sql::Connection<'_>) -> Result<UtcTimestamp, sql::Error> {
-    connection
-        .query_row("SELECT unixepoch('now')", sql::params![], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map(UtcTimestamp::from_unix_seconds)
-}
 
 fn utc_window_ending_at(end: UtcTimestamp, span_seconds: u64) -> UtcWindow {
     let end = UtcTimestamp::from_unix_seconds(end.unix_seconds());

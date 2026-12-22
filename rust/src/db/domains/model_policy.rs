@@ -406,7 +406,7 @@ pub(crate) async fn create_profile(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.create_profile", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             connection.execute(
                 "INSERT INTO policy_profiles(id, name, default_effect, max_concurrent, \
@@ -551,7 +551,7 @@ pub(crate) async fn set_prepaid_profile(
     fence: Option<SessionFence>,
 ) -> Result<DesignationOutcome, DatabaseError> {
     let result = database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.set_prepaid_profile", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             if let Some(profile_id) = profile_id.as_deref()
                 && !lock_profile(connection, profile_id)?
@@ -606,46 +606,49 @@ pub(crate) async fn set_default_member_profile(
     fence: Option<SessionFence>,
 ) -> Result<DesignationOutcome, DatabaseError> {
     let result = database
-        .sql_transaction(move |connection| {
-            validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
-            if let Some(profile_id) = profile_id.as_deref()
-                && !lock_profile(connection, profile_id)?
-            {
-                return Err(SqliteError::QueryReturnedNoRows);
-            }
-            lock_policy_state(connection)?;
-            let current: Option<String> = connection.query_row(
-                "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                sql::params![],
-                |row| row.get(0),
-            )?;
-            if current == profile_id {
-                return Ok(false);
-            }
-            connection.execute(
-                "UPDATE policy_state SET default_member_profile_id = ?1 WHERE singleton = 1",
-                [profile_id.as_deref()],
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+        .sql_transaction_by_name(
+            "model_policy.set_default_member_profile",
+            move |connection| {
+                validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
+                if let Some(profile_id) = profile_id.as_deref()
+                    && !lock_profile(connection, profile_id)?
+                {
+                    return Err(SqliteError::QueryReturnedNoRows);
+                }
+                lock_policy_state(connection)?;
+                let current: Option<String> = connection.query_row(
+                    "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
+                    sql::params![],
+                    |row| row.get(0),
+                )?;
+                if current == profile_id {
+                    return Ok(false);
+                }
+                connection.execute(
+                    "UPDATE policy_state SET default_member_profile_id = ?1 WHERE singleton = 1",
+                    [profile_id.as_deref()],
+                )?;
+                connection.execute(
+                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
                  VALUES (?1, ?2, ?3, ?4)",
-                (
-                    &actor_id,
-                    if profile_id.is_some() {
-                        "set_default_member_profile"
-                    } else {
-                        "clear_default_member_profile"
-                    },
-                    if profile_id.is_some() {
-                        "profile"
-                    } else {
-                        "instance"
-                    },
-                    profile_id.as_deref().unwrap_or("singleton"),
-                ),
-            )?;
-            Ok(true)
-        })
+                    (
+                        &actor_id,
+                        if profile_id.is_some() {
+                            "set_default_member_profile"
+                        } else {
+                            "clear_default_member_profile"
+                        },
+                        if profile_id.is_some() {
+                            "profile"
+                        } else {
+                            "instance"
+                        },
+                        profile_id.as_deref().unwrap_or("singleton"),
+                    ),
+                )?;
+                Ok(true)
+            },
+        )
         .await;
     match result {
         Ok(changed) => Ok(DesignationOutcome::Changed(changed)),
@@ -662,7 +665,7 @@ pub(crate) async fn remove_profile_rule(
     fence: Option<SessionFence>,
 ) -> Result<bool, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.remove_profile_rule", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             if !lock_profile(connection, &profile_id)? {
                 return Ok(false);
@@ -703,7 +706,7 @@ pub(crate) async fn update_profile(
         fence,
     } = command;
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.update_profile", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             if !lock_profile(connection, &id)? {
                 return Ok(false);
@@ -745,7 +748,7 @@ pub(crate) async fn delete_profile(
     actor_id: String,
     fence: Option<SessionFence>,
 ) -> Result<bool, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("model_policy.delete_profile",move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             if !lock_profile(connection, &id)? {
                 return Ok(false);
@@ -788,7 +791,7 @@ pub(crate) async fn set_profile_rule(
     actor_id: String,
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("model_policy.set_profile_rule",move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             if !lock_profile(connection, &profile_id)? {
                 return Err(SqliteError::QueryReturnedNoRows);
@@ -829,7 +832,7 @@ where
     F: FnOnce(&str, Option<&str>, bool) -> bool + Send + 'static,
 {
     let result = database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.set_profile_preference", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             if !lock_profile(connection, &profile_id)? {
                 return Err(SqliteError::QueryReturnedNoRows);
@@ -891,7 +894,7 @@ pub(crate) async fn assign_profile(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.assign_profile", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             let _profile_exists = lock_profile(connection, &profile_id)?;
             lock_policy_state(connection)?;
@@ -923,7 +926,7 @@ pub(crate) async fn set_user_override(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.set_user_override", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             connection.execute(
                 "INSERT INTO user_policy_overrides(user_id, model_id, effect, updated_by) \
@@ -951,7 +954,7 @@ pub(crate) async fn remove_user_override(
     fence: Option<SessionFence>,
 ) -> Result<bool, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.remove_user_override", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             let removed = connection.execute(
                 "DELETE FROM user_policy_overrides WHERE user_id = ?1 AND model_id = ?2",
@@ -977,7 +980,7 @@ pub(crate) async fn set_instance_denial(
     fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.set_instance_denial", move |connection| {
             validate_mutation_actor(connection, &actor_id, fence.as_ref())?;
             lock_policy_state(connection)?;
             if denied {
@@ -1011,7 +1014,7 @@ pub(crate) async fn rebuild_snapshot(
     user_id: String,
 ) -> Result<Option<ModelPolicySnapshotData>, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("model_policy.rebuild_snapshot", move |connection| {
             let (revision, default_member_profile_id, designated_prepaid_profile_id) = connection
                 .query_row(
                 "SELECT revision, default_member_profile_id, prepaid_profile_id \

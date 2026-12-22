@@ -504,6 +504,86 @@ async fn concurrent_limit_releases_only_after_terminal_settlement() {
     fixture.database.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn expired_user_hold_does_not_consume_rule_or_profile_concurrency() {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    budgets
+        .set_rule(
+            "budget-admin",
+            "budget-member",
+            None,
+            BudgetWindow::Day,
+            BudgetLimits {
+                concurrent: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("user concurrency rule sets");
+    let service = PublicationService::new(fixture.database.clone());
+    let tier = eggpool::model_policy::ProfileRateTier {
+        max_concurrent: Some(1),
+        ..eggpool::model_policy::ProfileRateTier::default()
+    };
+
+    let mut first_input =
+        PublicationInput::new("expired-user-hold-a", "openai", "openai", false, 1);
+    first_input.plan_rate_tier = tier;
+    let first = service
+        .publish_attributed(claim(&fixture).await, first_input, Some(attribution()))
+        .await
+        .expect("first user request publishes");
+    let PublicationOutcome::Published(first) = first else {
+        panic!("first user request should publish");
+    };
+    fixture
+        .database
+        .call({
+            let request_id = first.identity.db_request_id;
+            move |connection| {
+                connection.execute(
+                    "UPDATE user_budget_reservations
+                     SET expires_at = '2000-01-01 00:00:00'
+                     WHERE request_id = ?1 AND status = 'active'",
+                    [request_id],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .expect("user hold expires without a delay");
+
+    let mut second_input =
+        PublicationInput::new("expired-user-hold-b", "openai", "openai", false, 1);
+    second_input.plan_rate_tier = tier;
+    let second = service
+        .publish_attributed(claim(&fixture).await, second_input, Some(attribution()))
+        .await;
+    assert!(
+        matches!(second, Ok(PublicationOutcome::Published(_))),
+        "the expired user hold is excluded from rule and profile counts: {second:?}"
+    );
+    let rows = fixture
+        .database
+        .call(|connection| {
+            Ok((
+                connection.query_row("SELECT COUNT(*) FROM requests", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM user_budget_reservations",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+            ))
+        })
+        .await
+        .expect("both request and hold rows read");
+    assert_eq!(rows, (2, 2));
+    fixture.database.close().await.unwrap();
+}
+
 // Hard-mode proofs carry admission output bounds and the operator tariff
 // snapshot, matching what coordinators assemble from the claim and provider configuration.
 fn hard_input(

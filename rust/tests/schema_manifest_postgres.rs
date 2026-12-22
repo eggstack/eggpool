@@ -17,6 +17,7 @@ use eggpool::{
 const POSTGRES_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL";
 const CHILD_MODE_ENV: &str = "EGGPOOL_SCHEMA_MANIFEST_CHILD_MODE";
 const CHILD_DATABASE_ENV: &str = "EGGPOOL_SCHEMA_MANIFEST_CHILD_DATABASE";
+const CHILD_TEST_NAME_ENV: &str = "EGGPOOL_SCHEMA_MANIFEST_TEST_NAME";
 static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -111,6 +112,7 @@ async fn drop_disposable_database(test_name: &str, database_name: &str) {
 }
 
 fn invoke_test_process(
+    helper_test_name: &str,
     test_name: &str,
     mode: &str,
     database_name: &str,
@@ -119,9 +121,10 @@ fn invoke_test_process(
 ) -> Output {
     let mut command = Command::new(std::env::current_exe().expect("test executable path"));
     command
-        .args(["--exact", test_name, "--nocapture"])
+        .args(["--ignored", "--exact", helper_test_name, "--nocapture"])
         .env(CHILD_MODE_ENV, mode)
         .env(CHILD_DATABASE_ENV, database_name)
+        .env(CHILD_TEST_NAME_ENV, test_name)
         .env(url_env_name(test_name, "ADMIN"), base_url)
         .env(url_env_name(test_name, "DATABASE"), target_url);
     command
@@ -143,8 +146,8 @@ async fn apply_postgres_migrations(database: &Database) {
         .run()
         .await
         .expect("PostgreSQL baseline migrates");
-    assert_eq!(state.applied_versions, vec![87, 88, 89]);
-    assert_eq!(state.applied_this_run, vec![87, 88, 89]);
+    assert_eq!(state.applied_versions, vec![87, 88, 89, 90]);
+    assert_eq!(state.applied_this_run, vec![87, 88, 89, 90]);
 }
 
 async fn run_schema_manifest_case(test_name: &str, case: SchemaManifestCase) {
@@ -154,9 +157,9 @@ async fn run_schema_manifest_case(test_name: &str, case: SchemaManifestCase) {
     match case {
         SchemaManifestCase::Parity => {
             let report = validate_live_schema(&database).await.expect(
-                "PostgreSQL v89 schema matches the shared manifest and coordination tables",
+                "PostgreSQL v90 schema matches the shared manifest and coordination tables",
             );
-            assert_eq!(report.schema_version, 89);
+            assert_eq!(report.schema_version, 90);
             assert_eq!(report.tables, 90);
             assert_eq!(report.columns, 941);
             assert_eq!(report.unique_constraints, 16);
@@ -246,24 +249,82 @@ async fn run_postgres_case(test_name: &str, case: SchemaManifestCase) {
         return;
     }
 
-    let base_url = match std::env::var(POSTGRES_URL_ENV) {
-        Ok(url) if !url.trim().is_empty() => url,
-        _ => {
-            eprintln!("skipping {test_name}: {POSTGRES_URL_ENV} is not set");
-            return;
-        }
-    };
+    let base_url = required_postgres_url();
     let database_name = unique_database_name();
     assert!(safe_database_identifier(&database_name));
     let target_url = url_for_database(&base_url, &database_name);
-    let worker = invoke_test_process(test_name, "worker", &database_name, &base_url, &target_url);
+    let worker = invoke_test_process(
+        "postgres_schema_manifest_case_worker",
+        test_name,
+        "worker",
+        &database_name,
+        &base_url,
+        &target_url,
+    );
     // Cleanup runs separately even after a worker panic and FORCE closes
     // target connections left behind by an interrupted test body.
-    let cleanup = invoke_test_process(test_name, "cleanup", &database_name, &base_url, &target_url);
+    let cleanup = invoke_test_process(
+        "postgres_schema_manifest_case_cleanup",
+        test_name,
+        "cleanup",
+        &database_name,
+        &base_url,
+        &target_url,
+    );
     assert_child_test_passed(cleanup, "cleanup");
     assert_child_test_passed(worker, "worker");
 }
 
+fn required_environment_value(name: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!("{name} must be set and non-empty; EGGPOOL_TEST_POSTGRES_URL is required for this schema-manifest test")
+        })
+}
+
+fn required_postgres_url() -> String {
+    required_environment_value(POSTGRES_URL_ENV)
+}
+
+fn schema_manifest_case_for_test_name(test_name: &str) -> SchemaManifestCase {
+    match test_name {
+        "postgres_schema_manifest_matches_migrated_baseline" => SchemaManifestCase::Parity,
+        "postgres_schema_manifest_detects_live_drift" => SchemaManifestCase::LiveDrift,
+        _ => panic!("unknown PostgreSQL schema-manifest parent test name"),
+    }
+}
+
+async fn run_schema_manifest_helper(expected_mode: &str) {
+    let mode = required_environment_value(CHILD_MODE_ENV);
+    assert_eq!(
+        mode, expected_mode,
+        "schema-manifest helper mode matches its test"
+    );
+    let test_name = required_environment_value(CHILD_TEST_NAME_ENV);
+    let case = schema_manifest_case_for_test_name(&test_name);
+    required_environment_value(CHILD_DATABASE_ENV);
+    required_environment_value(&url_env_name(&test_name, "ADMIN"));
+    if expected_mode == "worker" {
+        required_environment_value(&url_env_name(&test_name, "DATABASE"));
+    }
+    run_postgres_case(&test_name, case).await;
+}
+
+#[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_schema_manifest_case_worker() {
+    run_schema_manifest_helper("worker").await;
+}
+
+#[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_schema_manifest_case_cleanup() {
+    run_schema_manifest_helper("cleanup").await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_schema_manifest_matches_migrated_baseline() {
     run_postgres_case(
@@ -273,6 +334,7 @@ async fn postgres_schema_manifest_matches_migrated_baseline() {
     .await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_schema_manifest_detects_live_drift() {
     run_postgres_case(

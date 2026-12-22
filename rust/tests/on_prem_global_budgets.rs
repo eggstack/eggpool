@@ -679,6 +679,61 @@ async fn global_concurrency_releases_only_after_terminal_settlement() {
 }
 
 #[tokio::test]
+async fn expired_instance_hold_does_not_consume_global_concurrency() {
+    let fixture = fixture().await;
+    let global = InstanceBudgetService::new(fixture.database.clone());
+    set_global(
+        &global,
+        "budget-admin",
+        None,
+        estimated_limits(None, None, None, Some(1)),
+    )
+    .await;
+    let service = PublicationService::new(fixture.database.clone());
+    let first = service
+        .publish_attributed(
+            claim_for(&fixture, "model-a").await,
+            estimated_input("expired-global-hold-a", 1),
+            Some(attribution_for("budget-member")),
+        )
+        .await
+        .expect("first global request publishes");
+    let PublicationOutcome::Published(first) = first else {
+        panic!("first global request should publish");
+    };
+    fixture
+        .database
+        .call({
+            let request_id = first.identity.db_request_id;
+            move |connection| {
+                connection.execute(
+                    "UPDATE instance_budget_reservations
+                     SET expires_at = '2000-01-01 00:00:00'
+                     WHERE request_id = ?1 AND status = 'active'",
+                    [request_id],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .expect("instance hold expires without a delay");
+
+    let second = service
+        .publish_attributed(
+            claim_for(&fixture, "model-a").await,
+            estimated_input("expired-global-hold-b", 1),
+            Some(attribution_for("budget-member-2")),
+        )
+        .await;
+    assert!(
+        matches!(second, Ok(PublicationOutcome::Published(_))),
+        "the expired instance hold is excluded from global concurrency: {second:?}"
+    );
+    assert_eq!(instance_counts(&fixture.database).await.0, 2);
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn global_window_projection_ignores_crossed_utc_boundaries() {
     let fixture = fixture().await;
     let global = InstanceBudgetService::new(fixture.database.clone());

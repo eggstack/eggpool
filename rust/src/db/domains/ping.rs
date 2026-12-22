@@ -105,7 +105,7 @@ impl PingRepository {
         model_count: i64,
     ) -> Result<i64, DatabaseError> {
         self.database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("ping.record", move |connection| {
                 connection.execute(
                     "INSERT INTO provider_pings\n\
                  (provider_id, account_name, latency_ms, status_code, error, model_count)\n\

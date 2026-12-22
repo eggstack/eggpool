@@ -352,7 +352,7 @@ async fn a_failed_audit_rolls_back_the_policy_row_and_the_revision() {
     // insert fails inside the mutation transaction.
     let oversized_action = "x".repeat(65);
     let result = database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("routing_policy.set_model_policy", move |connection| {
             eggpool::db::routing_policy::upsert_model_policy(
                 connection,
                 "provider-a",

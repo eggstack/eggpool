@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::db::sql::params;
 use serde_json::Value;
 
-use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec};
+use crate::db::contract::{ConcurrencyRequirement, OperationKind, OperationSpec, database_utc_now};
 use crate::db::types::{
     DashboardAccountRow, DashboardCacheSummary, DashboardData, DashboardEventRow, DashboardIpRow,
     DashboardLatencyPercentileRow, DashboardModelRow, DashboardOperationalEventRow,
@@ -68,6 +68,24 @@ fn dashboard_filter(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }
 
+fn dashboard_period_bounds(now_seconds: i64, period: &str) -> (i64, i64) {
+    let span_seconds = match period {
+        "1h" => 60 * 60,
+        "7d" => 7 * 24 * 60 * 60,
+        "30d" => 30 * 24 * 60 * 60,
+        _ => 24 * 60 * 60,
+    };
+    (now_seconds.saturating_sub(span_seconds), now_seconds)
+}
+
+fn database_period_bounds(
+    connection: &mut sql::Connection<'_>,
+    period: &str,
+) -> Result<(i64, i64), sql::Error> {
+    let now = database_utc_now(connection)?;
+    Ok(dashboard_period_bounds(now.unix_seconds(), period))
+}
+
 fn ping_from_row(row: &sql::Row<'_>) -> sql::Result<Ping> {
     Ok(Ping {
         provider_id: row.get(0)?,
@@ -107,20 +125,20 @@ fn dashboard_sql(sql: &str) -> String {
 
 fn cache_status_breakdown(
     connection: &mut sql::Connection<'_>,
-    period: &str,
+    start_seconds: i64,
+    end_seconds: i64,
     dimension: &str,
 ) -> Result<Value, sql::Error> {
     let sql = format!(
         "SELECT {dimension}, COALESCE(cache_counter_status,'not_reported'), COUNT(*), \
          COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN COALESCE(cached_input_tokens,0) ELSE 0 END),0) \
-         FROM requests WHERE started_at >= CASE ?1 WHEN '1h' THEN datetime('now','-1 hour') \
-         WHEN '7d' THEN datetime('now','-7 days') WHEN '30d' THEN datetime('now','-30 days') \
-         ELSE datetime('now','-24 hours') END AND started_at < datetime('now') AND status!='pending' \
+         FROM requests WHERE started_at >= datetime(?1, 'unixepoch') \
+         AND started_at < datetime(?2, 'unixepoch') AND status!='pending' \
          GROUP BY {dimension}, cache_counter_status ORDER BY COUNT(*) DESC, {dimension} LIMIT 100"
     );
     let mut statement = connection.prepare(&sql)?;
     let mut output = serde_json::Map::new();
-    for row in statement.query_map([period], |row| {
+    for row in statement.query_map(params![start_seconds, end_seconds], |row| {
         Ok((
             row.get::<_, Option<String>>(0)?
                 .unwrap_or_else(|| "unknown".to_owned()),
@@ -159,8 +177,8 @@ fn cache_status_breakdown(
     Ok(Value::Object(output))
 }
 
-/// The period filter every transcoding aggregate shares.
-const TRANSCODING_PERIOD_FILTER: &str = "started_at >= CASE ?1 WHEN '1h' THEN datetime('now','-1 hour') WHEN '7d' THEN datetime('now','-7 days') WHEN '30d' THEN datetime('now','-30 days') ELSE datetime('now','-24 hours') END AND started_at < datetime('now') AND status!='pending'";
+/// The explicit half-open UTC window every transcoding aggregate shares.
+const TRANSCODING_PERIOD_FILTER: &str = "started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch') AND status!='pending'";
 
 /// A request is transcoded when the protocol the client spoke differs from
 /// the protocol it was finally sent with. The persisted `transcoded` column
@@ -213,14 +231,15 @@ impl TranscodingSummary {
 /// Read the transcoding summary for the selected period.
 fn query_transcoding_summary(
     connection: &mut sql::Connection<'_>,
-    period: &str,
+    start_seconds: i64,
+    end_seconds: i64,
 ) -> Result<TranscodingSummary, sql::Error> {
     let (total, transcoded) = connection.query_row(
         &format!(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN {TRANSCODED_PREDICATE} THEN 1 ELSE 0 END),0) \
              FROM requests WHERE {TRANSCODING_PERIOD_FILTER}"
         ),
-        [period],
+        params![start_seconds, end_seconds],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
     )?;
     let mut statement = connection.prepare(&format!(
@@ -230,7 +249,7 @@ fn query_transcoding_summary(
          ORDER BY COUNT(*) DESC, protocol, upstream_protocol NULLS FIRST"
     ))?;
     let mut per_direction = BTreeMap::new();
-    let rows = statement.query_map([period], |row| {
+    let rows = statement.query_map(params![start_seconds, end_seconds], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -461,7 +480,11 @@ impl DashboardRepository {
         let period = period.to_owned();
         self.database
             .sql_call(move |connection| {
-                Ok(query_transcoding_summary(connection, &period)?.to_projection())
+                let (start_seconds, end_seconds) = database_period_bounds(connection, &period)?;
+                Ok(
+                    query_transcoding_summary(connection, start_seconds, end_seconds)?
+                        .to_projection(),
+                )
             })
             .await
     }
@@ -479,6 +502,7 @@ impl DashboardRepository {
         let account = dashboard_filter(account);
         let model = dashboard_filter(model);
         self.database.sql_call(move |connection| {
+                let (start_seconds, end_seconds) = database_period_bounds(connection, &period)?;
                 let format = if bucket == "day" {
                     "%Y-%m-%d 00:00:00"
                 } else {
@@ -493,16 +517,14 @@ impl DashboardRepository {
                     COALESCE(SUM(r.bytes_received),0), COALESCE(SUM(r.bytes_emitted),0),\
                     COALESCE(AVG(CASE WHEN r.streamed=1 THEN r.first_byte_ms END),0)\
                     FROM requests r JOIN accounts a ON a.id=r.account_id\
-                    WHERE r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now','-1 hour')\
-                    WHEN '7d' THEN datetime('now','-7 days') WHEN '30d' THEN datetime('now','-30 days')\
-                    ELSE datetime('now','-24 hours') END AND r.started_at < datetime('now')\
-                    AND (?2 IS NULL OR a.name=?2)\
-                    AND (?3 IS NULL OR r.model_id=?3 OR r.original_model_id=?3)\
+                    WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch')\
+                    AND (?3 IS NULL OR a.name=?3)\
+                    AND (?4 IS NULL OR r.model_id=?4 OR r.original_model_id=?4)\
                     GROUP BY 1 ORDER BY 1 LIMIT 2048"
                 ));
                 let mut statement = connection.prepare(&sql)?;
                 statement
-                    .query_map(params![period, account, model], |row| {
+                    .query_map(params![start_seconds, end_seconds, account, model], |row| {
                         Ok(serde_json::json!({
                             "bucket": row.get::<_, String>(0)?,
                             "request_count": row.get::<_, i64>(1)?,
@@ -541,6 +563,7 @@ impl DashboardRepository {
         let account = dashboard_filter(account);
         let model = dashboard_filter(model);
         self.database.sql_call(move |connection| {
+                let (start_seconds, end_seconds) = database_period_bounds(connection, &period)?;
                 let format = if bucket == "day" {
                     "%Y-%m-%d 00:00:00"
                 } else {
@@ -572,16 +595,14 @@ impl DashboardRepository {
                     COALESCE(AVG(CASE WHEN r.streamed=1 THEN r.first_byte_ms END),0),\
                     COUNT(CASE WHEN r.streamed=1 THEN r.first_byte_ms END)\
                     FROM requests r JOIN accounts a ON a.id=r.account_id\
-                    WHERE r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now','-1 hour')\
-                    WHEN '7d' THEN datetime('now','-7 days') WHEN '30d' THEN datetime('now','-30 days')\
-                    ELSE datetime('now','-24 hours') END AND r.started_at < datetime('now')\
-                    AND (?2 IS NULL OR a.name=?2)\
-                    AND (?3 IS NULL OR r.model_id=?3 OR r.original_model_id=?3)\
+                    WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch')\
+                    AND (?3 IS NULL OR a.name=?3)\
+                    AND (?4 IS NULL OR r.model_id=?4 OR r.original_model_id=?4)\
                     GROUP BY 1,2,3,4,5,6 ORDER BY 1,2 LIMIT 5000"
                 ));
                 let mut statement = connection.prepare(&sql)?;
                 statement
-                    .query_map(params![period, account, model], |row| {
+                    .query_map(params![start_seconds, end_seconds, account, model], |row| {
                         Ok(serde_json::json!({
                             "bucket": row.get::<_, String>(0)?,
                             "raw_series_key": row.get::<_, String>(1)?,
@@ -616,8 +637,9 @@ impl DashboardRepository {
     pub async fn observability_stats(&self, period: &str) -> Result<Value, DatabaseError> {
         let period = period.to_owned();
         self.database.sql_call(move |connection| {
+                let (start_seconds, end_seconds) = database_period_bounds(connection, &period)?;
             let sql = format!("SELECT COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_read_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_write_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN COALESCE(cached_input_tokens,0) ELSE 0 END),0), COALESCE(SUM(cache_counter_status='reported'),0), COALESCE(SUM(cache_counter_status='not_reported' OR cache_counter_status IS NULL),0), COALESCE(SUM(CASE WHEN cache_counter_status='unknown_format' OR (cache_counter_status IS NOT NULL AND cache_counter_status NOT IN ('reported','not_reported','unknown_format')) THEN 1 ELSE 0 END),0), COALESCE(SUM(segmentation_status='segmented'),0), COALESCE(SUM(segmentation_status='not_collected'),0), COALESCE(SUM(segmentation_status='parse_failure'),0), COALESCE(SUM(segmentation_status='empty_request'),0), COALESCE(SUM(CASE WHEN stable_prefix_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(COALESCE(stable_prefix_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(semi_stable_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(volatile_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(stable_prefix_bytes,0)),0), COALESCE(SUM(COALESCE(semi_stable_bytes,0)),0), COALESCE(SUM(COALESCE(volatile_bytes,0)),0), COALESCE(SUM(compression_status='observed'),0), COALESCE(SUM(compression_candidate_count),0), COALESCE(SUM(compression_eligible_candidate_count),0), COALESCE(SUM(compression_suppressed_candidate_count),0), COALESCE(SUM(CASE WHEN volatile_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' AND {NATIVE_PREDICATE} THEN 1 ELSE 0 END),0), COALESCE(SUM(cache_read_tokens>0),0) FROM requests WHERE {TRANSCODING_PERIOD_FILTER}");
-            let values = connection.query_row(&sql, [&period], |row| (0..26).map(|index| row.get::<_, i64>(index)).collect::<Result<Vec<_>, _>>())?;
+            let values = connection.query_row(&sql, params![start_seconds, end_seconds], |row| (0..26).map(|index| row.get::<_, i64>(index)).collect::<Result<Vec<_>, _>>())?;
             debug_assert_eq!(values.len(), 26);
             let cell = |index: usize| values.get(index).copied().unwrap_or(0);
             let read=cell(0); let write=cell(1); let cached=cell(2);
@@ -641,14 +663,14 @@ impl DashboardRepository {
             // The transcoding counts and the per-direction breakdown come from
             // the single owner the CLI command also reads, so the dashboard
             // and `eggpool stats transcoding` never report two derivations.
-            let transcoding_summary = query_transcoding_summary(connection, &period)?;
+            let transcoding_summary = query_transcoding_summary(connection, start_seconds, end_seconds)?;
             let total = transcoding_summary.total;
             let transcoded = transcoding_summary.transcoded;
             let known=reported+not_reported+unknown;
             let ratio=|numerator:i64, denominator:i64| if denominator==0 { Value::Null } else { serde_json::json!(numerator as f64/denominator as f64) };
-            let per_account_status = cache_status_breakdown(connection, &period, "CAST(account_id AS TEXT)")?;
-            let per_model_cache_status = cache_status_breakdown(connection, &period, "model_id")?;
-            let per_protocol_status = cache_status_breakdown(connection, &period, "COALESCE(provider_id,'unknown') || '->' || COALESCE(upstream_protocol,'unknown')")?;
+            let per_account_status = cache_status_breakdown(connection, start_seconds, end_seconds, "CAST(account_id AS TEXT)")?;
+            let per_model_cache_status = cache_status_breakdown(connection, start_seconds, end_seconds, "model_id")?;
+            let per_protocol_status = cache_status_breakdown(connection, start_seconds, end_seconds, "COALESCE(provider_id,'unknown') || '->' || COALESCE(upstream_protocol,'unknown')")?;
             let cache=serde_json::json!({"by_status":{"not_reported":not_reported,"reported":reported,"unknown_format":unknown},"cache_benefited_request_rate":ratio(cache_read_rows,total),"cache_benefited_requests":cache_read_rows,"cache_counter_coverage_rate":ratio(reported,total),"cache_counter_not_reported_requests":not_reported,"cache_counter_reported_requests":reported,"cache_counter_unknown_requests":unknown,"cache_eligible_input_tokens":prompt_tokens,"cache_eligible_requests":reported,"cache_read_share_pct":cache_read_share,"cache_read_tokens_canonical":read,"cache_write_rate":ratio(write,read+write),"cache_write_tokens_canonical":write,"inconsistent_cache_counter_rows":0,"input_tokens_total":input_tokens,"output_tokens_total":output_tokens,"per_account_status":per_account_status,"per_model_status":per_model_cache_status,"per_protocol_status":per_protocol_status,"requests_total":total,"total_cache_creation_input_tokens":write,"total_cache_read_input_tokens":read,"total_cache_write_input_tokens":write,"total_cached_input_tokens":cached,"total_requests":total,"transcoded_requests":transcoded});
             let mut per_model = serde_json::Map::new();
             // One row per model with the status split pivoted into columns.
@@ -656,15 +678,15 @@ impl DashboardRepository {
             // row limit to those groups truncates a model whose statuses
             // straddle the cutoff and reports partial totals for it; limiting
             // whole models keeps every retained model complete.
-            let mut model_query = connection.prepare("SELECT model_id, COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='segmented' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='not_collected' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='empty_request' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request') NOT IN ('segmented','not_collected','empty_request') THEN 1 ELSE 0 END),0), COALESCE(SUM(COALESCE(stable_prefix_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(volatile_estimated_tokens,0)),0) FROM requests WHERE started_at >= CASE ?1 WHEN '1h' THEN datetime('now','-1 hour') WHEN '7d' THEN datetime('now','-7 days') WHEN '30d' THEN datetime('now','-30 days') ELSE datetime('now','-24 hours') END AND started_at < datetime('now') AND status!='pending' GROUP BY model_id ORDER BY COUNT(*) DESC, model_id LIMIT 100")?;
-            for row in model_query.query_map([&period], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?,row.get::<_,i64>(6)?,row.get::<_,i64>(7)?)))? {
+            let mut model_query = connection.prepare("SELECT model_id, COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='segmented' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='not_collected' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='empty_request' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request') NOT IN ('segmented','not_collected','empty_request') THEN 1 ELSE 0 END),0), COALESCE(SUM(COALESCE(stable_prefix_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(volatile_estimated_tokens,0)),0) FROM requests WHERE started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch') AND status!='pending' GROUP BY model_id ORDER BY COUNT(*) DESC, model_id LIMIT 100")?;
+            for row in model_query.query_map(params![start_seconds, end_seconds], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?,row.get::<_,i64>(6)?,row.get::<_,i64>(7)?)))? {
                 let (model,total,segmented,not_collected,empty_request,parse_failure,stable,volatile)=row?;
                 per_model.insert(model.chars().take(128).collect::<String>(), serde_json::json!({"segmented":segmented,"not_collected":not_collected,"empty_request":empty_request,"parse_failure":parse_failure,"total_requests":total,"stable_prefix_estimated_tokens":stable,"volatile_estimated_tokens":volatile}));
             }
             drop(model_query);
             let mut per_provider = serde_json::Map::new();
-            let mut provider_query = connection.prepare("SELECT COALESCE(provider_id,'unknown'), COALESCE(upstream_protocol,'unknown'), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='segmented' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='not_collected' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='empty_request' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request') NOT IN ('segmented','not_collected','empty_request') THEN 1 ELSE 0 END),0) FROM requests WHERE started_at >= CASE ?1 WHEN '1h' THEN datetime('now','-1 hour') WHEN '7d' THEN datetime('now','-7 days') WHEN '30d' THEN datetime('now','-30 days') ELSE datetime('now','-24 hours') END AND started_at < datetime('now') AND status!='pending' GROUP BY provider_id, upstream_protocol ORDER BY COUNT(*) DESC, provider_id, upstream_protocol LIMIT 100")?;
-            for row in provider_query.query_map([&period], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?)))? {
+            let mut provider_query = connection.prepare("SELECT COALESCE(provider_id,'unknown'), COALESCE(upstream_protocol,'unknown'), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='segmented' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='not_collected' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request')='empty_request' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN COALESCE(segmentation_status,'empty_request') NOT IN ('segmented','not_collected','empty_request') THEN 1 ELSE 0 END),0) FROM requests WHERE started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch') AND status!='pending' GROUP BY provider_id, upstream_protocol ORDER BY COUNT(*) DESC, provider_id, upstream_protocol LIMIT 100")?;
+            for row in provider_query.query_map(params![start_seconds, end_seconds], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?)))? {
                 let (provider,protocol,segmented,not_collected,empty_request,parse_failure)=row?;
                 let key=format!("{}->{}",provider.chars().take(128).collect::<String>(),protocol.chars().take(32).collect::<String>());
                 per_provider.insert(key, serde_json::json!({"segmented":segmented,"not_collected":not_collected,"empty_request":empty_request,"parse_failure":parse_failure}));
@@ -681,6 +703,12 @@ impl DashboardRepository {
     pub async fn load(&self, period: &str) -> Result<DashboardData, DatabaseError> {
         let period = period.to_owned();
         self.database.sql_call(move |connection| {
+                let (start_seconds, end_seconds) = database_period_bounds(connection, &period)?;
+                let five_hour_start = end_seconds.saturating_sub(5 * 60 * 60);
+                let seven_day_start = end_seconds.saturating_sub(7 * 24 * 60 * 60);
+                let thirty_day_start = end_seconds.saturating_sub(30 * 24 * 60 * 60);
+                let token_activity_start = end_seconds.saturating_sub(180 * 24 * 60 * 60);
+                let last_day_start = end_seconds.saturating_sub(24 * 60 * 60);
                 let mut accounts = connection.prepare(&dashboard_sql(
                     "SELECT a.name, a.provider_id, a.enabled,\
                      COUNT(r.id),\
@@ -704,21 +732,18 @@ impl DashboardRepository {
                      CASE WHEN SUM(COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.reasoning_tokens,0)) AS DOUBLE PRECISION) / SUM(COALESCE(r.output_tokens,0)) END,\
                      CASE WHEN COUNT(r.id) > 0 THEN CAST(SUM(COALESCE(r.cost_microdollars,0)) AS DOUBLE PRECISION) / COUNT(r.id) END,\
                      CASE WHEN SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) > 0 THEN CAST(SUM(COALESCE(r.cost_microdollars,0)) AS DOUBLE PRECISION) * 1000.0 / SUM(COALESCE(r.input_tokens,0) + COALESCE(r.output_tokens,0)) END,\
-                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 5 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-5 hours')), 0),\
-                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 168 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-7 days')), 0),\
-                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 720 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime('now', '-30 days')), 0),\
+                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 5 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime(?3, 'unixepoch') AND w.started_at < datetime(?2, 'unixepoch')), 0),\
+                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 168 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime(?4, 'unixepoch') AND w.started_at < datetime(?2, 'unixepoch')), 0),\
+                     COALESCE((SELECT CAST(SUM(w.cost_microdollars) AS BIGINT) / 720 FROM requests w WHERE w.account_id = a.id AND w.status != 'pending' AND w.started_at >= datetime(?5, 'unixepoch') AND w.started_at < datetime(?2, 'unixepoch')), 0),\
                      COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.cache_read_tokens),0)\
                      FROM accounts a\
                      LEFT JOIN requests r ON r.account_id = a.id\
-                       AND r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                         WHEN '7d' THEN datetime('now', '-7 days')\
-                         WHEN '30d' THEN datetime('now', '-30 days')\
-                         ELSE datetime('now', '-24 hours') END\
-                       AND r.started_at < datetime('now')\
+                       AND r.started_at >= datetime(?1, 'unixepoch')\
+                       AND r.started_at < datetime(?2, 'unixepoch')\
                      GROUP BY a.id, a.name, a.provider_id, a.enabled ORDER BY a.id",
                 ))?;
                 let accounts = accounts
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds, five_hour_start, seven_day_start, thirty_day_start], |row| {
                         Ok(DashboardAccountRow {
                             name: row.get(0)?,
                             provider_id: row.get(1)?,
@@ -777,16 +802,13 @@ impl DashboardRepository {
                      COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.cache_read_tokens),0)\
                      FROM models m\
                      LEFT JOIN requests r ON r.model_id = m.model_id\
-                       AND r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                         WHEN '7d' THEN datetime('now', '-7 days')\
-                         WHEN '30d' THEN datetime('now', '-30 days')\
-                         ELSE datetime('now', '-24 hours') END\
-                       AND r.started_at < datetime('now')\
+                       AND r.started_at >= datetime(?1, 'unixepoch')\
+                       AND r.started_at < datetime(?2, 'unixepoch')\
                      GROUP BY m.model_id, m.provider_id, m.resolution_status\
                      ORDER BY m.model_id, m.provider_id",
                 ))?;
                 let models = models
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardModelRow {
                             model_id: row.get(0)?,
                             provider_id: row.get(1)?,
@@ -821,17 +843,13 @@ impl DashboardRepository {
                          ROW_NUMBER() OVER (PARTITION BY provider_id ORDER BY first_byte_ms) AS rn,\
                          COUNT(*) OVER (PARTITION BY provider_id) AS n\
                        FROM requests WHERE streamed = 1 AND first_byte_ms IS NOT NULL\
-                         AND started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                           WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                           ELSE datetime('now', '-24 hours') END AND started_at < datetime('now')\
+                         AND started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch')\
                      ), model_ranked AS (\
                        SELECT provider_id, model_id, first_byte_ms,\
                          ROW_NUMBER() OVER (PARTITION BY provider_id, model_id ORDER BY first_byte_ms) AS rn,\
                          COUNT(*) OVER (PARTITION BY provider_id, model_id) AS n\
                        FROM requests WHERE streamed = 1 AND first_byte_ms IS NOT NULL\
-                         AND started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                           WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                           ELSE datetime('now', '-24 hours') END AND started_at < datetime('now')\
+                         AND started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch')\
                      )\
                      SELECT provider_id, '', COUNT(*),\
                        AVG(CASE WHEN rn IN ((n + 1) / 2, (n + 2) / 2) THEN first_byte_ms END),\
@@ -845,7 +863,7 @@ impl DashboardRepository {
                      ORDER BY 1, 2 LIMIT 400",
                 ))?;
                 let latency_percentiles = latency_percentiles
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardLatencyPercentileRow {
                             provider_id: row.get(0)?,
                             model_id: row.get(1)?,
@@ -864,15 +882,12 @@ impl DashboardRepository {
                      r.proxy_request_id, COALESCE(r.reasoning_tokens, 0),\
                      COALESCE(r.thinking_characters, 0)\
                      FROM requests r LEFT JOIN accounts a ON a.id = r.account_id\
-                     WHERE r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days')\
-                       WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
-                       AND r.started_at < datetime('now')\
+                     WHERE r.started_at >= datetime(?1, 'unixepoch')\
+                       AND r.started_at < datetime(?2, 'unixepoch')\
                      ORDER BY r.started_at DESC, r.id DESC LIMIT 500",
                 ))?;
                 let requests = requests
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardRequestRow {
                             started_at: row.get(0)?,
                             account_name: row.get(1)?,
@@ -913,13 +928,11 @@ impl DashboardRepository {
                     "SELECT event_type, COUNT(*), MAX(occurred_at),\
                      COALESCE(SUM(CAST(json_extract(CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.interrupted_requests') AS INTEGER)), 0),\
                      COALESCE(SUM(CAST(json_extract(CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.released_reservations') AS INTEGER)), 0)\
-                     FROM operational_events WHERE occurred_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
+                     FROM operational_events WHERE occurred_at >= datetime(?1, 'unixepoch') AND occurred_at < datetime(?2, 'unixepoch')\
                      GROUP BY event_type ORDER BY COUNT(*) DESC LIMIT 25",
                 ))?;
                 let operational_summary = operational_summary
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardOperationalSummaryRow {
                             event_type: row.get(0)?, event_count: row.get(1)?, last_seen: row.get(2)?,
                             interrupted_requests: row.get(3)?, released_reservations: row.get(4)?,
@@ -928,27 +941,22 @@ impl DashboardRepository {
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut recent_operational_events = connection.prepare(&dashboard_sql(
                     "SELECT occurred_at, event_type, details_json FROM operational_events\
-                     WHERE occurred_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
+                     WHERE occurred_at >= datetime(?1, 'unixepoch') AND occurred_at < datetime(?2, 'unixepoch')\
                      ORDER BY occurred_at DESC, id DESC LIMIT 25",
                 ))?;
                 let recent_operational_events = recent_operational_events
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardOperationalEventRow { occurred_at: row.get(0)?, event_type: row.get(1)?, details: row.get(2)? })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
 
                 let mut pings = connection.prepare(&dashboard_sql(
                     "SELECT provider_id, account_name, probed_at, latency_ms, status_code, error, model_count\
-                     FROM provider_pings WHERE probed_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days')\
-                       WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
+                     FROM provider_pings WHERE probed_at >= datetime(?1, 'unixepoch') AND probed_at < datetime(?2, 'unixepoch')\
                      ORDER BY probed_at DESC, id DESC LIMIT 100",
                 ))?;
                 let pings = pings
-                    .query_map([&period], ping_from_row)?
+                    .query_map(params![start_seconds, end_seconds], ping_from_row)?
                     .collect::<Result<Vec<_>, _>>()?;
 
                 let mut retries = connection.prepare(&dashboard_sql(
@@ -958,17 +966,14 @@ impl DashboardRepository {
                      COALESCE(SUM(CASE WHEN status_code IS NOT NULL AND (status_code < 200 OR status_code >= 300) THEN 1 ELSE 0 END), 0),\
                      COALESCE(AVG(latency_ms), 0)\
                      FROM request_attempts\
-                     WHERE started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days')\
-                       WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
+                     WHERE started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch')\
                      GROUP BY COALESCE(retry_category, 'unknown')\
                      ORDER BY CASE COALESCE(retry_category, 'unknown')\
                        WHEN 'initial' THEN 0 WHEN 'success' THEN 1\
                        WHEN 'provider_error' THEN 2 WHEN 'failover' THEN 3 ELSE 4 END",
                 ))?;
                 let retries = retries
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardRetryRow {
                             category: row.get(0)?,
                             attempts: row.get(1)?,
@@ -986,14 +991,11 @@ impl DashboardRepository {
                      COALESCE(AVG(attempted_excluded_count), 0), COALESCE(AVG(selected_score), 0),\
                      COUNT(DISTINCT selected_account_name)\
                      FROM routing_decisions\
-                     WHERE decision_made_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days')\
-                       WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
+                     WHERE decision_made_at >= datetime(?1, 'unixepoch') AND decision_made_at < datetime(?2, 'unixepoch')\
                      GROUP BY model_id, provider_id ORDER BY model_id, provider_id NULLS FIRST",
                 ))?;
                 let routing = routing
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardRoutingRow {
                             model_id: row.get(0)?,
                             provider_id: row.get(1)?,
@@ -1014,28 +1016,22 @@ impl DashboardRepository {
                      (SELECT latest.selected_score FROM routing_decisions latest\
                        WHERE latest.selected_account_name = routing_decisions.selected_account_name\
                          AND COALESCE(latest.provider_id, '') = COALESCE(routing_decisions.provider_id, '')\
-                         AND latest.decision_made_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                           WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                           ELSE datetime('now', '-24 hours') END\
+                         AND latest.decision_made_at >= datetime(?1, 'unixepoch') AND latest.decision_made_at < datetime(?2, 'unixepoch')\
                        ORDER BY latest.decision_made_at DESC, latest.id DESC LIMIT 1),\
                      (SELECT latest.selected_tier FROM routing_decisions latest\
                        WHERE latest.selected_account_name = routing_decisions.selected_account_name\
                          AND COALESCE(latest.provider_id, '') = COALESCE(routing_decisions.provider_id, '')\
-                         AND latest.decision_made_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                           WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                           ELSE datetime('now', '-24 hours') END\
+                         AND latest.decision_made_at >= datetime(?1, 'unixepoch') AND latest.decision_made_at < datetime(?2, 'unixepoch')\
                        ORDER BY latest.decision_made_at DESC, latest.id DESC LIMIT 1),\
                      MAX(decision_made_at)\
                      FROM routing_decisions\
-                     WHERE decision_made_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
+                     WHERE decision_made_at >= datetime(?1, 'unixepoch') AND decision_made_at < datetime(?2, 'unixepoch')\
                        AND selected_account_name IS NOT NULL\
                      GROUP BY selected_account_name, provider_id\
                      ORDER BY COUNT(*) DESC, selected_account_name, provider_id NULLS FIRST LIMIT 100",
                 ))?;
                 let routing_selection = routing_selection
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardRoutingSelectionRow {
                             account_name: row.get(0)?,
                             provider_id: row.get(1)?,
@@ -1062,15 +1058,12 @@ impl DashboardRepository {
                      COALESCE(SUM(r.reasoning_tokens), 0), COALESCE(SUM(r.bytes_received), 0),\
                      COALESCE(SUM(r.bytes_emitted), 0), COALESCE(AVG(CASE WHEN r.streamed = 1 THEN r.first_byte_ms END), 0)\
                      FROM requests r\
-                     WHERE r.started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days')\
-                       WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END\
-                       AND r.started_at < datetime('now')\
+                     WHERE r.started_at >= datetime(?1, 'unixepoch')\
+                       AND r.started_at < datetime(?2, 'unixepoch')\
                      GROUP BY 1, 2, 3, 4 ORDER BY 1 ASC, 2 LIMIT 200",
                 ))?;
                 let timeseries = timeseries
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardTimeseriesRow {
                             bucket: row.get(0)?,
                             series: row.get(1)?,
@@ -1099,14 +1092,12 @@ impl DashboardRepository {
                      COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),\
                      COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),\
                      COUNT(DISTINCT model_id)\
-                     FROM requests WHERE started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END AND started_at < datetime('now')\
+                     FROM requests WHERE started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch')\
                      GROUP BY COALESCE(NULLIF(client_ip, ''), 'unknown')\
                      ORDER BY COUNT(*) DESC, COALESCE(NULLIF(client_ip, ''), 'unknown') LIMIT 10",
                 ))?;
                 let ip_stats = ip_stats
-                    .query_map([&period], |row| {
+                    .query_map(params![start_seconds, end_seconds], |row| {
                         Ok(DashboardIpRow {
                             client_ip: row.get(0)?,
                             requests: row.get(1)?,
@@ -1122,11 +1113,11 @@ impl DashboardRepository {
 
                 let mut token_activity = connection.prepare(
                     "SELECT strftime('%Y-%m-%d', bucket_start), COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0), COALESCE(SUM(request_count), 0), COALESCE(SUM(bytes_received), 0), COALESCE(SUM(bytes_emitted), 0)\
-                     FROM usage_rollups WHERE bucket_start >= datetime('now', '-180 days')\
+                     FROM usage_rollups WHERE bucket_start >= datetime(?1, 'unixepoch') AND bucket_start < datetime(?2, 'unixepoch')\
                      GROUP BY strftime('%Y-%m-%d', bucket_start) ORDER BY strftime('%Y-%m-%d', bucket_start) LIMIT 180",
                 )?;
                 let token_activity = token_activity
-                    .query_map(sql::params![], |row| {
+                    .query_map(params![token_activity_start, end_seconds], |row| {
                         Ok(DashboardTokenActivityRow {
                             day: row.get(0)?,
                             total_tokens: row.get(1)?,
@@ -1143,10 +1134,8 @@ impl DashboardRepository {
                      COALESCE(SUM(CASE WHEN cache_write_tokens > 0 THEN 1 ELSE 0 END), 0),\
                      COALESCE(SUM(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0),\
                      COALESCE(SUM(bytes_received), 0), COALESCE(SUM(bytes_emitted), 0)\
-                     FROM requests WHERE started_at >= CASE ?1 WHEN '1h' THEN datetime('now', '-1 hour')\
-                       WHEN '7d' THEN datetime('now', '-7 days') WHEN '30d' THEN datetime('now', '-30 days')\
-                       ELSE datetime('now', '-24 hours') END AND started_at < datetime('now')"),
-                    [&period],
+                     FROM requests WHERE started_at >= datetime(?1, 'unixepoch') AND started_at < datetime(?2, 'unixepoch')"),
+                    params![start_seconds, end_seconds],
                     |row| {
                         Ok(DashboardCacheSummary {
                             rows_with_read: row.get(0)?,
@@ -1169,13 +1158,13 @@ impl DashboardRepository {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let finalizer_cleaned_24h = connection.query_row(
-                    "SELECT COALESCE(SUM(CAST(json_extract(details_json, '$.leaked_requests') AS INTEGER)), 0) FROM operational_events WHERE event_type = 'stale_request_finalizer' AND occurred_at >= datetime('now', '-24 hours')",
-                    sql::params![],
+                    "SELECT COALESCE(SUM(CAST(json_extract(details_json, '$.leaked_requests') AS INTEGER)), 0) FROM operational_events WHERE event_type = 'stale_request_finalizer' AND occurred_at >= datetime(?1, 'unixepoch') AND occurred_at < datetime(?2, 'unixepoch')",
+                    params![last_day_start, end_seconds],
                     |row| row.get(0),
                 )?;
                 let crash_recovery_24h = connection.query_row(
-                    "SELECT COUNT(*) FROM operational_events WHERE event_type = 'crash_recovery' AND occurred_at >= datetime('now', '-24 hours')",
-                    sql::params![],
+                    "SELECT COUNT(*) FROM operational_events WHERE event_type = 'crash_recovery' AND occurred_at >= datetime(?1, 'unixepoch') AND occurred_at < datetime(?2, 'unixepoch')",
+                    params![last_day_start, end_seconds],
                     |row| row.get(0),
                 )?;
 
@@ -1203,6 +1192,68 @@ impl DashboardRepository {
                 })
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod dashboard_window_tests {
+    use super::{cache_status_breakdown, dashboard_period_bounds};
+    use crate::db::contract::{UtcTimestamp, UtcWindow};
+    use crate::db::sql::params;
+    use crate::db::{Database, DatabaseConfig};
+
+    #[test]
+    fn period_bounds_keep_the_supported_spans_and_half_open_edges() {
+        const NOW: i64 = 1_700_000_000;
+        for (period, span) in [
+            ("1h", 60 * 60),
+            ("7d", 7 * 24 * 60 * 60),
+            ("30d", 30 * 24 * 60 * 60),
+            ("24h", 24 * 60 * 60),
+            ("unknown", 24 * 60 * 60),
+        ] {
+            let (start, end) = dashboard_period_bounds(NOW, period);
+            assert_eq!((start, end), (NOW - span, NOW));
+        }
+
+        let (start, end) = dashboard_period_bounds(NOW, "1h");
+        let window = UtcWindow::new(
+            UtcTimestamp::from_unix_seconds(start),
+            UtcTimestamp::from_unix_seconds(end),
+        )
+        .expect("positive period creates a window");
+        assert!(window.contains(UtcTimestamp::from_unix_seconds(start)));
+        assert!(window.contains(UtcTimestamp::from_unix_seconds(end - 1)));
+        assert!(!window.contains(UtcTimestamp::from_unix_seconds(end)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_breakdown_includes_the_start_and_excludes_the_end() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("in-memory database opens");
+        let summary = database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE requests (model_id TEXT, cache_counter_status TEXT, cached_input_tokens INTEGER, started_at TEXT, status TEXT)",
+                )?;
+                for timestamp in [99_999_i64, 100_000, 199_999, 200_000] {
+                    connection.execute(
+                        "INSERT INTO requests (model_id, cache_counter_status, cached_input_tokens, started_at, status) VALUES ('model-a', 'reported', 1, datetime(?1, 'unixepoch'), 'completed')",
+                        params![timestamp],
+                    )?;
+                }
+                cache_status_breakdown(connection, 100_000, 200_000, "model_id")
+            })
+            .await
+            .expect("bounded cache breakdown reads");
+
+        assert_eq!(summary["model-a"]["reported"].as_i64(), Some(2));
+        assert_eq!(summary["model-a"]["total_requests"].as_i64(), Some(2));
+        assert_eq!(
+            summary["model-a"]["total_cached_input_tokens"].as_i64(),
+            Some(2)
+        );
     }
 }
 

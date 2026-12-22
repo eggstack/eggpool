@@ -42,14 +42,13 @@ fn url_for_schema(base_url: &str, schema: &str) -> String {
     format!("{base}?{}", parameters.join("&"))
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_coordination_fixture_uses_a_disposable_schema() {
-    let Ok(base_url) = env::var("EGGPOOL_TEST_POSTGRES_URL") else {
-        return;
-    };
-    if base_url.trim().is_empty() {
-        return;
-    }
+    let base_url = env::var("EGGPOOL_TEST_POSTGRES_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| panic!("EGGPOOL_TEST_POSTGRES_URL must be set and non-empty for PostgreSQL coordination tests"));
     let fixture_id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
     let unique = format!("{}_{}", std::process::id(), fixture_id);
     let schema = format!("eggpool_m007_test_{unique}");
@@ -70,8 +69,12 @@ async fn postgres_coordination_fixture_uses_a_disposable_schema() {
         .expect("disposable PostgreSQL schema is created");
 
     let child_result = Command::new(env::current_exe().expect("test executable path"))
-        .arg("postgres_coordination_child_checks")
-        .arg("--nocapture")
+        .args([
+            "--ignored",
+            "--exact",
+            "coordination::postgres_tests::postgres_coordination_child_checks",
+            "--nocapture",
+        ])
         .env("EGGPOOL_M007_TEST_URL_ENV", &url_env)
         .env(&url_env, url_for_schema(&base_url, &schema))
         .output();
@@ -91,11 +94,16 @@ async fn postgres_coordination_fixture_uses_a_disposable_schema() {
     );
 }
 
+#[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
 #[test]
 fn postgres_coordination_child_checks() {
-    let Ok(url_env) = env::var("EGGPOOL_M007_TEST_URL_ENV") else {
-        return;
-    };
+    let url_env = env::var("EGGPOOL_M007_TEST_URL_ENV")
+        .unwrap_or_else(|_| panic!("EGGPOOL_M007_TEST_URL_ENV is required for this EGGPOOL_TEST_POSTGRES_URL subprocess helper"));
+    let scoped_url = env::var(&url_env)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| panic!("{url_env} must be set and non-empty for the EGGPOOL_TEST_POSTGRES_URL subprocess helper"));
+    assert!(!scoped_url.trim().is_empty());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -79,7 +79,7 @@ where
         + Send
         + 'static,
 {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("model_info_facts.mutate",move |connection| {
             let lock = connection.row_lock_clause();
             let model_query = format!(
                 "SELECT model_id FROM models WHERE model_id=?1{lock}"

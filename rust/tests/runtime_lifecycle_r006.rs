@@ -11,7 +11,7 @@ use eggpool::{
     runtime_lifecycle::{
         PreparedTaskDiff, ProcessRuntime, RuntimeGenerationFactory, RuntimeManager,
         RuntimeTaskSpec, RuntimeTaskSupervisor, TaskCallbackError, TaskCallbackRegistry,
-        TaskOutcome, TaskOwnership, TaskSpecError, TaskTickContext, runtime_task_inventory,
+        TaskOutcome, TaskOwnership, TaskSpecError, runtime_task_inventory,
         runtime_task_specs_for_config, task_callback,
     },
 };
@@ -267,7 +267,7 @@ async fn generation_task_leases_the_current_generation_each_tick() {
     let callback = task_callback(move |context| {
         let sender = sender.clone();
         async move {
-            if let TaskTickContext::Generation(lease) = context {
+            if let Some(lease) = context.into_generation() {
                 sender.send(lease.generation_id()).expect("receiver");
             }
             Ok(())

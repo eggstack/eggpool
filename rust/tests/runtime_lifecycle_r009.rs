@@ -52,9 +52,9 @@ async fn runtime_fixture(timeout: Duration) -> (TempDir, Database, ServerRuntime
 }
 
 #[tokio::test]
-async fn bind_failure_happens_before_database_creation_or_mutation() {
+async fn bind_failure_follows_database_migration_without_serving() {
     let directory = tempfile::tempdir().expect("temporary state directory");
-    let path = directory.path().join("must-not-exist.db");
+    let path = directory.path().join("migrated-before-bind.db");
     let blocker = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind blocker");
@@ -65,7 +65,30 @@ async fn bind_failure_happens_before_database_creation_or_mutation() {
 
     let result = eggpool::server::run_with_digest(config, "r009-bind".to_owned(), None).await;
     assert!(matches!(result, Err(ServerError::Bind(_))));
-    assert!(!path.exists(), "bind failure must precede DB creation");
+    assert!(
+        path.exists(),
+        "database creation and migration precede the listener bind"
+    );
+    let database = Database::open(DatabaseConfig {
+        path: path.to_string_lossy().into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("migrated database opens");
+    let applied = database
+        .call(|connection| {
+            connection.query_row("SELECT COUNT(*) FROM _migrations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .await
+        .expect("migration ledger reads");
+    assert_eq!(
+        applied as usize,
+        MigrationRunner::migrations().len(),
+        "a bind failure follows a completed migration"
+    );
+    database.close().await.expect("database closes");
     drop(blocker);
 }
 

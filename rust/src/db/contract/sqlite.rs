@@ -2,7 +2,7 @@ use crate::db::{Account, AccountConfig, AccountRepository, Database, DatabaseErr
 
 use super::{
     AccountOperation, AccountOperations, BackendKind, BoxFuture, Persistence,
-    PersistenceCapabilities, PersistenceError, UtcTimestamp,
+    PersistenceCapabilities, PersistenceError, UtcTimestamp, database_utc_now,
 };
 
 /// SQLite implementation of the shared persistence contract.
@@ -39,14 +39,10 @@ impl Persistence for SqlitePersistence {
 
     fn database_now(&self) -> BoxFuture<'_, Result<UtcTimestamp, PersistenceError>> {
         Box::pin(async move {
-            let seconds = self
-                .database
-                .call(|connection| {
-                    connection.query_row("SELECT unixepoch('now')", [], |row| row.get::<_, i64>(0))
-                })
+            self.database
+                .sql_call(database_utc_now)
                 .await
-                .map_err(PersistenceError::from_database_error)?;
-            Ok(UtcTimestamp::from_unix_seconds(seconds))
+                .map_err(PersistenceError::from_database_error)
         })
     }
 }

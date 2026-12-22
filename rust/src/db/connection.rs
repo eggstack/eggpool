@@ -22,7 +22,11 @@ use tokio_rusqlite::{Connection as AsyncConnection, Error as AsyncSqliteError};
 use super::postgres::{PostgresLease, PostgresPool};
 use super::sql::{self, OptionalExtension as SqlOptionalExtension};
 use crate::config::DatabaseBackend;
-use crate::db::contract::{BackendKind, PersistenceCapabilities};
+use crate::db::contract::{
+    BackendKind, ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
+    PersistenceCapabilities,
+};
+use crate::db::domains::coordination::LeaderFence;
 
 #[cfg(test)]
 use crate::db::domains::retention::{
@@ -33,6 +37,23 @@ use crate::db::domains::retention::{
 
 type SqliteConnection = tokio_rusqlite::rusqlite::Connection;
 type SqliteError = tokio_rusqlite::rusqlite::Error;
+
+tokio::task_local! {
+    static LEADER_FENCE: LeaderFence;
+}
+
+/// Scope one global task callback with the leader fence its durable effects
+/// must prove inside their own SQL transaction.
+pub(crate) async fn with_leader_fence<F>(fence: LeaderFence, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    LEADER_FENCE.scope(fence, future).await
+}
+
+fn current_leader_fence() -> Option<LeaderFence> {
+    LEADER_FENCE.try_with(Clone::clone).ok()
+}
 
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
@@ -121,6 +142,8 @@ pub enum DatabaseError {
     Closed,
     #[error("database is read-only")]
     ReadOnly,
+    #[error("shared task leadership lease is no longer held")]
+    LeaseLost,
     #[error("SQLite busy/locked during {operation} after {busy_timeout_ms} ms: {source}")]
     Busy {
         operation: String,
@@ -191,6 +214,11 @@ pub enum DatabaseError {
     UnsupportedCapability { capability: &'static str },
     #[error("database configuration is invalid: {detail}")]
     Configuration { detail: String },
+    #[error("database operation contract rejected for {operation}: {reason}")]
+    OperationContract {
+        operation: String,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -915,13 +943,14 @@ impl Database {
         F: FnOnce(&mut SqliteConnection) -> Result<R, SqliteError> + Send + 'static,
         R: Send + 'static,
     {
-        self.with_transaction_kind(TransactionKind::Other, operation)
+        self.with_transaction_kind(TransactionKind::Other, false, operation)
             .await
     }
 
     async fn with_transaction_kind<F, R>(
         &self,
         kind: TransactionKind,
+        read_only_snapshot: bool,
         operation: F,
     ) -> Result<R, DatabaseError>
     where
@@ -930,7 +959,7 @@ impl Database {
     {
         #[cfg(not(feature = "qualification-db-diagnostics"))]
         let _ = kind;
-        if self.inner.config.read_only {
+        if self.inner.config.read_only && !read_only_snapshot {
             return Err(DatabaseError::ReadOnly);
         }
         #[cfg(feature = "qualification-db-diagnostics")]
@@ -983,7 +1012,12 @@ impl Database {
                 let worker_queue_us = elapsed_us(call_started_at);
                 #[cfg(feature = "qualification-db-diagnostics")]
                 let begin_started_at = Instant::now();
-                let begin_result = connection.execute_batch("BEGIN IMMEDIATE");
+                let begin_statement = if read_only_snapshot {
+                    "BEGIN"
+                } else {
+                    "BEGIN IMMEDIATE"
+                };
+                let begin_result = connection.execute_batch(begin_statement);
                 #[cfg(feature = "qualification-db-diagnostics")]
                 let begin_us = elapsed_us(begin_started_at);
                 #[cfg(not(feature = "qualification-db-diagnostics"))]
@@ -1235,7 +1269,7 @@ impl Database {
         F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
         R: Send + 'static,
     {
-        self.sql_call_inner(None, operation).await
+        self.sql_call_inner(None, None, operation).await
     }
 
     /// One SQL call whose read kind is counted.
@@ -1248,18 +1282,29 @@ impl Database {
         F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
         R: Send + 'static,
     {
-        self.sql_call_inner(Some(kind), operation).await
+        self.sql_call_inner(Some(kind), None, operation).await
     }
 
     async fn sql_call_inner<F, R>(
         &self,
         kind: Option<ReadKind>,
+        snapshot: Option<OperationSpec>,
         operation: F,
     ) -> Result<R, DatabaseError>
     where
         F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
         R: Send + 'static,
     {
+        if let Some(fence) = current_leader_fence() {
+            return self
+                .sql_with_checked_transaction(
+                    TransactionKind::Other,
+                    snapshot,
+                    Some(fence),
+                    operation,
+                )
+                .await;
+        }
         match self.inner.config.backend {
             DatabaseBackend::Sqlite => {
                 let permit = self.acquire_permit().await?;
@@ -1271,8 +1316,18 @@ impl Database {
                 let timeout = self.inner.config.busy_timeout_ms;
                 let result = connection
                     .call(move |connection| {
-                        let mut sql_connection = sql::Connection::Sqlite(connection);
-                        let outcome = operation(&mut sql_connection);
+                        let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
+                        let mut sql_connection = if snapshot.is_some() {
+                            sql::Connection::sqlite_with_trace(connection, trace.clone())
+                        } else {
+                            sql::Connection::sqlite(connection)
+                        };
+                        let outcome = operation(&mut sql_connection).and_then(|value| {
+                            if let Some(spec) = snapshot {
+                                validate_execution_trace(spec, &trace.borrow(), true)?;
+                            }
+                            Ok(value)
+                        });
                         drop(permit);
                         match outcome {
                             Ok(value) => Ok(value),
@@ -1304,7 +1359,7 @@ impl Database {
             DatabaseBackend::Postgres => {
                 #[cfg(not(feature = "postgres"))]
                 {
-                    let _ = (kind, operation);
+                    let _ = (kind, snapshot, operation);
                     Err(DatabaseError::UnsupportedCapability {
                         capability: "postgres feature",
                     })
@@ -1321,8 +1376,18 @@ impl Database {
                         let handle = tokio::runtime::Handle::current();
                         let outcome = tokio::task::spawn_blocking(move || {
                             let session = sql::PgSession::new(lease.client(), handle);
-                            let mut sql_connection = sql::Connection::Postgres(&session);
-                            operation(&mut sql_connection)
+                            let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
+                            let mut sql_connection = if snapshot.is_some() {
+                                sql::Connection::postgres_with_trace(&session, trace.clone())
+                            } else {
+                                sql::Connection::postgres(&session)
+                            };
+                            operation(&mut sql_connection).and_then(|value| {
+                                if let Some(spec) = snapshot {
+                                    validate_execution_trace(spec, &trace.borrow(), false)?;
+                                }
+                                Ok(value)
+                            })
                         })
                         .await
                         .map_err(|_| DatabaseError::WorkerClosed)?;
@@ -1334,20 +1399,108 @@ impl Database {
         }
     }
 
-    /// Execute one closure inside a database transaction against the
-    /// backend-neutral SQL facade.
-    pub async fn sql_transaction<F, R>(&self, operation: F) -> Result<R, DatabaseError>
+    /// Execute one atomic command using its domain-owned operation contract.
+    pub async fn sql_transaction<F, R>(
+        &self,
+        spec: OperationSpec,
+        operation: F,
+    ) -> Result<R, DatabaseError>
     where
         F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
         R: Send + 'static,
     {
-        self.sql_with_named_transaction(TransactionKind::Other, operation)
+        validate_operation_spec(spec)?;
+        if spec.concurrency == ConcurrencyRequirement::SnapshotRead {
+            return self.sql_snapshot(spec, operation).await;
+        }
+        self.sql_with_named_transaction(TransactionKind::Other, spec, operation)
             .await
+    }
+
+    /// Execute a declared read as one checked, consistent SQL statement.
+    pub async fn sql_snapshot<F, R>(
+        &self,
+        spec: OperationSpec,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        validate_operation_spec(spec)?;
+        if spec.kind != OperationKind::Read
+            || spec.concurrency != ConcurrencyRequirement::SnapshotRead
+        {
+            return Err(operation_contract_error(
+                spec,
+                "snapshot entry requires a Read/SnapshotRead declaration",
+            ));
+        }
+        self.sql_with_named_transaction(TransactionKind::Other, spec, operation)
+            .await
+    }
+
+    /// Resolve a stable domain operation id and execute its checked snapshot read.
+    pub async fn sql_snapshot_by_name<F, R>(
+        &self,
+        operation_name: &'static str,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        let spec =
+            crate::db::operation_catalog::operation_by_name(operation_name).ok_or_else(|| {
+                DatabaseError::OperationContract {
+                    operation: operation_name.to_owned(),
+                    reason: "operation id is absent from the domain catalog",
+                }
+            })?;
+        self.sql_snapshot(spec, operation).await
+    }
+
+    /// Resolve a stable domain operation id and execute its checked command.
+    pub async fn sql_transaction_by_name<F, R>(
+        &self,
+        operation_name: &'static str,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        let spec =
+            crate::db::operation_catalog::operation_by_name(operation_name).ok_or_else(|| {
+                DatabaseError::OperationContract {
+                    operation: operation_name.to_owned(),
+                    reason: "operation id is absent from the domain catalog",
+                }
+            })?;
+        self.sql_transaction(spec, operation).await
     }
 
     pub(crate) async fn sql_with_named_transaction<F, R>(
         &self,
         kind: TransactionKind,
+        spec: OperationSpec,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        validate_operation_spec(spec)?;
+        let fence = current_leader_fence();
+        self.sql_with_checked_transaction(kind, Some(spec), fence, operation)
+            .await
+    }
+
+    async fn sql_with_checked_transaction<F, R>(
+        &self,
+        kind: TransactionKind,
+        spec: Option<OperationSpec>,
+        fence: Option<LeaderFence>,
         operation: F,
     ) -> Result<R, DatabaseError>
     where
@@ -1359,11 +1512,33 @@ impl Database {
                 let captured: Arc<std::sync::Mutex<Option<sql::Error>>> =
                     Arc::new(std::sync::Mutex::new(None));
                 let capture = Arc::clone(&captured);
+                let lease_lost = Arc::new(AtomicBool::new(false));
+                let lease_lost_capture = Arc::clone(&lease_lost);
                 let timeout = self.inner.config.busy_timeout_ms;
+                let read_only = spec.is_some_and(|spec| spec.kind == OperationKind::Read);
                 let result = self
-                    .with_transaction_kind(kind, move |connection| {
-                        let mut sql_connection = sql::Connection::Sqlite(connection);
-                        match operation(&mut sql_connection) {
+                    .with_transaction_kind(kind, read_only, move |connection| {
+                        let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
+                        let mut sql_connection =
+                            sql::Connection::sqlite_with_trace(connection, trace.clone());
+                        let result = check_leader_fence(
+                            fence.as_ref(),
+                            &mut sql_connection,
+                            &lease_lost_capture,
+                        )
+                        .and_then(|()| operation(&mut sql_connection))
+                        .and_then(|value| {
+                            if let Some(spec) = spec {
+                                validate_execution_trace(spec, &trace.borrow(), true)?;
+                            }
+                            check_leader_fence(
+                                fence.as_ref(),
+                                &mut sql_connection,
+                                &lease_lost_capture,
+                            )?;
+                            Ok(value)
+                        });
+                        match result {
                             Ok(value) => Ok(value),
                             Err(error) => {
                                 *capture.lock().unwrap_or_else(|error| error.into_inner()) =
@@ -1376,6 +1551,9 @@ impl Database {
                 match result {
                     Ok(value) => Ok(value),
                     Err(error) => {
+                        if lease_lost.load(Ordering::Acquire) {
+                            return Err(DatabaseError::LeaseLost);
+                        }
                         if let Some(sql_error) = captured
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
@@ -1391,7 +1569,7 @@ impl Database {
             DatabaseBackend::Postgres => {
                 #[cfg(not(feature = "postgres"))]
                 {
-                    let _ = (kind, operation);
+                    let _ = (kind, spec, fence, operation);
                     Err(DatabaseError::UnsupportedCapability {
                         capability: "postgres feature",
                     })
@@ -1411,21 +1589,68 @@ impl Database {
                         let lease = pool.acquire("transaction").await?;
                         let handle = tokio::runtime::Handle::current();
                         let cancelled = Arc::new(AtomicBool::new(false));
+                        let lease_lost = Arc::new(AtomicBool::new(false));
+                        let lease_lost_capture = Arc::clone(&lease_lost);
                         let mut cancellation = PostgresCancellation::new(Arc::clone(&cancelled));
                         let outcome = tokio::task::spawn_blocking(move || {
                             let mut transaction = PostgresTransactionGuard::new(lease, handle);
                             transaction.begin()?;
+                            let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
                             let result = {
                                 let session = transaction.session();
-                                let mut sql_connection = sql::Connection::Postgres(&session);
-                                operation(&mut sql_connection)
+                                let mut sql_connection =
+                                    sql::Connection::postgres_with_trace(&session, trace.clone());
+                                let transaction_setup = match spec.map(|spec| spec.concurrency) {
+                                    Some(ConcurrencyRequirement::SnapshotRead) => Some(
+                                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                                    ),
+                                    Some(ConcurrencyRequirement::AtomicCommand {
+                                        locking: LockingRequirement::SerializedTransaction,
+                                        ..
+                                    }) => Some("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+                                    _ => None,
+                                };
+                                // PostgreSQL requires SET TRANSACTION before any
+                                // query in the transaction, including the fence
+                                // verification read.
+                                if let Some(setup) = transaction_setup {
+                                    sql_connection.execute_batch(setup)?;
+                                }
+                                check_leader_fence(
+                                    fence.as_ref(),
+                                    &mut sql_connection,
+                                    &lease_lost_capture,
+                                )
+                                .and_then(|()| operation(&mut sql_connection))
                             };
+                            let execution_trace = trace.borrow().clone();
                             if cancelled.load(Ordering::Acquire) {
                                 let _ = transaction.rollback();
                                 return Err(sql::Error::Closed);
                             }
                             match result {
                                 Ok(value) => {
+                                    if let Some(spec) = spec
+                                        && let Err(error) =
+                                            validate_execution_trace(spec, &execution_trace, false)
+                                    {
+                                        let _ = transaction.rollback();
+                                        return Err(error);
+                                    }
+                                    let recheck = {
+                                        let session = transaction.session();
+                                        let mut sql_connection =
+                                            sql::Connection::postgres(&session);
+                                        check_leader_fence(
+                                            fence.as_ref(),
+                                            &mut sql_connection,
+                                            &lease_lost_capture,
+                                        )
+                                    };
+                                    if let Err(error) = recheck {
+                                        let _ = transaction.rollback();
+                                        return Err(error);
+                                    }
                                     transaction.commit()?;
                                     Ok(value)
                                 }
@@ -1438,6 +1663,9 @@ impl Database {
                         .await
                         .map_err(|_| DatabaseError::WorkerClosed)?;
                         cancellation.disarm();
+                        if lease_lost.load(Ordering::Acquire) {
+                            return Err(DatabaseError::LeaseLost);
+                        }
                         outcome.map_err(|error| map_sql_error(0, "transaction", error))
                     })
                     .await
@@ -2807,7 +3035,7 @@ impl DatabaseTransaction {
                 let timeout = self.database.inner.config.busy_timeout_ms;
                 let result = connection
                     .call(move |connection| {
-                        let mut sql_connection = sql::Connection::Sqlite(connection);
+                        let mut sql_connection = sql::Connection::sqlite(connection);
                         match operation(&mut sql_connection) {
                             Ok(value) => Ok(value),
                             Err(error) => {
@@ -2871,7 +3099,7 @@ impl DatabaseTransaction {
             let _gate = gate;
             let lease_return = PostgresLeaseReturn::new(shared, lease);
             let session = sql::PgSession::new(lease_return.client(), handle);
-            let mut sql_connection = sql::Connection::Postgres(&session);
+            let mut sql_connection = sql::Connection::postgres(&session);
             operation(&mut sql_connection)
         })
         .await
@@ -3173,8 +3401,259 @@ fn run_passive_checkpoint(
     })
 }
 
+fn operation_contract_error(spec: OperationSpec, reason: &'static str) -> DatabaseError {
+    DatabaseError::OperationContract {
+        operation: spec.name.to_owned(),
+        reason,
+    }
+}
+
+fn validate_operation_spec(spec: OperationSpec) -> Result<(), DatabaseError> {
+    let Some(declared) = crate::db::operation_catalog::operation_by_name(spec.name) else {
+        return Err(operation_contract_error(
+            spec,
+            "operation id is absent from the domain catalog",
+        ));
+    };
+    if declared != spec {
+        return Err(operation_contract_error(
+            spec,
+            "supplied kind or concurrency metadata differs from the catalog",
+        ));
+    }
+    match (spec.kind, spec.concurrency) {
+        (OperationKind::Read, ConcurrencyRequirement::SnapshotRead)
+        | (
+            OperationKind::Write | OperationKind::Command,
+            ConcurrencyRequirement::AtomicCommand { .. },
+        ) => Ok(()),
+        (OperationKind::Read, ConcurrencyRequirement::AtomicCommand { .. }) => Err(
+            operation_contract_error(spec, "read operations cannot enter a write transaction"),
+        ),
+        (OperationKind::Write | OperationKind::Command, ConcurrencyRequirement::SnapshotRead) => {
+            Err(operation_contract_error(
+                spec,
+                "write and command operations require AtomicCommand",
+            ))
+        }
+    }
+}
+
+fn contains_dml(statement: &str) -> bool {
+    let upper = statement.to_ascii_uppercase();
+    ["INSERT", "UPDATE", "DELETE", "REPLACE"]
+        .iter()
+        .any(|keyword| {
+            upper
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .any(|word| word == *keyword)
+        })
+}
+
+fn has_explicit_row_lock(trace: &sql::ExecutionTrace) -> bool {
+    trace.statements().iter().any(|event| {
+        if event.action != sql::StatementAction::Queried {
+            return false;
+        }
+        let upper = event.statement.to_ascii_uppercase();
+        [
+            "FOR UPDATE",
+            "FOR NO KEY UPDATE",
+            "FOR SHARE",
+            "FOR KEY SHARE",
+        ]
+        .iter()
+        .any(|clause| upper.contains(clause))
+    })
+}
+
+fn has_row_lock(trace: &sql::ExecutionTrace) -> bool {
+    has_explicit_row_lock(trace)
+        || trace.statements().iter().any(|event| {
+            event.action == sql::StatementAction::Executed
+                && event
+                    .statement
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|verb| {
+                        verb.eq_ignore_ascii_case("UPDATE") || verb.eq_ignore_ascii_case("DELETE")
+                    })
+        })
+}
+
+fn has_unique_constraint_write(spec: OperationSpec, trace: &sql::ExecutionTrace) -> bool {
+    let declared_unique = match spec.concurrency {
+        ConcurrencyRequirement::AtomicCommand { constraints, .. } => {
+            constraints.iter().any(|constraint| {
+                let lower = constraint.to_ascii_lowercase();
+                lower.contains("unique") || lower.contains("primary key")
+            })
+        }
+        ConcurrencyRequirement::SnapshotRead => false,
+    };
+    declared_unique
+        && trace.statements().iter().any(|event| {
+            event.action == sql::StatementAction::Executed
+                && event
+                    .statement
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case("INSERT"))
+        })
+}
+
+fn has_version_equality_predicate(where_clause: &str) -> bool {
+    ["revision", "version"].iter().any(|column| {
+        where_clause.match_indices(column).any(|(index, _)| {
+            let before_is_identifier = where_clause[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
+            let after_index = index + column.len();
+            let after_is_identifier = where_clause[after_index..]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
+            if before_is_identifier || after_is_identifier {
+                return false;
+            }
+            let after_operator = where_clause[after_index..].trim_start();
+            let Some(after_equal) = after_operator.strip_prefix('=') else {
+                return false;
+            };
+            !after_equal
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|character| character == '=' || character == '<' || character == '>')
+        })
+    })
+}
+
+fn has_optimistic_compare_and_swap(trace: &sql::ExecutionTrace) -> bool {
+    trace.statements().iter().any(|event| {
+        if event.action != sql::StatementAction::Executed
+            || !matches!(event.rows_affected, Some(0) | Some(1))
+        {
+            return false;
+        }
+        let statement = event.statement.to_ascii_lowercase();
+        if !statement
+            .split_whitespace()
+            .next()
+            .is_some_and(|verb| verb == "update")
+        {
+            return false;
+        }
+        let Some(where_index) = statement.find("where") else {
+            return false;
+        };
+        has_version_equality_predicate(&statement[where_index + "where".len()..])
+    })
+}
+
+fn has_serializable_isolation(trace: &sql::ExecutionTrace) -> bool {
+    trace.statements().iter().any(|event| {
+        event.action == sql::StatementAction::Batch
+            && event
+                .statement
+                .to_ascii_uppercase()
+                .contains("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+    })
+}
+
+fn validate_execution_trace(
+    spec: OperationSpec,
+    trace: &sql::ExecutionTrace,
+    sqlite_serialized_gate: bool,
+) -> Result<(), sql::Error> {
+    if spec.concurrency == ConcurrencyRequirement::SnapshotRead {
+        let query_count = trace
+            .statements()
+            .iter()
+            .filter(|event| event.action == sql::StatementAction::Queried)
+            .count();
+        if query_count == 0
+            || trace.statements().iter().any(|event| {
+                event.action == sql::StatementAction::Executed || contains_dml(&event.statement)
+            })
+        {
+            return Err(sql::Error::OperationContract {
+                operation: spec.name.to_owned(),
+                reason: "snapshot read must execute at least one query and no data-changing statement",
+            });
+        }
+        return Ok(());
+    }
+    let ConcurrencyRequirement::AtomicCommand { locking, .. } = spec.concurrency else {
+        return Err(sql::Error::OperationContract {
+            operation: spec.name.to_owned(),
+            reason: "operation has no executable concurrency declaration",
+        });
+    };
+    let observed = match locking {
+        LockingRequirement::RowLock => sqlite_serialized_gate || has_row_lock(trace),
+        // A replay may return without another INSERT after taking an explicit
+        // row lock on the account or replay row. Keep that checked no-op path
+        // valid while still requiring a unique insert or row-lock witness.
+        LockingRequirement::UniqueConstraint => {
+            has_unique_constraint_write(spec, trace)
+                || has_explicit_row_lock(trace)
+                || sqlite_serialized_gate
+        }
+        LockingRequirement::OptimisticVersion => has_optimistic_compare_and_swap(trace),
+        LockingRequirement::SerializedTransaction => {
+            sqlite_serialized_gate
+                || has_serializable_isolation(trace)
+                || has_row_lock(trace)
+                || has_unique_constraint_write(spec, trace)
+        }
+    };
+    if observed {
+        Ok(())
+    } else {
+        Err(sql::Error::OperationContract {
+            operation: spec.name.to_owned(),
+            reason: match locking {
+                LockingRequirement::RowLock => {
+                    "declared row-lock statement was not observed before commit"
+                }
+                LockingRequirement::UniqueConstraint => {
+                    "declared unique-constraint write or explicit row-lock witness was not observed before commit"
+                }
+                LockingRequirement::OptimisticVersion => {
+                    "declared version compare-and-swap update was not observed before commit"
+                }
+                LockingRequirement::SerializedTransaction => {
+                    "no serializable isolation, row lock, or unique guard was observed"
+                }
+            },
+        })
+    }
+}
+
+fn check_leader_fence(
+    fence: Option<&LeaderFence>,
+    connection: &mut sql::Connection<'_>,
+    lease_lost: &AtomicBool,
+) -> Result<(), sql::Error> {
+    let Some(fence) = fence else {
+        return Ok(());
+    };
+    match fence.verify(connection) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            lease_lost.store(true, Ordering::Release);
+            Err(error)
+        }
+    }
+}
+
 fn map_sql_error(busy_timeout_ms: u32, operation: &str, error: sql::Error) -> DatabaseError {
     match error {
+        sql::Error::OperationContract { operation, reason } => {
+            DatabaseError::OperationContract { operation, reason }
+        }
         sql::Error::Closed => DatabaseError::Closed,
         sql::Error::ReadOnly => DatabaseError::ReadOnly,
         sql::Error::Busy { detail, .. } => DatabaseError::BackendBusy {
@@ -3238,6 +3717,247 @@ fn process_thread_count() -> Option<u64> {
 ))]
 fn process_thread_count() -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod operation_contract_tests {
+    use super::*;
+
+    fn declared(name: &str) -> OperationSpec {
+        crate::db::operation_catalog::operation_by_name(name)
+            .unwrap_or_else(|| panic!("catalog operation exists: {name}"))
+    }
+
+    fn trace(
+        statement: &str,
+        action: sql::StatementAction,
+        rows_affected: Option<usize>,
+    ) -> sql::ExecutionTrace {
+        let mut trace = sql::ExecutionTrace::default();
+        trace.record(statement, action, rows_affected, None);
+        trace
+    }
+
+    #[test]
+    fn checked_commands_reject_missing_locking_primitives() {
+        for name in [
+            "request.complete",
+            "catalog.seed_static_persistence",
+            "billing_tariff.set_path",
+            "coordination.login_allowed",
+        ] {
+            let result =
+                validate_execution_trace(declared(name), &sql::ExecutionTrace::default(), false);
+            assert!(result.is_err(), "{name} must reject absent lock evidence");
+        }
+    }
+
+    #[test]
+    fn checked_commands_accept_each_declared_locking_class() {
+        let row_lock = trace(
+            "SELECT id FROM requests WHERE id = 1 FOR UPDATE",
+            sql::StatementAction::Queried,
+            None,
+        );
+        assert!(validate_execution_trace(declared("request.complete"), &row_lock, false).is_ok());
+
+        let unique_insert = trace(
+            "INSERT INTO models (model_id) VALUES ('lock-witness') ON CONFLICT DO NOTHING",
+            sql::StatementAction::Executed,
+            Some(1),
+        );
+        assert!(
+            validate_execution_trace(
+                declared("catalog.seed_static_persistence"),
+                &unique_insert,
+                false,
+            )
+            .is_ok()
+        );
+
+        let cas = trace(
+            "UPDATE policy_profiles SET version = version + 1 WHERE id = 'p' AND version = 4",
+            sql::StatementAction::Executed,
+            Some(1),
+        );
+        for name in ["model_policy.update_profile", "billing_tariff.set_path"] {
+            assert!(
+                validate_execution_trace(declared(name), &cas, false).is_ok(),
+                "{name} accepts an exact version/revision compare-and-swap"
+            );
+        }
+
+        let serializable = trace(
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            sql::StatementAction::Batch,
+            None,
+        );
+        assert!(
+            validate_execution_trace(declared("coordination.login_allowed"), &serializable, false,)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn unique_replay_without_an_insert_requires_an_explicit_row_lock() {
+        let spec = declared("billing_payments.apply_credit_grant");
+        let replay_lock = trace(
+            "SELECT account_id FROM users WHERE id = 'member' FOR UPDATE",
+            sql::StatementAction::Queried,
+            None,
+        );
+        assert!(validate_execution_trace(spec, &replay_lock, false).is_ok());
+        assert!(validate_execution_trace(spec, &sql::ExecutionTrace::default(), false).is_err());
+    }
+
+    #[test]
+    fn optimistic_version_requires_equality_on_the_version_column_and_at_most_one_row() {
+        let spec = declared("model_policy.update_profile");
+        for (statement, affected) in [
+            (
+                "UPDATE policy_profiles SET version = version + 1 WHERE id = 'p' AND version > 4",
+                Some(1),
+            ),
+            (
+                "UPDATE policy_profiles SET version = version + 1 WHERE id = 'p' AND version = 4",
+                Some(2),
+            ),
+            (
+                "INSERT INTO policy_profiles(updated_at) VALUES ('x') WHERE version = 4",
+                Some(1),
+            ),
+        ] {
+            assert!(
+                validate_execution_trace(
+                    spec,
+                    &trace(statement, sql::StatementAction::Executed, affected),
+                    false
+                )
+                .is_err(),
+                "non-CAS statement must not satisfy optimistic-version evidence: {statement}"
+            );
+        }
+        let stale_cas = trace(
+            "UPDATE policy_profiles SET version = version + 1 WHERE id = 'p' AND version = 4",
+            sql::StatementAction::Executed,
+            Some(0),
+        );
+        assert!(
+            validate_execution_trace(spec, &stale_cas, false).is_ok(),
+            "a stale compare-and-swap refusal is valid optimistic-version evidence"
+        );
+    }
+
+    #[test]
+    fn absent_and_mismatched_specs_are_rejected_before_execution() {
+        let absent = OperationSpec {
+            name: "missing.operation",
+            kind: OperationKind::Command,
+            concurrency: ConcurrencyRequirement::AtomicCommand {
+                locking: LockingRequirement::RowLock,
+                constraints: &["a declared guard"],
+            },
+        };
+        assert!(matches!(
+            validate_operation_spec(absent),
+            Err(DatabaseError::OperationContract {
+                reason: "operation id is absent from the domain catalog",
+                ..
+            })
+        ));
+
+        let mut mismatched = declared("request.complete");
+        mismatched.concurrency = ConcurrencyRequirement::SnapshotRead;
+        assert!(matches!(
+            validate_operation_spec(mismatched),
+            Err(DatabaseError::OperationContract {
+                reason: "supplied kind or concurrency metadata differs from the catalog",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unknown_named_operation_is_rejected_before_running_its_closure() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("database opens");
+        let called = Arc::new(AtomicBool::new(false));
+        let closure_called = Arc::clone(&called);
+        let result = database
+            .sql_transaction_by_name("missing.operation", move |_| {
+                closure_called.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(DatabaseError::OperationContract { .. })
+        ));
+        assert!(
+            !called.load(Ordering::Relaxed),
+            "unknown operation never runs"
+        );
+        database.close().await.expect("database closes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn named_read_spec_uses_consistent_snapshot_and_rejects_writes() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("database opens");
+        let value = database
+            .sql_transaction_by_name("catalog.list_models", |connection| {
+                connection.query_row("SELECT 1", sql::params![], |row| row.get::<_, i64>(0))
+            })
+            .await
+            .expect("one query satisfies the catalogued read");
+        assert_eq!(value, 1_i64);
+
+        let value = database
+            .sql_transaction_by_name("catalog.list_models", |connection| {
+                let first: i64 =
+                    connection.query_row("SELECT 1", sql::params![], |row| row.get(0))?;
+                let second: i64 =
+                    connection.query_row("SELECT 2", sql::params![], |row| row.get(0))?;
+                Ok(first + second)
+            })
+            .await
+            .expect("multiple queries share the declared read snapshot");
+        assert_eq!(value, 3_i64);
+
+        database
+            .sql_call(|connection| {
+                connection.execute_batch("CREATE TABLE snapshot_write_probe (value INTEGER)")
+            })
+            .await
+            .expect("write probe table creates");
+        let result = database
+            .sql_transaction_by_name("catalog.list_models", |connection| {
+                connection.execute(
+                    "INSERT INTO snapshot_write_probe(value) VALUES (1)",
+                    sql::params![],
+                )?;
+                Ok(())
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(DatabaseError::OperationContract { .. })
+        ));
+        let count = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM snapshot_write_probe",
+                    sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .expect("rolled-back write probe count reads");
+        assert_eq!(count, 0, "a read contract write is rolled back");
+        database.close().await.expect("database closes");
+    }
 }
 
 #[cfg(all(test, feature = "qualification-db-diagnostics"))]
@@ -4518,6 +5238,125 @@ mod retention_session_tests {
             empty.exhausted,
             "an empty eligible set is exhausted: {empty:?}"
         );
+        database.close().await.expect("database closes");
+    }
+}
+
+#[cfg(test)]
+mod leader_fence_tests {
+    use super::*;
+
+    async fn fenced_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("leader-fence.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE fence_effects (id INTEGER PRIMARY KEY);
+                     CREATE TABLE coordination_leases (
+                         lease_kind TEXT NOT NULL,
+                         lease_key TEXT NOT NULL,
+                         holder_id TEXT NOT NULL,
+                         fencing_epoch INTEGER NOT NULL,
+                         expires_at REAL NOT NULL,
+                         updated_at REAL NOT NULL,
+                         PRIMARY KEY (lease_kind, lease_key)
+                     );
+                     INSERT INTO coordination_leases
+                     VALUES ('leader', 'catalog_refresh', 'node-a', 7,
+                             CAST(unixepoch('now', 'subsec') AS REAL) + 60.0,
+                             CAST(unixepoch('now', 'subsec') AS REAL));",
+                )
+            })
+            .await
+            .expect("fence fixture tables are created");
+        (directory, database)
+    }
+
+    async fn effect_count(database: &Database) -> i64 {
+        database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM fence_effects",
+                    sql::params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("fence effect count is readable")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fenced_effect_commits_only_for_the_live_leader_epoch() {
+        let (_directory, database) = fenced_database().await;
+        let valid = LeaderFence::new("node-a".to_owned(), "catalog_refresh".to_owned(), 7);
+        with_leader_fence(valid, async {
+            database
+                .sql_call(|connection| {
+                    connection.execute("INSERT INTO fence_effects (id) VALUES (1)", sql::params![])
+                })
+                .await
+        })
+        .await
+        .expect("live leader effect commits");
+        assert_eq!(effect_count(&database).await, 1);
+
+        let stale = LeaderFence::new("node-a".to_owned(), "catalog_refresh".to_owned(), 6);
+        let stale_result = with_leader_fence(stale, async {
+            database
+                .sql_call(|connection| {
+                    connection.execute("INSERT INTO fence_effects (id) VALUES (2)", sql::params![])
+                })
+                .await
+        })
+        .await;
+        assert!(matches!(stale_result, Err(DatabaseError::LeaseLost)));
+        assert_eq!(effect_count(&database).await, 1);
+        database.close().await.expect("database closes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_leader_epoch_is_refused_and_node_local_effect_is_unfenced() {
+        let (_directory, database) = fenced_database().await;
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "UPDATE coordination_leases
+                     SET expires_at = CAST(unixepoch('now', 'subsec') AS REAL) - 1.0
+                     WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh'",
+                    sql::params![],
+                )
+            })
+            .await
+            .expect("lease expiry fixture is written");
+        let expired = LeaderFence::new("node-a".to_owned(), "catalog_refresh".to_owned(), 7);
+        let refused = with_leader_fence(expired, async {
+            database
+                .sql_call(|connection| {
+                    connection.execute("INSERT INTO fence_effects (id) VALUES (1)", sql::params![])
+                })
+                .await
+        })
+        .await;
+        assert!(matches!(refused, Err(DatabaseError::LeaseLost)));
+        assert_eq!(effect_count(&database).await, 0);
+
+        database
+            .sql_call(|connection| {
+                connection.execute("INSERT INTO fence_effects (id) VALUES (2)", sql::params![])
+            })
+            .await
+            .expect("node-local effect needs no leader fence");
+        assert_eq!(effect_count(&database).await, 1);
         database.close().await.expect("database closes");
     }
 }

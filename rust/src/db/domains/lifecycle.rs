@@ -55,7 +55,7 @@ pub(crate) async fn record_crash_recovery(
     database: &Database,
     details: String,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("lifecycle.record_crash_recovery",move |connection| {
             connection.execute(
                 "INSERT INTO operational_events (event_type, details_json) VALUES ('crash_recovery', ?1)",
                 params![details],

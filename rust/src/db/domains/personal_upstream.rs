@@ -238,7 +238,7 @@ async fn write_grant(
     effect: String,
     audit_target: String,
 ) -> Result<GrantWriteOutcome, DatabaseError> {
-    let outcome = database.sql_transaction(move |connection| {
+    let outcome = database.sql_transaction_by_name(if scope == "instance" { "personal_upstream.set_instance_grant" } else { "personal_upstream.set_user_grant" },move |connection| {
             if !actor_is_admin(connection, &actor_id, true)? {
                 return Ok(GrantWriteOutcome::AdministratorRequired);
             }
@@ -413,7 +413,7 @@ pub async fn insert_binding(
     action: String,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("personal_upstream.insert_binding", move |connection| {
             // The global account-name invariant has no database unique key.
             // Serialize PostgreSQL writers even when no matching row exists,
             // then recheck inside this transaction before inserting.
@@ -459,7 +459,7 @@ pub async fn withdraw_binding(
     account_name: String,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("personal_upstream.withdraw_binding", move |connection| {
             connection.execute(
                 "UPDATE personal_upstream_bindings
                  SET state = 'withdrawn', actor_id = ?1, updated_at = datetime('now')

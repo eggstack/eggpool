@@ -10,7 +10,7 @@ use crate::db::sql::Error as SqliteError;
 
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec, UtcTimestamp,
-    UtcWindow,
+    UtcWindow, database_utc_now,
 };
 use crate::db::{Database, DatabaseError, RetentionCleanupPolicy, RetentionCleanupReport};
 
@@ -64,14 +64,6 @@ impl RetentionWindow {
     }
 }
 
-fn database_utc_now(connection: &sql::Connection<'_>) -> Result<UtcTimestamp, SqliteError> {
-    connection
-        .query_row("SELECT unixepoch('now')", sql::params![], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map(UtcTimestamp::from_unix_seconds)
-}
-
 /// Run one bounded retention tick using the configured policy.
 pub async fn cleanup_retention(
     database: &Database,
@@ -98,7 +90,7 @@ pub async fn cleanup_retention(
         {
             break;
         }
-        let changed = database.sql_transaction(move |connection| {
+        let changed = database.sql_transaction_by_name("retention.cleanup",move |connection| {
                     let mut changed = 0_u64;
                     changed += delete_old(
                         connection,

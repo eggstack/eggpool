@@ -9,7 +9,7 @@ use crate::db::sql::{Error as SqliteError, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::db::contract::{
-    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
+    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec, database_utc_now,
 };
 use crate::db::{Database, DatabaseError};
 
@@ -225,7 +225,7 @@ where
         + Send
         + 'static,
 {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("operator.refresh_model_info_from_catalog",move |connection| {
             let lock = connection.row_lock_clause();
             let mut created = 0;
             let mut updated = 0;
@@ -455,7 +455,7 @@ pub(crate) async fn seed_configured_aliases(
     database: &Database,
     aliases: Vec<ConfiguredAliasWrite>,
 ) -> Result<usize, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("operator.seed_configured_aliases",move |connection| {
             let mut count = 0;
             for alias in aliases {
                 let changed = connection.execute(
@@ -537,7 +537,7 @@ pub(crate) async fn update_model_info_repair(
     model_id: String,
     detail_json: String,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("operator.update_model_info_repair",move |connection| {
             let lock = connection.row_lock_clause();
             let query = format!("SELECT provenance_json FROM model_info_canonical WHERE model_id=?1{lock}");
             let provenance: Option<String> = connection
@@ -715,7 +715,7 @@ pub(crate) async fn apply_recomputed_costs(
     updates: Vec<RequestCostUpdate>,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("operator.apply_recomputed_costs", move |connection| {
             for update in updates {
                 connection.execute(
                     "UPDATE requests SET cost_microdollars=?1,exactness=?2 WHERE id=?3",
@@ -743,7 +743,7 @@ pub(crate) async fn apply_cost_repairs(
     provider: Option<String>,
     since: Option<String>,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("operator.apply_cost_repairs",move |connection| {
             let lock = connection.row_lock_clause();
             for update in updates {
                 let query = format!(
@@ -772,6 +772,16 @@ pub(crate) async fn apply_cost_repairs(
         .await
 }
 
+fn operator_period_bounds(now_seconds: i64, modifier: &str) -> (i64, i64) {
+    let span_seconds = match modifier {
+        "-1 hour" => 60 * 60,
+        "-7 days" => 7 * 24 * 60 * 60,
+        "-30 days" => 30 * 24 * 60 * 60,
+        _ => 24 * 60 * 60,
+    };
+    (now_seconds.saturating_sub(span_seconds), now_seconds)
+}
+
 pub(crate) async fn explain_dashboard(
     database: &Database,
     modifier: &'static str,
@@ -784,6 +794,8 @@ pub(crate) async fn explain_dashboard(
         "account" => "CAST(r.account_id AS TEXT)",
         _ => "r.provider_id || '/' || r.model_id",
     };
+    let end_seconds = database.sql_call(database_utc_now).await?.unix_seconds();
+    let (start_seconds, end_seconds) = operator_period_bounds(end_seconds, modifier);
     let bucket_expr = if bucket == "day" {
         "strftime('%Y-%m-%d 00:00:00',r.started_at)"
     } else {
@@ -793,37 +805,31 @@ pub(crate) async fn explain_dashboard(
         (
             "fetch_timeseries",
             format!(
-                "SELECT {bucket_expr},COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY 1"
+                "SELECT {bucket_expr},COUNT(*) FROM requests r WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch') GROUP BY 1"
             ),
         ),
         (
             "fetch_grouped_timeseries",
             format!(
-                "SELECT {bucket_expr},{group_expr},COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY 1,2"
+                "SELECT {bucket_expr},{group_expr},COUNT(*) FROM requests r WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch') GROUP BY 1,2"
             ),
         ),
         (
             "fetch_summary",
-            format!(
-                "SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens),SUM(cost_microdollars) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now')"
-            ),
+            "SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens),SUM(cost_microdollars) FROM requests r WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch')".to_owned(),
         ),
         (
             "fetch_account_stats",
-            format!(
-                "SELECT r.account_id,COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY r.account_id"
-            ),
+            "SELECT r.account_id,COUNT(*) FROM requests r WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch') GROUP BY r.account_id".to_owned(),
         ),
         (
             "fetch_model_stats",
-            format!(
-                "SELECT r.model_id,COUNT(*) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY r.model_id"
-            ),
+            "SELECT r.model_id,COUNT(*) FROM requests r WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch') GROUP BY r.model_id".to_owned(),
         ),
         (
             "fetch_bandwidth_timeseries",
             format!(
-                "SELECT {bucket_expr},SUM(bytes_received),SUM(bytes_emitted) FROM requests r WHERE r.started_at >= datetime('now','{modifier}') AND r.started_at < datetime('now') GROUP BY 1"
+                "SELECT {bucket_expr},SUM(bytes_received),SUM(bytes_emitted) FROM requests r WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch') GROUP BY 1"
             ),
         ),
     ];
@@ -835,7 +841,7 @@ pub(crate) async fn explain_dashboard(
                 move |connection| {
                     let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                     statement
-                        .query_map(sql::params![], |row| row.get(3))?
+                        .query_map(sql::params![start_seconds, end_seconds], |row| row.get(3))?
                         .collect()
                 }
             })
@@ -844,7 +850,6 @@ pub(crate) async fn explain_dashboard(
     }
     Ok(result)
 }
-
 fn model_info_value(row: &sql::Row<'_>) -> Result<Value, SqliteError> {
     let detail: String = row.get(3)?;
     let provenance: String = row.get(4)?;
@@ -871,4 +876,35 @@ fn model_info_value(row: &sql::Row<'_>) -> Result<Value, SqliteError> {
         "last_refreshed_at": row.get::<_, Option<String>>(9)?,
         "next_refresh_at": row.get::<_, Option<String>>(10)?,
     }))
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::operator_period_bounds;
+    use crate::db::contract::{UtcTimestamp, UtcWindow};
+
+    #[test]
+    fn operator_period_bounds_preserve_spans_and_half_open_edges() {
+        const NOW: i64 = 1_700_000_000;
+        for (modifier, span) in [
+            ("-1 hour", 60 * 60),
+            ("-7 days", 7 * 24 * 60 * 60),
+            ("-30 days", 30 * 24 * 60 * 60),
+            ("-24 hours", 24 * 60 * 60),
+            ("unknown", 24 * 60 * 60),
+        ] {
+            let (start, end) = operator_period_bounds(NOW, modifier);
+            assert_eq!((start, end), (NOW - span, NOW));
+        }
+
+        let (start, end) = operator_period_bounds(NOW, "-7 days");
+        let window = UtcWindow::new(
+            UtcTimestamp::from_unix_seconds(start),
+            UtcTimestamp::from_unix_seconds(end),
+        )
+        .expect("positive operator period creates a window");
+        assert!(window.contains(UtcTimestamp::from_unix_seconds(start)));
+        assert!(window.contains(UtcTimestamp::from_unix_seconds(end - 1)));
+        assert!(!window.contains(UtcTimestamp::from_unix_seconds(end)));
+    }
 }

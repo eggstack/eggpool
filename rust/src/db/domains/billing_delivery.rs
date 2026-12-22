@@ -134,7 +134,7 @@ pub(crate) async fn record_result(
     let expected_attempts = row.attempts;
     let settlement_id = row.settlement_id.clone();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_delivery.record_result", move |connection| {
             let lock = connection.row_lock_clause();
             let query = format!(
                 "SELECT state, attempts,
@@ -227,7 +227,7 @@ pub async fn retry(
     let settlement_id = settlement_id.to_owned();
     let actor_id = actor_id.to_owned();
     Ok(database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_delivery.retry", move |connection| {
             let lock = connection.row_lock_clause();
             let settlement_query = format!(
                 "SELECT settlement_id FROM billing_settlements WHERE settlement_id = ?1{lock}"

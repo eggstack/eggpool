@@ -21,7 +21,7 @@ const NO_ENABLED_ACCOUNT_MESSAGE: &str = concat!(
     "\u{60}[[providers.<id>.accounts]]\u{60}"
 );
 const SECRET_URL: &str =
-    "postgres://cluster-test-user:cluster-url-secret-sentinel@db.invalid/eggpool";
+    "postgres://cluster-test-user:cluster-url-secret-sentinel@db.invalid/eggpool?sslmode=require";
 
 static NEXT_URL_ENV: AtomicUsize = AtomicUsize::new(1);
 

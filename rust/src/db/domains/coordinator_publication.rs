@@ -306,7 +306,12 @@ pub(crate) async fn publish(
     let billing_enabled = billing_is_enabled || accounting_enabled_flag;
     let accounting_enabled = accounting_enabled_flag;
     let default_topup_microdollars = default_topup;
-    let result = database.sql_with_named_transaction(crate::db::TransactionKind::Publication, move |connection| {
+    let result = database.sql_with_named_transaction(
+        crate::db::TransactionKind::Publication,
+        crate::db::domains::coordinator_publication::coordinator_publication_operation_spec(
+            crate::db::domains::coordinator_publication::CoordinatorPublicationOperation::Publish,
+        ),
+        move |connection| {
                 let lock = connection.row_lock_clause();
                 if let Some(user_id) = attribution.user_id.as_deref() {
                     let current_query = format!(
@@ -872,7 +877,12 @@ pub(crate) async fn compensate_post_commit(
 ) -> Result<(), DatabaseError> {
     let identity = identity.clone();
     database
-        .sql_with_named_transaction(crate::db::TransactionKind::Other, move |connection| {
+        .sql_with_named_transaction(
+            crate::db::TransactionKind::Other,
+            crate::db::domains::coordinator_publication::coordinator_publication_operation_spec(
+                crate::db::domains::coordinator_publication::CoordinatorPublicationOperation::CompensatePostCommit,
+            ),
+            move |connection| {
             crate::db::hot_statements::execute(
                 connection,
                 "UPDATE request_attempts SET error_class = 'PublicationInterrupted',\n\

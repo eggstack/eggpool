@@ -4664,7 +4664,7 @@ fn render_aligned_table(
         html.push_str(&format!(
             r#"<th scope="col" class="site-aligned-col-{}">{}</th>"#,
             index,
-            html_escape(&published_model_label(published, model))
+            html_escape(published_model_label(published, model))
         ));
     }
     if has_other {
@@ -4990,7 +4990,7 @@ fn render_chart_legend(
             r#"<li class="site-legend-item-{}"><span class="site-swatch site-swatch-{}"></span><span class="site-legend-name">{}</span><span class="site-legend-value">{}</span></li>"#,
             segment,
             segment,
-            html_escape(&published_model_label(published, model)),
+            html_escape(published_model_label(published, model)),
             group_digits(total)
         ));
     }

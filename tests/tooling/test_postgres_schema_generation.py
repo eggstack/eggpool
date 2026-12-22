@@ -17,6 +17,7 @@ POSTGRES_DIR = ROOT / "rust/assets/db/postgres"
 BASELINE = POSTGRES_DIR / "087_postgres_baseline.sql"
 COORDINATION = POSTGRES_DIR / "088_coordination_tables.sql"
 EVENT_CODES = POSTGRES_DIR / "089_security_event_payment_codes.sql"
+PAYMENT_REPLAY = POSTGRES_DIR / "090_payment_replay_account_scope.sql"
 CHECKSUMS = POSTGRES_DIR / "checksums.json"
 
 
@@ -38,15 +39,23 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     assert BASELINE.is_file()
     assert COORDINATION.is_file()
     assert EVENT_CODES.is_file()
+    assert PAYMENT_REPLAY.is_file()
     assert CHECKSUMS.is_file()
 
     baseline = BASELINE.read_text(encoding="utf-8")
     coordination = COORDINATION.read_text(encoding="utf-8")
     event_codes = EVENT_CODES.read_text(encoding="utf-8")
+    payment_replay = PAYMENT_REPLAY.read_text(encoding="utf-8")
     manifest = _read_json(MANIFEST)
+    assert manifest["schema_version"] == 89
     ledger = _read_json(CHECKSUMS)
     files = cast("dict[str, str]", ledger["files"])
-    assert set(files) == {BASELINE.name, COORDINATION.name, EVENT_CODES.name}
+    assert set(files) == {
+        BASELINE.name,
+        COORDINATION.name,
+        EVENT_CODES.name,
+        PAYMENT_REPLAY.name,
+    }
     assert files[BASELINE.name] == hashlib.sha256(BASELINE.read_bytes()).hexdigest()
     assert (
         files[COORDINATION.name]
@@ -55,13 +64,29 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     assert (
         files[EVENT_CODES.name] == hashlib.sha256(EVENT_CODES.read_bytes()).hexdigest()
     )
+    assert (
+        files[PAYMENT_REPLAY.name]
+        == hashlib.sha256(PAYMENT_REPLAY.read_bytes()).hexdigest()
+    )
 
     postgres_migrations = sorted(POSTGRES_DIR.glob("*.sql"))
     assert [path.name for path in postgres_migrations] == [
         BASELINE.name,
         COORDINATION.name,
         EVENT_CODES.name,
+        PAYMENT_REPLAY.name,
     ]
+    assert "DROP INDEX idx_billing_ledger_postings_source;" in payment_replay
+    assert (
+        "CREATE UNIQUE INDEX idx_billing_ledger_postings_source ON "
+        "billing_ledger_postings (account_id, source_kind, source_id, bucket, kind);"
+    ) in payment_replay
+    assert "DROP INDEX idx_billing_plan_periods_rail_reference;" in payment_replay
+    assert (
+        "CREATE UNIQUE INDEX idx_billing_plan_periods_rail_reference ON "
+        "billing_plan_periods (account_id, rail_reference) "
+        "WHERE rail_reference IS NOT NULL;"
+    ) in payment_replay
 
     shared_tables = [
         table for table in manifest["tables"] if table["scope"] == "shared"

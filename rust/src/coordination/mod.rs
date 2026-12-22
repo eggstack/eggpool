@@ -533,6 +533,14 @@ impl LeaderLease {
         self.inner.epoch
     }
 
+    pub(crate) fn fence(&self) -> coordination_db::LeaderFence {
+        coordination_db::LeaderFence::new(
+            self.inner.coordination.node_id.clone(),
+            self.inner.task_kind.clone(),
+            self.inner.epoch,
+        )
+    }
+
     pub(crate) async fn renew(&self, ttl_seconds: f64) -> Result<(), CoordinationError> {
         if self.inner.released.load(Ordering::Acquire) {
             return Err(CoordinationError::LeaseLost);

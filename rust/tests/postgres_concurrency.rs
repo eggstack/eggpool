@@ -35,9 +35,10 @@ use eggpool::{
         PublicationFaultInjector, PublicationInput, PublicationOutcome, PublicationService,
         PublicationStage,
     },
-    db::{Account, Database, DatabaseConfig, MigrationRunner, sql},
+    db::{Account, Database, DatabaseConfig, MigrationRunner, RequestRepository, sql},
     health::HealthManager,
     identity::{AuthenticatedPrincipal, PrincipalKind},
+    instance_budget::InstanceBudgetService,
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
     user_budget::{BudgetLimits, BudgetWindow, UserBudgetService},
@@ -53,6 +54,7 @@ static SCHEMA_COUNTER: AtomicUsize = AtomicUsize::new(0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConcurrencyCase {
     BudgetHoldRelease,
+    ExpiredBudgetHolds,
     AdmissionSplit,
     LedgerPostings,
     CreditReplayConflict,
@@ -61,11 +63,13 @@ enum ConcurrencyCase {
     ReservationStateGuard,
     GeneratedIds,
     TransactionCancellation,
+    CheckedLockingPrimitives,
 }
 
 impl ConcurrencyCase {
     const ALL: &'static [Self] = &[
         Self::BudgetHoldRelease,
+        Self::ExpiredBudgetHolds,
         Self::AdmissionSplit,
         Self::LedgerPostings,
         Self::CreditReplayConflict,
@@ -74,11 +78,13 @@ impl ConcurrencyCase {
         Self::ReservationStateGuard,
         Self::GeneratedIds,
         Self::TransactionCancellation,
+        Self::CheckedLockingPrimitives,
     ];
 
     fn name(self) -> &'static str {
         match self {
             Self::BudgetHoldRelease => "budget hold/release",
+            Self::ExpiredBudgetHolds => "expired budget hold exclusion",
             Self::AdmissionSplit => "admission split",
             Self::LedgerPostings => "ledger posting/cached balance",
             Self::CreditReplayConflict => "credit replay/conflict",
@@ -87,6 +93,9 @@ impl ConcurrencyCase {
             Self::ReservationStateGuard => "reservation state guards",
             Self::GeneratedIds => "generated ids",
             Self::TransactionCancellation => "transaction cancellation lease ownership",
+            Self::CheckedLockingPrimitives => {
+                "checked row, unique, optimistic, and serializable locking"
+            }
         }
     }
 
@@ -113,19 +122,12 @@ fn postgres_schema_url(base_url: &str, schema: &str) -> String {
 }
 
 async fn run_postgres_case(case: ConcurrencyCase) {
-    let base_url = match env::var(POSTGRES_URL_ENV) {
-        Ok(url) if !url.trim().is_empty() => url,
-        _ if env::var_os("CI").is_some() => {
-            panic!("CI must set {POSTGRES_URL_ENV} for PostgreSQL concurrency tests")
-        }
-        _ => {
-            eprintln!(
-                "skipping PostgreSQL concurrency case {}: {POSTGRES_URL_ENV} is unset or empty",
-                case.name()
-            );
-            return;
-        }
-    };
+    let base_url = env::var(POSTGRES_URL_ENV)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!("{POSTGRES_URL_ENV} must be set and non-empty to run PostgreSQL concurrency case {}", case.name())
+        });
     let admin = Database::open(postgres_fixture_config(POSTGRES_URL_ENV.to_owned()))
         .await
         .expect("PostgreSQL admin connection opens for disposable schemas");
@@ -154,9 +156,9 @@ async fn run_postgres_case(case: ConcurrencyCase) {
     let worker_result = tokio::task::spawn_blocking(move || {
         let mut command = Command::new(executable);
         command
+            .arg("--ignored")
             .arg("--exact")
             .arg("postgres_concurrency_case_worker")
-            .arg("--ignored")
             .arg("--nocapture")
             .env(WORKER_URL_ENV_NAME_ENV, &worker_url_env)
             .env(&worker_url_env, scoped_url)
@@ -185,52 +187,73 @@ async fn run_postgres_case(case: ConcurrencyCase) {
     );
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_budget_hold_release() {
     run_postgres_case(ConcurrencyCase::BudgetHoldRelease).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrency_expired_budget_holds() {
+    run_postgres_case(ConcurrencyCase::ExpiredBudgetHolds).await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_admission_split() {
     run_postgres_case(ConcurrencyCase::AdmissionSplit).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_ledger_postings() {
     run_postgres_case(ConcurrencyCase::LedgerPostings).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_credit_replay_conflict() {
     run_postgres_case(ConcurrencyCase::CreditReplayConflict).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_plan_period_uniqueness() {
     run_postgres_case(ConcurrencyCase::PlanPeriodUniqueness).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_settlement_finalization() {
     run_postgres_case(ConcurrencyCase::SettlementFinalization).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_reservation_state_guard() {
     run_postgres_case(ConcurrencyCase::ReservationStateGuard).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_generated_ids() {
     run_postgres_case(ConcurrencyCase::GeneratedIds).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_transaction_cancellation() {
     run_postgres_case(ConcurrencyCase::TransactionCancellation).await;
 }
 
-#[ignore = "invoked as a subprocess by the postgres_concurrency parent tests"]
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrency_checked_locking_primitives() {
+    run_postgres_case(ConcurrencyCase::CheckedLockingPrimitives).await;
+}
+
+#[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_concurrency_case_worker() {
     let index = env::var(CASE_INDEX_ENV)
@@ -240,11 +263,20 @@ async fn postgres_concurrency_case_worker() {
     let case = *ConcurrencyCase::ALL
         .get(index)
         .expect("concurrency case index is in range");
-    let url_env =
-        env::var(WORKER_URL_ENV_NAME_ENV).expect("parent supplies the scoped PostgreSQL URL env");
+    let url_env = env::var(WORKER_URL_ENV_NAME_ENV).unwrap_or_else(|_| {
+        panic!("{WORKER_URL_ENV_NAME_ENV} must be supplied by the parent for the EGGPOOL_TEST_POSTGRES_URL worker")
+    });
+    let scoped_url = env::var(&url_env)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!("{url_env} must be set and non-empty for the EGGPOOL_TEST_POSTGRES_URL worker")
+        });
+    assert!(!scoped_url.trim().is_empty());
     let fixture = fixture(url_env).await;
     match case {
         ConcurrencyCase::BudgetHoldRelease => budget_hold_release(&fixture).await,
+        ConcurrencyCase::ExpiredBudgetHolds => expired_budget_holds(&fixture).await,
         ConcurrencyCase::AdmissionSplit => admission_split(&fixture).await,
         ConcurrencyCase::LedgerPostings => ledger_postings(&fixture).await,
         ConcurrencyCase::CreditReplayConflict => credit_replay_conflict(&fixture).await,
@@ -253,6 +285,7 @@ async fn postgres_concurrency_case_worker() {
         ConcurrencyCase::ReservationStateGuard => reservation_state_guard(&fixture).await,
         ConcurrencyCase::GeneratedIds => generated_ids(&fixture).await,
         ConcurrencyCase::TransactionCancellation => transaction_cancellation(&fixture).await,
+        ConcurrencyCase::CheckedLockingPrimitives => checked_locking_primitives(&fixture).await,
     }
     fixture
         .database
@@ -626,6 +659,106 @@ async fn budget_hold_release(fixture: &Fixture) {
     );
 }
 
+async fn expired_budget_holds(fixture: &Fixture) {
+    let database = &fixture.database;
+    UserBudgetService::new(database.clone())
+        .set_rule(
+            "concurrency-admin",
+            "concurrency-member",
+            None,
+            BudgetWindow::Day,
+            BudgetLimits {
+                concurrent: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("user concurrency rule sets");
+    InstanceBudgetService::new(database.clone())
+        .set_rule(
+            "concurrency-admin",
+            None,
+            BudgetWindow::Day,
+            BudgetLimits {
+                concurrent: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("instance concurrency rule sets");
+
+    let service = PublicationService::new(database.clone());
+    let first = service
+        .publish_attributed(
+            claim(fixture).await,
+            PublicationInput::new("expired-hold-first", "openai", "openai", false, 1),
+            Some(attribution("concurrency-member")),
+        )
+        .await
+        .expect("initial budgeted request publishes");
+    let PublicationOutcome::Published(first) = first else {
+        panic!("initial budgeted request should publish");
+    };
+    let request_id = first.identity.db_request_id;
+    database
+        .sql_call(move |connection| {
+            connection.execute(
+                "UPDATE user_budget_reservations SET expires_at = '2000-01-01 00:00:00'
+                 WHERE request_id = ?1 AND status = 'active'",
+                sql::params![request_id],
+            )?;
+            connection.execute(
+                "UPDATE instance_budget_reservations SET expires_at = '2000-01-01 00:00:00'
+                 WHERE request_id = ?1 AND status = 'active'",
+                sql::params![request_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("both holds expire at a fixed database value");
+
+    let second = service.publish_attributed(
+        claim(fixture).await,
+        PublicationInput::new("expired-hold-second", "openai", "openai", false, 1),
+        Some(attribution("concurrency-member")),
+    );
+    let third = service.publish_attributed(
+        claim(fixture).await,
+        PublicationInput::new("expired-hold-third", "openai", "openai", false, 1),
+        Some(attribution("concurrency-member")),
+    );
+    let (second, third) = timeout(BOUNDED_WAIT, async { tokio::join!(second, third) })
+        .await
+        .expect("competing post-expiry admissions are bounded");
+    let mut admitted = 0;
+    let mut denied = 0;
+    for result in [second, third] {
+        match result {
+            Ok(PublicationOutcome::Published(_)) => admitted += 1,
+            Err(PublicationError::BudgetExceeded) => denied += 1,
+            other => panic!("unexpected post-expiry admission result: {other:?}"),
+        }
+    }
+    assert_eq!(
+        admitted, 1,
+        "one request claims the freed user and instance slot"
+    );
+    assert_eq!(
+        denied, 1,
+        "the competing request observes the new active holds"
+    );
+    assert_eq!(count_rows(database, "requests").await, 2);
+    assert_eq!(
+        count_rows(database, "user_budget_reservations").await,
+        2,
+        "the expired row remains durable alongside the admitted row"
+    );
+    assert_eq!(
+        count_rows(database, "instance_budget_reservations").await,
+        2
+    );
+}
+
 async fn admission_split(fixture: &Fixture) {
     let database = &fixture.database;
     install_tariff(database).await;
@@ -869,6 +1002,15 @@ async fn credit_replay_conflict(fixture: &Fixture) {
         period_start: None,
         period_end: None,
     };
+    let grant_for = |reference: &str, account_id: &str, amount: i64| CreditGrantPayload {
+        reference: reference.to_owned(),
+        account_id: account_id.to_owned(),
+        amount_microdollars: amount,
+        purpose: "topup".to_owned(),
+        plan_id: None,
+        period_start: None,
+        period_end: None,
+    };
     let ceiling = 10_000_000;
 
     let replay_a = payments::apply_credit_grant(database, grant("rail-replay", 1_000_000), ceiling);
@@ -908,6 +1050,89 @@ async fn credit_replay_conflict(fixture: &Fixture) {
         1
     );
 
+    let cross_account_a = payments::apply_credit_grant(
+        database,
+        grant_for("rail-account-purpose", "concurrency-member", 1_000_000),
+        ceiling,
+    );
+    let cross_account_b = payments::apply_credit_grant(
+        database,
+        grant_for("rail-account-purpose", "concurrency-member-b", 1_000_000),
+        ceiling,
+    );
+    let (cross_account_a, cross_account_b) = tokio::join!(cross_account_a, cross_account_b);
+    assert!(matches!(cross_account_a, Ok(GrantOutcome::Applied { .. })));
+    assert!(matches!(cross_account_b, Ok(GrantOutcome::Applied { .. })));
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member").await,
+        2_000_000
+    );
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member-b").await,
+        1_000_000
+    );
+
+    database
+        .sql_call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars)
+                 VALUES ('concurrency-plan-paid', 'Paid concurrency plan', 2000000, 5000000)",
+                sql::params![],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("paid replay plan inserts");
+    let plan_grant = |account_id: &str| CreditGrantPayload {
+        reference: "rail-account-purpose".to_owned(),
+        account_id: account_id.to_owned(),
+        amount_microdollars: 2_000_000,
+        purpose: "plan".to_owned(),
+        plan_id: Some("concurrency-plan-paid".to_owned()),
+        period_start: Some("2026-01-01 00:00:00".to_owned()),
+        period_end: Some("2999-01-01 00:00:00".to_owned()),
+    };
+    let plan_a = payments::apply_credit_grant(database, plan_grant("concurrency-member"), ceiling);
+    let plan_b =
+        payments::apply_credit_grant(database, plan_grant("concurrency-member-b"), ceiling);
+    let (plan_a, plan_b) = tokio::join!(plan_a, plan_b);
+    assert!(matches!(plan_a, Ok(GrantOutcome::Applied { .. })));
+    assert!(matches!(plan_b, Ok(GrantOutcome::Applied { .. })));
+    assert_eq!(
+        payments::apply_credit_grant(database, plan_grant("concurrency-member"), ceiling)
+            .await
+            .expect("same-account plan replay succeeds"),
+        GrantOutcome::Replayed
+    );
+    let scoped_rows = database
+        .sql_call(|connection| {
+            Ok((
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_ledger_postings
+                     WHERE source_kind = 'payment' AND source_id = 'rail-account-purpose'
+                       AND bucket = 'prepaid' AND kind = 'topup'",
+                    sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_ledger_postings
+                     WHERE source_kind = 'payment' AND source_id = 'rail-account-purpose'
+                       AND bucket = 'plan_allowance' AND kind = 'grant'",
+                    sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_plan_periods
+                     WHERE rail_reference = 'rail-account-purpose'",
+                    sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )?,
+            ))
+        })
+        .await
+        .expect("account and purpose replay rows read");
+    assert_eq!(scoped_rows, (2, 2, 2));
+
     let conflict_a =
         payments::apply_credit_grant(database, grant("rail-conflict", 2_000_000), ceiling);
     let conflict_b =
@@ -933,7 +1158,7 @@ async fn credit_replay_conflict(fixture: &Fixture) {
     assert_eq!(conflicts, 1, "the competing amount conflicts");
     assert_eq!(
         balance_prepaid(database, "concurrency-member").await,
-        1_000_000 + applied_amount
+        2_000_000 + applied_amount
     );
     let (postings, amount): (i64, i64) = database
         .sql_call(|connection| {
@@ -955,7 +1180,7 @@ async fn credit_replay_conflict(fixture: &Fixture) {
             "action = 'billing_credit_grant'"
         )
         .await,
-        2
+        4
     );
     assert_reconciled(database).await;
 }
@@ -1424,6 +1649,60 @@ async fn generated_ids(fixture: &Fixture) {
     assert_eq!(counts, (8, 8, 8, 8, 8));
 }
 
+async fn checked_locking_primitives(fixture: &Fixture) {
+    // UniqueConstraint: this request insert executes through its catalogued command.
+    let requests = RequestRepository::new(&fixture.database);
+    let request_id = requests
+        .create_pending(
+            1,
+            "model-a".to_owned(),
+            "openai".to_owned(),
+            "provider-a".to_owned(),
+            "checked-lock-witness-row".to_owned(),
+            false,
+        )
+        .await
+        .expect("checked unique-constraint request insert succeeds");
+
+    // RowLock: the checked conditional terminal update must observe its row.
+    assert!(
+        requests
+            .complete(request_id, "completed".to_owned(), 0, 0, 0)
+            .await
+            .expect("checked row-lock request completion succeeds"),
+        "pending request transitions once"
+    );
+
+    // OptimisticVersion: the tariff writer compares and advances its revision.
+    let revision = tariff::set_path(
+        &fixture.database,
+        TariffPrice {
+            provider_id: "provider-a".to_owned(),
+            model_id: "model-a".to_owned(),
+            input_price: 1,
+            output_price: 1,
+            cache_read_price: 0,
+            cache_write_price: 0,
+            free: false,
+        },
+        "concurrency-admin",
+    )
+    .await
+    .expect("checked optimistic tariff revision advances");
+    assert!(revision > 0);
+
+    // SerializedTransaction: the named command is wrapped in SERIALIZABLE and
+    // its execution trace is checked before commit.
+    let value = fixture
+        .database
+        .sql_transaction_by_name("coordination.login_allowed", |connection| {
+            connection.query_row("SELECT 1", sql::params![], |row| row.get::<_, i64>(0))
+        })
+        .await
+        .expect("checked serializable transaction succeeds");
+    assert_eq!(value, 1);
+}
+
 async fn transaction_cancellation(fixture: &Fixture) {
     let database = Database::open(DatabaseConfig {
         backend: DatabaseBackend::Postgres,
@@ -1446,7 +1725,11 @@ async fn transaction_cancellation(fixture: &Fixture) {
         Ok(())
     };
     let task_database = database.clone();
-    let task = tokio::spawn(async move { task_database.sql_transaction(operation).await });
+    let task = tokio::spawn(async move {
+        task_database
+            .sql_transaction_by_name("coordination.login_allowed", operation)
+            .await
+    });
     let xid = timeout(BOUNDED_WAIT, entered_rx)
         .await
         .expect("transaction operation reaches its barrier")

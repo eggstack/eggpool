@@ -86,7 +86,8 @@ mod check_config_tests {
         )
         .expect("config fixture writes");
 
-        let secret_url = "postgresql://check_config_user:secret-url-sentinel@db.invalid/eggpool";
+        let secret_url =
+            "postgresql://check_config_user:secret-url-sentinel@db.invalid/eggpool?sslmode=require";
         let valid = check_config(&path, &env_name, Some(secret_url));
         assert!(
             valid.status.success(),
@@ -127,6 +128,73 @@ mod check_config_tests {
             assert!(stderr.contains(&env_name), "{stderr}");
             assert!(!stderr.contains("secret-invalid-url-sentinel"), "{stderr}");
             assert!(!stderr.contains("secret-url-sentinel"), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn check_config_refuses_tcp_plaintext_modes_and_accepts_unix_socket_disable() {
+        let env_name = format!(
+            "EGGPOOL_TEST_CHECK_CONFIG_TLS_{}_{}",
+            std::process::id(),
+            NEXT_ENV.fetch_add(1, Ordering::Relaxed)
+        );
+        let directory = tempdir().expect("temporary check-config directory");
+        let path = directory.path().join("config.toml");
+        let mut config = Config::default();
+        config.database.backend = DatabaseBackend::Postgres;
+        config.database.url_env = Some(env_name.clone());
+        std::fs::write(
+            &path,
+            toml::to_string(&config).expect("PostgreSQL config serializes"),
+        )
+        .expect("config fixture writes");
+
+        for url in [
+            "postgresql://plaintext-user:plaintext-secret@plaintext-host.invalid/eggpool",
+            "postgresql://plaintext-user:plaintext-secret@plaintext-host.invalid/eggpool?sslmode=disable",
+            "postgresql://plaintext-user:plaintext-secret@plaintext-host.invalid/eggpool?sslmode=prefer",
+        ] {
+            let output = check_config(&path, &env_name, Some(url));
+            assert!(!output.status.success(), "{url} must be refused");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(&env_name), "{stderr}");
+            assert!(stderr.contains("sslmode=require"), "{stderr}");
+            for marker in [
+                "plaintext-user",
+                "plaintext-secret",
+                "plaintext-host.invalid",
+                "postgresql://",
+            ] {
+                assert!(!stderr.contains(marker), "{stderr}");
+            }
+        }
+
+        let unix = check_config(
+            &path,
+            &env_name,
+            Some(
+                "postgresql://socket-user:socket-secret@%2Fvar%2Frun%2Fpostgresql/eggpool?sslmode=disable",
+            ),
+        );
+        assert!(
+            unix.status.success(),
+            "Unix-socket sslmode=disable failed: {}",
+            String::from_utf8_lossy(&unix.stderr)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            let mut command = Command::new(env!("CARGO_BIN_EXE_eggpool"));
+            command.arg("--config").arg(&path).arg("check-config");
+            command.env(&env_name, OsString::from_vec(vec![0xff]));
+            let output = command.output().expect("check-config subprocess runs");
+            assert!(!output.status.success(), "non-Unicode env value must fail");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("not valid Unicode"), "{stderr}");
+            assert!(stderr.contains(&env_name), "{stderr}");
         }
     }
 }

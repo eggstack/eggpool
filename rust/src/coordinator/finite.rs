@@ -14,7 +14,6 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde_json::json;
 use thiserror::Error;
-use tokio::runtime::Handle;
 
 use crate::{
     accounts::CredentialStore,
@@ -36,8 +35,7 @@ use super::{
     FinalizationError, FinalizationIdentity, FinalizationOutcome, FinalizationResult,
     FinalizationSupervisor, PostCommitInterruption, PublicationError, PublicationInput,
     PublicationOutcome, PublicationService, PublishedAttempt, RetryPolicy,
-    RuntimePublicationReceipt, WireResolver, budget_proof_for_claim, release_claim,
-    retry_after_from_headers,
+    RuntimePublicationReceipt, WireResolver, budget_proof_for_claim, retry_after_from_headers,
 };
 
 const MAX_CLIENT_ERROR_BYTES: usize = 512;
@@ -2750,25 +2748,6 @@ impl Drop for PendingFinalization {
         let Some(parts) = self.parts.take() else {
             return;
         };
-        let supervisor = parts.supervisor;
-        let Ok(handle) = Handle::try_current() else {
-            // `register` spawns its worker, so it cannot run here. The
-            // attempt row is already durable, which means the startup
-            // reconciler converges this request; losing it must not be
-            // silent, and it must not be reported as a clean drop. Local
-            // ownership is not durable, so the claim is released here
-            // instead of being dropped with the unreconciled command.
-            tracing::error!(
-                "pending finalization could not register outside a runtime context; \
-                 the durable attempt remains for startup reconciliation"
-            );
-            if let Err(error) = release_claim(parts.claim.as_ref()) {
-                tracing::error!(
-                    "dropped pending finalization could not release its selection claim: {error}"
-                );
-            }
-            return;
-        };
         let mut data = parts.data;
         data.outcome = FinalizationOutcome::Interrupted;
         data.error_class = Some("CoordinatorInterrupted".into());
@@ -2779,23 +2758,12 @@ impl Drop for PendingFinalization {
             data,
             claim: parts.claim,
         };
-        handle.spawn(async move {
-            match supervisor.register(command).await {
-                Ok(finalization) => {
-                    let _ = finalization.wait().await;
-                }
-                Err(error) => {
-                    // The durable attempt is already retained, so the
-                    // startup reconciler converges it; the outcome is
-                    // stated and never described as lost.
-                    tracing::error!(
-                        class = error.class(),
-                        "dropped pending finalization did not register on the live \
-                         instance; the durable request remains for reconciliation"
-                    );
-                }
-            }
-        });
+        if let Err(error) = parts.supervisor.retain(command) {
+            tracing::error!(
+                class = error.class(),
+                "dropped pending finalization was refused; its durable attempt remains for reconciliation"
+            );
+        }
     }
 }
 

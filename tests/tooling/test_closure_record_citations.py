@@ -8,8 +8,9 @@ uses repository-resolvable evidence and the documented template vocabulary.
 
 The records covered are the public deployment closure records from milestone 35
 through milestone 59, plus the records written by the routing-selection M010,
-request-admission-wire M011 and M012, coordinator-lifecycle M001, dashboard M015,
-operations-cli M004, and planning-governance M003 corrective milestones, so a
+request-admission-wire M011 and M012, public-production M013–M016,
+coordinator-lifecycle M001, dashboard M015, operations-cli M004, and
+planning-governance M003 corrective milestones, so a
 record written by a later corrective milestone is held to the same rules as the
 ones it corrects.
 
@@ -39,6 +40,10 @@ CLOSURE_RECORDS = tuple(
     ROOT / "plans/closure/request-admission-wire" / "011-status.md",
     ROOT / "plans/closure/coordinator-lifecycle" / "001-status.md",
     ROOT / "plans/closure/request-admission-wire" / "012-status.md",
+    ROOT / "plans/closure/public-production" / "013-status.md",
+    ROOT / "plans/closure/public-production" / "014-status.md",
+    ROOT / "plans/closure/public-production" / "015-status.md",
+    ROOT / "plans/closure/public-production" / "016-status.md",
     ROOT / "plans/closure/dashboard" / "015-status.md",
     ROOT / "plans/closure/operations-cli" / "004-status.md",
     ROOT / "plans/closure/planning-governance" / "003-status.md",

@@ -26,7 +26,7 @@ use eggpool::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy_bidirectional},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     process::{Child, Command},
     sync::{Semaphore, watch},
     task::{JoinHandle, JoinSet},
@@ -50,6 +50,7 @@ struct ConfigOptions {
     max_request_body_bytes: Option<u64>,
     hard_quota: bool,
     declared_public: bool,
+    catalog_refresh_interval_s: Option<u64>,
 }
 
 struct Cluster {
@@ -67,16 +68,12 @@ struct Cluster {
 
 impl Cluster {
     async fn new(test_name: &str, config_options: ConfigOptions) -> Option<Self> {
-        let base_url = match env::var(POSTGRES_URL_ENV) {
-            Ok(url) if !url.trim().is_empty() => url,
-            _ if env::var_os("CI").is_some() => {
-                panic!("{test_name}: CI must set {POSTGRES_URL_ENV}");
-            }
-            _ => {
-                eprintln!("skipping {test_name}: {POSTGRES_URL_ENV} is unset or empty");
-                return None;
-            }
-        };
+        let base_url = env::var(POSTGRES_URL_ENV)
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| {
+                panic!("{test_name}: {POSTGRES_URL_ENV} must be set and non-empty to run the PostgreSQL multi-instance test")
+            });
         let admin = Database::open(DatabaseConfig {
             backend: DatabaseBackend::Postgres,
             url_env: Some(POSTGRES_URL_ENV.into()),
@@ -555,6 +552,10 @@ fn node_config(port: u16, provider: SocketAddr, url_env: &str, options: ConfigOp
         .max_request_body_bytes
         .map(|limit| format!("max_request_body_bytes = {limit}\n"))
         .unwrap_or_default();
+    let refresh_interval = options
+        .catalog_refresh_interval_s
+        .map(|interval| format!("refresh_interval_s = {interval}\n"))
+        .unwrap_or_default();
     let capacity = if options.declared_public {
         "capacity = \"public\"\n"
     } else {
@@ -566,7 +567,7 @@ fn node_config(port: u16, provider: SocketAddr, url_env: &str, options: ConfigOp
         ""
     };
     let mut config = format!(
-        "[deployment]\nprofile = \"public-invited\"\n{capacity}\n[cluster]\nmode = \"multi\"\n\n[database]\nbackend = \"postgres\"\nurl_env = {url_env:?}\npool_max_connections = 8\n\n[server]\nhost = \"127.0.0.1\"\nport = {port}\napi_key = {SERVER_KEY:?}\n{body_limit}\n[registration]\nenabled = true\nverification_required = false\ninvitations_enabled = false\nbase_url = \"http://127.0.0.1:{port}\"\n\n[models]\nstartup_refresh = false\n\n[metrics]\ncleanup_interval_s = 1\n\n[providers.provider-a]\nid = \"provider-a\"\nbase_url = \"http://{provider}/v1\"\nprotocols = [\"openai\"]\nmax_connections = 64\npool_timeout_s = 10.0\n\n[providers.provider-a.auth]\nmode = \"none\"\n\n[[providers.provider-a.accounts]]\nname = \"account-a\"\nenabled = true\nweight = 1.0\n\n[[providers.provider-a.static_models]]\nid = \"model-a\"\nprotocol = \"openai\"\nmax_context_tokens = 4096\nmax_input_tokens = 4096\nmax_output_tokens = 64\n\n[[providers.provider-a.static_models]]\nid = \"hold-model\"\nprotocol = \"openai\"\nmax_context_tokens = 4096\nmax_input_tokens = 4096\nmax_output_tokens = 64\n"
+        "[deployment]\nprofile = \"public-invited\"\n{capacity}\n[cluster]\nmode = \"multi\"\n\n[database]\nbackend = \"postgres\"\nurl_env = {url_env:?}\npool_max_connections = 8\n\n[server]\nhost = \"127.0.0.1\"\nport = {port}\napi_key = {SERVER_KEY:?}\n{body_limit}\n[registration]\nenabled = true\nverification_required = false\ninvitations_enabled = false\nbase_url = \"http://127.0.0.1:{port}\"\n\n[models]\nstartup_refresh = false\n{refresh_interval}\n[metrics]\ncleanup_interval_s = 1\n\n[providers.provider-a]\nid = \"provider-a\"\nbase_url = \"http://{provider}/v1\"\nprotocols = [\"openai\"]\nmax_connections = 64\npool_timeout_s = 10.0\n\n[providers.provider-a.auth]\nmode = \"none\"\n\n[[providers.provider-a.accounts]]\nname = \"account-a\"\nenabled = true\nweight = 1.0\n\n[[providers.provider-a.static_models]]\nid = \"model-a\"\nprotocol = \"openai\"\nmax_context_tokens = 4096\nmax_input_tokens = 4096\nmax_output_tokens = 64\n\n[[providers.provider-a.static_models]]\nid = \"hold-model\"\nprotocol = \"openai\"\nmax_context_tokens = 4096\nmax_input_tokens = 4096\nmax_output_tokens = 64\n"
     );
     if let (Some(per_principal), Some(global)) = (options.per_principal_rate, options.global_rate) {
         config.push_str(&format!(
@@ -812,8 +813,10 @@ async fn request(address: SocketAddr, request: HttpRequest<'_>) -> Result<HttpRe
         // while the request body is still being written; the failed write
         // does not discard the response, so still read and parse it.
         let _ = stream.write_all(request.body).await;
+        // The peer may answer early and reset while request bytes are
+        // still in flight; the bytes already read still hold the response.
         let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await.map_err(|_| ())?;
+        let _ = stream.read_to_end(&mut bytes).await;
         parse_http_response(bytes)
     })
     .await
@@ -959,11 +962,21 @@ async fn provider_arrivals(provider: &ProviderFixture, count: usize) {
     .await;
 }
 
+#[derive(Clone)]
+struct CatalogHold {
+    arrivals: Arc<AtomicUsize>,
+    hold_first: Arc<AtomicBool>,
+    hold_second: Arc<AtomicBool>,
+    first_gate: Arc<Semaphore>,
+    second_gate: Arc<Semaphore>,
+}
+
 struct ProviderFixture {
     address: SocketAddr,
     arrivals: Arc<AtomicUsize>,
     hold_enabled: Arc<AtomicBool>,
     hold_gate: Arc<Semaphore>,
+    catalog: CatalogHold,
     task: Option<JoinHandle<()>>,
 }
 
@@ -978,9 +991,17 @@ impl ProviderFixture {
         let arrivals = Arc::new(AtomicUsize::new(0));
         let hold_enabled = Arc::new(AtomicBool::new(false));
         let hold_gate = Arc::new(Semaphore::new(0));
+        let catalog = CatalogHold {
+            arrivals: Arc::new(AtomicUsize::new(0)),
+            hold_first: Arc::new(AtomicBool::new(false)),
+            hold_second: Arc::new(AtomicBool::new(false)),
+            first_gate: Arc::new(Semaphore::new(0)),
+            second_gate: Arc::new(Semaphore::new(0)),
+        };
         let task_arrivals = Arc::clone(&arrivals);
         let task_hold = Arc::clone(&hold_enabled);
         let task_gate = Arc::clone(&hold_gate);
+        let task_catalog = catalog.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -990,8 +1011,9 @@ impl ProviderFixture {
                         let arrivals = Arc::clone(&task_arrivals);
                         let hold = Arc::clone(&task_hold);
                         let gate = Arc::clone(&task_gate);
+                        let catalog = task_catalog.clone();
                         connections.spawn(async move {
-                            serve_provider_connection(stream, arrivals, hold, gate).await;
+                            serve_provider_connection(stream, arrivals, hold, gate, catalog).await;
                         });
                     }
                     joined = connections.join_next(), if !connections.is_empty() => {
@@ -1005,6 +1027,7 @@ impl ProviderFixture {
             arrivals,
             hold_enabled,
             hold_gate,
+            catalog,
             task: Some(task),
         }
     }
@@ -1015,6 +1038,26 @@ impl ProviderFixture {
 
     fn hold(&self) {
         self.hold_enabled.store(true, Ordering::SeqCst);
+    }
+
+    fn catalog_arrivals(&self) -> usize {
+        self.catalog.arrivals.load(Ordering::SeqCst)
+    }
+
+    fn hold_first_catalog(&self) {
+        self.catalog.hold_first.store(true, Ordering::SeqCst);
+    }
+
+    fn hold_second_catalog(&self) {
+        self.catalog.hold_second.store(true, Ordering::SeqCst);
+    }
+
+    fn release_first_catalog(&self) {
+        self.catalog.first_gate.add_permits(1);
+    }
+
+    fn release_second_catalog(&self) {
+        self.catalog.second_gate.add_permits(1);
     }
 
     fn release_held(&self) {
@@ -1047,10 +1090,43 @@ async fn serve_provider_connection(
     arrivals: Arc<AtomicUsize>,
     hold_enabled: Arc<AtomicBool>,
     hold_gate: Arc<Semaphore>,
+    catalog: CatalogHold,
 ) {
-    let Some(body) = read_provider_body(&mut stream).await else {
+    let Some((path, body)) = read_provider_request(&mut stream).await else {
         return;
     };
+    if path.ends_with("/models") {
+        let request_number = catalog.arrivals.fetch_add(1, Ordering::SeqCst) + 1;
+        if request_number == 1 && catalog.hold_first.load(Ordering::SeqCst) {
+            let Ok(permit) = catalog.first_gate.acquire().await else {
+                return;
+            };
+            permit.forget();
+        } else if request_number == 2 && catalog.hold_second.load(Ordering::SeqCst) {
+            let Ok(permit) = catalog.second_gate.acquire().await else {
+                return;
+            };
+            permit.forget();
+        }
+        let model_id = if request_number == 1 {
+            "stale-model"
+        } else {
+            "current-model"
+        };
+        let response = json!({
+            "object": "list",
+            "data": [{"id": model_id, "object": "model", "protocol": "openai"}]
+        })
+        .to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            response.len()
+        );
+        if stream.write_all(head.as_bytes()).await.is_ok() {
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+        return;
+    }
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return;
     };
@@ -1109,7 +1185,7 @@ async fn serve_provider_connection(
     }
 }
 
-async fn read_provider_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
+async fn read_provider_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     timeout(Duration::from_secs(60), async {
         let mut bytes = Vec::new();
         let header_end = loop {
@@ -1124,11 +1200,13 @@ async fn read_provider_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
             bytes.extend_from_slice(&chunk[..read]);
         };
         let head = String::from_utf8_lossy(&bytes[..header_end]);
+        let path = head.lines().next()?.split_whitespace().nth(1)?.to_owned();
         let content_length = head
             .lines()
             .filter_map(|line| line.split_once(':'))
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.trim().parse::<usize>().ok())?;
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         let body_start = header_end + 4;
         while bytes.len() - body_start < content_length {
             let mut chunk = [0_u8; 16 * 1024];
@@ -1138,12 +1216,16 @@ async fn read_provider_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
             }
             bytes.extend_from_slice(&chunk[..read]);
         }
-        Some(bytes[body_start..body_start + content_length].to_vec())
+        Some((
+            path,
+            bytes[body_start..body_start + content_length].to_vec(),
+        ))
     })
     .await
     .ok()?
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn two_nodes_serve_inference_and_sse_over_one_postgres_schema() {
     let Some(mut cluster) = Cluster::new(
@@ -1304,6 +1386,7 @@ async fn two_nodes_serve_inference_and_sse_over_one_postgres_schema() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn shared_admission_fairness_is_enforced_across_nodes() {
     let Some(mut cluster) = Cluster::new(
@@ -1377,6 +1460,7 @@ async fn shared_admission_fairness_is_enforced_across_nodes() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn shared_global_admission_fairness_is_enforced_across_nodes() {
     let Some(mut cluster) = Cluster::new(
@@ -1473,6 +1557,7 @@ async fn shared_global_admission_fairness_is_enforced_across_nodes() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn shared_public_raw_body_budget_is_enforced_across_nodes() {
     let Some(mut cluster) = Cluster::new(
@@ -1575,6 +1660,7 @@ async fn shared_public_raw_body_budget_is_enforced_across_nodes() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn shared_hard_quota_reservation_refuses_other_node_and_reclaims() {
     let Some(mut cluster) = Cluster::new(
@@ -1727,6 +1813,7 @@ async fn shared_hard_quota_reservation_refuses_other_node_and_reclaims() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn shared_member_token_rate_is_enforced_across_nodes() {
     let Some(mut cluster) = Cluster::new(
@@ -1897,6 +1984,7 @@ async fn shared_member_token_rate_is_enforced_across_nodes() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn shared_login_failure_throttle_refuses_other_node() {
     let Some(mut cluster) = Cluster::new(
@@ -1963,6 +2051,7 @@ async fn shared_login_failure_throttle_refuses_other_node() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn cross_node_browser_session_and_admin_csrf() {
     let Some(mut cluster) = Cluster::new(
@@ -2069,6 +2158,7 @@ async fn cross_node_browser_session_and_admin_csrf() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn shared_registration_throttle_refuses_other_node() {
     let Some(mut cluster) = Cluster::new(
@@ -2176,6 +2266,7 @@ async fn shared_registration_throttle_refuses_other_node() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn db_outage_fails_closed_and_recovers_without_sqlite_fallback() {
     let Some(mut cluster) = Cluster::new(
@@ -2275,6 +2366,175 @@ async fn db_outage_fails_closed_and_recovers_without_sqlite_fallback() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn leader_lease_loss_during_callback_fences_the_stale_effect() {
+    let Some(mut cluster) = Cluster::new(
+        "leader_lease_loss_during_callback_fences_the_stale_effect",
+        ConfigOptions {
+            catalog_refresh_interval_s: Some(1),
+            ..ConfigOptions::default()
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(2);
+    cluster.provider.hold_first_catalog();
+    cluster.provider.hold_second_catalog();
+
+    let node_a_id = cluster.start_node(0).await;
+    let node_a_lease = wait_for(
+        Duration::from_secs(30),
+        "node A catalog callback reaches the held provider response under a live epoch",
+        || async {
+            let lease = cluster.lease("leader", "catalog_refresh").await;
+            (cluster.provider.catalog_arrivals() >= 1
+                && lease.holder_id == node_a_id
+                && lease.expires_at > current_epoch_seconds())
+            .then_some(lease)
+        },
+    )
+    .await;
+    assert!(
+        node_a_lease.fencing_epoch > 0,
+        "node A callback has a leader epoch"
+    );
+
+    let node_b_id = cluster.start_node(1).await;
+    assert_ne!(
+        node_a_id, node_b_id,
+        "two processes register distinct identities"
+    );
+    let expire_query = format!(
+        "UPDATE {}.coordination_leases
+         SET expires_at = EXTRACT(EPOCH FROM clock_timestamp()) - 1
+         WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh'
+           AND holder_id = ?1 AND fencing_epoch = ?2",
+        cluster.schema
+    );
+    let expired_holder = node_a_id.clone();
+    let expired_epoch = node_a_lease.fencing_epoch;
+    let changed = cluster
+        .admin
+        .sql_call(move |connection| {
+            connection.execute(&expire_query, sql::params![expired_holder, expired_epoch])
+        })
+        .await
+        .expect("node A catalog lease is expired using database time");
+    assert_eq!(changed, 1, "the held callback's exact lease row is expired");
+
+    let node_b_lease = wait_for(
+        Duration::from_secs(30),
+        "node B acquires a higher catalog epoch and reaches the provider",
+        || async {
+            let lease = cluster.lease("leader", "catalog_refresh").await;
+            (lease.holder_id == node_b_id
+                && lease.fencing_epoch > node_a_lease.fencing_epoch
+                && lease.expires_at > current_epoch_seconds()
+                && cluster.provider.catalog_arrivals() >= 2)
+                .then_some(lease)
+        },
+    )
+    .await;
+    assert!(
+        node_b_lease.fencing_epoch > node_a_lease.fencing_epoch,
+        "node B owns the next fencing epoch"
+    );
+
+    // Node B is held inside its catalog callback with the higher epoch, so the
+    // leader row is observable until the response is released below.
+    cluster.provider.release_second_catalog();
+    let fresh_model_query = format!(
+        "SELECT COUNT(*) FROM {}.models WHERE model_id = ?1",
+        cluster.schema
+    );
+    let database = cluster.admin.clone();
+    let query = fresh_model_query.clone();
+    wait_for(
+        Duration::from_secs(30),
+        "node B commits its model while node A is still held at provider I/O",
+        move || {
+            let database = database.clone();
+            let query = query.clone();
+            async move {
+                let count = database
+                    .sql_call(move |connection| {
+                        connection.query_row(&query, sql::params!["current-model"], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                    })
+                    .await
+                    .ok()?;
+                (count == 1).then_some(())
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        cluster
+            .count_text(fresh_model_query.clone(), "stale-model".to_owned())
+            .await,
+        0,
+        "the stale callback has not written before it leaves provider I/O"
+    );
+    assert_eq!(
+        cluster
+            .count_text(fresh_model_query.clone(), "current-model".to_owned())
+            .await,
+        1,
+        "node B's fenced catalog effect commits exactly once while node A is held"
+    );
+
+    // The first catalog response belongs to node A. Resuming it exercises the
+    // actual global callback's stale transactional write, not a post-callback
+    // lease check or an artificial lease mutation inside the provider handler.
+    cluster.provider.release_first_catalog();
+    let node_a_address = cluster.node_addr(0);
+    wait_for(
+        Duration::from_secs(30),
+        "node A callback finishes with the stale effect fenced out",
+        move || async move {
+            let mut status_request = HttpRequest::get("/api/stats/runtime");
+            status_request.bearer = Some(SERVER_KEY);
+            let response = request(node_a_address, status_request).await.ok()?;
+            if response.status != 200 {
+                return None;
+            }
+            let value = serde_json::from_slice::<Value>(&response.body).ok()?;
+            let tasks = value.get("background_tasks")?.as_array()?;
+            let task = tasks
+                .iter()
+                .find(|task| task.get("name").and_then(Value::as_str) == Some("catalog_refresh"))?;
+            let finished = task.get("in_tick").and_then(Value::as_bool) == Some(false);
+            let outcome = task.get("last_outcome").and_then(Value::as_str);
+            let ticks = task
+                .get("tick_count")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            (finished && outcome == Some("error") && ticks > 0).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        cluster
+            .count_text(fresh_model_query.clone(), "stale-model".to_owned())
+            .await,
+        0,
+        "node A's stale catalog row is absent after its callback completes"
+    );
+    assert_eq!(
+        cluster
+            .count_text(fresh_model_query, "current-model".to_owned())
+            .await,
+        1,
+        "node B's durable model row remains singular after stale completion"
+    );
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn node_kill_expires_node_lease_reclaims_quota_and_fails_over_leader() {
     let Some(mut cluster) = Cluster::new(
@@ -2463,8 +2723,10 @@ async fn node_kill_expires_node_lease_reclaims_quota_and_fails_over_leader() {
     .await
     .expect("survivor request responds");
     assert_eq!(
-        survivor_response.status, 200,
-        "reclaimed quota permit allows the survivor"
+        survivor_response.status,
+        200,
+        "reclaimed quota permit allows the survivor: {}",
+        survivor_response.text()
     );
     let admin = cluster.admin.clone();
     let schema = cluster.schema.clone();
@@ -2560,6 +2822,7 @@ async fn node_kill_expires_node_lease_reclaims_quota_and_fails_over_leader() {
     cluster.shutdown().await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test]
 async fn member_personal_upstream_self_service_refuses_in_multi_mode() {
     let Some(mut cluster) = Cluster::new(
@@ -2710,6 +2973,312 @@ async fn member_personal_upstream_self_service_refuses_in_multi_mode() {
         0,
         "refused request creates no personal-upstream binding"
     );
+
+    let remove_body = form(&[
+        ("provider", "openai"),
+        ("name", "operator-seeded"),
+        ("csrf", &csrf),
+    ]);
+    let refused_remove = request(
+        address,
+        HttpRequest {
+            cookie: Some(&cookies),
+            origin: Some(&origin),
+            referer: Some(&format!("{origin}/my-account/upstreams")),
+            ..HttpRequest::form("/my-account/upstreams/remove", remove_body.as_bytes())
+        },
+    )
+    .await
+    .expect("multi-mode member removal response arrives");
+    assert_eq!(
+        refused_remove.status, 409,
+        "multi-mode member removal is refused before binding lookup"
+    );
+    assert!(
+        refused_remove.text().contains("Personal upstream mutation is unavailable in multi-instance mode; configuration is operator-owned."),
+        "remove response identifies the operator-owned configuration boundary"
+    );
+    assert_eq!(
+        fs::read(&node.config_path).expect("node config remains readable after refusal"),
+        config_before
+    );
+    assert_eq!(
+        fs::read(&env_path).ok(),
+        env_before,
+        "member removal refusal leaves the environment file unchanged"
+    );
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn multi_mode_operator_upstream_http_and_cli_mutations_remain_available() {
+    let Some(mut cluster) = Cluster::new(
+        "multi_mode_operator_upstream_http_and_cli_mutations_remain_available",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(1);
+    cluster.start_nodes().await;
+    cluster.bootstrap_admin(0).await;
+    cluster
+        .run_cli(
+            0,
+            &[
+                "users",
+                "policy",
+                "create",
+                "member-allow",
+                "Member allow",
+                "allow",
+            ],
+            None,
+        )
+        .await;
+    cluster
+        .run_cli(
+            0,
+            &[
+                "users",
+                "add",
+                "alice",
+                "--password-stdin",
+                "--profile-id",
+                "member-allow",
+            ],
+            Some(MEMBER_PASSWORD),
+        )
+        .await;
+
+    let schema = cluster.schema.clone();
+    let user_id = cluster
+        .admin
+        .sql_call(move |connection| {
+            let query = format!("SELECT id FROM {schema}.users WHERE username = ?1");
+            connection.query_row(&query, sql::params!["alice"], |row| row.get::<_, String>(0))
+        })
+        .await
+        .expect("member id is readable for the administrator form");
+    let address = cluster.node_addr(0);
+    let origin = same_origin(address);
+    let login_body = form(&[("username", "admin"), ("password", ADMIN_PASSWORD)]);
+    let login = request(
+        address,
+        HttpRequest {
+            origin: Some(&origin),
+            referer: Some(&format!("{origin}/login")),
+            ..HttpRequest::form("/login", login_body.as_bytes())
+        },
+    )
+    .await
+    .expect("administrator login responds");
+    assert_eq!(login.status, 303, "administrator session is issued");
+    let (session, csrf) = both_session_cookies(&login);
+    let cookies = cookie_pair(&session, &csrf);
+    let node = &cluster.nodes[0];
+    let env_path = node
+        .config_path
+        .parent()
+        .expect("config parent exists")
+        .join(".env");
+
+    let http_secret = "sk-multi-http-upstream-secret-0001";
+    let http_add_body = form(&[
+        ("user_id", &user_id),
+        ("provider", "opencode-go"),
+        ("name", "http-multi"),
+        ("secret", http_secret),
+        ("csrf", &csrf),
+    ]);
+    let http_added = request(
+        address,
+        HttpRequest {
+            cookie: Some(&cookies),
+            origin: Some(&origin),
+            referer: Some(&format!("{origin}/users")),
+            ..HttpRequest::form("/admin/users/upstream/add", http_add_body.as_bytes())
+        },
+    )
+    .await
+    .expect("multi-mode administrator add response arrives");
+    assert_eq!(
+        http_added.status,
+        303,
+        "administrator HTTP add succeeds: {}",
+        http_added.text()
+    );
+    assert_eq!(
+        cluster
+            .count_text(
+                format!(
+                    "SELECT COUNT(*) FROM {}.personal_upstream_bindings WHERE account_name = ?1",
+                    cluster.schema
+                ),
+                "http-multi".into(),
+            )
+            .await,
+        1,
+        "administrator HTTP add records the binding"
+    );
+    assert!(
+        fs::read_to_string(&node.config_path)
+            .expect("node config remains readable after admin add")
+            .contains("http-multi"),
+        "administrator HTTP add publishes the config entry"
+    );
+    assert!(
+        fs::read_to_string(&env_path)
+            .expect("operator environment file exists after admin add")
+            .contains(http_secret),
+        "administrator HTTP add publishes the secret to the operator env file"
+    );
+
+    let http_remove_body = form(&[
+        ("user_id", &user_id),
+        ("provider", "opencode-go"),
+        ("name", "http-multi"),
+        ("csrf", &csrf),
+    ]);
+    let http_removed = request(
+        address,
+        HttpRequest {
+            cookie: Some(&cookies),
+            origin: Some(&origin),
+            referer: Some(&format!("{origin}/users")),
+            ..HttpRequest::form("/admin/users/upstream/remove", http_remove_body.as_bytes())
+        },
+    )
+    .await
+    .expect("multi-mode administrator remove response arrives");
+    assert_eq!(
+        http_removed.status, 303,
+        "administrator HTTP remove succeeds"
+    );
+    assert_eq!(
+        cluster
+            .count_text(
+                format!(
+                    "SELECT COUNT(*) FROM {}.personal_upstream_bindings WHERE account_name = ?1",
+                    cluster.schema
+                ),
+                "http-multi".into(),
+            )
+            .await,
+        0,
+        "administrator HTTP remove withdraws the binding"
+    );
+    assert!(
+        !fs::read_to_string(&node.config_path)
+            .expect("node config remains readable after admin remove")
+            .contains("http-multi"),
+        "administrator HTTP remove withdraws the config entry"
+    );
+    assert!(
+        !fs::read_to_string(&env_path)
+            .unwrap_or_default()
+            .contains(http_secret),
+        "administrator HTTP remove withdraws the operator secret"
+    );
+
+    let cli_secret = "sk-multi-cli-upstream-secret-0001";
+    let cli_added = cluster
+        .run_cli(
+            0,
+            &[
+                "users",
+                "upstream",
+                "add",
+                "alice",
+                "--provider",
+                "opencode-go",
+                "--name",
+                "cli-multi",
+                "--secret-stdin",
+            ],
+            Some(cli_secret),
+        )
+        .await;
+    assert!(
+        cli_added.contains(
+            "Personal upstream account cli-multi on opencode-go is available only to alice."
+        ),
+        "multi-mode CLI add reports operator provisioning"
+    );
+    assert_eq!(
+        cluster
+            .count_text(
+                format!(
+                    "SELECT COUNT(*) FROM {}.personal_upstream_bindings WHERE account_name = ?1",
+                    cluster.schema
+                ),
+                "cli-multi".into(),
+            )
+            .await,
+        1,
+        "multi-mode CLI add records the binding"
+    );
+    assert!(
+        fs::read_to_string(&node.config_path)
+            .expect("node config remains readable after CLI add")
+            .contains("cli-multi"),
+        "multi-mode CLI add publishes the config entry"
+    );
+    assert!(
+        fs::read_to_string(&env_path)
+            .expect("operator environment file exists after CLI add")
+            .contains(cli_secret),
+        "multi-mode CLI add publishes the operator secret"
+    );
+
+    let cli_removed = cluster
+        .run_cli(
+            0,
+            &[
+                "users",
+                "upstream",
+                "remove",
+                "alice",
+                "--provider",
+                "opencode-go",
+                "--name",
+                "cli-multi",
+            ],
+            None,
+        )
+        .await;
+    assert!(
+        cli_removed
+            .contains("Personal upstream account cli-multi on opencode-go was removed for alice."),
+        "multi-mode CLI remove reports operator provisioning"
+    );
+    assert_eq!(
+        cluster
+            .count_text(
+                format!(
+                    "SELECT COUNT(*) FROM {}.personal_upstream_bindings WHERE account_name = ?1",
+                    cluster.schema
+                ),
+                "cli-multi".into(),
+            )
+            .await,
+        0,
+        "multi-mode CLI remove withdraws the binding"
+    );
+    assert!(
+        !fs::read_to_string(&node.config_path)
+            .expect("node config remains readable after CLI remove")
+            .contains("cli-multi"),
+        "multi-mode CLI remove withdraws the config entry"
+    );
+    assert!(
+        !fs::read_to_string(&env_path)
+            .unwrap_or_default()
+            .contains(cli_secret),
+        "multi-mode CLI remove withdraws the operator secret"
+    );
     cluster.shutdown().await;
 }
 
@@ -2726,7 +3295,7 @@ enum PgTarget {
 }
 
 struct PgRelay {
-    address: SocketAddr,
+    socket_dir: tempfile::TempDir,
     enabled: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -2734,10 +3303,12 @@ struct PgRelay {
 impl PgRelay {
     async fn start(base_url: &str) -> Self {
         let (target, _, _, _, _) = parse_postgres_url(base_url);
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .expect("PostgreSQL relay binds loopback");
-        let address = listener.local_addr().expect("relay address is available");
+        let socket_dir = tempfile::Builder::new()
+            .prefix(".eg-relay-")
+            .tempdir()
+            .expect("PostgreSQL relay socket directory is created");
+        let listener = UnixListener::bind(socket_dir.path().join(".s.PGSQL.5432"))
+            .expect("PostgreSQL relay binds a Unix socket");
         let (enabled, receiver) = watch::channel(true);
         let task_target = target.clone();
         let task = tokio::spawn(async move {
@@ -2759,7 +3330,7 @@ impl PgRelay {
             }
         });
         Self {
-            address,
+            socket_dir,
             enabled,
             task: Some(task),
         }
@@ -2780,15 +3351,19 @@ impl PgRelay {
             .filter(|pair| !pair.is_empty())
             .filter(|pair| {
                 let key = pair.split('=').next().unwrap_or("");
-                !matches!(percent_decode(key).as_str(), "host" | "port" | "options")
+                !matches!(
+                    percent_decode(key).as_str(),
+                    "host" | "port" | "options" | "sslmode"
+                )
             })
             .map(str::to_owned)
             .collect();
+        params.push("sslmode=disable".to_owned());
         params.push(format!("options=-c%20search_path%3D{schema}%2Cpublic"));
         let credential = userinfo.map_or_else(String::new, |value| format!("{value}@"));
+        let host = self.socket_dir.path().to_string_lossy().replace('/', "%2F");
         format!(
-            "postgres://{credential}127.0.0.1:{}/{database}?{}",
-            self.address.port(),
+            "postgres://{credential}{host}/{database}?{}",
             params.join("&")
         )
     }
@@ -2809,11 +3384,10 @@ impl Drop for PgRelay {
     }
 }
 
-async fn relay_connection(
-    mut incoming: TcpStream,
-    target: PgTarget,
-    mut enabled: watch::Receiver<bool>,
-) {
+async fn relay_connection<I>(mut incoming: I, target: PgTarget, mut enabled: watch::Receiver<bool>)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     loop {
         if !*enabled.borrow() {
             return;
@@ -2931,7 +3505,7 @@ fn parse_postgres_url(url: &str) -> (PgTarget, Option<String>, String, String, u
     }
     let (authority_host, authority_port) = split_host_port(hostport);
     let port = port_query.or(authority_port).unwrap_or(5432);
-    let host = host_query.unwrap_or_else(|| authority_host.to_owned());
+    let host = host_query.unwrap_or_else(|| percent_decode(authority_host));
     let target = if host.starts_with('/') {
         PgTarget::Unix(PathBuf::from(format!("{host}/.s.PGSQL.{port}")))
     } else {

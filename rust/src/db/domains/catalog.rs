@@ -20,6 +20,7 @@ pub enum CatalogOperation {
     ListAccountModelSupport,
     ListRefreshState,
     ApplyPersistenceBatch,
+    SeedStaticPersistence,
 }
 
 impl CatalogOperation {
@@ -29,6 +30,7 @@ impl CatalogOperation {
         Self::ListAccountModelSupport,
         Self::ListRefreshState,
         Self::ApplyPersistenceBatch,
+        Self::SeedStaticPersistence,
     ];
 }
 
@@ -63,6 +65,16 @@ pub const fn catalog_operation_spec(operation: CatalogOperation) -> OperationSpe
                     "PostgreSQL catalog refreshes serialize on the models table",
                     "comparison snapshots are reread and row-locked in the write transaction",
                     "catalog refresh batch is one atomic transaction",
+                ],
+            },
+        },
+        CatalogOperation::SeedStaticPersistence => OperationSpec {
+            name: "catalog.seed_static_persistence",
+            kind: OperationKind::Command,
+            concurrency: ConcurrencyRequirement::AtomicCommand {
+                locking: crate::db::contract::LockingRequirement::UniqueConstraint,
+                constraints: &[
+                    "static model and provider metadata seeds use their declared unique keys with DO NOTHING",
                 ],
             },
         },
@@ -166,7 +178,7 @@ impl CatalogRepository {
         _existing_support: Vec<AccountModelSupport>,
         batch: CatalogPersistenceBatch,
     ) -> Result<(), DatabaseError> {
-        self.database.sql_transaction(move |connection| {
+        self.database.sql_transaction_by_name("catalog.apply_persistence_batch",move |connection| {
             // A row lock cannot serialize an empty catalog. The PostgreSQL
             // table lock is transaction-scoped; SQLite retains its existing
             // single-writer transaction behavior.
@@ -386,7 +398,7 @@ impl CatalogRepository {
         batch: CatalogPersistenceBatch,
     ) -> Result<(), DatabaseError> {
         self.database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("catalog.seed_static_persistence",move |connection| {
                 for row in &batch.models {
                     let capabilities = canonical_json(&row.capabilities);
                     let source_metadata = canonical_json(&row.source_metadata);

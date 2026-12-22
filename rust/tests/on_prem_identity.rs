@@ -526,6 +526,36 @@ async fn multi_instance_member_upstream_writes_refuse_before_db_or_file_changes(
     assert!(!snapshot.excludes("opencode-go", "operator-go", Some(&member.id)));
     assert!(snapshot.excludes("opencode-go", "operator-go", Some("another-member")));
 
+    eggpool::personal_upstream::remove_personal_account(
+        &database,
+        eggpool::personal_upstream::PersonalAccountWrite {
+            actor_id: &admin.id,
+            user_id: &member.id,
+            provider_id: "opencode-go",
+            account_name: "operator-go",
+            secret: "",
+            config_path: &config_path,
+            env_path: &env_path,
+            cluster_mode: eggpool::config::ClusterMode::Multi,
+            require_self_service: false,
+        },
+    )
+    .await
+    .expect("operator removal remains available in multi-instance mode");
+    assert!(
+        eggpool::personal_upstream::list_bindings(&database, Some(&member.id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "operator removal withdraws the binding"
+    );
+    assert!(
+        !std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("operator-go")
+    );
+    assert!(!std::fs::read_to_string(&env_path).unwrap().contains(secret));
+
     let _ = std::fs::remove_dir_all(&directory);
     database.close().await.unwrap();
 }

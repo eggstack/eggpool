@@ -6,7 +6,7 @@ use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::Database;
 use crate::db::contract::{
-    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
+    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec, database_utc_now,
 };
 use crate::user_budget::*;
 
@@ -244,7 +244,7 @@ impl UserBudgetService {
         let window = window.as_str().to_owned();
         let enforcement = limits.enforcement.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
-        let outcome = self.database.sql_transaction(move |connection| {
+        let outcome = self.database.sql_transaction_by_name("user_budget.set_rule",move |connection| {
                 let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
@@ -331,7 +331,7 @@ impl UserBudgetService {
         let model_id = model_id.map(str::to_owned);
         let window = window.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
-        let outcome = self.database.sql_transaction(move |connection| {
+        let outcome = self.database.sql_transaction_by_name("user_budget.remove_rule",move |connection| {
                 let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
@@ -501,9 +501,11 @@ impl UserBudgetService {
         let user_id = user_id.to_owned();
         self.database
             .sql_call(move |connection| {
+                let now = database_utc_now(connection)?.unix_seconds();
                 let (day_start, month_start): (String, String) = connection.query_row(
-                    "SELECT strftime('%Y-%m-%d', 'now'), strftime('%Y-%m-01', 'now')",
-                    sql::params![],
+                    "SELECT strftime('%Y-%m-%d', datetime(?1, 'unixepoch')),
+                            strftime('%Y-%m-01', datetime(?1, 'unixepoch'))",
+                    params![now],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let mut statement = connection.prepare(
@@ -565,6 +567,7 @@ impl UserBudgetService {
                         model_id.as_deref(),
                         window.as_str(),
                         &window_start,
+                        now,
                     )?;
                     allowances.push(UserBudgetAllowance {
                         window,
@@ -771,6 +774,7 @@ fn held_window(
     model_id: Option<&str>,
     window: &str,
     window_start: &str,
+    now_unix_seconds: i64,
 ) -> Result<(i64, i64, i64, i64), sql::Error> {
     let sql = if model_id.is_some() {
         "SELECT coalesce(sum(CASE WHEN (?3 = 'day' AND day_start = ?4)
@@ -793,7 +797,8 @@ fn held_window(
                                   OR (?3 = 'five_hour' AND five_hour_start = ?4)
                                   OR (?3 = 'week' AND week_start = ?4)
                              THEN 1 ELSE 0 END), 0)
-         FROM user_budget_reservations WHERE user_id = ?1 AND model_id = ?2 AND status = 'active'"
+         FROM user_budget_reservations WHERE user_id = ?1 AND model_id = ?2 AND status = 'active'
+           AND expires_at > datetime(?5, 'unixepoch')"
     } else {
         "SELECT coalesce(sum(CASE WHEN (?2 = 'day' AND day_start = ?3)
                                   OR (?2 = 'month' AND month_start = ?3)
@@ -815,23 +820,26 @@ fn held_window(
                                   OR (?2 = 'five_hour' AND five_hour_start = ?3)
                                   OR (?2 = 'week' AND week_start = ?3)
                              THEN 1 ELSE 0 END), 0)
-         FROM user_budget_reservations WHERE user_id = ?1 AND status = 'active'"
+         FROM user_budget_reservations WHERE user_id = ?1 AND status = 'active'
+           AND expires_at > datetime(?4, 'unixepoch')"
     };
     if let Some(model_id) = model_id {
         connection.query_row(
             sql,
-            params![user_id, model_id, window, window_start],
+            params![user_id, model_id, window, window_start, now_unix_seconds],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
     } else {
-        connection.query_row(sql, params![user_id, window, window_start], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
+        connection.query_row(
+            sql,
+            params![user_id, window, window_start, now_unix_seconds],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
     }
 }
 
 pub(crate) fn check_initial(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     user_id: &str,
     model_id: &str,
     tokens: i64,
@@ -915,7 +923,7 @@ pub(crate) fn check_initial(
 }
 
 pub(crate) fn check_retry(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     request_id: i64,
     tokens: i64,
     microdollars: i64,
@@ -1104,13 +1112,14 @@ fn load_matching_rules(
 }
 
 fn rules_exceeded(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     check: BudgetCheckRequest<'_>,
     rules: &[LoadedBudgetRule],
     hold: BudgetHold,
     estimate_tokens: i64,
     estimate_microdollars: i64,
 ) -> Result<bool, sql::Error> {
+    let now = database_utc_now(connection)?.unix_seconds();
     for rule in rules {
         let Some(window_start) = check.permit.window_start(rule.window) else {
             // This admission claimed no period for the rule's window, so the
@@ -1176,8 +1185,8 @@ fn rules_exceeded(
                                               OR (?3 = 'week' AND week_start = ?4)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
                      FROM user_budget_reservations WHERE user_id = ?1 AND model_id = ?2
-                       AND status = 'active'",
-                    params![check.user_id, model, window, window_start],
+                       AND status = 'active' AND expires_at > datetime(?5, 'unixepoch')",
+                    params![check.user_id, model, window, window_start, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )?
             } else {
@@ -1198,8 +1207,9 @@ fn rules_exceeded(
                                               OR (?2 = 'five_hour' AND five_hour_start = ?3)
                                               OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
-                     FROM user_budget_reservations WHERE user_id = ?1 AND status = 'active'",
-                    params![check.user_id, window, window_start],
+                     FROM user_budget_reservations WHERE user_id = ?1 AND status = 'active'
+                       AND expires_at > datetime(?4, 'unixepoch')",
+                    params![check.user_id, window, window_start, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )?
             };
@@ -1224,7 +1234,7 @@ fn rules_exceeded(
 }
 
 pub(crate) fn profile_concurrency_exceeded(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     user_id: &str,
     limit: Option<i64>,
 ) -> Result<bool, sql::Error> {
@@ -1234,11 +1244,13 @@ pub(crate) fn profile_concurrency_exceeded(
     let user_lock = connection.row_lock_clause();
     let user_query = format!("SELECT id FROM users WHERE id = ?1{user_lock}");
     let _: String = connection.query_row(&user_query, [user_id], |row| row.get(0))?;
+    let now = database_utc_now(connection)?.unix_seconds();
     let active_count: i64 = crate::db::hot_statements::query_row(
         connection,
         "SELECT COUNT(*) FROM user_budget_reservations \
-         WHERE user_id = ?1 AND status = 'active'",
-        [user_id],
+         WHERE user_id = ?1 AND status = 'active'
+           AND expires_at > datetime(?2, 'unixepoch')",
+        params![user_id, now],
         |row| row.get(0),
     )?;
     Ok(exceeds(limit, active_count, 1, 0))

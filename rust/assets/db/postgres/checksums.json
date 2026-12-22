@@ -2,6 +2,7 @@
   "files": {
     "087_postgres_baseline.sql": "fdbb076d65d5b72937df81fef777993dd98560be174b9603ce8b3a13ec602798",
     "088_coordination_tables.sql": "e445ffabbcc0c34904e4d4c78858a7f32d106160033d848e202704f7c0e0cb3e",
-    "089_security_event_payment_codes.sql": "d1668ad2ff4ebee38bbfb7ca90bf244b5fe4855fb1558a818011c92b89dcea20"
+    "089_security_event_payment_codes.sql": "d1668ad2ff4ebee38bbfb7ca90bf244b5fe4855fb1558a818011c92b89dcea20",
+    "090_payment_replay_account_scope.sql": "944ba0ed981b8985679d0cf53c637609aa31ffa47850a76aa9a2ff2516c907ee"
   }
 }

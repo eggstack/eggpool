@@ -141,8 +141,7 @@ pub(crate) async fn read_revision(database: &Database) -> Result<i64, DatabaseEr
 
 pub(crate) async fn load_rows(database: &Database) -> Result<RoutingPolicyRows, DatabaseError> {
     database
-        .sql_transaction(|connection| {
-            lock_policy_state(connection)?;
+        .sql_transaction_by_name("routing_policy.load_rows", |connection| {
             repository::load_rows(connection)
         })
         .await
@@ -154,7 +153,7 @@ pub(crate) async fn set_exposure_mode(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("routing_policy.set_exposure_mode", move |connection| {
             lock_policy_state(connection)?;
             repository::write_mode(connection, mode, &actor_id)?;
             repository::insert_audit(
@@ -178,7 +177,7 @@ pub(crate) async fn set_model_policy(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("routing_policy.set_model_policy", move |connection| {
             lock_policy_state(connection)?;
             repository::upsert_model_policy(
                 connection,
@@ -211,7 +210,7 @@ pub(crate) async fn remove_model_policy(
     actor_id: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("routing_policy.remove_model_policy", move |connection| {
             lock_policy_state(connection)?;
             let removed = repository::delete_model_policy(connection, &provider_id, &model_id)?;
             if removed {
@@ -237,7 +236,7 @@ pub(crate) async fn set_metadata(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("routing_policy.set_metadata", move |connection| {
             lock_policy_state(connection)?;
             repository::upsert_metadata(
                 connection,
@@ -266,7 +265,7 @@ pub(crate) async fn remove_metadata(
     actor_id: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("routing_policy.remove_metadata", move |connection| {
             lock_policy_state(connection)?;
             let removed =
                 repository::delete_metadata(connection, &model_id, provider_id.as_deref())?;

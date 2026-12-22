@@ -201,6 +201,15 @@ pub(in crate::server) struct UpstreamRemoveForm {
 }
 
 #[derive(Deserialize)]
+pub(in crate::server) struct UpstreamAddForm {
+    user_id: String,
+    provider: String,
+    name: String,
+    secret: String,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
 pub(in crate::server) struct MemberUpstreamForm {
     provider: String,
     name: String,
@@ -429,11 +438,15 @@ pub(in crate::server) async fn users_page(
         Ok(effect) => effect.as_str().to_owned(),
         Err(_) => return degraded("user administration unavailable"),
     };
+    let providers = crate::provider_profile::bundled_profiles()
+        .map(|registry| registry.ids().map(str::to_owned).collect::<Vec<_>>())
+        .unwrap_or_default();
     let body = render_users_admin(
         &users,
         &profiles,
         &instance_rules,
         &facts,
+        &providers,
         &csrf,
         &instance_grant,
     );
@@ -1955,6 +1968,46 @@ pub(in crate::server) async fn set_upstream_grant(
         &session.user_id,
         &form.user_id,
         effect,
+    )
+    .await
+    {
+        Ok(()) => mutation_redirect("/users"),
+        Err(error) => upstream_failure(error),
+    }
+}
+
+pub(in crate::server) async fn add_upstream_account(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<UpstreamAddForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Ok((config_path, env_path)) = upstream_paths(&state) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server configuration path is unavailable.",
+        )
+            .into_response();
+    };
+    match crate::personal_upstream::add_personal_account(
+        &state.database,
+        crate::personal_upstream::PersonalAccountWrite {
+            actor_id: &session.user_id,
+            user_id: &form.user_id,
+            provider_id: &form.provider,
+            account_name: &form.name,
+            secret: &form.secret,
+            config_path: &config_path,
+            env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
+            require_self_service: false,
+        },
     )
     .await
     {

@@ -74,7 +74,7 @@ pub(crate) async fn write_rollups(
         return Ok(());
     }
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("metrics.record_rollups", move |connection| {
             let mut statement = connection.prepare(METRICS_UPSERT_SQL)?;
             for row in &rows {
                 statement.execute(params![
@@ -151,7 +151,7 @@ pub(crate) mod test_support {
 
     pub(crate) async fn create_test_schema(database: &Database) -> Result<(), DatabaseError> {
         database
-            .sql_transaction(|connection| {
+            .with_transaction(|connection| {
                 connection.execute_batch(
                     r#"
 CREATE TABLE usage_rollups (

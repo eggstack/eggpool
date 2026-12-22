@@ -19,9 +19,20 @@ pub(in crate::server::dashboard) fn render_users_admin(
     profiles: &[crate::model_policy::PolicyProfileSummary],
     instance_rules: &[crate::instance_budget::InstanceBudgetRule],
     facts: &std::collections::BTreeMap<String, UserAdminFacts>,
+    providers: &[String],
     csrf: &str,
     instance_grant: &str,
 ) -> String {
+    let upstream_providers = providers
+        .iter()
+        .map(|provider| {
+            format!(
+                "<option value=\"{}\">{}</option>",
+                html_escape(provider),
+                html_escape(provider)
+            )
+        })
+        .collect::<String>();
     let default_profile = profiles
         .iter()
         .find(|profile| profile.is_default_member_profile);
@@ -241,6 +252,11 @@ pub(in crate::server::dashboard) fn render_users_admin(
                     })
                     .collect::<String>()
             };
+            let upstream_add_form = format!(
+                "<form method=\"post\" action=\"/admin/users/upstream/add\"><label>Provider <select name=\"provider\" required>{upstream_providers}</select></label><label>Account name <input name=\"name\" minlength=\"1\" maxlength=\"96\" required autocomplete=\"off\"></label><label>API key <input type=\"password\" name=\"secret\" maxlength=\"4096\" required autocomplete=\"off\"></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Add personal account</button></form>",
+                html_escape(csrf),
+                html_escape(&user.id)
+            );
             let grant = facts.upstream_grant.as_str();
             let grant_form = format!(
                 "<form method=\"post\" action=\"/admin/users/upstream/grant\"><label>Self-service <select name=\"effect\" aria-label=\"Personal upstream grant for {}\"><option value=\"inherit\"{}>Inherit instance default</option><option value=\"allow\"{}>Allow</option><option value=\"deny\"{}>Deny</option></select></label><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"user_id\" value=\"{}\"><button type=\"submit\">Save grant</button></form>",
@@ -252,7 +268,7 @@ pub(in crate::server::dashboard) fn render_users_admin(
                 html_escape(&user.id)
             );
             let actions = format!(
-                "<section><h3>Profile</h3><p>{profile_status}</p>{profile_form}{spend_preference}<h3>Overrides</h3>{override_list}{override_form}{remove_override_form}<h3>Budget rules</h3>{budget_list}{budget_form}<h3>Credentials</h3>{credential_list}{token_form}<h3>Personal upstream</h3><ul>{upstream_rows}</ul>{grant_form}<p>Changing the grant does not remove an account. Adding an account for this user stays a command-line action.</p><h3>Account</h3>{state_form}{password_form}</section>"
+                "<section><h3>Profile</h3><p>{profile_status}</p>{profile_form}{spend_preference}<h3>Overrides</h3>{override_list}{override_form}{remove_override_form}<h3>Budget rules</h3>{budget_list}{budget_form}<h3>Credentials</h3>{credential_list}{token_form}<h3>Personal upstream</h3><p>The key is written to the operator environment file and is not stored in the database. Changing the grant does not remove an account; removing an account withdraws its binding.</p><ul>{upstream_rows}</ul>{upstream_add_form}{grant_form}<h3>Account</h3>{state_form}{password_form}</section>"
             );
             format!(
                 "<tr><th scope=\"row\">{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",

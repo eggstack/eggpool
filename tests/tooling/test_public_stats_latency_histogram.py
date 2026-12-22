@@ -155,7 +155,7 @@ def test_histogram_columns_merge_additively_in_the_existing_flush_transaction() 
         in flush
     )
     persistence = metrics_persistence
-    assert ".sql_transaction(move |connection|" in persistence
+    assert '.sql_transaction_by_name("metrics.record_rollups"' in persistence
     assert "connection.prepare(METRICS_UPSERT_SQL)?" in persistence
     for index in range(11):
         assert f"first_byte_ms_buckets[{index}]" in persistence, (

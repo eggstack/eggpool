@@ -150,7 +150,7 @@ pub async fn upsert_backoff(
     last_failure_at: String,
     backoff_until: Option<String>,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("health.upsert_backoff",move |connection| {
             let reason = record.reason.as_str();
             let upsert_sql = if record.model_id.is_some() {
                 "INSERT INTO account_backoffs (account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at) \
@@ -194,7 +194,7 @@ pub async fn clear_backoffs(
     reason_names: Vec<String>,
 ) -> Result<usize, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("health.clear_backoffs", move |connection| {
             let mut sql = String::from("DELETE FROM account_backoffs WHERE account_id = ?1");
             let mut values: Vec<Box<dyn sql::ToSql>> = vec![Box::new(account_id)];
             let reason_start = if let Some(model_id) = model_id {
@@ -235,7 +235,7 @@ pub async fn clear_model_backoffs(
     model_id: String,
 ) -> Result<usize, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("health.clear_backoffs", move |connection| {
             connection.execute(
                 "DELETE FROM account_backoffs WHERE account_id = ?1 AND model_id = ?2",
                 params![account_id, model_id],
@@ -245,7 +245,7 @@ pub async fn clear_model_backoffs(
 }
 
 pub async fn expire_backoffs(database: &Database, now: String) -> Result<usize, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("health.expire_backoffs",move |connection| {
             connection.execute(
                 "DELETE FROM account_backoffs WHERE backoff_until IS NOT NULL AND backoff_until <= ?1",
                 [now],
@@ -273,7 +273,7 @@ pub async fn upsert_quarantine(
     database: &Database,
     entry: QuarantineWrite,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("health.upsert_quarantine",move |connection| {
             let key = &entry.key;
             let upsert_sql = if key.upstream_model_id.is_some() {
                 "INSERT INTO model_quarantine (provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class) \
@@ -329,7 +329,7 @@ pub async fn clear_quarantine(
     reason: String,
     now: String,
 ) -> Result<usize, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("health.clear_quarantine",move |connection| {
             connection.execute(
                 "UPDATE model_quarantine SET state='healthy',expiry=NULL,cleared_at=?1,clear_reason=?2,updated_at=datetime('now') WHERE provider_id=?3 AND account_id=?4 AND canonical_model_id=?5 AND upstream_model_id IS NOT DISTINCT FROM ?6 AND upstream_protocol=?7",
                 params![now, reason, key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol],
@@ -350,7 +350,7 @@ pub async fn clear_terminal_quarantine_for(
     now: String,
 ) -> Result<usize, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("health.clear_quarantine",move |connection| {
             connection.execute(
                 "UPDATE model_quarantine SET state='healthy',expiry=NULL,cleared_at=?1,clear_reason='authoritative_reappearance',updated_at=datetime('now') WHERE account_id=?2 AND canonical_model_id=?3 AND state='terminal_withdrawn'",
                 params![now, account_id, canonical_model_id],
@@ -360,7 +360,7 @@ pub async fn clear_terminal_quarantine_for(
 }
 
 pub async fn expire_quarantines(database: &Database, now: String) -> Result<usize, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("health.expire_quarantines",move |connection| {
             connection.execute(
                 "DELETE FROM model_quarantine WHERE expiry IS NOT NULL AND expiry <= ?1 AND state IN ('suspected','quarantined')",
                 [now],
