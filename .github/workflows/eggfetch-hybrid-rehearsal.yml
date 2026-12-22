@@ -9,9 +9,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
+      # Public source checkout without credentials or submodule traversal.
+      # The repository has an existing orphan gitlink under artifacts/.
+      - name: Check out exact public commit
+        run: |
+          git init .
+          git fetch --no-tags --depth=1 https://github.com/eggstack/eggpool.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: "1.89.0"
