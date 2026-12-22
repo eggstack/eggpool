@@ -125,6 +125,11 @@ pub enum Error {
     Unavailable { detail: String },
     #[error("backend failure: {detail}")]
     Backend { detail: String },
+    #[error("operation contract rejected for {operation}: {reason}")]
+    OperationContract {
+        operation: String,
+        reason: &'static str,
+    },
 }
 
 impl Error {
@@ -730,6 +735,54 @@ fn is_insert_sql(sql: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("insert"))
 }
 
+/// One execution observation from the backend-neutral SQL facade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementAction {
+    Prepared,
+    Executed,
+    Queried,
+    Batch,
+}
+
+/// One prepared or executed statement, without bound parameter values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementExecution {
+    pub statement: String,
+    pub action: StatementAction,
+    pub rows_affected: Option<usize>,
+    pub rows_returned: Option<usize>,
+}
+
+/// Transaction-local evidence collected by all prepare/execute/query paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionTrace {
+    statements: Vec<StatementExecution>,
+}
+
+impl ExecutionTrace {
+    /// All SQL prepare and execution events in order.
+    pub fn statements(&self) -> &[StatementExecution] {
+        &self.statements
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        statement: &str,
+        action: StatementAction,
+        rows_affected: Option<usize>,
+        rows_returned: Option<usize>,
+    ) {
+        self.statements.push(StatementExecution {
+            statement: statement.to_owned(),
+            action,
+            rows_affected,
+            rows_returned,
+        });
+    }
+}
+
+pub(crate) type SharedExecutionTrace = std::rc::Rc<std::cell::RefCell<ExecutionTrace>>;
+
 /// One prepared statement with its borrowed backend handle.
 pub struct Statement<'conn> {
     sqlite: Option<rusqlite::CachedStatement<'conn>>,
@@ -737,6 +790,8 @@ pub struct Statement<'conn> {
     pg: Option<(&'conn PgSession, tokio_postgres::Statement)>,
     #[cfg(feature = "postgres")]
     is_insert: bool,
+    statement: String,
+    trace: SharedExecutionTrace,
     _marker: PhantomData<&'conn ()>,
 }
 
@@ -744,21 +799,32 @@ impl Statement<'_> {
     /// Bind parameters and execute, returning the changed row count.
     pub fn execute(&mut self, params: impl Params) -> Result<usize> {
         let values = params.to_values();
-        if let Some(statement) = self.sqlite.as_mut() {
+        let changed = if let Some(statement) = self.sqlite.as_mut() {
             let bound = sqlite_values(&values);
-            return statement
+            statement
                 .execute(rusqlite::params_from_iter(bound.iter()))
-                .map_err(map_sqlite_error);
-        }
-        #[cfg(feature = "postgres")]
-        if let Some((session, statement)) = self.pg.as_ref() {
-            return session.execute_prepared(statement, &values, self.is_insert);
-        }
-        Err(Error::Closed)
+                .map_err(map_sqlite_error)?
+        } else {
+            #[cfg(feature = "postgres")]
+            if let Some((session, statement)) = self.pg.as_ref() {
+                session.execute_prepared(statement, &values, self.is_insert)?
+            } else {
+                return Err(Error::Closed);
+            }
+            #[cfg(not(feature = "postgres"))]
+            return Err(Error::Closed);
+        };
+        self.trace.borrow_mut().record(
+            &self.statement,
+            StatementAction::Executed,
+            Some(changed),
+            None,
+        );
+        Ok(changed)
     }
 
     fn query_rows(&mut self, values: &[Value]) -> Result<Vec<Row<'static>>> {
-        if let Some(statement) = self.sqlite.as_mut() {
+        let rows = if let Some(statement) = self.sqlite.as_mut() {
             let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
             let bound = sqlite_values(values);
             let mapped = statement
@@ -770,13 +836,24 @@ impl Statement<'_> {
             for row in mapped {
                 rows.push(row??);
             }
-            return Ok(rows);
-        }
-        #[cfg(feature = "postgres")]
-        if let Some((session, statement)) = self.pg.as_ref() {
-            return session.query_prepared(statement, values);
-        }
-        Err(Error::Closed)
+            rows
+        } else {
+            #[cfg(feature = "postgres")]
+            if let Some((session, statement)) = self.pg.as_ref() {
+                session.query_prepared(statement, values)?
+            } else {
+                return Err(Error::Closed);
+            }
+            #[cfg(not(feature = "postgres"))]
+            return Err(Error::Closed);
+        };
+        self.trace.borrow_mut().record(
+            &self.statement,
+            StatementAction::Queried,
+            None,
+            Some(rows.len()),
+        );
+        Ok(rows)
     }
 
     /// Query all rows and map each one.
@@ -807,41 +884,93 @@ impl Statement<'_> {
 }
 
 /// One backend-neutral connection handle: SQLite's worker connection or a
-/// leased PostgreSQL session.
-pub enum Connection<'a> {
+/// leased PostgreSQL session, plus a transaction-local execution trace.
+pub struct Connection<'a> {
+    backend: ConnectionBackend<'a>,
+    trace: SharedExecutionTrace,
+}
+
+enum ConnectionBackend<'a> {
     Sqlite(&'a mut rusqlite::Connection),
     #[cfg(feature = "postgres")]
     Postgres(&'a PgSession),
 }
 
-impl Connection<'_> {
+impl<'a> Connection<'a> {
+    /// Construct an unobserved SQLite facade for non-transaction operations.
+    pub fn sqlite(connection: &'a mut rusqlite::Connection) -> Self {
+        Self::sqlite_with_trace(connection, std::rc::Rc::default())
+    }
+
+    pub(crate) fn sqlite_with_trace(
+        connection: &'a mut rusqlite::Connection,
+        trace: SharedExecutionTrace,
+    ) -> Self {
+        Self {
+            backend: ConnectionBackend::Sqlite(connection),
+            trace,
+        }
+    }
+
+    /// Construct an unobserved PostgreSQL facade for non-transaction operations.
+    #[cfg(feature = "postgres")]
+    pub fn postgres(session: &'a PgSession) -> Self {
+        Self::postgres_with_trace(session, std::rc::Rc::default())
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn postgres_with_trace(session: &'a PgSession, trace: SharedExecutionTrace) -> Self {
+        Self {
+            backend: ConnectionBackend::Postgres(session),
+            trace,
+        }
+    }
+
+    /// Snapshot statements observed so far, with no parameter values.
+    pub fn execution_trace(&self) -> ExecutionTrace {
+        self.trace.borrow().clone()
+    }
+
+    /// Whether this connection is backed by PostgreSQL.
+    pub fn is_postgres(&self) -> bool {
+        #[cfg(feature = "postgres")]
+        {
+            matches!(self.backend, ConnectionBackend::Postgres(_))
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            false
+        }
+    }
+
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
         #[cfg(feature = "postgres")]
         let is_insert = is_insert_sql(sql);
-        match self {
-            Self::Sqlite(connection) => {
-                let statement = connection.prepare_cached(sql).map_err(map_sqlite_error)?;
-                Ok(Statement {
-                    sqlite: Some(statement),
-                    #[cfg(feature = "postgres")]
-                    pg: None,
-                    #[cfg(feature = "postgres")]
-                    is_insert,
-                    _marker: PhantomData,
-                })
-            }
+        let statement = match &self.backend {
+            ConnectionBackend::Sqlite(connection) => Statement {
+                sqlite: Some(connection.prepare_cached(sql).map_err(map_sqlite_error)?),
+                #[cfg(feature = "postgres")]
+                pg: None,
+                #[cfg(feature = "postgres")]
+                is_insert,
+                statement: sql.to_owned(),
+                trace: std::rc::Rc::clone(&self.trace),
+                _marker: PhantomData,
+            },
             #[cfg(feature = "postgres")]
-            Self::Postgres(session) => {
-                let statement = session.prepare(sql)?;
-                Ok(Statement {
-                    sqlite: None,
-                    pg: Some((session, statement)),
-                    #[cfg(feature = "postgres")]
-                    is_insert,
-                    _marker: PhantomData,
-                })
-            }
-        }
+            ConnectionBackend::Postgres(session) => Statement {
+                sqlite: None,
+                pg: Some((session, session.prepare(sql)?)),
+                is_insert,
+                statement: sql.to_owned(),
+                trace: std::rc::Rc::clone(&self.trace),
+                _marker: PhantomData,
+            },
+        };
+        self.trace
+            .borrow_mut()
+            .record(sql, StatementAction::Prepared, None, None);
+        Ok(statement)
     }
 
     pub fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
@@ -856,19 +985,25 @@ impl Connection<'_> {
     /// command. Domain operations append this adapter-owned primitive to the
     /// read they rely on; SQL text is never translated or rewritten.
     pub fn row_lock_clause(&self) -> &'static str {
-        match self {
-            Self::Sqlite(_) => "",
+        match &self.backend {
+            ConnectionBackend::Sqlite(_) => "",
             #[cfg(feature = "postgres")]
-            Self::Postgres(_) => " FOR UPDATE",
+            ConnectionBackend::Postgres(_) => " FOR UPDATE",
         }
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        match self {
-            Self::Sqlite(connection) => connection.execute_batch(sql).map_err(map_sqlite_error),
+        match &self.backend {
+            ConnectionBackend::Sqlite(connection) => {
+                connection.execute_batch(sql).map_err(map_sqlite_error)?;
+            }
             #[cfg(feature = "postgres")]
-            Self::Postgres(session) => session.batch_execute(sql),
+            ConnectionBackend::Postgres(session) => session.batch_execute(sql)?,
         }
+        self.trace
+            .borrow_mut()
+            .record(sql, StatementAction::Batch, None, None);
+        Ok(())
     }
 
     pub fn query_row<T, P, F>(&self, sql: &str, params: P, mapper: F) -> Result<T>
@@ -880,18 +1015,20 @@ impl Connection<'_> {
     }
 
     pub fn changes(&self) -> usize {
-        match self {
-            Self::Sqlite(connection) => usize::try_from(connection.changes()).unwrap_or(usize::MAX),
+        match &self.backend {
+            ConnectionBackend::Sqlite(connection) => {
+                usize::try_from(connection.changes()).unwrap_or(usize::MAX)
+            }
             #[cfg(feature = "postgres")]
-            Self::Postgres(session) => session.last_changes.load(Ordering::Relaxed),
+            ConnectionBackend::Postgres(session) => session.last_changes.load(Ordering::Relaxed),
         }
     }
 
     pub fn last_insert_rowid(&self) -> i64 {
-        match self {
-            Self::Sqlite(connection) => connection.last_insert_rowid(),
+        match &self.backend {
+            ConnectionBackend::Sqlite(connection) => connection.last_insert_rowid(),
             #[cfg(feature = "postgres")]
-            Self::Postgres(session) => session.last_insert_id.load(Ordering::Relaxed),
+            ConnectionBackend::Postgres(session) => session.last_insert_id.load(Ordering::Relaxed),
         }
     }
 }
@@ -899,16 +1036,21 @@ impl Connection<'_> {
 #[cfg(feature = "postgres")]
 impl std::fmt::Debug for Connection<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Sqlite(_) => formatter.write_str("Connection::Sqlite"),
-            Self::Postgres(_) => formatter.write_str("Connection::Postgres"),
+        match &self.backend {
+            ConnectionBackend::Sqlite(_) => formatter.write_str("Connection::Sqlite"),
+            ConnectionBackend::Postgres(_) => formatter.write_str("Connection::Postgres"),
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// PostgreSQL adapter primitives
-// ---------------------------------------------------------------------------
+#[cfg(not(feature = "postgres"))]
+impl std::fmt::Debug for Connection<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.backend {
+            ConnectionBackend::Sqlite(_) => formatter.write_str("Connection::Sqlite"),
+        }
+    }
+}
 
 #[cfg(feature = "postgres")]
 mod pg {

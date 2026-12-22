@@ -138,7 +138,7 @@ pub(crate) async fn fix_bounded(
     batch: i64,
 ) -> Result<(usize, usize, usize, usize, usize), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("coordinator_reconciliation.fix_bounded",move |connection| {
             let lock = connection.row_lock_clause();
             // Frozen Python `_crash_recovery` policy: every pending
             // request is definitively dead after process death. No

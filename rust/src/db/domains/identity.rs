@@ -502,7 +502,7 @@ pub(crate) async fn bootstrap_admin(
     digest: String,
 ) -> Result<BootstrapAdminOutcome, DatabaseError> {
     let normalized = username.to_ascii_lowercase();
-    let transaction_result = database.sql_transaction(move |connection| {
+    let transaction_result = database.sql_transaction_by_name("identity.bootstrap_admin",move |connection| {
             lock_access_state(connection)?;
             let user_count: i64 = connection.query_row("SELECT COUNT(*) FROM users", sql::params![], |row| row.get(0))?;
             if user_count != 0 {
@@ -602,7 +602,7 @@ pub(crate) async fn create_member_with_fence(
     profile_id: Option<String>,
     use_default_profile: bool,
 ) -> Result<IdentityMutation<UserSummary>, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("identity.create_member",move |connection| {
             let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
             } else {
@@ -681,7 +681,7 @@ pub(crate) async fn set_user_enabled_with_fence(
     enabled: bool,
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("identity.set_user_enabled",move |connection| {
             let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
             } else {
@@ -748,7 +748,7 @@ pub(crate) async fn admin_reset_password_with_fence(
     password_hash: String,
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("identity.admin_reset_password",move |connection| {
             let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
             } else {
@@ -813,7 +813,7 @@ pub(crate) async fn revoke_user_credential_with_fence(
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("identity.revoke_user_credential", move |connection| {
             let authorized = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, actor_id != user_id)?
                     && lock_active_user(connection, &user_id)?
@@ -958,7 +958,7 @@ pub(crate) async fn issue_api_token_as(
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("identity.issue_api_token_as", move |connection| {
             let authorized = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, actor_id != user_id)?
                     && lock_active_user(connection, &user_id)?
@@ -991,7 +991,7 @@ pub(crate) async fn revoke_user_api_tokens_with_fence(
     session_fence: Option<SessionFence>,
 ) -> Result<IdentityMutation<u64>, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("identity.revoke_user_api_tokens", move |connection| {
             let authorized = if let Some(fence) = session_fence.as_ref() {
                 fence.validates_actor(connection, &actor_id, true)?
                     && lock_active_user(connection, &user_id)?
@@ -1069,7 +1069,7 @@ pub(crate) async fn enable_managed(
     actor_id: String,
 ) -> Result<IdentityMutation<()>, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("identity.enable_managed", move |connection| {
             let actor_is_admin = lock_active_admin(connection, &actor_id)?;
             if !actor_is_admin {
                 return Ok(IdentityMutation::Forbidden);
@@ -1092,7 +1092,7 @@ pub(crate) async fn enable_managed(
 }
 
 pub(crate) async fn mark_fresh_uninitialized(database: &Database) -> Result<(), DatabaseError> {
-    database.sql_transaction(|connection| {
+    database.sql_transaction_by_name("identity.mark_fresh_uninitialized",|connection| {
             connection.execute(
                 "UPDATE user_access_state SET state = 'fresh_uninitialized', updated_at = datetime('now') WHERE singleton = 1 AND state = 'legacy_unmigrated' AND NOT EXISTS (SELECT 1 FROM users)",
                 sql::params![],
@@ -1108,7 +1108,7 @@ pub(crate) async fn reset_password_with_fence(
     password_hash: String,
     session_fence: Option<SessionFence>,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("identity.reset_password",move |connection| {
             let changed = if let Some(fence) = session_fence.as_ref() {
                 if !fence.validates_current_session(connection, fence.user_id())? {
                     return Err(SqliteError::QueryReturnedNoRows);
@@ -1148,7 +1148,7 @@ pub(crate) async fn issue_api_token(
     digest: String,
     scopes: String,
 ) -> Result<String, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("identity.issue_api_token",move |connection| {
             let lock = connection.row_lock_clause();
             let query = format!(
                 "SELECT id FROM users WHERE normalized_username = ?1 AND state = 'active'{lock}"
@@ -1176,7 +1176,7 @@ pub(crate) async fn revoke_api_tokens(
     database: &Database,
     normalized: String,
 ) -> Result<u64, DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("identity.revoke_api_tokens",move |connection| {
             let lock = connection.row_lock_clause();
             let query = format!("SELECT id FROM users WHERE normalized_username = ?1{lock}");
             let user_id: Option<String> = connection

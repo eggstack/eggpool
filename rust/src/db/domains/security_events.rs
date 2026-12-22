@@ -60,7 +60,7 @@ pub(crate) async fn flush(
     prune_expired: bool,
     retention_cutoff: i64,
 ) -> Result<(), DatabaseError> {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("security_events.flush",move |connection| {
             // The global row cap needs a serialization point even when the
             // event table is empty; SQLite already serializes this transaction.
             if !connection.row_lock_clause().is_empty() {

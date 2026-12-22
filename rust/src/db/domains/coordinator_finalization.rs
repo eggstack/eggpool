@@ -94,6 +94,9 @@ pub(crate) async fn finalize_durable(
     let target_status = data.outcome.request_status().to_owned();
     let result = database.sql_with_named_transaction(
             crate::db::TransactionKind::Finalization,
+            crate::db::domains::coordinator_finalization::coordinator_finalization_operation_spec(
+                crate::db::domains::coordinator_finalization::CoordinatorFinalizationOperation::Finalize,
+            ),
             move |connection| {
             let lock = connection.row_lock_clause();
             let request_query = format!(

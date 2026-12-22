@@ -32,13 +32,13 @@ use auth::{
     account_page, login_page, login_submit, logout_submit, member_landing_page, password_change,
 };
 use dashboard::{
-    accounts_page, add_member_upstream, adjust_account_balance, assign_user_plan,
-    assign_user_profile, audit_export, audit_page, bandwidth_page, billing_page, cache_page,
-    create_invitation, create_personal_token, create_profile, create_user, delete_profile,
-    events_page, grouped_timeseries_api, invitations_page, issue_admin_token, latency_page,
-    model_detail_page, models_page, my_account_page, my_models_page, overview, pings_page,
-    plans_page, profiles_page, registration_page, reliability_page, remove_instance_budget,
-    remove_member_upstream, remove_profile_rule, remove_routing_metadata,
+    accounts_page, add_member_upstream, add_upstream_account, adjust_account_balance,
+    assign_user_plan, assign_user_profile, audit_export, audit_page, bandwidth_page, billing_page,
+    cache_page, create_invitation, create_personal_token, create_profile, create_user,
+    delete_profile, events_page, grouped_timeseries_api, invitations_page, issue_admin_token,
+    latency_page, model_detail_page, models_page, my_account_page, my_models_page, overview,
+    pings_page, plans_page, profiles_page, registration_page, reliability_page,
+    remove_instance_budget, remove_member_upstream, remove_profile_rule, remove_routing_metadata,
     remove_routing_model_policy, remove_upstream_account, remove_user_override,
     reset_user_password, retry_billing_settlement, revoke_invitation, revoke_personal_token,
     revoke_user_tokens, routing_page, routing_policy_page, runtime_page, set_billing_tariff,
@@ -1110,6 +1110,32 @@ pub async fn run(config: Config) -> Result<(), ServerError> {
     run_with_digest(config, "runtime-config".to_owned(), None).await
 }
 
+/// Apply the canonical startup schema before any entry point can construct
+/// process/coordination state or begin serving. Keep fresh-database marking
+/// here so every entry path uses the same migration result and rule.
+async fn prepare_startup_database(database: &db::Database) -> Result<String, ServerError> {
+    let migration_state = match db::MigrationRunner::new(database).run().await {
+        Ok(state) => state,
+        Err(error) => {
+            let _ = database.close().await;
+            return Err(error.into());
+        }
+    };
+    if migration_state.applied_this_run.len() == db::MigrationRunner::migrations().len()
+        && let Err(error) = crate::identity::mark_fresh_uninitialized(database).await
+    {
+        let _ = database.close().await;
+        return Err(error.into());
+    }
+    match crate::identity::access_state(database).await {
+        Ok(access_state) => Ok(access_state),
+        Err(error) => {
+            let _ = database.close().await;
+            Err(error.into())
+        }
+    }
+}
+
 /// Start the server through the R002 process/generation factory.  The normal
 /// CLI supplies the file digest and path; the compatibility wrapper above is
 /// used by direct Rust callers that already hold an in-memory config.
@@ -1127,7 +1153,6 @@ pub async fn run_with_digest(
         );
     }
     let address = format!("{}:{}", config.server.host, config.server.port);
-    let listener = TcpListener::bind(&address).await?;
 
     let mut database_config = db::DatabaseConfig::from(&config.database);
     let database_path = Config::runtime_path(&config.database.path);
@@ -1135,20 +1160,14 @@ pub async fn run_with_digest(
         .map_err(crate::operations::process::ProcessError::Path)?;
     database_config.path = database_path.to_string_lossy().into_owned();
     let database = db::Database::open(database_config).await?;
-    let migration_state = match db::MigrationRunner::new(&database).run().await {
-        Ok(state) => state,
+    let access_state = prepare_startup_database(&database).await?;
+    let listener = match TcpListener::bind(&address).await {
+        Ok(listener) => listener,
         Err(error) => {
             let _ = database.close().await;
             return Err(error.into());
         }
     };
-    if migration_state.applied_this_run.len() == db::MigrationRunner::migrations().len()
-        && let Err(error) = crate::identity::mark_fresh_uninitialized(&database).await
-    {
-        let _ = database.close().await;
-        return Err(error.into());
-    }
-    let access_state = crate::identity::access_state(&database).await?;
     if config.resolved_server_api_key().is_none() && access_state == "fresh_uninitialized" {
         let _ = database.close().await;
         return Err(ServerError::StartupConflict {
@@ -1422,30 +1441,7 @@ pub async fn serve_listener(
     listener: TcpListener,
 ) -> Result<(), ServerError> {
     validate_server_key(&config)?;
-    let process = match ProcessRuntime::new_with_config(database.clone(), &config) {
-        Ok(process) => process,
-        Err(error) => {
-            let _ = database.close().await;
-            return Err(error.into());
-        }
-    };
-    if let Err(error) = process.start_coordination(&config).await {
-        let _ = database.close().await;
-        return Err(ServerError::Cluster {
-            detail: error.to_string(),
-        });
-    }
-    let migration_state = match db::MigrationRunner::new(&database).run().await {
-        Ok(state) => state,
-        Err(error) => {
-            let _ = database.close().await;
-            return Err(error.into());
-        }
-    };
-    if migration_state.applied_this_run.len() == db::MigrationRunner::migrations().len() {
-        crate::identity::mark_fresh_uninitialized(&database).await?;
-    }
-    let access_state = crate::identity::access_state(&database).await?;
+    let access_state = prepare_startup_database(&database).await?;
     if config.resolved_server_api_key().is_none() && access_state == "fresh_uninitialized" {
         let _ = database.close().await;
         return Err(ServerError::StartupConflict {
@@ -1461,6 +1457,19 @@ pub async fn serve_listener(
     if let Err(error) = sync_accounts(&config, &database).await {
         let _ = database.close().await;
         return Err(error);
+    }
+    let process = match ProcessRuntime::new_with_config(database.clone(), &config) {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = database.close().await;
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = process.start_coordination(&config).await {
+        let _ = database.close().await;
+        return Err(ServerError::Cluster {
+            detail: error.to_string(),
+        });
     }
     if let Err(error) = process.reconcile_startup().await {
         let _ = database.close().await;
@@ -1527,7 +1536,7 @@ pub async fn serve_listener_with_inference(
         crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
             .map_err(|_| ServerError::Generation(GenerationBuildError::BillingDeliveryClient))?;
     }
-    let access_state = crate::identity::access_state(&database).await?;
+    let access_state = prepare_startup_database(&database).await?;
     validate_server_access(&config, &access_state)?;
     warn_if_unauthenticated_loopback(&config, &access_state);
     warn_if_insecure_web_auth(&config);
@@ -1814,6 +1823,7 @@ pub fn build_router(state: AppState) -> Router {
             .route("/admin/users/plan/remove", post(unassign_user_plan))
             .route("/admin/users/upstream/default", post(set_upstream_default))
             .route("/admin/users/upstream/grant", post(set_upstream_grant))
+            .route("/admin/users/upstream/add", post(add_upstream_account))
             .route(
                 "/admin/users/upstream/remove",
                 post(remove_upstream_account),
@@ -2179,5 +2189,346 @@ mod tests {
         let env_warnings = secret_file_permission_warnings(false, None, Some(&config_path));
         assert_eq!(env_warnings.len(), 1);
         assert!(env_warnings[0].contains("environment file"));
+    }
+
+    fn startup_test_config(path: &std::path::Path) -> Config {
+        let mut config = Config::default();
+        config.server.host = "127.0.0.1".to_owned();
+        config.server.api_key_env = "EGGPOOL_STARTUP_TEST_API_KEY_ABSENT_6F1D".to_owned();
+        config.database.path = path.to_string_lossy().into_owned();
+        config
+    }
+
+    async fn startup_test_database(path: &std::path::Path) -> db::Database {
+        db::Database::open(db::DatabaseConfig {
+            path: path.to_string_lossy().into_owned(),
+            ..db::DatabaseConfig::default()
+        })
+        .await
+        .expect("test database opens")
+    }
+
+    async fn seed_version_ahead(path: &std::path::Path) {
+        let database = startup_test_database(path).await;
+        database
+            .call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE _migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                )?;
+                connection.execute(
+                    "INSERT INTO _migrations (version, name) VALUES (?1, ?2)",
+                    (999_i64, "future_migration"),
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("future migration row is seeded");
+        database.close().await.expect("seed database closes");
+    }
+
+    async fn assert_version_ahead_is_only_persisted_effect(path: &std::path::Path) {
+        let database = startup_test_database(path).await;
+        let (future_rows, other_tables, lease_rows) = database
+            .call(|connection| {
+                let future_rows = connection.query_row(
+                    "SELECT COUNT(*) FROM _migrations WHERE version = 999",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let other_tables = connection.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name <> '_migrations'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let lease_table = connection.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'coordination_leases'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let lease_rows = if lease_table == 0 {
+                    0
+                } else {
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM coordination_leases",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?
+                };
+                Ok((future_rows, other_tables, lease_rows))
+            })
+            .await
+            .expect("failed startup database remains readable");
+        assert_eq!(future_rows, 1, "future-version fixture remains intact");
+        assert_eq!(other_tables, 0, "no migration or task schema was applied");
+        assert_eq!(lease_rows, 0, "no coordination lease row was created");
+        database.close().await.expect("inspection database closes");
+    }
+
+    fn is_version_ahead(error: &ServerError) -> bool {
+        matches!(
+            error,
+            ServerError::Database(db::DatabaseError::UnknownMigration { version: 999 })
+        )
+    }
+
+    fn empty_startup_inference(
+        database: &db::Database,
+        config: &Config,
+    ) -> (ProviderClientPool, Arc<InferenceState>) {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::{
+            accounts::{AccountRegistry, CredentialStore},
+            catalog::ModelCatalogCache,
+            coordinator::{
+                AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator,
+                PublicationService, RetryPolicy, StreamingCoordinator, WireResolver,
+                WireResolverConfig,
+            },
+            quota::QuotaEstimator,
+            routing::{EligibilityPolicy, RoutingRouter},
+            wire::WireRuntime,
+        };
+
+        let registry = AccountRegistry::from_config(config, &[], &CredentialStore::default())
+            .expect("empty account registry");
+        let router = RoutingRouter::new(
+            registry,
+            ModelCatalogCache::default(),
+            QuotaEstimator::new(Vec::<crate::quota::AccountQuota>::new()),
+            None,
+            EligibilityPolicy::default(),
+        );
+        let clients = ProviderClientPool::new();
+        let wire = WireRuntime::embedded().expect("embedded wire runtime");
+        let attempts = AttemptBuilder::new(clients.clone(), wire.clone());
+        let publication = PublicationService::new(database.clone());
+        let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database.clone()));
+        let retry_policy = RetryPolicy::default();
+        let finite = FiniteCoordinator::new(
+            router.clone(),
+            publication.clone(),
+            attempts.clone(),
+            wire.clone(),
+            WireResolver::new(WireResolverConfig::default()),
+            BTreeMap::new(),
+            config.providers.clone(),
+            CredentialStore::default(),
+            supervisor.clone(),
+            retry_policy,
+        );
+        let streaming = StreamingCoordinator::new(
+            router.clone(),
+            publication,
+            attempts,
+            wire,
+            WireResolver::new(WireResolverConfig::default()),
+            BTreeMap::new(),
+            config.providers.clone(),
+            CredentialStore::default(),
+            supervisor,
+            retry_policy,
+        );
+        let inference = InferenceState::from_parts(
+            finite,
+            streaming,
+            config
+                .compile_model_router_registry()
+                .expect("empty model router registry"),
+            Arc::new(crate::model_router::ModelRouterAffinity::default()),
+            BTreeSet::new(),
+            config.server.max_request_body_bytes as usize,
+            router,
+        );
+        (clients, Arc::new(inference))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_with_digest_migrates_before_attempting_listener_bind() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database_path = directory.path().join("future.sqlite3");
+        seed_version_ahead(&database_path).await;
+
+        // The health preflight reaches this non-server listener, which stays
+        // bound until startup returns. A bind-before-migrate regression would
+        // report a bind error instead of the migration refusal.
+        let occupied = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener binds");
+        let address = occupied.local_addr().expect("test listener address");
+        let (probe_seen_tx, probe_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let occupied_task = tokio::spawn(async move {
+            let (stream, _) = occupied.accept().await.expect("health probe connects");
+            drop(stream);
+            let _ = probe_seen_tx.send(());
+            let _ = release_rx.await;
+            drop(occupied);
+        });
+
+        let mut config = startup_test_config(&database_path);
+        config.server.port = address.port();
+        let startup = tokio::spawn(run_with_digest(
+            config,
+            "startup-ordering-test".to_owned(),
+            None,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe_seen_rx)
+            .await
+            .expect("start-state probe reaches the occupied port")
+            .expect("probe notification arrives");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), startup)
+            .await
+            .expect("startup completes")
+            .expect("startup task joins");
+        assert!(
+            result.as_ref().is_err_and(is_version_ahead),
+            "migration refusal must win over an occupied listener port: {result:?}"
+        );
+
+        let _ = release_tx.send(());
+        occupied_task.await.expect("occupied listener task joins");
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("failed startup leaves no listener bound");
+        drop(rebound);
+        assert_version_ahead_is_only_persisted_effect(&database_path).await;
+    }
+
+    #[tokio::test]
+    async fn prepared_listener_entry_points_refuse_version_ahead_before_runtime_effects() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+
+        let listener_path = directory.path().join("listener.sqlite3");
+        seed_version_ahead(&listener_path).await;
+        let database = startup_test_database(&listener_path).await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener binds");
+        let address = listener.local_addr().expect("listener address");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_listener(startup_test_config(&listener_path), database, listener),
+        )
+        .await
+        .expect("listener startup completes");
+        assert!(
+            result.as_ref().is_err_and(is_version_ahead),
+            "serve_listener returns the migration refusal: {result:?}"
+        );
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("serve_listener leaves no listener bound");
+        drop(rebound);
+        assert_version_ahead_is_only_persisted_effect(&listener_path).await;
+
+        let inference_path = directory.path().join("inference.sqlite3");
+        seed_version_ahead(&inference_path).await;
+        let database = startup_test_database(&inference_path).await;
+        let config = startup_test_config(&inference_path);
+        let (client_pool, inference) = empty_startup_inference(&database, &config);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("inference listener binds");
+        let address = listener.local_addr().expect("inference listener address");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_listener_with_inference(config, database, client_pool, inference, listener),
+        )
+        .await
+        .expect("inference startup completes");
+        assert!(
+            result.as_ref().is_err_and(is_version_ahead),
+            "serve_listener_with_inference returns the migration refusal: {result:?}"
+        );
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("serve_listener_with_inference leaves no listener bound");
+        drop(rebound);
+        assert_version_ahead_is_only_persisted_effect(&inference_path).await;
+    }
+
+    async fn assert_fresh_database_migrated(path: &std::path::Path) {
+        let database = startup_test_database(path).await;
+        let state = crate::identity::access_state(&database)
+            .await
+            .expect("fresh access state reads");
+        let applied = database
+            .call(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM _migrations", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .expect("migration ledger reads");
+        assert_eq!(state, "fresh_uninitialized");
+        assert_eq!(applied as usize, db::MigrationRunner::migrations().len());
+        database.close().await.expect("fresh database closes");
+    }
+
+    #[tokio::test]
+    async fn every_entry_path_migrates_before_fresh_access_refusal() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+
+        let run_path = directory.path().join("run-fresh.sqlite3");
+        let available = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("run test port binds");
+        let address = available.local_addr().expect("run test address");
+        drop(available);
+        let mut config = startup_test_config(&run_path);
+        config.server.port = address.port();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_with_digest(config, "startup-success-test".to_owned(), None),
+        )
+        .await
+        .expect("run_with_digest reaches the fresh access gate");
+        assert!(
+            matches!(result, Err(ServerError::StartupConflict { .. })),
+            "run_with_digest should reject only after successful migration: {result:?}"
+        );
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("run_with_digest leaves no listener after access refusal");
+        drop(rebound);
+        assert_fresh_database_migrated(&run_path).await;
+
+        let listener_path = directory.path().join("listener-fresh.sqlite3");
+        let database = startup_test_database(&listener_path).await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener binds");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_listener(startup_test_config(&listener_path), database, listener),
+        )
+        .await
+        .expect("serve_listener reaches the fresh access gate");
+        assert!(
+            matches!(result, Err(ServerError::StartupConflict { .. })),
+            "serve_listener should reject only after successful migration: {result:?}"
+        );
+        assert_fresh_database_migrated(&listener_path).await;
+
+        let inference_path = directory.path().join("inference-fresh.sqlite3");
+        let database = startup_test_database(&inference_path).await;
+        let config = startup_test_config(&inference_path);
+        let (client_pool, inference) = empty_startup_inference(&database, &config);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("inference listener binds");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_listener_with_inference(config, database, client_pool, inference, listener),
+        )
+        .await
+        .expect("serve_listener_with_inference reaches the access gate");
+        assert!(
+            matches!(result, Err(ServerError::StartupConflict { .. })),
+            "serve_listener_with_inference should reject only after successful migration: {result:?}"
+        );
+        assert_fresh_database_migrated(&inference_path).await;
     }
 }

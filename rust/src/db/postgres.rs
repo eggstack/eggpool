@@ -6,6 +6,7 @@
 //! environment variable named by `[database].url_env`. The URL, its user
 //! information, and driver internals never appear in errors or logs.
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_postgres::Client;
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::db::connection::{DatabaseConfig, DatabaseError};
@@ -21,6 +23,95 @@ use crate::db::sql;
 /// Acquisition and connect timeout. Bounded so a saturated pool fails with a
 /// typed busy error instead of queueing a request forever.
 pub(crate) const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A secret-free failure while validating a PostgreSQL connection URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostgresUrlError {
+    InvalidUrl,
+    MissingHost,
+    UnsupportedHost,
+    MixedHostKinds,
+    TcpTlsRequired,
+    UnsupportedTlsMode,
+}
+
+impl fmt::Display for PostgresUrlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl => {
+                formatter.write_str("does not contain a valid PostgreSQL connection URL")
+            }
+            Self::MissingHost => {
+                formatter.write_str("PostgreSQL connection URL must specify a host")
+            }
+            Self::UnsupportedHost => {
+                formatter.write_str("PostgreSQL connection URL uses an unsupported host type")
+            }
+            Self::MixedHostKinds => formatter.write_str(
+                "PostgreSQL connection URL must not mix TCP and Unix-socket hosts",
+            ),
+            Self::TcpTlsRequired => formatter.write_str(
+                "TCP PostgreSQL connections require sslmode=require; sslmode=disable, sslmode=prefer, and the default are refused",
+            ),
+            Self::UnsupportedTlsMode => formatter.write_str(
+                "PostgreSQL TLS mode is unsupported; TCP requires sslmode=require and Unix sockets require sslmode=disable",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PostgresUrlError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostgresHostKind {
+    Tcp,
+    Unix,
+}
+
+fn parsed_host_kind(host: &Host) -> Result<PostgresHostKind, PostgresUrlError> {
+    if let Host::Tcp(_) = host {
+        return Ok(PostgresHostKind::Tcp);
+    }
+    #[cfg(unix)]
+    if let Host::Unix(_) = host {
+        return Ok(PostgresHostKind::Unix);
+    }
+    Err(PostgresUrlError::UnsupportedHost)
+}
+
+/// Parse and validate the PostgreSQL URL without exposing its contents.
+///
+/// TCP connections must require TLS so the driver cannot fall back to
+/// plaintext. Unix sockets may disable TLS because the transport is local.
+pub(crate) fn validate_postgres_url(
+    url: &str,
+) -> Result<tokio_postgres::config::Config, PostgresUrlError> {
+    let config = url
+        .parse::<tokio_postgres::config::Config>()
+        .map_err(|_| PostgresUrlError::InvalidUrl)?;
+    let mut resolved_kind = None;
+    for host in config.get_hosts() {
+        let current_kind = parsed_host_kind(host)?;
+        match resolved_kind {
+            None => resolved_kind = Some(current_kind),
+            Some(previous_kind) if previous_kind == current_kind => {}
+            Some(_) => return Err(PostgresUrlError::MixedHostKinds),
+        }
+    }
+    let host_kind = resolved_kind.ok_or(PostgresUrlError::MissingHost)?;
+    match (host_kind, config.get_ssl_mode()) {
+        (PostgresHostKind::Tcp, SslMode::Require) => {}
+        (PostgresHostKind::Tcp, SslMode::Disable | SslMode::Prefer) => {
+            return Err(PostgresUrlError::TcpTlsRequired);
+        }
+        (PostgresHostKind::Unix, SslMode::Disable) => {}
+        (PostgresHostKind::Unix, SslMode::Prefer | SslMode::Require) => {
+            return Err(PostgresUrlError::UnsupportedTlsMode);
+        }
+        (_, _) => return Err(PostgresUrlError::UnsupportedTlsMode),
+    }
+    Ok(config)
+}
 
 struct IdleClient {
     client: Arc<Client>,
@@ -120,13 +211,9 @@ impl PostgresPool {
                 detail: format!("database.url_env: environment variable {env_name} is empty"),
             });
         }
-        let parsed = url
-            .parse::<tokio_postgres::config::Config>()
-            .map_err(|_| DatabaseError::Configuration {
-                detail: format!(
-                    "database.url_env: environment variable {env_name} does not contain a valid PostgreSQL connection URL"
-                ),
-            })?;
+        let parsed = validate_postgres_url(url).map_err(|error| DatabaseError::Configuration {
+            detail: format!("database.url_env: environment variable {env_name} {error}"),
+        })?;
         let tls = build_tls()?;
         let pool = Arc::new(Self {
             config: parsed,
@@ -284,4 +371,158 @@ fn build_tls() -> Result<MakeRustlsConnect, DatabaseError> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(MakeRustlsConnect::new(client_config))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use crate::config::DatabaseBackend;
+    use crate::db::{DatabaseConfig, DatabaseError, PostgresUrlError, validate_postgres_url};
+
+    use super::{PostgresPool, SslMode};
+
+    const POOL_OPEN_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL_VALIDATION_POOL_OPEN";
+    const UNSAFE_TCP_URL: &str =
+        "postgresql://user-marker:password-marker@host-marker.invalid/eggpool?sslmode=prefer";
+
+    fn validation_error(url: &str) -> PostgresUrlError {
+        match validate_postgres_url(url) {
+            Err(error) => error,
+            Ok(_) => panic!("expected PostgreSQL URL validation to fail"),
+        }
+    }
+
+    #[test]
+    fn tcp_disable_is_refused() {
+        assert_eq!(
+            validation_error(
+                "postgresql://user-marker:password-marker@host-marker.invalid/eggpool?sslmode=disable"
+            ),
+            PostgresUrlError::TcpTlsRequired
+        );
+    }
+
+    #[test]
+    fn tcp_default_sslmode_is_refused() {
+        assert_eq!(
+            validation_error(
+                "postgresql://user-marker:password-marker@host-marker.invalid/eggpool"
+            ),
+            PostgresUrlError::TcpTlsRequired
+        );
+    }
+
+    #[test]
+    fn tcp_prefer_is_refused() {
+        assert_eq!(
+            validation_error(
+                "postgresql://user-marker:password-marker@host-marker.invalid/eggpool?sslmode=prefer"
+            ),
+            PostgresUrlError::TcpTlsRequired
+        );
+    }
+
+    #[test]
+    fn tcp_require_is_accepted_structurally() {
+        let config = validate_postgres_url(
+            "postgresql://user-marker:password-marker@host-marker.invalid/eggpool?sslmode=require",
+        )
+        .expect("TLS-required TCP URL should validate without dialing");
+        assert_eq!(config.get_ssl_mode(), SslMode::Require);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_disable_is_accepted() {
+        let config = validate_postgres_url(
+            "postgresql://user-marker@%2Fvar%2Frun%2Fpostgresql/eggpool?sslmode=disable",
+        )
+        .expect("Unix-socket URL with TLS disabled should validate without dialing");
+        assert_eq!(config.get_hosts().len(), 1);
+    }
+
+    #[test]
+    fn malformed_url_is_refused() {
+        assert_eq!(
+            validation_error("postgresql://[not-a-url"),
+            PostgresUrlError::InvalidUrl
+        );
+    }
+
+    #[test]
+    fn unsupported_sslmode_value_is_refused() {
+        assert_eq!(
+            validation_error(
+                "postgresql://user-marker:password-marker@host-marker.invalid/eggpool?sslmode=verify-full"
+            ),
+            PostgresUrlError::InvalidUrl
+        );
+    }
+
+    #[test]
+    fn missing_host_is_refused() {
+        assert_eq!(
+            validation_error("postgresql:///eggpool?sslmode=disable"),
+            PostgresUrlError::MissingHost
+        );
+    }
+
+    #[test]
+    fn validation_error_display_is_secret_free() {
+        let error = validation_error(UNSAFE_TCP_URL).to_string();
+        assert!(error.contains("sslmode=require"));
+        for marker in [
+            "postgresql://",
+            "user-marker",
+            "password-marker",
+            "host-marker.invalid",
+        ] {
+            assert!(!error.contains(marker));
+        }
+    }
+
+    #[test]
+    fn pool_open_rejects_unsafe_tcp_url_before_tls_or_connect() {
+        // Scope the URL to an isolated child process rather than mutating the
+        // test runner's process-global environment.
+        let output = Command::new(std::env::current_exe().expect("test executable path"))
+            .args([
+                "--exact",
+                "db::postgres::tests::pool_open_child_rejects_unsafe_tcp_url",
+                "--ignored",
+            ])
+            .env(POOL_OPEN_URL_ENV, UNSAFE_TCP_URL)
+            .output()
+            .expect("run isolated PostgresPool::open test");
+        assert!(
+            output.status.success(),
+            "isolated PostgresPool::open URL-policy test failed"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "subprocess-only helper for the pre-connect PostgreSQL URL policy test"]
+    async fn pool_open_child_rejects_unsafe_tcp_url() {
+        let config = DatabaseConfig {
+            backend: DatabaseBackend::Postgres,
+            path: String::new(),
+            busy_timeout_ms: 0,
+            wal: false,
+            synchronous: String::new(),
+            read_only: false,
+            journal_size_limit: None,
+            url_env: Some(POOL_OPEN_URL_ENV.to_owned()),
+            pool_max_connections: 1,
+        };
+        match PostgresPool::open(&config).await {
+            Err(DatabaseError::Configuration { detail }) => {
+                assert!(
+                    detail.contains("sslmode=require"),
+                    "pool open did not report the TCP TLS requirement"
+                );
+            }
+            _ => panic!("pool open did not refuse the unsafe URL as a configuration error"),
+        }
+    }
 }

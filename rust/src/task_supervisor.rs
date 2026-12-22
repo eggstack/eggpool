@@ -436,13 +436,57 @@ fn spec(
     }
 }
 
-/// The context supplied to one callback invocation.  A generation callback
+/// The context supplied to one callback invocation. A generation callback
 /// owns the lease for the duration of that invocation and drops it before the
-/// next sleep; process callbacks receive no generation authority.
+/// next sleep; a global callback also carries the leader fence its durable
+/// effects must prove.
 #[derive(Debug)]
-pub enum TaskTickContext {
-    Process,
-    Generation(GenerationLease),
+pub struct TaskTickContext {
+    generation: Option<GenerationLease>,
+    leader: Option<crate::db::domains::coordination::LeaderFence>,
+}
+
+impl TaskTickContext {
+    fn process(leader: Option<crate::db::domains::coordination::LeaderFence>) -> Self {
+        Self {
+            generation: None,
+            leader,
+        }
+    }
+
+    fn generation(
+        lease: GenerationLease,
+        leader: Option<crate::db::domains::coordination::LeaderFence>,
+    ) -> Self {
+        Self {
+            generation: Some(lease),
+            leader,
+        }
+    }
+
+    /// Whether this tick receives process state rather than generation state.
+    pub fn is_process(&self) -> bool {
+        self.generation.is_none()
+    }
+
+    /// Consume the generation lease in this tick, when one was supplied.
+    pub fn into_generation(self) -> Option<GenerationLease> {
+        self.generation
+    }
+
+    /// The leader epoch fencing this tick's durable effects, when global.
+    pub fn leader_epoch(&self) -> Option<i64> {
+        self.leader.as_ref().map(|fence| fence.epoch())
+    }
+
+    /// The global task kind whose leader epoch fences this tick.
+    pub fn leader_task_kind(&self) -> Option<&str> {
+        self.leader.as_ref().map(|fence| fence.task_kind())
+    }
+
+    pub(crate) fn leader_fence(&self) -> Option<&crate::db::domains::coordination::LeaderFence> {
+        self.leader.as_ref()
+    }
 }
 
 pub type TaskCallbackFuture = Pin<Box<dyn Future<Output = Result<(), TaskCallbackError>> + Send>>;
@@ -628,7 +672,7 @@ impl TaskCallbackRegistry {
                 move |context| {
                     let database = database.clone();
                     async move {
-                        let TaskTickContext::Generation(lease) = context else {
+                        let Some(lease) = context.into_generation() else {
                             return Err(TaskCallbackError::Failed);
                         };
                         // One leased loop, three duties. Settlement delivery is
@@ -687,7 +731,7 @@ impl TaskCallbackRegistry {
         registry.register(
             "catalog_refresh",
             task_callback(|context| async move {
-                let TaskTickContext::Generation(lease) = context else {
+                let Some(lease) = context.into_generation() else {
                     return Err(TaskCallbackError::Failed);
                 };
                 let Some(service) = lease.generation().inference().catalog_service() else {
@@ -706,7 +750,7 @@ impl TaskCallbackRegistry {
                 let database = database.clone();
                 let retention_status = std::sync::Arc::clone(&retention_status);
                 async move {
-                    let TaskTickContext::Generation(lease) = context else {
+                    let Some(lease) = context.into_generation() else {
                         return Err(TaskCallbackError::Failed);
                     };
                     let config = lease.generation().config();
@@ -754,7 +798,7 @@ impl TaskCallbackRegistry {
             task_callback(move |context| {
                 let writer = std::sync::Arc::clone(&writer);
                 async move {
-                    if !matches!(context, TaskTickContext::Process) {
+                    if !context.is_process() {
                         return Err(TaskCallbackError::Failed);
                     }
                     writer
@@ -781,7 +825,7 @@ impl TaskCallbackRegistry {
             task_callback(move |context| {
                 let checker = std::sync::Arc::clone(&checker);
                 async move {
-                    if !matches!(context, TaskTickContext::Process) {
+                    if !context.is_process() {
                         return Err(TaskCallbackError::Failed);
                     }
                     checker.check_once().await;
@@ -811,7 +855,7 @@ impl TaskCallbackRegistry {
                 let database = database.clone();
                 let config_path = config_path.clone();
                 async move {
-                    if !matches!(context, TaskTickContext::Process) {
+                    if !context.is_process() {
                         return Err(TaskCallbackError::Failed);
                     }
                     let config = crate::Config::from_toml(&config_path)
@@ -1243,7 +1287,7 @@ impl RuntimeTaskSupervisor {
                 task_callback(move |context| {
                     let coalescer = std::sync::Arc::clone(&coalescer);
                     async move {
-                        if !matches!(context, TaskTickContext::Process) {
+                        if !context.is_process() {
                             return Err(TaskCallbackError::Failed);
                         }
                         coalescer
@@ -1845,9 +1889,15 @@ async fn run_owned_callback(
         let _ = lease.release().await;
         return TaskOutcome::LeaderUnavailable;
     }
+    let fence = leader.as_ref().map(|lease| lease.fence());
     let outcome = match state.spec.ownership {
         TaskOwnership::Process => {
-            run_callback(state, TaskTickContext::Process, leader.clone()).await
+            run_callback(
+                state,
+                TaskTickContext::process(fence.clone()),
+                leader.clone(),
+            )
+            .await
         }
         TaskOwnership::ActiveGenerationLeased => {
             let manager = supervisor
@@ -1866,8 +1916,12 @@ async fn run_owned_callback(
                     };
                     match lease {
                         Ok(lease) => {
-                            run_callback(state, TaskTickContext::Generation(lease), leader.clone())
-                                .await
+                            run_callback(
+                                state,
+                                TaskTickContext::generation(lease, fence.clone()),
+                                leader.clone(),
+                            )
+                            .await
                         }
                         Err(GenerationAcquireError::ShuttingDown) => TaskOutcome::Cancelled,
                         Err(GenerationAcquireError::AdmissionClosed) => {
@@ -1932,7 +1986,14 @@ async fn run_callback(
     leader: Option<crate::coordination::LeaderLease>,
 ) -> TaskOutcome {
     let callback = Arc::clone(&state.callback);
-    let mut tick = tokio::spawn(async move { (callback)(context).await });
+    let fence = context.leader_fence().cloned();
+    let mut tick = tokio::spawn(async move {
+        let future = (callback)(context);
+        match fence {
+            Some(fence) => crate::db::with_leader_fence(fence, future).await,
+            None => future.await,
+        }
+    });
     let notified = state.cancel_notify.notified();
     let lease_lost = Arc::new(Notify::new());
     let renewal = leader.as_ref().map(|lease| {
@@ -2112,6 +2173,279 @@ mod dedicated_checkpointer_task_tests {
     }
 }
 
+#[cfg(test)]
+mod leader_fence_tests {
+    use super::*;
+    use tokio::sync::{Semaphore, mpsc};
+
+    async fn fenced_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary leader-fence directory");
+        let database = Database::open(crate::db::DatabaseConfig {
+            path: directory
+                .path()
+                .join("task-supervisor-fence.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..crate::db::DatabaseConfig::default()
+        })
+        .await
+        .expect("leader-fence database opens");
+        database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE fence_effects (id INTEGER PRIMARY KEY);
+                     CREATE TABLE coordination_leases (
+                         lease_kind TEXT NOT NULL,
+                         lease_key TEXT NOT NULL,
+                         holder_id TEXT NOT NULL,
+                         fencing_epoch INTEGER NOT NULL,
+                         expires_at REAL NOT NULL,
+                         updated_at REAL NOT NULL,
+                         PRIMARY KEY (lease_kind, lease_key)
+                     );
+                     INSERT INTO coordination_leases
+                     VALUES ('leader', 'catalog_refresh', 'node-a', 7,
+                             CAST(unixepoch('now', 'subsec') AS REAL) + 60.0,
+                             CAST(unixepoch('now', 'subsec') AS REAL));",
+                )
+            })
+            .await
+            .expect("leader-fence fixture is initialized");
+        (directory, database)
+    }
+
+    async fn replace_leader(database: &Database) {
+        database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "UPDATE coordination_leases
+                     SET holder_id = 'node-b', fencing_epoch = 8,
+                         expires_at = CAST(unixepoch('now', 'subsec') AS REAL) + 60.0,
+                         updated_at = CAST(unixepoch('now', 'subsec') AS REAL)
+                     WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh';",
+                )
+            })
+            .await
+            .expect("replacement leader epoch is committed");
+    }
+
+    async fn effect_count(database: &Database) -> i64 {
+        database
+            .sql_call(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM fence_effects", (), |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .expect("fence effect count is readable")
+    }
+
+    fn callback_state(callback: TaskCallback) -> Arc<TaskState> {
+        TaskState::new(
+            spec(
+                "catalog_refresh",
+                1.0,
+                None,
+                false,
+                TaskOwnership::Process,
+                "leader fence callback test",
+                &[],
+                &[],
+                &[],
+            ),
+            callback,
+            None,
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn callback_receives_epoch_and_stale_effect_is_refused_atomically() {
+        let (_directory, database) = fenced_database().await;
+        let gate = Arc::new(Semaphore::new(0));
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let callback = task_callback({
+            let database = database.clone();
+            let gate = Arc::clone(&gate);
+            move |context| {
+                let database = database.clone();
+                let gate = Arc::clone(&gate);
+                let observed_tx = observed_tx.clone();
+                async move {
+                    observed_tx
+                        .send((
+                            context.leader_epoch(),
+                            context.leader_task_kind().map(str::to_owned),
+                        ))
+                        .expect("test observes callback context");
+                    let permit = gate
+                        .acquire()
+                        .await
+                        .map_err(|_| TaskCallbackError::Failed)?;
+                    permit.forget();
+                    database
+                        .sql_call(|connection| {
+                            connection.execute("INSERT INTO fence_effects (id) VALUES (1)", ())
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| TaskCallbackError::Failed)
+                }
+            }
+        });
+        let state = callback_state(callback);
+        let fence = crate::db::domains::coordination::LeaderFence::new(
+            "node-a".to_owned(),
+            "catalog_refresh".to_owned(),
+            7,
+        );
+        let callback_task = tokio::spawn(async move {
+            run_callback(&state, TaskTickContext::process(Some(fence)), None).await
+        });
+
+        let observed = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .expect("callback reaches the observable provider-I/O barrier")
+            .expect("callback context event arrives");
+        assert_eq!(observed.0, Some(7), "callback receives the acquired epoch");
+        assert_eq!(
+            observed.1.as_deref(),
+            Some("catalog_refresh"),
+            "callback receives the leader task kind"
+        );
+
+        // This commits while the callback is suspended, so no callback-owned
+        // SQL transaction or row lock spans its external-I/O boundary.
+        replace_leader(&database).await;
+        gate.add_permits(1);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), callback_task)
+            .await
+            .expect("stale callback completes after its response is released")
+            .expect("callback task does not panic");
+        assert_eq!(
+            outcome,
+            TaskOutcome::Error,
+            "the fenced write reports lease loss"
+        );
+        assert_eq!(
+            effect_count(&database).await,
+            0,
+            "stale durable effect is absent"
+        );
+
+        let node_local = callback_state(task_callback({
+            let database = database.clone();
+            move |context| {
+                let database = database.clone();
+                async move {
+                    assert!(context.is_process());
+                    assert_eq!(context.leader_epoch(), None);
+                    database
+                        .sql_call(|connection| {
+                            connection.execute("INSERT INTO fence_effects (id) VALUES (2)", ())
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| TaskCallbackError::Failed)
+                }
+            }
+        }));
+        let node_local_outcome =
+            run_callback(&node_local, TaskTickContext::process(None), None).await;
+        assert_eq!(node_local_outcome, TaskOutcome::Success);
+        assert_eq!(
+            effect_count(&database).await,
+            1,
+            "node-local effect needs no fence"
+        );
+        database
+            .close()
+            .await
+            .expect("leader-fence database closes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn post_callback_verification_cannot_undo_an_unfenced_effect() {
+        let (_directory, database) = fenced_database().await;
+        let gate = Arc::new(Semaphore::new(0));
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let callback = task_callback({
+            let database = database.clone();
+            let gate = Arc::clone(&gate);
+            move |context| {
+                let database = database.clone();
+                let gate = Arc::clone(&gate);
+                let observed_tx = observed_tx.clone();
+                async move {
+                    observed_tx
+                        .send(context.leader_epoch())
+                        .expect("test observes callback epoch");
+                    let permit = gate
+                        .acquire()
+                        .await
+                        .map_err(|_| TaskCallbackError::Failed)?;
+                    permit.forget();
+                    // Deliberately model an effect path that ignores the
+                    // callback fence. run_callback's post-check cannot undo it.
+                    database
+                        .sql_call(|connection| {
+                            connection.execute("INSERT INTO fence_effects (id) VALUES (3)", ())
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| TaskCallbackError::Failed)
+                }
+            }
+        });
+        let fence = crate::db::domains::coordination::LeaderFence::new(
+            "node-a".to_owned(),
+            "catalog_refresh".to_owned(),
+            7,
+        );
+        // Invoke the callback without the supervisor's with_leader_fence scope
+        // to demonstrate the failure mode of relying on post-callback checks.
+        let callback_task = tokio::spawn(callback(TaskTickContext::process(Some(fence))));
+        let observed = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .expect("unfenced callback reaches the observable barrier")
+            .expect("callback epoch event arrives");
+        assert_eq!(observed, Some(7));
+        replace_leader(&database).await;
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), callback_task)
+            .await
+            .expect("unfenced effect callback completes")
+            .expect("unfenced callback does not panic")
+            .expect("unfenced callback effect commits");
+
+        let old_lease_current = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM coordination_leases
+                     WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh'
+                       AND holder_id = 'node-a' AND fencing_epoch = 7
+                       AND expires_at > CAST(unixepoch('now', 'subsec') AS REAL)",
+                    (),
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .expect("post-callback lease state is readable");
+        assert_eq!(
+            old_lease_current, 0,
+            "post-callback check observes lease loss"
+        );
+        assert_eq!(
+            effect_count(&database).await,
+            1,
+            "a post-callback check cannot roll back an effect already committed"
+        );
+        database
+            .close()
+            .await
+            .expect("leader-fence database closes");
+    }
+}
+
 #[cfg(all(test, feature = "postgres"))]
 mod postgres_maintenance_tests {
     use super::*;
@@ -2149,10 +2483,10 @@ mod postgres_maintenance_tests {
     }
 
     #[test]
+    #[ignore = "requires EGGPOOL_M006_TEST_URL_ENV from the EGGPOOL_TEST_POSTGRES_URL parent"]
     fn postgres_maintenance_child_checks() {
-        let Ok(url_env) = env::var("EGGPOOL_M006_TEST_URL_ENV") else {
-            return;
-        };
+        let url_env = env::var("EGGPOOL_M006_TEST_URL_ENV")
+            .expect("postgres_maintenance_child_checks requires EGGPOOL_M006_TEST_URL_ENV");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2251,13 +2585,15 @@ mod postgres_maintenance_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
     async fn postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env() {
-        let Ok(base_url) = env::var("EGGPOOL_TEST_POSTGRES_URL") else {
-            return;
-        };
-        if base_url.trim().is_empty() {
-            return;
-        }
+        let base_url = env::var("EGGPOOL_TEST_POSTGRES_URL").expect(
+            "postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env requires EGGPOOL_TEST_POSTGRES_URL",
+        );
+        assert!(
+            !base_url.trim().is_empty(),
+            "EGGPOOL_TEST_POSTGRES_URL must not be empty"
+        );
 
         let fixture_id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let unique = format!("{}_{}", std::process::id(), fixture_id);
@@ -2279,7 +2615,9 @@ mod postgres_maintenance_tests {
             .expect("disposable PostgreSQL schema is created");
 
         let child_result = Command::new(std::env::current_exe().expect("test executable path"))
-            .arg("postgres_maintenance_child_checks")
+            .arg("task_supervisor::postgres_maintenance_tests::postgres_maintenance_child_checks")
+            .arg("--ignored")
+            .arg("--exact")
             .arg("--nocapture")
             .env("EGGPOOL_M006_TEST_URL_ENV", &url_env)
             .env(&url_env, url_for_schema(&base_url, &schema))

@@ -52,6 +52,10 @@ async fn seed_account(database: &Database) {
                 [],
             )?;
             connection.execute(
+                "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES ('user-2', 'Member Two', 'member two', 'member', 'hash')",
+                [],
+            )?;
+            connection.execute(
                 "INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars) VALUES ('plan-1', 'Team', 20000000, 40000000)",
                 [],
             )?;
@@ -211,11 +215,28 @@ async fn get_path(address: std::net::SocketAddr, path: &str) -> (u16, String) {
 }
 
 fn grant_body(reference: &str, amount: i64) -> String {
+    topup_grant_body(reference, "user-1", amount)
+}
+
+fn topup_grant_body(reference: &str, account_id: &str, amount: i64) -> String {
     serde_json::json!({
         "reference": reference,
-        "account_id": "user-1",
+        "account_id": account_id,
         "amount_microdollars": amount,
         "purpose": "topup",
+    })
+    .to_string()
+}
+
+fn plan_grant_body(reference: &str, account_id: &str, amount: i64) -> String {
+    serde_json::json!({
+        "reference": reference,
+        "account_id": account_id,
+        "amount_microdollars": amount,
+        "purpose": "plan",
+        "plan_id": "plan-1",
+        "period_start": "2020-01-01 00:00:00",
+        "period_end": "2999-01-01 00:00:00",
     })
     .to_string()
 }
@@ -236,6 +257,43 @@ async fn posting_count(database: &Database, reference: &str) -> i64 {
         .expect("posting count reads")
 }
 
+async fn posting_count_for_account(database: &Database, reference: &str, account_id: &str) -> i64 {
+    let reference = reference.to_owned();
+    let account_id = account_id.to_owned();
+    database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM billing_ledger_postings
+                 WHERE account_id = ?1 AND source_kind = 'payment' AND source_id = ?2
+                   AND bucket = 'prepaid' AND kind = 'topup'",
+                [&account_id, &reference],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("account-scoped posting count reads")
+}
+
+async fn plan_period_count_for_account(
+    database: &Database,
+    reference: &str,
+    account_id: &str,
+) -> i64 {
+    let reference = reference.to_owned();
+    let account_id = account_id.to_owned();
+    database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM billing_plan_periods
+                 WHERE account_id = ?1 AND rail_reference = ?2",
+                [&account_id, &reference],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("account-scoped plan period count reads")
+}
+
 async fn plan_period_count(database: &Database) -> i64 {
     database
         .call(|connection| {
@@ -245,6 +303,13 @@ async fn plan_period_count(database: &Database) -> i64 {
         })
         .await
         .expect("plan period count reads")
+}
+
+async fn prepaid_balance(database: &Database, account_id: &str) -> i64 {
+    ledger::member_balance(database, account_id)
+        .await
+        .expect("grant balance reads")
+        .prepaid_microdollars
 }
 
 async fn grant_audit_count(database: &Database) -> i64 {
@@ -440,6 +505,86 @@ async fn valid_replay_and_conflicting_confirmations_post_exactly_once() {
     assert_eq!(posting_count(&fixture.database, reference).await, 1);
     assert_eq!(grant_audit_count(&fixture.database).await, 1);
     assert_eq!(balance(&fixture.database).await, 10_000_000);
+    close_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn payment_replay_keys_are_account_and_purpose_scoped() {
+    let fixture = grant_http_fixture(true).await;
+    let reference = "test-rail-account-purpose-scope";
+
+    for account_id in ["user-1", "user-2"] {
+        let body = topup_grant_body(reference, account_id, 10_000_000);
+        let (status, response_body) =
+            credit_post(fixture.address, body.as_bytes(), Some(TEST_GRANT_TOKEN)).await;
+        assert_eq!(status, 200);
+        let response: serde_json::Value =
+            serde_json::from_str(&response_body).expect("top-up response is JSON");
+        assert_eq!(response["status"], "applied");
+    }
+    for account_id in ["user-1", "user-2"] {
+        let body = topup_grant_body(reference, account_id, 10_000_000);
+        let (status, response_body) =
+            credit_post(fixture.address, body.as_bytes(), Some(TEST_GRANT_TOKEN)).await;
+        assert_eq!(status, 200);
+        let response: serde_json::Value =
+            serde_json::from_str(&response_body).expect("top-up replay response is JSON");
+        assert_eq!(response["status"], "replayed");
+    }
+
+    // The same rail reference in the same account is a separate plan purpose,
+    // and the plan reference is independently scoped to the second account.
+    for account_id in ["user-1", "user-2"] {
+        let body = plan_grant_body(reference, account_id, 20_000_000);
+        let (status, response_body) =
+            credit_post(fixture.address, body.as_bytes(), Some(TEST_GRANT_TOKEN)).await;
+        assert_eq!(status, 200);
+        let response: serde_json::Value =
+            serde_json::from_str(&response_body).expect("plan response is JSON");
+        assert_eq!(response["status"], "applied");
+    }
+
+    let replay = plan_grant_body(reference, "user-1", 20_000_000);
+    let (replay_status, replay_body) =
+        credit_post(fixture.address, replay.as_bytes(), Some(TEST_GRANT_TOKEN)).await;
+    assert_eq!(replay_status, 200);
+    let replay: serde_json::Value =
+        serde_json::from_str(&replay_body).expect("plan replay response is JSON");
+    assert_eq!(replay["status"], "replayed");
+
+    let conflict = plan_grant_body(reference, "user-1", 10_000_000);
+    let (conflict_status, _) =
+        credit_post(fixture.address, conflict.as_bytes(), Some(TEST_GRANT_TOKEN)).await;
+    assert_eq!(
+        conflict_status, 409,
+        "changed amount conflicts within a purpose"
+    );
+
+    assert_eq!(
+        posting_count_for_account(&fixture.database, reference, "user-1").await,
+        1
+    );
+    assert_eq!(
+        posting_count_for_account(&fixture.database, reference, "user-2").await,
+        1
+    );
+    assert_eq!(
+        plan_period_count_for_account(&fixture.database, reference, "user-1").await,
+        1
+    );
+    assert_eq!(
+        plan_period_count_for_account(&fixture.database, reference, "user-2").await,
+        1
+    );
+    assert_eq!(plan_period_count(&fixture.database).await, 2);
+    assert_eq!(
+        prepaid_balance(&fixture.database, "user-1").await,
+        10_000_000
+    );
+    assert_eq!(
+        prepaid_balance(&fixture.database, "user-2").await,
+        10_000_000
+    );
     close_fixture(fixture).await;
 }
 

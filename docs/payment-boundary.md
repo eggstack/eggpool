@@ -36,9 +36,11 @@ of exactly two doors:
 
 Nothing else credits. A top-up request that EggPool sends to the operator is an
 outbound ask; its delivery is not a credit. Settlement debits, period expiry,
-refunds, chargebacks, and adjustments are the only other posting kinds, and
-every posting is idempotent on `(source kind, source id, bucket, kind)` so a
-replayed confirmation posts nothing.
+refunds, chargebacks, and adjustments are the only other posting kinds. Replay
+identity is scoped by account and purpose: the same operator reference used by
+two accounts is independent, and a top-up and a plan grant remain distinct
+purposes within one account. Ledger postings are idempotent on account, source,
+bucket, and kind, so a replay in the same account and purpose posts nothing.
 
 ## Member spend order
 
@@ -63,6 +65,10 @@ before expiry keeps its order through settlement. Settlement applies the order
 snapshotted with the request's funding split. See the
 [Billing settlement deep dive](../architecture/deep-dive-billing.md) for ledger
 allocation and settlement mechanics.
+
+A request's reservation split can settle only while it is active and unexpired.
+A missing/unknown, released, or expired split is not settled and writes no
+ledger usage posting; expired and released reservations are not folded as usage.
 
 ## Configuration
 
@@ -122,10 +128,10 @@ every refusal names a category without echoing a field.
 
 | Field | Rule |
 |---|---|
-| `reference` | The operator's own payment reference. It is the idempotency key: the same reference with the same amount is a successful no-op, and the same reference with any other amount is a `409` that posts nothing. |
+| `reference` | The operator's own payment reference, scoped by `account_id` and `purpose`: the same reference and amount in that scope is a successful no-op, and the same reference with another amount in that scope is a `409` that posts nothing. The same reference on another account or for another purpose is independent. |
 | `account_id` | An existing opaque account id. An unknown account is refused; nothing is created. |
 | `amount_microdollars` | Positive whole dollars, at most `max_amount_microdollars`. |
-| `purpose` | `topup` credits the prepaid bucket. `plan` opens a plan period and requires `plan_id` plus the period the rail reports. |
+| `purpose` | `topup` credits the prepaid bucket. `plan` opens a plan period and requires `plan_id` plus the period the rail reports. These are distinct replay purposes within an account. |
 | `plan_id`, `period_start`, `period_end` | Required for `plan`, absent for `topup`. The period comes from the rail, never from a local calendar assumption. |
 
 | Answer | Meaning |

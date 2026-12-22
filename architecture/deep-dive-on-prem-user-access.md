@@ -545,11 +545,13 @@ database time; a coordination failure refuses authentication/intake instead
 of falling back to a node-local throttle. The registration feature still
 requires its public route gates and configured intake path.
 
-Member personal-upstream add/remove operations are refused before the local
-config or environment files are changed in multi mode: `personal_upstream.rs`
-requires an operator-owned mutation. The operator provisioning path remains
-available, so provider/account configuration and credentials must be kept
-equivalent on every node; EggPool does not distribute those files or secrets.
+Member self-service personal-upstream add/remove operations are refused
+before any database or local file write in multi mode. `personal_upstream.rs`
+scopes this guard to self-service (`require_self_service: true`). The active
+administrator/operator/CLI path uses `require_self_service: false` and may add
+or remove a personal upstream in multi mode. Configuration and `.env` secret
+files remain operator-managed and must be kept equivalent on every node;
+EggPool does not distribute those files or secrets.
 
 ## Durable tables
 

@@ -147,7 +147,7 @@ pub const fn registration_operation_spec(operation: RegistrationOperation) -> Op
             name: "registration.register",
             kind: OperationKind::Command,
             concurrency: ConcurrencyRequirement::AtomicCommand {
-                locking: LockingRequirement::RowLock,
+                locking: LockingRequirement::UniqueConstraint,
                 constraints: &[
                     "pending_registrations.normalized_username unique",
                     "pending_registrations.normalized_email unique",
@@ -316,19 +316,22 @@ pub(crate) async fn set_verification_override(
     actor_id: String,
 ) -> Result<(), DatabaseError> {
     database
-        .sql_transaction(move |connection| {
-            connection.execute(
-                "UPDATE policy_state SET registration_verification_required = ?1 \
+        .sql_transaction_by_name(
+            "registration.set_verification_override",
+            move |connection| {
+                connection.execute(
+                    "UPDATE policy_state SET registration_verification_required = ?1 \
                  WHERE singleton = 1",
-                [stored],
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
+                    [stored],
+                )?;
+                connection.execute(
+                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
                  VALUES (?1, 'registration_settings', 'instance', 'singleton')",
-                [&actor_id],
-            )?;
-            Ok(())
-        })
+                    [&actor_id],
+                )?;
+                Ok(())
+            },
+        )
         .await
 }
 
@@ -360,7 +363,7 @@ pub(crate) async fn issue_invitation(
         ttl_modifier,
     } = command;
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.issue_invitation", move |connection| {
             let address_taken: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
                 [&normalized_address],
@@ -420,7 +423,7 @@ pub(crate) async fn delete_issued_invitation(
     invitation_id: String,
 ) -> Result<usize, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.delete_issued_invitation", move |connection| {
             connection.execute(
                 "DELETE FROM member_invitations WHERE id = ?1 \
                  AND consumed_at IS NULL AND revoked_at IS NULL",
@@ -497,7 +500,7 @@ pub(crate) async fn revoke_invitation(
     invitation_id: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.revoke_invitation", move |connection| {
             let changed = connection.execute(
                 "UPDATE member_invitations SET revoked_at = datetime('now'), revoked_by = ?1 \
                  WHERE id = ?2 AND consumed_at IS NULL AND revoked_at IS NULL \
@@ -530,7 +533,7 @@ pub(crate) async fn accept_invitation(
         user_id,
         submitted_address,
     } = command;
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("registration.accept_invitation",move |connection| {
             let lock = connection.row_lock_clause();
             let invitation_query = format!(
                 "SELECT id, address, normalized_address, profile_id \
@@ -666,7 +669,7 @@ pub(crate) async fn register(
         created_password_hash,
     } = command;
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.register", move |connection| {
             let username_taken: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1) \
                  OR EXISTS(SELECT 1 FROM pending_registrations \
@@ -776,7 +779,7 @@ pub(crate) async fn verify(
     user_id: String,
 ) -> Result<LocalOutcome, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.verify", move |connection| {
             // Resolve and validate before spending anything: a conflict found
             // after token consumption must not burn the visitor's only link.
             let lock = connection.row_lock_clause();
@@ -852,7 +855,7 @@ pub(crate) async fn resend(
     token_digest: String,
 ) -> Result<Option<String>, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.resend", move |connection| {
             let lock = connection.row_lock_clause();
             let pending_query = format!(
                 "SELECT id, email FROM pending_registrations \
@@ -908,7 +911,7 @@ pub(crate) async fn recover(
     token_digest: String,
 ) -> Result<Option<String>, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.recover", move |connection| {
             let lock = connection.row_lock_clause();
             let member_query = format!(
                 "SELECT u.id, p.email FROM pending_registrations p \
@@ -981,7 +984,7 @@ pub(crate) async fn complete_recovery(
     password_hash: String,
 ) -> Result<bool, DatabaseError> {
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("registration.complete_recovery", move |connection| {
             let consumed = connection.execute(
                 "UPDATE email_tokens SET consumed_at = datetime('now') \
                  WHERE selector = ?1 AND digest = ?2 AND purpose = 'recover' \

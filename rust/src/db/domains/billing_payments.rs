@@ -73,8 +73,8 @@ pub const fn billing_payments_operation_spec(operation: BillingPaymentsOperation
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::UniqueConstraint,
                 constraints: &[
-                    "idx_billing_ledger_postings_source is the payment rail replay key",
-                    "idx_billing_plan_periods_rail_reference is the plan replay key",
+                    "idx_billing_ledger_postings_source unique index is the payment rail replay key",
+                    "idx_billing_plan_periods_rail_reference unique index is the plan replay key",
                     "same-amount replay is a no-op; changed-amount conflict precedes posting, period, audit, or balance writes",
                 ],
             },
@@ -84,7 +84,10 @@ pub const fn billing_payments_operation_spec(operation: BillingPaymentsOperation
             kind: OperationKind::Command,
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::UniqueConstraint,
-                constraints: &["one current consent row per account; consent record is atomic"],
+                constraints: &[
+                    "billing_payment_consent(account_id, terms_version) unique key prevents duplicate consent rows",
+                    "consent record is atomic",
+                ],
             },
         },
         SetAutoTopup | ReenableAutoTopup | DisableAutoTopup => OperationSpec {
@@ -167,18 +170,18 @@ pub async fn apply_credit_grant(
         CheckoutPurpose::Topup => {
             let account_id = account_id.clone();
             let reference = reference.clone();
-            database.sql_transaction(move |connection| {
+            database.sql_transaction_by_name("billing_payments.apply_credit_grant",move |connection| {
                     if !ledger::lock_account(connection, &account_id)? {
                         return Ok(Err(BillingError::UnknownAccountOrPlan));
                     }
                     let existing_query = format!(
                         "SELECT amount_microdollars FROM billing_ledger_postings
-                         WHERE source_kind = 'payment' AND source_id = ?1
+                         WHERE account_id = ?1 AND source_kind = 'payment' AND source_id = ?2
                            AND bucket = 'prepaid' AND kind = 'topup'{}",
                         connection.row_lock_clause()
                     );
                     let existing: Option<i64> = connection
-                        .query_row(&existing_query, [&reference], |row| row.get(0))
+                        .query_row(&existing_query, params![account_id, reference], |row| row.get(0))
                         .optional()?;
                     if let Some(credited) = existing {
                         if credited == amount_microdollars {
@@ -202,9 +205,9 @@ pub async fn apply_credit_grant(
                         let raced_amount: Option<i64> = connection
                             .query_row(
                                 "SELECT amount_microdollars FROM billing_ledger_postings
-                                 WHERE source_kind = 'payment' AND source_id = ?1
+                                 WHERE account_id = ?1 AND source_kind = 'payment' AND source_id = ?2
                                    AND bucket = 'prepaid' AND kind = 'topup'",
-                                [&reference],
+                                params![account_id, reference],
                                 |row| row.get(0),
                             )
                             .optional()?;
@@ -251,8 +254,8 @@ pub async fn apply_credit_grant(
                         connection
                             .query_row(
                                 "SELECT price_microdollars FROM billing_plan_periods
-                                 WHERE rail_reference = ?1",
-                                [&reference],
+                                 WHERE account_id = ?1 AND rail_reference = ?2",
+                                params![account_id.as_str(), reference.as_str()],
                                 |row| row.get(0),
                             )
                             .optional()
@@ -296,7 +299,7 @@ pub async fn record_consent(
     let actor = actor.to_owned();
     let note = note.trim().to_owned();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_payments.record_consent", move |connection| {
             connection.execute(
                 "INSERT INTO billing_payment_consent(account_id, terms_version, actor, note)
                  VALUES (?1, ?2, ?3, ?4)
@@ -365,7 +368,7 @@ pub async fn set_auto_topup(
     let account_id = account_id.to_owned();
     let actor = actor.to_owned();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_payments.set_auto_topup", move |connection| {
             let _ = ledger::lock_account(connection, &account_id)?;
             ledger::lock_account_settings(connection, &account_id)?;
             if enabled && !consent_is_current(connection, &account_id)? {
@@ -510,7 +513,7 @@ pub(crate) async fn record_topup_result(
 ) -> Result<(), BillingError> {
     let row = row.clone();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_payments.record_topup_result", move |connection| {
             if !ledger::lock_account(connection, &row.account_id)? {
                 return Ok(());
             }
@@ -650,7 +653,7 @@ pub async fn reenable_auto_topup(
     }
     let account_id = account_id.to_owned();
     let actor = actor.to_owned();
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("billing_payments.reenable_auto_topup",move |connection| {
             let _ = ledger::lock_account(connection, &account_id)?;
             ledger::lock_account_settings(connection, &account_id)?;
             if !consent_is_current(connection, &account_id)? {

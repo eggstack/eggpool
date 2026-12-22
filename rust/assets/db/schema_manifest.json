@@ -1,5 +1,5 @@
 {
-  "schema_version": 88,
+  "schema_version": 89,
   "seed_rows": [
     {
       "table": "billing_tariff_state",
@@ -736,6 +736,7 @@
         {
           "name": "idx_billing_ledger_postings_source",
           "columns": [
+            "account_id",
             "source_kind",
             "source_id",
             "bucket",
@@ -949,6 +950,7 @@
         {
           "name": "idx_billing_plan_periods_rail_reference",
           "columns": [
+            "account_id",
             "rail_reference"
           ],
           "unique": true,

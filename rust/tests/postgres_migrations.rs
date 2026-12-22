@@ -39,6 +39,8 @@ const CHILD_MODE_ENV: &str = "EGGPOOL_POSTGRES_MIGRATIONS_CHILD_MODE";
 #[cfg(feature = "postgres")]
 const CHILD_DATABASE_ENV: &str = "EGGPOOL_POSTGRES_MIGRATIONS_DATABASE";
 #[cfg(feature = "postgres")]
+const CHILD_TEST_NAME_ENV: &str = "EGGPOOL_POSTGRES_MIGRATIONS_TEST_NAME";
+#[cfg(feature = "postgres")]
 static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "postgres")]
@@ -158,6 +160,7 @@ fn url_for_database(base_url: &str, database_name: &str) -> String {
 
 #[cfg(feature = "postgres")]
 fn invoke_test_process(
+    helper_test_name: &str,
     test_name: &str,
     mode: &str,
     database_name: &str,
@@ -167,9 +170,10 @@ fn invoke_test_process(
 ) -> Output {
     let mut command = Command::new(std::env::current_exe().expect("test executable path"));
     command
-        .args(["--exact", test_name, "--nocapture"])
+        .args(["--ignored", "--exact", helper_test_name, "--nocapture"])
         .env(CHILD_MODE_ENV, mode)
         .env(CHILD_DATABASE_ENV, database_name)
+        .env(CHILD_TEST_NAME_ENV, test_name)
         .env(url_env_name(test_name, "ADMIN"), base_url);
     for suffix in case.connection_suffixes() {
         command.env(url_env_name(test_name, suffix), target_url);
@@ -206,19 +210,11 @@ async fn run_postgres_case(test_name: &str, case: MigrationCase) {
         return;
     }
 
-    let base_url = match std::env::var(POSTGRES_URL_ENV) {
-        Ok(url) if !url.trim().is_empty() => url,
-        _ if std::env::var_os("CI").is_some() => {
-            panic!("CI must set {POSTGRES_URL_ENV} for PostgreSQL migration tests")
-        }
-        _ => {
-            eprintln!("skipping {test_name}: {POSTGRES_URL_ENV} is not set");
-            return;
-        }
-    };
+    let base_url = required_postgres_url();
     let database_name = unique_database_name();
     let target_url = url_for_database(&base_url, &database_name);
     let worker = invoke_test_process(
+        "postgres_migrations_case_worker",
         test_name,
         "worker",
         &database_name,
@@ -229,6 +225,7 @@ async fn run_postgres_case(test_name: &str, case: MigrationCase) {
     // Cleanup runs in a separate process even if the test body panics, and
     // FORCE also closes any target pool connections left by that failure.
     let cleanup = invoke_test_process(
+        "postgres_migrations_case_cleanup",
         test_name,
         "cleanup",
         &database_name,
@@ -238,6 +235,68 @@ async fn run_postgres_case(test_name: &str, case: MigrationCase) {
     );
     assert_child_test_passed(cleanup, "cleanup");
     assert_child_test_passed(worker, "worker");
+}
+
+#[cfg(feature = "postgres")]
+fn required_environment_value(name: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!("{name} must be set and non-empty; EGGPOOL_TEST_POSTGRES_URL is required for this PostgreSQL test")
+        })
+}
+
+#[cfg(feature = "postgres")]
+fn required_postgres_url() -> String {
+    required_environment_value(POSTGRES_URL_ENV)
+}
+
+#[cfg(feature = "postgres")]
+fn migration_case_for_test_name(test_name: &str) -> MigrationCase {
+    match test_name {
+        "postgres_empty_to_head_migrates_once_then_noops" => MigrationCase::EmptyToHead,
+        "postgres_existing_v87_upgrades_with_v88_and_v89" => MigrationCase::ExistingV87Upgrade,
+        "postgres_version_ahead_is_refused" => MigrationCase::VersionAhead,
+        "postgres_concurrent_migrators_serialize" => MigrationCase::ConcurrentMigrators,
+        "postgres_baseline_failure_rolls_back" => MigrationCase::Rollback,
+        "postgres_coordination_failure_rolls_back_v88_only" => MigrationCase::CoordinationRollback,
+        "postgres_ledger_name_mismatch_is_refused" => MigrationCase::LedgerNameMismatch,
+        _ => panic!("unknown PostgreSQL migration parent test name"),
+    }
+}
+
+#[cfg(feature = "postgres")]
+async fn run_migration_helper(expected_mode: &str) {
+    let mode = required_environment_value(CHILD_MODE_ENV);
+    assert_eq!(
+        mode, expected_mode,
+        "migration helper mode matches its test"
+    );
+    let test_name = required_environment_value(CHILD_TEST_NAME_ENV);
+    let case = migration_case_for_test_name(&test_name);
+    required_environment_value(CHILD_DATABASE_ENV);
+    required_environment_value(&url_env_name(&test_name, "ADMIN"));
+    if expected_mode == "worker" {
+        for suffix in case.connection_suffixes() {
+            required_environment_value(&url_env_name(&test_name, suffix));
+        }
+    }
+    run_postgres_case(&test_name, case).await;
+}
+
+#[cfg(feature = "postgres")]
+#[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_migrations_case_worker() {
+    run_migration_helper("worker").await;
+}
+
+#[cfg(feature = "postgres")]
+#[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_migrations_case_cleanup() {
+    run_migration_helper("cleanup").await;
 }
 
 #[cfg(feature = "postgres")]
@@ -262,8 +321,8 @@ async fn scalar_bool(database: &Database, statement: &'static str) -> bool {
 async fn assert_three_migration_ledger_rows(database: &Database) {
     assert_eq!(
         scalar_i64(database, "SELECT COUNT(*)::bigint FROM _migrations").await,
-        3,
-        "all three PostgreSQL migrations are recorded exactly once"
+        4,
+        "all four PostgreSQL migrations are recorded exactly once"
     );
     assert_eq!(
         scalar_i64(database, "SELECT MIN(version) FROM _migrations").await,
@@ -271,7 +330,7 @@ async fn assert_three_migration_ledger_rows(database: &Database) {
     );
     assert_eq!(
         scalar_i64(database, "SELECT MAX(version) FROM _migrations").await,
-        89
+        90
     );
 }
 
@@ -350,8 +409,8 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .run()
                 .await
                 .expect("empty PostgreSQL database migrates to head");
-            assert_eq!(first.applied_this_run, vec![87, 88, 89]);
-            assert_eq!(first.applied_versions, vec![87, 88, 89]);
+            assert_eq!(first.applied_this_run, vec![87, 88, 89, 90]);
+            assert_eq!(first.applied_versions, vec![87, 88, 89, 90]);
             assert_three_migration_ledger_rows(&database).await;
             assert_baseline_objects(&database).await;
             assert_coordination_objects(&database).await;
@@ -362,7 +421,7 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .await
                 .expect("a second migration run succeeds");
             assert!(second.applied_this_run.is_empty());
-            assert_eq!(second.applied_versions, vec![87, 88, 89]);
+            assert_eq!(second.applied_versions, vec![87, 88, 89, 90]);
             assert_three_migration_ledger_rows(&database).await;
             database.close().await.expect("migration pool closes");
         }
@@ -390,8 +449,8 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .run()
                 .await
                 .expect("an existing v87 database upgrades");
-            assert_eq!(upgrade.applied_this_run, vec![88, 89]);
-            assert_eq!(upgrade.applied_versions, vec![87, 88, 89]);
+            assert_eq!(upgrade.applied_this_run, vec![88, 89, 90]);
+            assert_eq!(upgrade.applied_versions, vec![87, 88, 89, 90]);
             assert_three_migration_ledger_rows(&database).await;
             assert_baseline_objects(&database).await;
             assert_coordination_objects(&database).await;
@@ -407,7 +466,7 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
             database
                 .sql_call(|connection| {
                     connection.execute_batch(
-                        "INSERT INTO _migrations (version, name, applied_at) VALUES (90, 'future_migration', 'test')",
+                        "INSERT INTO _migrations (version, name, applied_at) VALUES (91, 'future_migration', 'test')",
                     )
                 })
                 .await
@@ -418,7 +477,7 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .await
                 .expect_err("a binary refuses a database newer than its migration head");
             assert!(
-                matches!(error, DatabaseError::UnknownMigration { version: 90 }),
+                matches!(error, DatabaseError::UnknownMigration { version: 91 }),
                 "expected typed unknown migration refusal, got {error:?}"
             );
             database.close().await.expect("migration pool closes");
@@ -432,18 +491,19 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 tokio::join!(first_runner.run(), second_runner.run());
             let first = first_result.expect("first concurrent migrator completes");
             let second = second_result.expect("second concurrent migrator completes");
-            assert_eq!(first.applied_versions, vec![87, 88, 89]);
-            assert_eq!(second.applied_versions, vec![87, 88, 89]);
+            assert_eq!(first.applied_versions, vec![87, 88, 89, 90]);
+            assert_eq!(second.applied_versions, vec![87, 88, 89, 90]);
             assert_ne!(
                 first.applied_this_run.is_empty(),
                 second.applied_this_run.is_empty(),
                 "exactly one migrator applies all migrations"
             );
             assert!(
-                (first.applied_this_run == vec![87, 88, 89] && second.applied_this_run.is_empty())
-                    || (second.applied_this_run == vec![87, 88, 89]
+                (first.applied_this_run == vec![87, 88, 89, 90]
+                    && second.applied_this_run.is_empty())
+                    || (second.applied_this_run == vec![87, 88, 89, 90]
                         && first.applied_this_run.is_empty()),
-                "one migrator applies v87, v88, and v89 and the other reports no new migration"
+                "one migrator applies v87 through v90 and the other reports no new migration"
             );
             assert_three_migration_ledger_rows(&first_database).await;
             assert_baseline_objects(&first_database).await;
@@ -580,6 +640,7 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
 #[cfg(feature = "postgres")]
 macro_rules! postgres_migration_test {
     ($name:ident, $case:ident) => {
+        #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
         #[tokio::test(flavor = "current_thread")]
         async fn $name() {
             run_postgres_case(stringify!($name), MigrationCase::$case).await;

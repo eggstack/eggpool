@@ -76,7 +76,6 @@ pub use endpoints::{
     execute_stream, new_proxy_request_id, parse_provider_qualified_model,
     validate_responses_stateless,
 };
-pub(crate) use finalization::release_claim;
 pub use semantic::{
     ModelSelection, SELECTOR_MAX_RESPONSE_BYTES, SelectionSource, SelectorDiagnostics,
     SelectorFallback, SelectorPrompt, SemanticSelector, build_semantic_view, compile_repair_prompt,

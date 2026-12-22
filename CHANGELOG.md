@@ -513,19 +513,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declarations hold and otherwise refuses with the named prerequisite, which
   retires `DeploymentProfileError::Unimplemented`; `local` and `public-invited`
   write no row and add no query to their request path.
-- **Upstream redistribution attestation.** An operator-public deployment profile
-  now declares a prerequisite: at least one enabled upstream account the
-  operator has attested may be redistributed to people the operator did not
-  create offline. `redistribution_approved` is a per-account configuration fact
-  that is absent by default, so absence means not approved, and it is inert
-  under `local`. An unattested operator-public configuration is refused at
-  load and by `eggpool check-config` with a message that names the profile and
-  the exact configuration path but never an account, a key, or an environment
-  value. Under an operator-public policy an unattested account is never offered
-  as a routing candidate and is excluded with `redistribution_unattested`,
-  which is an authorization decision rather than a health signal. The
-  attestation is restart-required, `eggpool check-config` prints the attested
-  account count, and `/accounts` shows the per-account attestation state.
+- **Upstream redistribution attestation is retired.** Operator-public profiles
+  require at least one enabled upstream account; redistribution attestation is
+  not an eligibility requirement. `redistribution_approved` is a retired key,
+  tolerated and ignored for 0.9.0, and rejected from 0.9.1. Operators remain
+  responsible for compliance with upstream terms.
 - **Deployment profile selection.** An additive `[deployment]` section names
   the deployment posture. `profile = "local"` is the default and the posture
   every existing installation already runs; `public-invited` and `public-paid`
@@ -622,6 +614,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **PostgreSQL TLS and startup fail closed.** TCP connections require
+  `sslmode=require` and a server certificate chaining to the bundled WebPKI
+  roots; `disable`, `prefer`, and the unspecified/default mode are refused.
+  `sslmode=disable` is accepted only for a Unix socket. The CLI validates and
+  migrates the database before listener bind, and server paths migrate before
+  coordination and background-task setup; schema or migration failure stops
+  startup without a SQLite fallback.
+- **Payment replay and settlement respect account and hold scope.** Replay keys
+  are scoped by account and purpose, so an operator reference can be reused
+  independently across accounts and between top-up and plan grant. A request
+  settles only against an active, unexpired split; expired holds do not count
+  toward user or instance budgets.
 - **`database.worker_threads` is retired, and the documents stop promising a
   read-only stats connection the instance never had.** The leaf was parsed,
   validated, classified as restart-required, and documented as "Read-only

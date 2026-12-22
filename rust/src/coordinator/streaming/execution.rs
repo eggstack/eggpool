@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::{runtime::Handle, time::timeout};
+use tokio::time::timeout;
 
 use crate::{
     routing::{RoutingRouter, SelectionClaim},
@@ -17,7 +17,7 @@ use crate::{
 use crate::coordinator::{
     DownstreamResult, FailureDecisionEngine, FinalizationCommand, FinalizationData,
     FinalizationError, FinalizationIdentity, FinalizationOutcome, FinalizationResult,
-    FinalizationSupervisor, ResponseHandoffState, WireResolver, release_claim,
+    FinalizationSupervisor, ResponseHandoffState, WireResolver,
 };
 
 use super::{
@@ -715,8 +715,7 @@ impl Drop for PendingStreamFinalization {
             return;
         };
         // A stored natural terminal survives cancellation during the
-        // finalization handoff; only an unterminated stream is reinterpreted
-        // as interrupted/cancelled.
+        // finalization handoff; only an unterminated stream is interrupted.
         if !parts.terminal_stored {
             let started = parts.handoff.started();
             parts.data.outcome = if started {
@@ -747,46 +746,16 @@ impl Drop for PendingStreamFinalization {
         parts.data.latency_ms = duration_i64(parts.elapsed());
         parts.fold_midstream_usage();
         parts.stream = None;
-        let supervisor = parts.supervisor;
-        let Ok(handle) = Handle::try_current() else {
-            // `register` spawns its worker, so it cannot run here. The
-            // attempt row is already durable, which means the startup
-            // reconciler converges this request; losing it must not be
-            // silent, and it must not be reported as a clean drop. Local
-            // ownership is not durable, so the claim is released here
-            // instead of being dropped with the unreconciled command.
-            tracing::error!(
-                "stream finalization could not register outside a runtime context; \
-                 the durable attempt remains for startup reconciliation"
-            );
-            if let Err(error) = release_claim(parts.claim.as_ref()) {
-                tracing::error!(
-                    "dropped stream finalization could not release its selection claim: {error}"
-                );
-            }
-            return;
-        };
         let command = FinalizationCommand::Request {
             identity: parts.identity,
             data: parts.data,
             claim: parts.claim,
         };
-        handle.spawn(async move {
-            match supervisor.register(command).await {
-                Ok(finalization) => {
-                    let _ = finalization.wait().await;
-                }
-                Err(error) => {
-                    // The durable attempt is already retained, so the
-                    // startup reconciler converges it; the outcome is
-                    // stated and never described as lost.
-                    tracing::error!(
-                        class = error.class(),
-                        "dropped stream finalization did not register on the live \
-                         instance; the durable request remains for reconciliation"
-                    );
-                }
-            }
-        });
+        if let Err(error) = parts.supervisor.retain(command) {
+            tracing::error!(
+                class = error.class(),
+                "dropped stream finalization was refused; its durable attempt remains for reconciliation"
+            );
+        }
     }
 }

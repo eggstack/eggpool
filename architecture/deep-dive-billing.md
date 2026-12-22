@@ -172,10 +172,11 @@ and holds every fact: an account, a bucket (`plan_allowance` or `prepaid`), a
 kind (`grant`, `topup`, `usage`, `expiry`, `refund`, `chargeback`,
 `adjustment`), an integer microdollar amount that is never zero, a source
 (`source_kind`, `source_id`), and the plan and period it belongs to when it
-belongs to one. `UNIQUE(source_kind, source_id, bucket, kind)` is the
-idempotency rule: the same source posts at most once per bucket and kind, so a
-replayed settlement or a repeated credit confirmation writes nothing, while one
-request may still debit both buckets because the two rows differ in bucket.
+belongs to one. The ledger replay key includes `account_id` with source kind,
+source id, bucket, and posting kind: a source posts at most once per account,
+bucket, and kind. A replayed settlement or repeated credit confirmation writes
+nothing, while one request may still debit both buckets because those rows
+differ in bucket.
 
 `billing_balance_cache` exists for admission, not for authority. It holds one
 row per `(account, bucket)` and is maintained from postings by an `AFTER INSERT`
@@ -208,7 +209,10 @@ plan-first but excludes prepaid; `prepaid_first` allocates prepaid first and
 uses plan allowance as its fallback. `active_holds` subtracts the account's
 non-expired in-flight splits from both buckets, so two concurrent admissions
 cannot spend the same microdollar and a crashed request cannot hold funds past
-its TTL.
+its TTL. It reads one bound through the shared database UTC helper and uses it
+for the expiry predicate. The user- and instance-budget active-hold sums and
+concurrency counts use that helper too; expired reservations contribute zero
+to request, token, cost, and concurrency totals.
 
 Inside the publication transaction and before the request row is inserted, the
 split is fixed and written to `billing_reservation_splits`. Its `spend_order` is
@@ -266,22 +270,26 @@ is unpriced, and a priced row is priced.
 ## The settlement debit and the shortfall
 
 Inside the existing finalization closure, after the terminal transition that
-this attempt owns and before the budget folds, `settle_usage` reads the request's
-split, including its stored `spend_order`, and applies that admission-time order
-when debiting the buckets. It does not re-read the member preference or expiry.
-Plan-first consumes plan allowance before any permitted prepaid draw;
-prepaid-first consumes prepaid before falling back to plan allowance. Each bucket
-posts at most one `usage` row, sourced by the settlement id when a settlement
-exists and otherwise by the request id, and the split is released in the same
-transaction.
+this attempt owns and before the budget folds, `settle_usage` captures one
+shared database UTC bound and selects exactly one split for the request that is
+active and unexpired, including its stored `spend_order`. It applies that
+admission-time order when debiting the buckets; it does not re-read the member
+preference. Split selection, ledger postings, and the guarded `active` plus
+unexpired-to-`settled` update share one transaction. The update must affect
+exactly one row; if its guard conflicts, the transaction rolls back every
+posting. A missing/unknown, released, settled, or expired split returns no
+usage outcome and creates no ledger posting. Plan-first consumes plan allowance
+before any permitted prepaid draw; prepaid-first consumes prepaid before
+falling back to plan allowance. Each bucket posts at most one `usage` row,
+sourced by the settlement id when a settlement exists and otherwise by the
+request id.
 
-A cost above the split does not become a negative bucket and does not move the
-debit to a later request. The excess is written to
-`billing_reservation_splits.shortfall_microdollars`, which is the only
-durable record of it; each bucket ends at zero, and the invariant failure is
-logged without an amount, an id, or any content. Settlement stays dereferenced
-from the split: the ledger does not rebuild `user_budget_reservations`, it
-consumes the split the admission wrote.
+A cost above an active split does not become a negative bucket and does not
+move the debit to a later request. The excess is written to
+`billing_reservation_splits.shortfall_microdollars`, which is the only durable
+record of it; each bucket ends at zero, preserving the prepaid non-negative
+floor. The ledger does not rebuild `user_budget_reservations`; it consumes the
+split the admission wrote.
 
 ## Plan periods, grants, and expiry
 
@@ -298,10 +306,11 @@ one integer grant and freezes it. A grant above the plan's stored value or a
 multiplier with no price is refused before any row is written, and one plan
 period grant is bounded to 100,000 dollars.
 
-`UNIQUE(rail_reference)` on the periods table and the posting's own source key
-make one operator confirmation unable to open two periods or credit twice: the
-same reference with the same amount is a replay, and the same reference with a
-different amount is a conflict that posts nothing.
+The plan-period rail-reference replay key is scoped by account, and the
+ledger source key is account-scoped as well. Within one account, a repeated
+reference for the same purpose and amount is a replay; a different amount is a
+conflict that posts nothing. The same reference on a different account is
+independent, and a plan grant and top-up are separate purposes in one account.
 
 The leased `billing_delivery` loop also expires due periods: for each open
 period whose end has passed it posts `-min(remaining allowance, bucket balance)`

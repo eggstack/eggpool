@@ -1,10 +1,15 @@
-//! Durable terminal convergence and retained ownership.
+//! Durable terminal convergence and supervisor-owned retained handoff.
+//!
+//! Finite and streaming drop paths transfer terminal commands into one keyed
+//! supervisor queue. The queue owns unadmitted commands across capacity waits,
+//! runtime-handle re-drive, and bounded reconciliation; startup crash recovery
+//! remains the durable authority when the process itself has stopped.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -1032,11 +1037,6 @@ struct JobEntry {
 struct SupervisorCounters {
     /// Terminal completions that had to wait for a job slot.
     capacity_waits: AtomicU64,
-    /// Terminal completions currently waiting for a job slot.
-    waiting: AtomicUsize,
-    /// Cancelled callers whose retained command is being re-driven into the
-    /// supervisor by its spawned handoff task.
-    redriving: AtomicUsize,
     /// Completions abandoned before admission; their durable rows remain.
     abandoned: AtomicU64,
     /// Registrations refused as incompatible or injected.
@@ -1045,158 +1045,105 @@ struct SupervisorCounters {
     failed: AtomicU64,
 }
 
-/// A terminal command that owns its finalization inputs until admission.
-///
-/// `register` takes the command by value. If the caller stops waiting, the
-/// guard re-drives the same command through the supervisor instead of
-/// dropping its `SelectionClaim` and leaving the request pending for startup
-/// reconciliation. Only an unavailable runtime context releases the claim and
-/// leaves the durable attempt for startup recovery; the completion is never
-/// described as lost.
-struct WaitingRegistration {
+#[derive(Debug, Clone)]
+struct RetainedCommand {
+    command: FinalizationCommand,
+    compatibility: CommandCompatibility,
+}
+
+struct RetainedRegistration {
     supervisor: FinalizationSupervisor,
     command: Option<FinalizationCommand>,
+    compatibility: CommandCompatibility,
+    key: (i64, i64),
     waiting: bool,
-    redrive: Option<RedriveGuard>,
+    armed: bool,
+    owns_pending_entry: bool,
 }
 
-/// Keeps a cancelled caller's re-drive visible to snapshot and drain from
-/// the moment its guard drops until the re-driven registration is admitted,
-/// waits again, or refuses.
-struct RedriveGuard(Arc<SupervisorInner>);
-
-impl Drop for RedriveGuard {
-    fn drop(&mut self) {
-        self.0.counters.redriving.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl WaitingRegistration {
+impl RetainedRegistration {
     fn new(
-        command: FinalizationCommand,
         supervisor: FinalizationSupervisor,
-        redrive: Option<RedriveGuard>,
+        command: FinalizationCommand,
+        compatibility: CommandCompatibility,
+        owns_pending_entry: bool,
     ) -> Self {
         Self {
+            key: command.key(),
             supervisor,
             command: Some(command),
+            compatibility,
             waiting: false,
-            redrive,
+            armed: true,
+            owns_pending_entry,
         }
     }
 
     fn command(&self) -> &FinalizationCommand {
         self.command
             .as_ref()
-            .expect("a registration owns its command until admission")
-    }
-
-    /// Leave the waiting state, releasing the gauge exactly once.
-    fn disarm(&mut self) {
-        if self.waiting {
-            self.waiting = false;
-            self.supervisor
-                .inner
-                .counters
-                .waiting
-                .fetch_sub(1, Ordering::Relaxed);
-        }
+            .expect("registration owns its command until admission")
     }
 
     fn take(&mut self) -> FinalizationCommand {
-        self.redrive.take();
-        self.disarm();
+        self.armed = false;
         self.command
             .take()
-            .expect("a registration owns its command until admission")
+            .expect("registration owns its command until admission")
     }
 
-    /// Start waiting for a slot and report how many completions now wait.
     fn begin_waiting(&mut self) -> usize {
-        let counters = &self.supervisor.inner.counters;
-        if self.waiting {
-            return counters.waiting.load(Ordering::Relaxed);
+        if !self.waiting {
+            self.waiting = true;
+            self.supervisor
+                .inner
+                .counters
+                .capacity_waits
+                .fetch_add(1, Ordering::Relaxed);
         }
-        self.waiting = true;
-        counters.waiting.fetch_add(1, Ordering::Relaxed);
-        // The re-drive now counts as a waiter, so its handoff guard is
-        // dropped without ever making the command invisible.
-        self.redrive.take();
-        counters.capacity_waits.fetch_add(1, Ordering::Relaxed);
-        counters.waiting.load(Ordering::Relaxed)
+        self.supervisor.pending_count()
     }
 
     fn refuse(mut self, error: FinalizationError) -> FinalizationError {
-        let command = self.take();
+        self.armed = false;
+        let command = self
+            .command
+            .take()
+            .expect("registration owns its command until refusal");
         self.supervisor
             .inner
             .counters
             .refused
             .fetch_add(1, Ordering::Relaxed);
+        if self.owns_pending_entry {
+            self.supervisor
+                .remove_pending(self.key, &self.compatibility);
+        } else {
+            self.supervisor.schedule_retained(self.key);
+        }
         refuse_command(command, error)
     }
 }
 
-impl Drop for WaitingRegistration {
+impl Drop for RetainedRegistration {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if self.waiting {
-            self.disarm();
             self.supervisor
                 .inner
                 .counters
                 .abandoned
                 .fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
-                "finalization registration caller stopped waiting; the supervisor \
-                 re-drives the retained command to convergence"
+                "finalization registration caller stopped waiting; its command \
+                 remains supervisor-owned for re-drive"
             );
         }
-        let Some(mut command) = self.command.take() else {
-            return;
-        };
-        let Ok(handle) = Handle::try_current() else {
-            // No runtime owns a re-driven registration here. The durable
-            // attempt is already retained, so startup reconciliation
-            // converges it; release the process-local claim now so its
-            // account active count does not leak for the process lifetime.
-            tracing::error!(
-                "cancelled finalization could not be re-driven outside a runtime context; \
-                 the durable attempt remains for startup reconciliation"
-            );
-            if let Err(error) = release_claim(command.take_claim().as_ref()) {
-                tracing::error!(
-                    class = error.class(),
-                    "cancelled finalization could not release its selection claim"
-                );
-            }
-            return;
-        };
-        let supervisor = self.supervisor.clone();
-        let redrive = self.redrive.take().unwrap_or_else(|| {
-            supervisor
-                .inner
-                .counters
-                .redriving
-                .fetch_add(1, Ordering::Relaxed);
-            RedriveGuard(Arc::clone(&supervisor.inner))
-        });
-        handle.spawn(async move {
-            match supervisor.register_inner(command, Some(redrive)).await {
-                Ok(finalization) => {
-                    let _ = finalization.wait().await;
-                }
-                Err(error) => {
-                    tracing::error!(
-                        class = error.class(),
-                        "re-driven finalization did not register on the live instance; \
-                         the durable attempt remains for startup reconciliation"
-                    );
-                }
-            }
-        });
+        self.supervisor.schedule_retained(self.key);
     }
 }
-
 /// One admission attempt against the job map.
 enum Admission {
     Admitted {
@@ -1219,8 +1166,12 @@ struct SupervisorInner {
     capacity: usize,
     retry_delay: Duration,
     jobs: Mutex<BTreeMap<(i64, i64), JobEntry>>,
+    /// Commands retained before admission, including capacity waiters.
+    pending: Mutex<BTreeMap<(i64, i64), RetainedCommand>>,
     /// Wakes terminal completions waiting for a job slot.
     slot_released: Notify,
+    runtime_handle: Mutex<Option<Handle>>,
+    scheduled_redrives: Mutex<BTreeSet<(i64, i64)>>,
     counters: SupervisorCounters,
     last_failure: Mutex<Option<String>>,
     terminal_owner: Mutex<Option<Arc<dyn TerminalReferenceOwner>>>,
@@ -1350,7 +1301,10 @@ impl FinalizationSupervisor {
                 capacity: capacity.max(1),
                 retry_delay: Duration::from_millis(1),
                 jobs: Mutex::new(BTreeMap::new()),
+                pending: Mutex::new(BTreeMap::new()),
                 slot_released: Notify::new(),
+                runtime_handle: Mutex::new(Handle::try_current().ok()),
+                scheduled_redrives: Mutex::new(BTreeSet::new()),
                 counters: SupervisorCounters::default(),
                 last_failure: Mutex::new(None),
                 terminal_owner: Mutex::new(None),
@@ -1395,25 +1349,40 @@ impl FinalizationSupervisor {
     }
 
     /// Admit a terminal completion, waiting for a job slot at capacity.
-    ///
-    /// `register` takes the command by value, so a cancelled wait or a
-    /// refusal must not drop its claim on the floor. The waiting command
-    /// keeps its finalization inputs, and the durable request it describes
-    /// stays `pending` for startup reconciliation if the wait is cancelled
-    /// or the instance shuts down before admission.
+    /// The keyed supervisor queue owns a copy before the first wait, so a
+    /// cancelled caller is re-driven on the live instance; only process stop
+    /// leaves its durable row for startup crash reconciliation.
     pub async fn register(
         &self,
         command: FinalizationCommand,
     ) -> Result<FinalizationHandle, FinalizationError> {
-        self.register_inner(command, None).await
+        self.register_inner(command).await
+    }
+
+    /// Retain a terminal command synchronously, including from a `Drop`
+    /// implementation that may run outside a Tokio task context.
+    pub fn retain(&self, command: FinalizationCommand) -> Result<(), FinalizationError> {
+        let key = command.key();
+        match self.retain_pending(&command) {
+            Ok(_) => {
+                self.schedule_retained(key);
+                Ok(())
+            }
+            Err(error) => Err(refuse_command(command, error)),
+        }
     }
 
     async fn register_inner(
         &self,
         command: FinalizationCommand,
-        redrive: Option<RedriveGuard>,
     ) -> Result<FinalizationHandle, FinalizationError> {
-        let mut registration = WaitingRegistration::new(command, self.clone(), redrive);
+        let compatibility = command.compatibility();
+        let inserted = match self.retain_pending(&command) {
+            Ok(inserted) => inserted,
+            Err(error) => return Err(refuse_command(command, error)),
+        };
+        let mut registration =
+            RetainedRegistration::new(self.clone(), command, compatibility, inserted);
         if self.inner.fault_injector.as_ref().is_some_and(|injector| {
             injector.should_fail(CrashFaultPoint::TerminalJobRegistrationBefore)
         }) {
@@ -1447,6 +1416,7 @@ impl FinalizationSupervisor {
                     if let Some(injector) = self.inner.fault_injector.as_ref() {
                         injector.pause_at(CrashFaultPoint::TerminalJobRegistrationAfter);
                     }
+                    self.remove_pending(key, &compatibility);
                     let inner = Arc::clone(&self.inner);
                     let command = registration.take();
                     tokio::spawn(run_job(inner, key, command, sender));
@@ -1456,6 +1426,7 @@ impl FinalizationSupervisor {
                     // A duplicate observes the job that owns the terminal
                     // write; its copy of the claim belongs to that owner and
                     // is released when the job converges.
+                    self.remove_pending(key, &compatibility);
                     let _ = registration.take();
                     return Ok(handle);
                 }
@@ -1478,10 +1449,121 @@ impl FinalizationSupervisor {
         }
     }
 
+    fn retain_pending(&self, command: &FinalizationCommand) -> Result<bool, FinalizationError> {
+        let key = command.key();
+        let compatibility = command.compatibility();
+        let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = jobs.get(&key) {
+            return if existing.compatibility == compatibility {
+                Ok(false)
+            } else {
+                Err(FinalizationError::IncompatibleCommand)
+            };
+        }
+        let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = pending.get(&key) {
+            return if existing.compatibility == compatibility {
+                Ok(false)
+            } else {
+                Err(FinalizationError::IncompatibleCommand)
+            };
+        }
+        pending.insert(
+            key,
+            RetainedCommand {
+                command: command.clone(),
+                compatibility,
+            },
+        );
+        Ok(true)
+    }
+
+    fn remove_pending(&self, key: (i64, i64), compatibility: &CommandCompatibility) {
+        let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending
+            .get(&key)
+            .is_some_and(|entry| &entry.compatibility == compatibility)
+        {
+            pending.remove(&key);
+        }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn schedule_retained(&self, key: (i64, i64)) {
+        let command = self
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|entry| entry.command.clone());
+        let Some(command) = command else {
+            return;
+        };
+        let handle = {
+            let mut runtime = self
+                .inner
+                .runtime_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if runtime.is_none() {
+                *runtime = Handle::try_current().ok();
+            }
+            runtime.clone()
+        };
+        let Some(handle) = handle else {
+            tracing::error!(
+                "retained finalization has no runtime handle; it remains queued for reconciliation"
+            );
+            return;
+        };
+        if !self
+            .inner
+            .scheduled_redrives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+        {
+            return;
+        }
+        let supervisor = self.clone();
+        let inner = Arc::clone(&self.inner);
+        handle.spawn(async move {
+            let result = supervisor.register_inner(command).await;
+            let retry_injected = matches!(&result, Err(FinalizationError::Injected { .. }));
+            match result {
+                Ok(finalization) => {
+                    let _ = finalization.wait().await;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        class = error.class(),
+                        "re-driven finalization did not register; the durable request remains for reconciliation"
+                    );
+                }
+            }
+            inner
+                .scheduled_redrives
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if retry_injected {
+                supervisor.schedule_retained(key);
+            }
+        });
+    }
+
     /// One admission attempt against the job map.
     ///
-    /// The duplicate check, the capacity check, and the insert happen under
-    /// the one jobs lock, so a concurrent registration can never over-admit.
+    /// The duplicate check, capacity check, and insert happen under the one
+    /// jobs lock, so a concurrent registration can never over-admit.
     fn admit(&self, key: (i64, i64), compatibility: &CommandCompatibility) -> Admission {
         let mut jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = jobs.get(&key) {
@@ -1527,8 +1609,7 @@ impl FinalizationSupervisor {
         let counters = &self.inner.counters;
         SupervisorSnapshot {
             active_jobs,
-            waiting_registrations: counters.waiting.load(Ordering::Relaxed)
-                + counters.redriving.load(Ordering::Relaxed),
+            waiting_registrations: self.pending_count(),
             capacity: self.inner.capacity,
             capacity_waits: counters.capacity_waits.load(Ordering::Relaxed),
             abandoned_registrations: counters.abandoned.load(Ordering::Relaxed),
@@ -1588,7 +1669,22 @@ impl FinalizationSupervisor {
         }
     }
 
+    /// Re-drive every command already retained by this supervisor once, then
+    /// return the truthful active/pending counts. This is not a database scan;
+    /// startup reconciliation remains responsible for durable rows after a
+    /// process restart.
     pub async fn reconcile_once(&self) -> SupervisorSnapshot {
+        let keys = self
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.schedule_retained(key);
+        }
         tokio::task::yield_now().await;
         self.snapshot()
     }

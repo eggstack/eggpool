@@ -147,7 +147,7 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("commercial_plan.create", move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
@@ -196,7 +196,7 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("commercial_plan.update", move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
@@ -353,7 +353,7 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("commercial_plan.assign", move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
@@ -477,7 +477,7 @@ impl CommercialPlanService {
         let user_id = user_id.to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
-            .database.sql_transaction(move |connection| {
+            .database.sql_transaction_by_name("commercial_plan.unassign",move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
@@ -543,7 +543,7 @@ impl CommercialPlanService {
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
             .database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("commercial_plan.remove", move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }

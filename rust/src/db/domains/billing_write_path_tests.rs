@@ -439,7 +439,7 @@ mod write_path_tests {
         .expect("second account prepaid credit posts");
 
         let split = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
                 let split = ledger::admission_split(connection, "user-2", 5_000_000, None)?;
                 ledger::write_split(connection, 2, "user-2", &split, 900)?;
                 Ok(split)
@@ -457,7 +457,7 @@ mod write_path_tests {
         );
 
         let settled = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
                 ledger::settle_usage(connection, 2, "user-2", 5_000_000, "request", "2")
             })
             .await
@@ -530,7 +530,7 @@ mod write_path_tests {
         .await
         .expect("opening credit posts");
         let enqueued = database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("billing_payments.maybe_enqueue_topup", move |connection| {
                 let posting = ledger::insert_posting(
                     connection,
                     &account_id,
@@ -690,7 +690,7 @@ mod write_path_tests {
             .await
             .expect("the preference stores");
         let refused = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
                 ledger::admission_split(connection, "user-2", 5_000_000, None)
             })
             .await
@@ -709,7 +709,7 @@ mod write_path_tests {
             .await
             .expect("the preference stores");
         let funded = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
                 ledger::admission_split(connection, "user-2", 5_000_000, None)
             })
             .await
@@ -784,7 +784,7 @@ mod write_path_tests {
         // Admission allocates the hold and writes the split without moving a
         // microdollar.
         let first = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
                 let split = ledger::admission_split(connection, "user-1", 5_000_000, None)?;
                 let funded = split.funded;
                 let plan = split.plan_microdollars;
@@ -809,7 +809,7 @@ mod write_path_tests {
         // Two admissions cannot spend the same microdollar: the second hold
         // sees the first one's active split.
         let contention = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
                 Ok(ledger::admission_split(connection, "user-1", 40_000_000, None)?.funded)
             })
             .await
@@ -821,7 +821,7 @@ mod write_path_tests {
 
         // Settlement debits exactly the hold across the snapshot split.
         let settled = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
                 ledger::settle_usage(connection, 1, "user-1", 5_000_000, "request", "1")
             })
             .await
@@ -837,7 +837,7 @@ mod write_path_tests {
             (5_000_000, 0, 0, true),
         );
         let replayed = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_ledger.insert_posting", |connection| {
                 ledger::insert_posting(
                     connection,
                     "user-1",
@@ -865,7 +865,9 @@ mod write_path_tests {
 
         // Releasing a split returns the funds without posting anything.
         database
-            .sql_transaction(|connection| ledger::release_split(connection, 1))
+            .sql_transaction_by_name("billing_ledger.release_split", |connection| {
+                ledger::release_split(connection, 1)
+            })
             .await
             .expect("release writes");
         let after_release = ledger::member_balance(&database, "user-1")
@@ -905,7 +907,7 @@ mod write_path_tests {
         .await
         .expect("consent is current, so enabling is allowed");
         let crossing = database
-            .sql_transaction(|connection| {
+            .sql_transaction_by_name("billing_payments.maybe_enqueue_topup", |connection| {
                 Ok((
                     payment_writes::maybe_enqueue_topup(
                         connection,
@@ -971,6 +973,168 @@ mod write_path_tests {
             rows.iter().all(|row| row.delta_microdollars == 0),
             "every cached bucket equals its postings",
         );
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settlement_ignores_missing_released_settled_and_expired_splits() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        ledger::open_plan_period(
+            &database,
+            ledger::PlanGrantRequest {
+                account_id: "user-1",
+                plan_id: "plan-1",
+                actor: "admin-1",
+                period_start: "2020-01-01 00:00:00",
+                period_end: "2999-01-01 00:00:00",
+                rail_reference: None,
+            },
+        )
+        .await
+        .expect("plan period opens");
+
+        database
+            .sql_call(|connection| {
+                for request_id in [41_i64, 42, 43] {
+                    connection.execute(
+                        "INSERT INTO requests(id, account_id, model_id, status)
+                         VALUES (?1, 1, 'model-a', 'pending')",
+                        [request_id],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("settlement request rows write");
+
+        database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                for request_id in [41_i64, 42, 43] {
+                    let split = ledger::admission_split(connection, "user-1", 1_000_000, None)?;
+                    assert!(split.funded, "fixture balance funds every split");
+                    ledger::write_split(connection, request_id, "user-1", &split, 900)?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("three active splits write");
+
+        let first_settlement = database
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
+                ledger::settle_usage(
+                    connection,
+                    41,
+                    "user-1",
+                    1_000_000,
+                    "request",
+                    "m015-settled",
+                )
+            })
+            .await
+            .expect("active split settles")
+            .expect("active split returns a settlement");
+        assert_eq!(first_settlement.plan_microdollars, 1_000_000);
+        let replayed_settlement = database
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
+                ledger::settle_usage(
+                    connection,
+                    41,
+                    "user-1",
+                    1_000_000,
+                    "request",
+                    "m015-settled",
+                )
+            })
+            .await
+            .expect("settled split replay is a no-op");
+        assert_eq!(replayed_settlement, None);
+
+        database
+            .sql_transaction_by_name("billing_ledger.release_split", |connection| {
+                ledger::release_split(connection, 42)
+            })
+            .await
+            .expect("active split releases");
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "UPDATE billing_reservation_splits
+                     SET expires_at = '2000-01-01 00:00:00' WHERE request_id = 43",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("third split is expired at a fixed database value");
+
+        let active_holds = database
+            .sql_call(|connection| {
+                ledger::active_holds(connection, "user-1", ledger::Bucket::PlanAllowance)
+            })
+            .await
+            .expect("active holds read");
+        assert_eq!(
+            active_holds, 0,
+            "settled, released, and expired splits do not hold funds"
+        );
+
+        for request_id in [42_i64, 43, 44] {
+            let outcome = database
+                .sql_transaction_by_name("billing_ledger.settle_usage", move |connection| {
+                    ledger::settle_usage(
+                        connection,
+                        request_id,
+                        "user-1",
+                        1_000_000,
+                        "request",
+                        "m015-non-active",
+                    )
+                })
+                .await
+                .expect("non-active or missing split settlement is a no-op");
+            assert_eq!(
+                outcome, None,
+                "request {request_id} has no settleable split"
+            );
+        }
+
+        let rows = database
+            .sql_call(|connection| {
+                Ok((
+                    connection.query_row(
+                        "SELECT state FROM billing_reservation_splits WHERE request_id = 41",
+                        params![],
+                        |row| row.get::<_, String>(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT state FROM billing_reservation_splits WHERE request_id = 42",
+                        params![],
+                        |row| row.get::<_, String>(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT state FROM billing_reservation_splits WHERE request_id = 43",
+                        params![],
+                        |row| row.get::<_, String>(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM billing_ledger_postings
+                         WHERE source_kind = 'request' AND source_id IN ('m015-settled', 'm015-non-active')",
+                        params![],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("split states and postings read");
+        assert_eq!(
+            rows,
+            ("settled".into(), "released".into(), "active".into(), 1)
+        );
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(balance.plan_microdollars, 39_000_000);
         let _ = database.close().await;
     }
 }

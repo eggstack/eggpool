@@ -120,7 +120,7 @@ impl RequestRepository {
         proxy_request_id: String,
         streamed: bool,
     ) -> Result<i64, DatabaseError> {
-        self.database.sql_transaction(move |connection| {
+        self.database.sql_transaction_by_name("request.create_pending",move |connection| {
             connection.execute(
                 "INSERT INTO requests\n\
                  (account_id, model_id, status, protocol, streamed, proxy_request_id, provider_id)\n\
@@ -140,7 +140,7 @@ impl RequestRepository {
         cost_microdollars: i64,
     ) -> Result<bool, DatabaseError> {
         self.database
-            .sql_transaction(move |connection| {
+            .sql_transaction_by_name("request.complete", move |connection| {
                 let changed = connection.execute(
                     "UPDATE requests SET status = ?1, completed_at = datetime('now'),\n\
                  input_tokens = ?2, output_tokens = ?3, cost_microdollars = ?4\n\

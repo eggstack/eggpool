@@ -979,7 +979,7 @@ impl ContractFixture for ContractDatabaseFixture {
     fn duplicate_key(&self, key: String) -> BoxFuture<'_, Result<(), PersistenceError>> {
         Box::pin(async move {
             self.database
-                .sql_transaction(move |connection| {
+                .sql_transaction_by_name("accounts.sync_from_config", move |connection| {
                     connection.execute("INSERT INTO contract_unique (key) VALUES (?1)", [&key])?;
                     connection.execute("INSERT INTO contract_unique (key) VALUES (?1)", [&key])?;
                     Ok(())
@@ -992,7 +992,7 @@ impl ContractFixture for ContractDatabaseFixture {
     fn check_violation(&self) -> BoxFuture<'_, Result<(), PersistenceError>> {
         Box::pin(async move {
             self.database
-                .sql_transaction(|connection| {
+                .sql_transaction_by_name("accounts.sync_from_config", |connection| {
                     connection.execute("INSERT INTO contract_check (value) VALUES (-1)", ())?;
                     Ok(())
                 })
@@ -1004,7 +1004,7 @@ impl ContractFixture for ContractDatabaseFixture {
     fn foreign_key_violation(&self) -> BoxFuture<'_, Result<(), PersistenceError>> {
         Box::pin(async move {
             self.database
-                .sql_transaction(|connection| {
+                .sql_transaction_by_name("accounts.sync_from_config", |connection| {
                     connection.execute(
                         "INSERT INTO contract_child (id, parent_id) VALUES (1, 99999)",
                         (),
@@ -1023,7 +1023,7 @@ impl ContractFixture for ContractDatabaseFixture {
     ) -> BoxFuture<'_, Result<Option<LogicalValue>, PersistenceError>> {
         Box::pin(async move {
             self.database
-                .sql_transaction({
+                .sql_transaction_by_name("accounts.sync_from_config", {
                     let value = value.clone();
                     let key = key.clone();
                     move |connection| {
@@ -1045,7 +1045,7 @@ impl ContractFixture for ContractDatabaseFixture {
         Box::pin(async move {
             let _ = self
                 .database
-                .sql_transaction({
+                .sql_transaction_by_name("accounts.sync_from_config", {
                     let value = value.clone();
                     let key = key.clone();
                     move |connection| {
@@ -2415,6 +2415,7 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
                 "catalog.list_account_model_support",
                 "catalog.list_refresh_state",
                 "catalog.apply_persistence_batch",
+                "catalog.seed_static_persistence",
                 "models.list",
                 "models.get",
                 "ping.recent",
@@ -2831,13 +2832,12 @@ fn postgres_schema_url(base_url: &str, schema: &str) -> String {
 #[cfg(feature = "postgres")]
 async fn run_postgres_contract_cases() {
     const BASE_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL";
-    let base_url = match std::env::var(BASE_URL_ENV) {
-        Ok(url) if !url.trim().is_empty() => url,
-        _ => {
-            eprintln!("skipping PostgreSQL persistence contract: {BASE_URL_ENV} is unset or empty");
-            return;
-        }
-    };
+    let base_url = std::env::var(BASE_URL_ENV)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!("{BASE_URL_ENV} must be set and non-empty to run the PostgreSQL persistence contract")
+        });
     let admin = Database::open(postgres_fixture_config(BASE_URL_ENV.to_owned()))
         .await
         .expect("PostgreSQL admin connection opens for disposable schemas");
@@ -2867,9 +2867,9 @@ async fn run_postgres_contract_cases() {
         let worker_result = tokio::task::spawn_blocking(move || {
             let mut command = Command::new(executable);
             command
+                .arg("--ignored")
                 .arg("--exact")
                 .arg("postgres_contract_case_worker")
-                .arg("--ignored")
                 .arg("--nocapture")
                 .env("EGGPOOL_TEST_POSTGRES_URL_ENV", &worker_url_env)
                 .env(&worker_url_env, scoped_url)
@@ -2898,20 +2898,26 @@ async fn run_postgres_contract_cases() {
     }
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_contract_suite_runs_every_case() {
     #[cfg(feature = "postgres")]
     run_postgres_contract_cases().await;
     #[cfg(not(feature = "postgres"))]
-    eprintln!(
-        "skipping PostgreSQL persistence contract: binary built without the postgres feature"
-    );
+    panic!("EGGPOOL_TEST_POSTGRES_URL gate selected, but the postgres feature is not enabled");
 }
 
 #[cfg(feature = "postgres")]
+#[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "invoked as a subprocess by postgres_contract_suite_runs_every_case"]
 async fn postgres_contract_case_worker() {
+    let url_env = std::env::var("EGGPOOL_TEST_POSTGRES_URL_ENV")
+        .unwrap_or_else(|_| panic!("EGGPOOL_TEST_POSTGRES_URL_ENV must be supplied by the parent; it names an EGGPOOL_TEST_POSTGRES_URL-scoped variable"));
+    let scoped_url = std::env::var(&url_env)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| panic!("{url_env} must be set and non-empty for the EGGPOOL_TEST_POSTGRES_URL subprocess worker"));
+    assert!(!scoped_url.trim().is_empty());
     let index = std::env::var("EGGPOOL_TEST_POSTGRES_CASE_INDEX")
         .expect("parent supplies contract case index")
         .parse::<usize>()

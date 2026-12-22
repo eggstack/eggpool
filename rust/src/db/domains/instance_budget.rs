@@ -6,7 +6,7 @@ use crate::db::sql::{OptionalExtension, params};
 
 use crate::db::Database;
 use crate::db::contract::{
-    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
+    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec, database_utc_now,
 };
 use crate::db::domains::user_budget::{PeriodScope, claimed_start, persist_period};
 use crate::instance_budget::*;
@@ -201,7 +201,7 @@ impl InstanceBudgetService {
         let enforcement = limits.enforcement.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
-            .database.sql_transaction(move |connection| {
+            .database.sql_transaction_by_name("instance_budget.set_rule",move |connection| {
                 let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
@@ -280,7 +280,7 @@ impl InstanceBudgetService {
         let window = window.as_str().to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
-            .database.sql_transaction(move |connection| {
+            .database.sql_transaction_by_name("instance_budget.remove_rule",move |connection| {
                 let actor_authorized = if let Some(fence) = browser_admin_session.as_ref() {
                     fence.validates_actor(connection, &actor_id, true)?
                 } else {
@@ -430,7 +430,7 @@ impl InstanceBudgetService {
 }
 
 pub(crate) fn check_initial(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     model_id: &str,
     tokens: i64,
     microdollars: i64,
@@ -506,7 +506,7 @@ pub(crate) fn check_initial(
 }
 
 pub(crate) fn check_retry(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     request_id: i64,
     tokens: i64,
     microdollars: i64,
@@ -676,7 +676,7 @@ fn load_matching_rules(
 }
 
 fn rules_exceeded(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     permit: &InstancePermit,
     rules: &[LoadedInstanceRule],
     hold: BudgetHold,
@@ -684,6 +684,7 @@ fn rules_exceeded(
     estimate_microdollars: i64,
     new_request: bool,
 ) -> Result<bool, sql::Error> {
+    let now = database_utc_now(connection)?.unix_seconds();
     for rule in rules {
         let Some(window_start) = permit.window_start(rule.window) else {
             // No period was claimed for this window, so the ceiling cannot be
@@ -747,8 +748,8 @@ fn rules_exceeded(
                                               OR (?2 = 'week' AND week_start = ?3)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
                       FROM instance_budget_reservations WHERE model_id = ?1
-                        AND status = 'active'",
-                    params![model, window, window_start],
+                        AND status = 'active' AND expires_at > datetime(?4, 'unixepoch')",
+                    params![model, window, window_start, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )?
             } else {
@@ -769,8 +770,9 @@ fn rules_exceeded(
                                               OR (?1 = 'five_hour' AND five_hour_start = ?2)
                                               OR (?1 = 'week' AND week_start = ?2)
                                          THEN held_microdollars ELSE 0 END), 0), count(*)
-                      FROM instance_budget_reservations WHERE status = 'active'",
-                    params![window, window_start],
+                      FROM instance_budget_reservations WHERE status = 'active'
+                        AND expires_at > datetime(?3, 'unixepoch')",
+                    params![window, window_start, now],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )?
             };

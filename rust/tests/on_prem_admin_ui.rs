@@ -1889,7 +1889,9 @@ async fn personal_upstream_browser_grant_never_echoes_the_key() {
     )
     .await;
     assert!(users.contains("action=\"/admin/users/upstream/grant\""));
-    assert!(!users.contains("name=\"secret\""));
+    assert!(users.contains("action=\"/admin/users/upstream/add\""));
+    assert!(users.contains("type=\"password\" name=\"secret\""));
+    assert!(!users.contains(secret));
     let granted = http_request(
         address,
         "POST",

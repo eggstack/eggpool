@@ -3218,16 +3218,10 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         match env::var(url_env) {
             Ok(value) if !value.trim().is_empty() => {
                 #[cfg(feature = "postgres")]
-                if value
-                    .trim()
-                    .parse::<tokio_postgres::config::Config>()
-                    .is_err()
-                {
+                if let Err(error) = crate::db::validate_postgres_url(value.trim()) {
                     return Err(command_error(
                         EXIT_VALIDATION,
-                        format!(
-                            "database.url_env: environment variable {url_env} does not contain a valid PostgreSQL connection URL"
-                        ),
+                        format!("database.url_env: environment variable {url_env} {error}"),
                     ));
                 }
             }

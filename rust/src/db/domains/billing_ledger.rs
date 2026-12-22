@@ -20,7 +20,7 @@ pub use crate::billing::ledger::{
 
 use crate::db::Database;
 use crate::db::contract::{
-    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
+    ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec, database_utc_now,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub const fn billing_ledger_operation_spec(operation: BillingLedgerOperation) ->
                 locking: LockingRequirement::RowLock,
                 constraints: &[
                     "lock the account/bucket balance row before checking a debit floor and applying a posting",
-                    "idx_billing_ledger_postings_source: (source_kind, source_id, bucket, kind) is the unique replay key",
+                    "idx_billing_ledger_postings_source: (account_id, source_kind, source_id, bucket, kind) is the unique replay key",
                     "compare replay amount before dependent writes; trigger updates cached balance",
                 ],
             },
@@ -162,7 +162,7 @@ pub const fn billing_ledger_operation_spec(operation: BillingLedgerOperation) ->
             concurrency: ConcurrencyRequirement::AtomicCommand {
                 locking: LockingRequirement::UniqueConstraint,
                 constraints: &[
-                    "idx_billing_ledger_postings_source prevents duplicate adjustment",
+                    "idx_billing_ledger_postings_source unique index prevents duplicate adjustment",
                     "lock/conditionally update bucket balance to preserve prepaid floor; audit is atomic",
                 ],
             },
@@ -210,7 +210,7 @@ pub(crate) fn insert_posting(
          (account_id, bucket, kind, amount_microdollars, source_kind, source_id,
           plan_id, period_id, actor)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(source_kind, source_id, bucket, kind) DO NOTHING",
+         ON CONFLICT(account_id, source_kind, source_id, bucket, kind) DO NOTHING",
         params![
             account_id,
             bucket.as_str(),
@@ -276,7 +276,7 @@ pub(crate) fn bucket_balance(
 /// Money already committed to requests that are still in flight. Expired rows
 /// are excluded by predicate, so a crashed request cannot hold funds forever.
 pub(crate) fn active_holds(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     account_id: &str,
     bucket: Bucket,
 ) -> Result<i64, sql::Error> {
@@ -284,12 +284,13 @@ pub(crate) fn active_holds(
         Bucket::PlanAllowance => "plan_microdollars",
         Bucket::Prepaid => "prepaid_microdollars",
     };
+    let now = database_utc_now(connection)?.unix_seconds();
     let sql = format!(
         "SELECT COALESCE(SUM({column}), 0) FROM billing_reservation_splits
          WHERE account_id = ?1 AND state = 'active'
-           AND expires_at > datetime('now')"
+           AND expires_at > datetime(?2, 'unixepoch')"
     );
-    connection.query_row(&sql, [account_id], |row| row.get(0))
+    connection.query_row(&sql, params![account_id, now], |row| row.get(0))
 }
 
 /// Read the account's open period, cached balances, and overflow preference,
@@ -297,7 +298,7 @@ pub(crate) fn active_holds(
 /// admission transaction, so two concurrent admissions cannot spend the same
 /// microdollar.
 pub(crate) fn admission_split(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     account_id: &str,
     hold_microdollars: i64,
     default_topup_microdollars: Option<i64>,
@@ -402,7 +403,7 @@ pub(crate) struct UsageOutcome {
 /// enabled at admission, and a cost above both is recorded as a shortfall on
 /// the split row rather than as a negative balance.
 pub(crate) fn settle_usage(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     request_id: i64,
     account_id: &str,
     amount_microdollars: i64,
@@ -410,14 +411,17 @@ pub(crate) fn settle_usage(
     source_id: &str,
 ) -> Result<Option<UsageOutcome>, sql::Error> {
     let _ = lock_account(connection, account_id)?;
+    let now = database_utc_now(connection)?.unix_seconds();
     let split_query = format!(
         "SELECT account_id, plan_microdollars, prepaid_microdollars, period_id,
                 overflow_enabled, spend_order
-         FROM billing_reservation_splits WHERE request_id = ?1{}",
+         FROM billing_reservation_splits
+         WHERE request_id = ?1 AND state = 'active'
+           AND expires_at > datetime(?2, 'unixepoch'){}",
         connection.row_lock_clause()
     );
     let split: Option<(String, i64, i64, Option<String>, i64, String)> = connection
-        .query_row(&split_query, [request_id], |row| {
+        .query_row(&split_query, params![request_id, now], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -507,13 +511,19 @@ pub(crate) fn settle_usage(
         posted |= id.is_some();
         prepaid_posting_id = id;
     }
-    connection.execute(
+    let changed = connection.execute(
         "UPDATE billing_reservation_splits
-         SET state = 'settled', settled_at = datetime('now'),
-             shortfall_microdollars = ?2
-         WHERE request_id = ?1",
-        params![request_id, remaining],
+         SET state = 'settled', settled_at = datetime(?3, 'unixepoch'),
+             shortfall_microdollars = ?4
+         WHERE request_id = ?1 AND account_id = ?2 AND state = 'active'
+           AND expires_at > datetime(?3, 'unixepoch')",
+        params![request_id, account_id, now, remaining],
     )?;
+    if changed != 1 {
+        return Err(sql::Error::InvalidParameterName(
+            "active billing reservation split missing during settlement".to_owned(),
+        ));
+    }
     Ok(Some(UsageOutcome {
         plan_microdollars: plan_debit,
         prepaid_microdollars: prepaid_debit,
@@ -526,14 +536,40 @@ pub(crate) fn settle_usage(
 /// Release one split without posting anything. A cancelled request never moved
 /// money, so releasing is the whole compensation.
 pub(crate) fn release_split(
-    connection: &sql::Connection<'_>,
+    connection: &mut sql::Connection<'_>,
     request_id: i64,
 ) -> Result<(), sql::Error> {
+    let account_id: Option<String> = connection
+        .query_row(
+            "SELECT account_id FROM billing_reservation_splits WHERE request_id = ?1",
+            [request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(account_id) = account_id else {
+        return Ok(());
+    };
+    if !lock_account(connection, &account_id)? {
+        return Ok(());
+    }
+    let row_query = format!(
+        "SELECT request_id FROM billing_reservation_splits
+         WHERE request_id = ?1 AND account_id = ?2{}",
+        connection.row_lock_clause()
+    );
+    let row: Option<i64> = connection
+        .query_row(&row_query, params![request_id, account_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if row.is_none() {
+        return Ok(());
+    }
     connection.execute(
         "UPDATE billing_reservation_splits
          SET state = 'released', released_at = datetime('now')
-         WHERE request_id = ?1 AND state = 'active'",
-        [request_id],
+         WHERE request_id = ?1 AND account_id = ?2 AND state = 'active'",
+        params![request_id, account_id],
     )?;
     Ok(())
 }
@@ -716,7 +752,7 @@ async fn persist_spend_preference(
     let preference_value = preference.as_str().to_owned();
     let overflow_enabled = preference_enables_overflow(Some(&preference_value));
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_ledger.set_spend_preference", move |connection| {
             let member_query = format!(
                 "SELECT id FROM users WHERE id = ?1 AND role = 'member'{}",
                 connection.row_lock_clause()
@@ -1010,7 +1046,7 @@ pub async fn open_plan_period(
     let period_end = period_end.to_owned();
     let rail_reference = rail_reference.map(str::to_owned);
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_ledger.open_plan_period", move |connection| {
             if !lock_account(connection, &account_id)? {
                 return Ok(Err(BillingError::UnknownAccountOrPlan));
             }
@@ -1033,12 +1069,12 @@ pub async fn open_plan_period(
                 let existing_query = format!(
                     "SELECT amount_microdollars, COALESCE(period_id, '')
                      FROM billing_ledger_postings
-                     WHERE source_kind = 'payment' AND source_id = ?1
+                     WHERE account_id = ?1 AND source_kind = 'payment' AND source_id = ?2
                        AND bucket = 'plan_allowance' AND kind = 'grant'{}",
                     connection.row_lock_clause()
                 );
                 let existing: Option<(i64, String)> = connection
-                    .query_row(&existing_query, [reference], |row| {
+                    .query_row(&existing_query, params![account_id, reference], |row| {
                         Ok((row.get(0)?, row.get(1)?))
                     })
                     .optional()?;
@@ -1093,9 +1129,9 @@ pub async fn open_plan_period(
                         .query_row(
                             "SELECT amount_microdollars, COALESCE(period_id, '')
                              FROM billing_ledger_postings
-                             WHERE source_kind = 'payment' AND source_id = ?1
+                             WHERE account_id = ?1 AND source_kind = 'payment' AND source_id = ?2
                                AND bucket = 'plan_allowance' AND kind = 'grant'",
-                            [reference],
+                            params![account_id, reference],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .optional()?;
@@ -1165,7 +1201,7 @@ pub async fn apply_adjustment(
     let actor = actor.to_owned();
     let reason = reason.trim().to_owned();
     database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_ledger.apply_adjustment", move |connection| {
             let balance = bucket_balance(connection, &account_id, bucket)?;
             if amount_microdollars < 0 && balance.saturating_add(amount_microdollars) < 0 {
                 return Ok(Err(BillingError::BalanceFloor));
@@ -1203,7 +1239,7 @@ pub async fn apply_adjustment(
 pub async fn expire_due_periods(database: &Database, limit: u32) -> Result<u32, BillingError> {
     let limit = i64::from(limit.clamp(1, 256));
     Ok(database
-        .sql_transaction(move |connection| {
+        .sql_transaction_by_name("billing_ledger.expire_due_periods", move |connection| {
             let due_ids: Vec<String> = {
                 let mut statement = connection.prepare(
                     "SELECT period_id FROM billing_plan_periods

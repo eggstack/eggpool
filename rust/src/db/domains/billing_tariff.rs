@@ -146,7 +146,7 @@ pub async fn set_path(
         return Err(BillingError::InvalidTariff);
     }
     let actor_id = actor_id.to_owned();
-    Ok(database.sql_transaction(move |connection| {
+    Ok(database.sql_transaction_by_name("billing_tariff.set_path",move |connection| {
         let lock = connection.row_lock_clause();
         let revision_query = format!(
             "SELECT revision FROM billing_tariff_state WHERE id = 1{lock}"

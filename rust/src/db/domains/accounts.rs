@@ -69,7 +69,7 @@ impl AccountRepository {
         &self,
         accounts: Vec<AccountConfig>,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
-        self.database.sql_transaction(move |connection| {
+        self.database.sql_transaction_by_name("accounts.sync_from_config",move |connection| {
             // Account sync reconciles the whole table. Serialize even when it
             // is empty, where a row-level lock cannot provide an anchor.
             if !connection.row_lock_clause().is_empty() {

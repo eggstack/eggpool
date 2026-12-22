@@ -8,8 +8,12 @@ pub mod contract;
 pub mod domains;
 pub(crate) mod hot_statements;
 pub mod migrations;
+pub mod operation_catalog;
 #[cfg(feature = "postgres")]
 mod postgres;
+#[cfg(feature = "postgres")]
+#[allow(unused_imports)] // Exported for the M016 check-config consumer.
+pub(crate) use postgres::{PostgresUrlError, validate_postgres_url};
 #[cfg(feature = "qualification-db-diagnostics")]
 mod qualification;
 pub mod routing_policy;
@@ -31,6 +35,7 @@ pub use qualification::{
 
 pub(crate) use connection::CheckpointMaintenancePolicy;
 pub(crate) use connection::TransactionKind;
+pub(crate) use connection::with_leader_fence;
 pub use contract::{
     AccountOperation, AccountOperations, BackendKind, Clock, ConcurrencyRequirement, FixedClock,
     LockingRequirement, OperationKind, OperationSpec, Persistence, PersistenceCapabilities,

@@ -653,9 +653,8 @@ impl RuntimeGenerationFactory {
             .await
     }
 
-    /// Prepare a candidate using a preflighted durable-account projection.
-    /// This lets reload construct a complete graph for newly configured
-    /// accounts without mutating SQLite before the acceptance window.
+    /// Prepare a candidate using a preflighted durable-account projection so
+    /// reload constructs the complete graph before the acceptance window.
     pub async fn prepare_with_durable_accounts(
         process: &ProcessRuntime,
         config: Config,

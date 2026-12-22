@@ -1266,7 +1266,7 @@ fn the_standalone_shells_carry_the_navigation_chrome() {
 }
 
 #[test]
-fn the_users_roster_shows_the_current_assignment_without_secrets() {
+fn the_users_roster_shows_the_current_assignment_without_stored_secrets() {
     let mut facts = std::collections::BTreeMap::new();
     facts.insert(
         "member".to_owned(),
@@ -1393,7 +1393,9 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
         model_rules: 0,
         is_default_member_profile: false,
     }];
-    let html = super::render_users_admin(&users, &profiles, &[], &facts, "csrf", "deny");
+    let providers = vec!["opencode-go".to_owned()];
+    let html =
+        super::render_users_admin(&users, &profiles, &[], &facts, &providers, "csrf", "deny");
     assert!(html.contains("Assigned profile: Team"));
     assert!(html.contains("<option value=\"team\" selected>Team</option>"));
     assert!(html.contains("model-a deny"));
@@ -1409,7 +1411,11 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
     assert!(html.contains("action=\"/admin/users/upstream/grant\""));
     assert!(html.contains("action=\"/admin/users/upstream/default\""));
     assert!(html.contains("opencode-go personal-go active"));
-    assert!(!html.contains("name=\"secret\""));
+    assert!(html.contains("action=\"/admin/users/upstream/add\""));
+    assert!(html.contains(
+        "<input type=\"password\" name=\"secret\" maxlength=\"4096\" required autocomplete=\"off\">"
+    ));
+    assert!(!html.contains("value=\"sk-"));
 
     let member_row = html
         .split("<tr><th scope=\"row\">member</th>")
@@ -1455,7 +1461,7 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
         .next()
         .expect("administrator row closes");
     assert!(administrator_row.contains("<h3>Member spend preference</h3><p>Not applicable.</p>"));
-    assert!(!administrator_row.contains("auto"));
+    assert!(!administrator_row.contains("Preference:"));
     assert!(!administrator_row.contains("effective order:"));
 }
 

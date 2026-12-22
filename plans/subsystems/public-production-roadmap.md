@@ -49,8 +49,9 @@ installations. It owns:
   backend;
 - explicit multi-instance public serving over shared PostgreSQL state, including
   shared rate/fairness/abuse limits, shared capacity permits, shared
-  health/quota visibility, singleton background-task leadership, and the cluster
-  refusal of node-local personal-upstream mutation;
+  health/quota visibility, singleton background-task leadership, and the
+  multi-mode refusal of member self-service personal-upstream mutation while
+  active administrator/operator/CLI provisioning and removal remain available;
 - high-concurrency request-convergence correctness and public-scale
   qualification on SQLite (regression), PostgreSQL, and multi-instance topology;
 - repository-side qualification and closure of the security-hardening, payment-
@@ -80,8 +81,10 @@ It consumes, and does not own:
   leases, and leader ownership; each task's business behavior stays with its
   owner.
 - `rust/src/personal_upstream.rs` and `rust/src/operations/config_mutation.rs`
-  — personal-upstream grants, bindings, and node-local file writes. Cluster mode
-  refuses node-local mutation; account policy stays with on-prem user access.
+  — personal-upstream grants, bindings, and node-local file writes. Multi mode
+  refuses member self-service mutation; administrator/operator/CLI add/remove
+  with `require_self_service: false` remains available. Account policy stays
+  with on-prem user access.
 - `public-deployment` M008 and `deployment-capacity` M009 qualification
   harnesses and evidence — extended by Milestone 9, not replaced.
 
@@ -224,13 +227,16 @@ Repository baseline for the evidence below is `6f0b158c`.
   `rust/src/instance_budget.rs`, `rust/src/billing/settlement.rs`). Concurrent
   PostgreSQL sessions will require explicit atomic commands and locking; SQLite's
   single gate currently masks caller-side check-then-act races.
-- **Background work and personal upstreams assume one node.**
+- **Background work is process-local; personal-upstream files are node-local.**
   `rust/src/task_supervisor.rs` runs catalog refresh, retention cleanup,
   metrics/security-event flush, SQLite checkpoint/backup, update checks, and
   billing/top-up delivery per process. `rust/src/personal_upstream.rs` plus
   `rust/src/operations/config_mutation.rs` mutate one node's config and env
-  files. `routing-policy-capacity` M003's concurrency caps and queue are
-  explicitly process-local/out of cross-process scope.
+  files. Multi mode refuses member self-service add/remove; the active
+  administrator/operator/CLI may still provision and remove with
+  `require_self_service: false`. The operator must keep those config and `.env`
+  files equivalent on every node. `routing-policy-capacity` M003's concurrency
+  caps and queue are explicitly process-local/out of cross-process scope.
 - **Existing evidence and closure gaps remain.** `public-deployment` M008 is
   blocked on representative Linux hardware; `public-deployment` M010 is
   conditionally closed on a real operator-side billing run, while
@@ -295,8 +301,11 @@ Repository baseline for the evidence below is `6f0b158c`.
 - **Operator boundary.** The operator supplies the load balancer/TLS, identical
   domain configuration and secrets per node, and PostgreSQL HA/backup/PITR. The
   application does not distribute config files or credentials and refuses
-  node-local personal-upstream mutation in multi mode. Each node keeps the
-  shipped runtime and transport ceiling; the fleet is scaled by adding nodes
+  only member self-service personal-upstream mutation in multi mode. The active
+  administrator/operator/CLI may add or remove with
+  `require_self_service: false`; the operator keeps those files equivalent on
+  every node. Each node keeps the shipped runtime and transport ceiling; the
+  fleet is scaled by adding nodes
   until evidence supports a different runtime decision.
 
 ## 6. Dependency graph
@@ -311,6 +320,7 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `public-production` M005 -> `public-production` M006.
 - `public-production` M006 and ADR-0043 acceptance -> `public-production` M007.
 - `public-production` M008 -> `public-production` M009.
+- `routing-policy-capacity` M003 -> `public-production` M017.
 
 ### Interface dependencies
 
@@ -330,6 +340,10 @@ Repository baseline for the evidence below is `6f0b158c`.
   current evidence; `public-production` M011 consumes the payment-boundary
   plan/closure; `public-production` M012 consumed the four implemented
   presentation milestones, which are now closed.
+- `public-production` M013 defines the one PostgreSQL URL/TLS validation
+  interface consumed by `public-production` M016 and the one synchronous
+  database-clock UTC bound helper consumed by `public-production` M015; neither
+  plan creates a second owner.
 
 ### Soft dependencies
 
@@ -338,6 +352,10 @@ Repository baseline for the evidence below is `6f0b158c`.
   current single-node runtime and must not wait for PostgreSQL.
 - `public-production` M010 and `public-production` M011 can proceed in parallel
   with the persistence chain; they touch different acceptance evidence.
+- `public-production` M016's architecture/schema-head wording and recorded
+  ignored-test inventory are soft on `public-production` M015's v89 manifest
+  and `public-production` M013's explicit PostgreSQL test gating; either order
+  lands, and M016 records the head and counts it observes.
 
 ### Operational dependencies
 
@@ -548,8 +566,9 @@ Class: capability
 Objective: add explicit `[cluster].mode = "multi"`, shared implementations for
 all deployment-wide admission/abuse/capacity/health/quota coordination ports,
 node and leader leases with fencing, singleton background-task ownership,
-node-local buffer flushing, and cluster refusal of personal-upstream file
-mutation, with one unchanged routing core and single mode unchanged.
+node-local buffer flushing, and refusal of member self-service personal-upstream
+file mutation while operator/admin/CLI provisioning remains available, with one
+unchanged routing core and single mode unchanged.
 
 Dependencies: `public-production` M006 and ADR-0043 acceptance (hard).
 
@@ -567,10 +586,11 @@ Exit conditions: multi with SQLite or local/inherit fails startup; multi-process
 tests show fleet-wide fairness/token/member/body/throttle limits, capacity
 permits, single task leaders with failover/fencing, shared health/quota
 visibility, cross-node sessions/admin forms, and strict budget/ledger/settlement
-atomicity; personal-upstream mutation is refused; database outage fails closed
-without SQLite fallback; node failure expires leases and reconciles pending
-state idempotently; single-node SQLite/PostgreSQL paths stay unchanged and all
-gates pass.
+atomicity; member self-service personal-upstream mutation is refused while
+administrator/operator/CLI add/remove with `require_self_service: false` remains
+available; database outage fails closed without SQLite fallback; node failure
+expires leases and reconciles pending state idempotently; single-node
+SQLite/PostgreSQL paths stay unchanged and all gates pass.
 
 Deferred work: full scale qualification (Milestone 9), any future runtime/ceiling
 decision, HA/backup implementation (operator-owned).
@@ -762,6 +782,225 @@ no historical closure record was rewritten.
 Deferred work: future presentation improvements are new milestones, not part of
 this closure.
 
+### Milestone 13 — PostgreSQL fail-closed execution and persistence contract corrective
+
+Class: infrastructure
+
+Objective: enforce fail-closed PostgreSQL TLS and URL validation, migrate before
+coordination on every server entry path, make PostgreSQL test gating explicit
+with required `--ignored` CI selections that exclude subprocess-only helpers,
+make operation locking declarations executable with PostgreSQL concurrency
+witnesses, and bind one database-clock UTC value explicitly in dashboard and
+operator windows.
+
+Dependencies: none hard; M004–M007 are closed and ADR-0042/0043 are accepted.
+M013 owns the PostgreSQL URL/TLS validation interface consumed by M016 and the
+synchronous UTC database-clock helper consumed by M015.
+
+Deliverable boundary: one validation owner in `db/postgres.rs` used by
+`Database::open` and exported for M016's `runtime::check_config` call-site
+move; one startup order in `server/mod.rs`; explicit ignored/required
+PostgreSQL tests and workflow
+helper filters; checked operation-spec consumption and PostgreSQL concurrency
+witnesses; one shared UTC helper and explicit half-open bounds in the named
+dashboard/operator queries; focused/build/tooling/PostgreSQL evidence and
+documentation. No financial settlement, replay, hold-expiry, leadership,
+finalization, boundary-guard, changelog, capacity-permit, schema, migration, or
+public behavior change.
+
+User or operator value: a TCP PostgreSQL deployment cannot silently fall back to
+plaintext, a server cannot begin coordination on an un-migrated schema, an
+explicit PostgreSQL test run cannot pass by skipping its gates, a declared
+locking contract is exercised by production commands, and one query result does
+not straddle two database clock readings.
+
+Exit conditions: TLS/sslmode and secret-free validation tests pass; all three
+entry points fail before coordination/listener when migration fails; a missing
+PostgreSQL URL fails a selected ignored run and CI runs the selected gates with
+exact helper filters; every locking class has a PostgreSQL production-path
+witness and spec mismatches roll back; affected windows have no direct
+`datetime('now')` and use the one shared helper; focused, full serial, strict
+Clippy default/no-default, tooling, and selected PostgreSQL runs pass; docs,
+roadmap, registry, and the future closure record agree with no schema change.
+
+Deferred work: M014's leader/finalization/self-service corrective, M015's
+financial atomicity/replay/hold-expiry migration, M016's boundary-guard/
+`check_config`/documentation/ignored-count/changelog corrective, M017's
+capacity-permit wiring, and M009's representative-hardware qualification stay
+outside this milestone.
+
+### Milestone 14 — Multi-instance leadership, upstream boundary, and convergence corrective
+
+Class: invariant
+
+Objective: correct the personal-upstream refusal wording to member self-service
+only while proving operator/admin/CLI provisioning remains available; pass the
+leader epoch/fence into global task callbacks and verify it atomically with
+durable effects; make finalization handoff supervisor-owned with one pending
+count and truthful reconciliation; and prove observable convergence without
+rewriting M007/M008 history.
+
+Dependencies: none hard; M007 is closed and M008 is conditionally closed through
+their historical records; ADR-0010/0042/0043 are accepted. M007 and M008 closure
+records stay immutable and M008's Linux condition remains the named condition.
+
+Deliverable boundary: active roadmap/architecture wording and admin/CLI/member
+regression tests; task callback authority carrying leader epoch/fence and
+atomic fenced-effect checks; supervisor-captured runtime/retained handoff used
+by finite and streaming finalization drops; one consistent pending-registration
+state/count; real `reconcile_once` behavior or explicit unsettled result;
+observable startup `CrashReconciler` convergence evidence; no schema,
+migration, public shape, runtime/ceiling, or financial behavior change.
+
+User or operator value: an operator still provisions personal upstreams across
+nodes while member self-service mutation is refused; a node that lost leadership
+cannot commit a stale durable task effect; and a live supervisor does not lose a
+finalization command because the dropping caller lacks a runtime context.
+
+Exit conditions: active wording and tests agree on member-only refusal and
+operator provisioning; a two-node PostgreSQL lease-loss-during-callback test
+shows the stale node commits nothing and the new leader once; finite/stream
+handoff, capacity-wait, drain, counter-transition, and runtime-shutdown/restart
+reconciliation tests pass with observable barriers; baseline-failing evidence is
+recorded; focused/full serial/tooling/strict Clippy/no-default tests pass;
+docs, roadmap, registry, and the future closure record agree; M008 remains
+conditional and M009 blocked.
+
+Deferred work: M008's Linux 1,024/1,025 reproduction and M009's
+representative-hardware qualification; M013's validation/startup/test-gating/
+locking/UTC work, M015's financial migration, M016's boundary/docs/changelog
+work, and M017's capacity permits stay outside this milestone.
+
+### Milestone 15 — Financial atomicity, replay-key scope, and hold-expiry corrective
+
+Class: invariant
+
+Objective: settle only one active, unexpired reservation split with an atomic
+state transition and rollback on conflict; scope ledger and plan-grant replay
+keys/lookups by account and purpose; exclude expired holds from every active
+budget/concurrency calculation using one explicit database UTC bound; and add one
+paired SQLite/PostgreSQL migration for the replay indexes.
+
+Dependencies: none hard; M004/M006 are closed and ADR-0014/0015/0042/0043 are
+accepted. M015 consumes M013's synchronous UTC helper and observes the paired
+migration authority. M016 is soft on the resulting v89 schema head.
+
+Deliverable boundary: guarded `settle_usage` and concurrent settle/release
+behavior; account-scoped ledger/plan replay lookups and tests; SQLite
+`0089_payment_replay_account_scope.sql` and generated PostgreSQL
+`090_payment_replay_account_scope.sql`; schema manifest v89, checksums,
+generator, parity/inventory expectations, and focused/PostgreSQL evidence;
+active-hold expiry predicates in user/instance budgets and ledger; payment and
+database documentation. No public payment API, site figure, settlement policy,
+provider transport, capacity permit, schema history rewrite, or historical
+closure change.
+
+User or operator value: a released or expired hold cannot post a charge, two
+accounts reusing one operator reference cannot collide or replay each other's
+grant, an expired reservation does not occupy a member or instance budget, and
+SQLite/PostgreSQL migrations stay paired and auditable.
+
+Exit conditions: active settlement math/shortfall/prepaid floor remain unchanged
+and released/expired splits produce no posting/state change; conflict rolls
+back all postings; cross-account and cross-purpose replay tests pass on SQLite
+and PostgreSQL; active-hold sums exclude expired reservations using one shared
+UTC bound; the new migrations, manifest v89, checksums, generator, parity, and
+inventory checks pass with `0075`/`0076`/`087`/`088`/`089` immutable; focused,
+full serial, strict Clippy default/no-default, tooling, and selected PostgreSQL
+runs pass; docs, roadmap, registry, and the future closure record agree.
+
+Deferred work: M013's validation/startup/test-gating work, M014's leadership/
+finalization/self-service work, M016's boundary/docs/ignored-count/changelog
+work, M017's capacity permits, and M009's representative-hardware qualification
+stay outside this milestone.
+
+### Milestone 16 — Persistence boundary, closure evidence, and changelog corrective
+
+Class: infrastructure
+
+Objective: harden the persistence-boundary scanner against raw, multiline,
+concatenated, `concat!`, `format!`, and string-added SQL and against
+`tokio_postgres` use; move `runtime.rs::check_config` PostgreSQL parsing behind
+the `db/` validation owner; correct architecture wording so production
+`sql::Connection` closures and the typed contract/catalog/test suite are
+distinguished truthfully; record M012's ignored-count mismatch in a new closure
+record; and correct only the `[Unreleased]` M001 changelog bullet.
+
+Dependencies: none hard; M001–M006 and M012 are closed, ADR-0038/0041/0042 are
+accepted, and the boundary allowance is empty. M016 consumes M013's PostgreSQL
+validation interface and is soft on M015's v89 schema head and M013's ignored
+test inventory.
+
+Deliverable boundary: hardened `test_persistence_boundary.py` and negative
+self-tests; `runtime.rs::check_config` call-site refactor; architecture
+documentation correction; future `016-status.md` corrective closure record;
+M001 `[Unreleased]` changelog bullet; focused/full serial/tooling/release-doc
+evidence. No historical closure rewrite, no test suppression/removal, no schema
+or migration change, no production domain SQL refactor, and no M013–M015/M017
+implementation.
+
+User or operator value: the persistence boundary cannot be evaded by formatting
+SQL or naming the PostgreSQL driver differently, `check-config` and startup use
+one secret-free validation owner, readers can distinguish the actual production
+boundary from the typed contract, and closure evidence states real ignored
+counts rather than an inaccurate zero.
+
+Exit conditions: scanner negative tests reject every new spelling and real scan
+stays empty; `check_config` uses the `db/` owner with no driver import and
+matches startup; architecture text states both layers truthfully; M012's closure
+is byte-identical and the new record reports actual default versus explicit
+PostgreSQL counts/known manual tests; only the M001 `[Unreleased]` changelog
+bullet changes; focused, full serial, strict Clippy default/no-default, tooling,
+closure-citation, and release-doc checks pass; no schema/migration/route/config/
+dependency change.
+
+Deferred work: production domain SQL refactoring or a typed-contract wrapper is
+not authorized; M013's validation/startup/test-gating, M014's leadership/
+finalization, M015's financial migration, M017's capacity permits, and M009's
+representative-hardware qualification stay outside this milestone.
+
+### Milestone 17 — Capacity-permit production wiring corrective
+
+Class: infrastructure
+
+Objective: after `routing-policy-capacity` M003 closes, wire its provider,
+provider-model, and account (and any explicitly defined member-profile) cap
+definitions into the production routing/admission path, with fenced lease-backed
+permit acquire/renew/release, bounded expiry cleanup, and two-node PostgreSQL
+contention/kill evidence.
+
+Dependencies: hard: `routing-policy-capacity` M003 closure. M003 remains ready,
+has no closure record, and explicitly keeps cross-process/multi-node coordination
+out of scope; M017 cannot start before its cap kinds/keys/limits/overflow
+interface is fixed.
+
+Deliverable boundary: remove the dead-code capacity seam and connect it to the
+existing production admission/submission path; verify permit renew/release with
+node lease epoch/fence and database time; join node leases in active permit
+usage; bound cleanup; add two-node PostgreSQL production-path contention, kill,
+lease-expiry, stale-release, renewal, DB-outage, cancellation, and single-mode
+tests; update deployment/architecture docs and the future closure record. No new
+cap vocabulary, overflow queue, routing selection, coordination service,
+runtime/ceiling, financial behavior, or schema change.
+
+User or operator value: a fleet cannot multiply a provider/account concurrency
+cap across nodes, a killed node's permits stop occupying the cap after bounded
+lease expiry/cleanup, and a stale node cannot free another node's permit.
+
+Exit conditions: M003 is closed and its cap interface is consumed without a
+second vocabulary; the dead-code seam is gone and production admitted requests
+acquire/release/renew permits while queued/denied requests hold none; stale
+renew/release changes zero rows and active usage excludes expired/lease-lost
+permits; cleanup is bounded; a two-node PostgreSQL production-path test proves
+contention, kill/expiry, late stale-node non-effect, renewal, and single-mode/
+DB-outage behavior with observable barriers; focused/full serial/strict Clippy/
+no-default/tooling/selected PostgreSQL tests pass; docs, roadmap, registry, and
+closure agree; M007's closure is unchanged and M009 stays blocked.
+
+Deferred work: M003 cap policy/overflow/routing selection, a schema migration if
+needed (must be separately registered under ADR-0042), M009 representative-
+hardware qualification, and M013–M016 correctives stay outside this milestone.
+
 ## 8. Cross-cutting requirements
 
 - **Storage and migration:** SQLite v1-v87 migrations remain immutable and
@@ -770,14 +1009,16 @@ this closure.
   when both backends own the table; backend-specific tables are declared. No
   automatic downgrade, dual write, or backend fallback.
 - **Protocol and compatibility:** public API routes, status codes, headers,
-  figures, CSP, and stored vocabularies are unchanged except where a milestone
-  explicitly names a typed refusal internal to an admin/member path (cluster
-  personal-upstream refusal). Wire codecs and provider transport are untouched.
+  figures, CSP, and stored vocabularies are unchanged. M014's typed conflict is
+  limited to multi-mode member self-service personal-upstream add/remove;
+  administrator/operator HTTP and CLI add/remove remain available. Wire codecs
+  and provider transport are untouched.
 - **Security and auth:** no secret in config/log/error/DB beyond existing hashed
   credential state; PostgreSQL URLs come from the environment; shared throttles,
-  sessions, CSRF, admin fences, and scope checks apply across nodes; member
-  personal-upstream file mutation is refused in multi mode; existing public
-  disclosure boundaries remain.
+  sessions, CSRF, admin fences, and scope checks apply across nodes; multi mode
+  refuses member self-service personal-upstream add/remove while administrator/
+  operator/CLI add/remove with `require_self_service: false` remains available;
+  existing public disclosure boundaries remain.
 - **Concurrency, cancellation, recovery:** strict transactional commands own
   money/budgets/settlement; database-time leases with fencing own shared permits
   and singleton tasks; node crash releases leases/capacity and reconciliation is
@@ -814,8 +1055,9 @@ this closure.
   multi-process PostgreSQL cluster tests cover budgets/ledger/settlement,
   fairness/throttles/member limits/raw-body budget, capacity permits, health/
   quota visibility, task leadership/fencing, sessions/CSRF/admin forms, node
-  kill/lease expiry, DB outage fail-closed behavior, and personal-upstream
-  refusal.
+  kill/lease expiry, DB outage fail-closed behavior, and the personal-upstream
+  boundary: administrator HTTP and CLI add/remove remain available while member
+  self-service HTTP add/remove is refused.
 - **Request convergence:** deterministic fault-injection tests at lifecycle
   boundaries plus the high-concurrency reproduction with bounded reconciliation
   and no fixed sleeps.
@@ -894,8 +1136,10 @@ This roadmap closes only when:
   and SQLite local behavior/schema are unchanged;
 - explicit multi-instance public serving works across nodes with shared limits,
   capacity, health/quota visibility, singleton task leadership, strict monetary
-  atomicity, and cluster-safe refusal of node-local personal-upstream mutation,
-  with no runtime/ceiling change without its own accepted decision;
+  atomicity, refusal of member self-service personal-upstream add/remove, and
+  continued administrator/operator/CLI add/remove availability with
+  `require_self_service: false`, with no runtime/ceiling change without its own
+  accepted decision;
 - high-concurrency pending-request convergence is fixed and regression-tested;
 - Milestone 9 qualification evidence records measured per-node and fleet
   behavior and limits on representative hardware, with no unsupported guarantee;
@@ -924,3 +1168,10 @@ This roadmap closes only when:
 | public-production M010 — security hardening closure and decision gates | closed | [010](implementation/public-production/010-security-hardening-closure-and-decision-gates.md) | [010](closure/public-production/010-status.md) | — |
 | public-production M011 — payment-boundary qualification evidence | closed | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | [011](closure/public-production/011-status.md) | — |
 | public-production M012 — public presentation milestone closure | closed | [012](implementation/public-production/012-public-presentation-milestone-closure.md) | [012](closure/public-production/012-status.md) | — |
+| public-production M013 — PostgreSQL fail-closed execution and persistence contract corrective | closed | [013](implementation/public-production/013-postgresql-fail-closed-and-contract-execution-corrective.md) | [013](closure/public-production/013-status.md) | — |
+| public-production M014 — multi-instance leadership, upstream boundary, and convergence corrective | closed | [014](implementation/public-production/014-multi-instance-leadership-and-upstream-boundary-corrective.md) | [014](closure/public-production/014-status.md) | — |
+| public-production M015 — financial atomicity, replay-key scope, and hold-expiry corrective | closed | [015](implementation/public-production/015-financial-atomicity-replay-and-hold-expiry-corrective.md) | [015](closure/public-production/015-status.md) | — |
+| public-production M016 — persistence boundary, closure evidence, and changelog corrective | closed | [016](implementation/public-production/016-persistence-boundary-and-closure-evidence-corrective.md) | [016](closure/public-production/016-status.md) | — |
+| public-production M017 — capacity-permit production wiring corrective | blocked | [017](implementation/public-production/017-capacity-permit-production-wiring-corrective.md) | — | Hard: routing-policy-capacity M003 closure |
+
+Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked on `routing-policy-capacity` M003 closure.

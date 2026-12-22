@@ -75,7 +75,8 @@ pub async fn add_model(
     let actor_id = actor_id.to_owned();
     let model_id = model_id.to_owned();
     database
-        .sql_transaction(
+        .sql_transaction_by_name(
+            "public_offering.add_model",
             move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
                 lock_offering_state(connection)?;
                 let ids = read_declared_on_connection(connection)?;
@@ -118,7 +119,8 @@ pub async fn remove_model(
     let actor_id = actor_id.to_owned();
     let model_id = model_id.to_owned();
     database
-        .sql_transaction(
+        .sql_transaction_by_name(
+            "public_offering.remove_model",
             move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
                 lock_offering_state(connection)?;
                 let mut ids = read_declared_on_connection(connection)?;
@@ -164,7 +166,8 @@ pub async fn set_order(
     let actor_id = actor_id.to_owned();
     let model_ids = model_ids.to_vec();
     database
-        .sql_transaction(
+        .sql_transaction_by_name(
+            "public_offering.set_order",
             move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
                 lock_offering_state(connection)?;
                 let current_ids = read_declared_on_connection(connection)?;
@@ -205,7 +208,8 @@ pub async fn add_all_served(
         .collect::<Vec<_>>();
     let actor_id = actor_id.to_owned();
     database
-        .sql_transaction(
+        .sql_transaction_by_name(
+            "public_offering.add_all_served",
             move |connection| -> sql::Result<Result<(), PublicOfferingError>> {
                 lock_offering_state(connection)?;
                 let mut declared = read_declared_on_connection(connection)?;

@@ -64,7 +64,9 @@ pub async fn durable_models(
     database
         .sql_call(|connection| {
             let mut statement = connection
-                .prepare("SELECT model_id, protocol, provider_id FROM models")
+                .prepare(
+                    "SELECT DISTINCT m.model_id, m.protocol, COALESCE(pm.provider_id, m.provider_id) FROM models m LEFT JOIN provider_model_metadata pm ON pm.model_id = m.model_id ORDER BY m.model_id, COALESCE(pm.provider_id, m.provider_id)",
+                )
                 .map_err(|error| sql::Error::ToSqlConversionFailure(Box::new(error)))?;
             let rows = statement
                 .query_map(sql::params![], |row| {

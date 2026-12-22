@@ -405,18 +405,32 @@ protected environment file. The pool is bounded to 1–64 connections (default
 after five seconds. PostgreSQL never falls back to SQLite and never creates a
 SQLite file. Migrations run at startup or with `eggpool migrate` under a
 PostgreSQL advisory lock. The frozen v87 baseline remains the PostgreSQL
-foundation; PostgreSQL-only v88 coordination tables and the paired v89
-security-event CHECK migration apply over it, and the current SQLite schema
-manifest is v88. The migrator validates embedded checksums and
-refuses unknown/newer applied versions or migration-name mismatches, so a node
-does not serve against an unsupported schema. There is no automatic SQLite
-import or dual write, so switching backends starts from an empty PostgreSQL
-database and moves no data.
+foundation; PostgreSQL-only v88 coordination tables, paired v89 security-event
+CHECK migration, and paired PostgreSQL v90 payment-replay migration apply over
+it. SQLite migration `0089_payment_replay_account_scope.sql` advances the
+logical schema manifest to v89; PostgreSQL `090` is numbered independently and
+does not create a SQLite or logical schema v90. The migrator validates embedded
+checksums and refuses unknown/newer applied versions or migration-name
+mismatches, so a node does not serve against an unsupported schema. There is no
+automatic SQLite import or dual write, so switching backends starts from an
+empty PostgreSQL database and moves no data.
+
+Every serving path uses the shared database startup preparation. The CLI
+`eggpool serve` opens and validates the configured database, applies and
+validates migrations, then binds its listener; coordination, leases, and
+background tasks start only after that prerequisite. Caller-owned listener
+helpers receive an already-open database and a listener that their caller has
+already bound; they run the same migration preparation before coordination,
+task setup, or serving, but cannot order that earlier caller bind. A database,
+schema, or migration failure aborts startup, with no SQLite fallback.
 
 The PostgreSQL client uses pure-Rust TLS (rustls with ring and the bundled
 WebPKI roots; no OpenSSL). A TCP server must present a certificate chaining to
-that root set; a private CA is not trusted by this build. A local server
-reached over a Unix socket may disable TLS with `sslmode=disable` in the URL.
+that root set; a private CA is not trusted by this build. TCP URLs must set
+`sslmode=require`: `sslmode=disable`, `sslmode=prefer`, and the driver's
+unspecified/default mode are refused before connecting, so TCP cannot silently
+fall back to plaintext. Only a local server reached over a Unix socket may use
+`sslmode=disable`.
 Create the database and its `public` schema ahead of time under a dedicated
 role; the runtime never creates a database or role. Run `eggpool migrate` as
 that owner before serving, or let the owner role apply the schema at first

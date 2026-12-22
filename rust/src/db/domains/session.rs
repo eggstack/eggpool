@@ -213,7 +213,7 @@ pub async fn issue_session(
     let digest = digest.to_owned();
     let csrf_digest = csrf_digest.to_owned();
     let user_id = user_id.to_owned();
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("web_sessions.issue",move |connection| {
             let lock = connection.row_lock_clause();
             let query = format!(
                 "SELECT id FROM users WHERE id = ?1 AND state = 'active'{lock}"
@@ -293,7 +293,7 @@ pub async fn revoke_session<F>(
 where
     F: FnOnce(&str) -> bool + Send + 'static,
 {
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("web_sessions.revoke",move |connection| {
             let lock = connection.row_lock_clause();
             let query = format!(
                 "SELECT digest FROM web_sessions WHERE selector = ?1 AND revoked_at IS NULL{lock}"
@@ -314,7 +314,7 @@ where
 
 pub async fn revoke_user_sessions(database: &Database, user_id: &str) -> Result<(), DatabaseError> {
     let user_id = user_id.to_owned();
-    database.sql_transaction(move |connection| {
+    database.sql_transaction_by_name("web_sessions.revoke_user_sessions",move |connection| {
             connection.execute(
                 "UPDATE web_sessions SET revoked_at = datetime('now') WHERE user_id = ?1 AND revoked_at IS NULL",
                 [&user_id],

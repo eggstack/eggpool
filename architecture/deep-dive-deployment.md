@@ -40,6 +40,18 @@ not depend on the CLI runtime adapter. The CLI adapter in
 `rust/src/runtime.rs` retains prompts, human output, and exit-code mapping.
 `eggpool serve` runs detached by default; `--verbose` selects foreground mode.
 
+## Server startup and database prerequisite
+
+Every server entry path runs the shared startup database preparation before
+coordination, lease acquisition, background-task setup, or serving. The normal
+`run_with_digest` path opens and validates the configured database, runs and
+validates migrations, then binds its listener; a database/schema/migration
+failure aborts before that bind and never falls back to SQLite. The embedded
+`serve_listener` paths receive an already-open database and a caller-owned,
+already-bound listener, then run the same migration preparation before
+coordination/tasks or accepting traffic; they cannot order the caller's prior
+bind.
+
 ## Installation
 
 ### `scripts/install.sh`
