@@ -72,9 +72,11 @@ eggress-server = { version = "=1.0.12", default-features = false, optional = tru
     "extended",
 ] }
 eggress-uri = { version = "=1.0.12", optional = true }
-eggfetch-core = { version = "=0.4.1", default-features = false, features = [
+# Staging only; replace with the published PQC release before merge.
+eggfetch-core = { git = "https://github.com/eggstack/eggfetch.git", rev = "4807aa17d3a986ccd43b47821133c9fac01242f2", default-features = false, features = [
     "native-http1",
     "tls-rustls",
+    "tls-aws-lc-pqc",
 ] }
 eggserve-server = { version = "=0.4.0", default-features = false, features = ["tower"] }
 eggserve-primitives = "=0.2.2"

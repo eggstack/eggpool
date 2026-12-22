@@ -934,7 +934,7 @@ struct FixtureServer {
 
 impl FixtureServer {
     fn http(mode: ResponseMode, expected_requests: usize) -> Self {
-        Self::start(mode, expected_requests, false, Duration::from_secs(2))
+        Self::start(mode, expected_requests, false, false, Duration::from_secs(2))
     }
 
     fn http_with_idle_timeout(
@@ -942,13 +942,24 @@ impl FixtureServer {
         expected_requests: usize,
         idle_timeout: Duration,
     ) -> Self {
-        Self::start(mode, expected_requests, false, idle_timeout)
+        Self::start(mode, expected_requests, false, false, idle_timeout)
     }
 
     fn https(expected_requests: usize) -> Self {
         Self::start(
             ResponseMode::Normal,
             expected_requests,
+            true,
+            false,
+            Duration::from_secs(2),
+        )
+    }
+
+    fn https_hybrid(expected_requests: usize) -> Self {
+        Self::start(
+            ResponseMode::Normal,
+            expected_requests,
+            true,
             true,
             Duration::from_secs(2),
         )
@@ -958,6 +969,7 @@ impl FixtureServer {
         mode: ResponseMode,
         expected_requests: usize,
         tls: bool,
+        hybrid_only: bool,
         idle_timeout: Duration,
     ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fixture listener");
@@ -974,7 +986,13 @@ impl FixtureServer {
         let served_requests = Arc::new(AtomicUsize::new(0));
         let served_request_count = Arc::clone(&served_requests);
         let thread = thread::spawn(move || {
-            let tls_config = tls_material.as_ref().map(server_tls_config);
+            let tls_config = tls_material.as_ref().map(|material| {
+                if hybrid_only {
+                    hybrid_server_tls_config(material)
+                } else {
+                    server_tls_config(material)
+                }
+            });
             let mut workers = Vec::new();
             let mut idle_deadline = Instant::now() + idle_timeout;
             while served_request_count.load(Ordering::SeqCst) < expected_requests {
@@ -1310,6 +1328,23 @@ fn server_tls_config(material: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> Arc<ServerConfig
     )
 }
 
+// A successful HTTP response from this TLS 1.3 fixture proves the provider
+// transport negotiated the only permitted (hybrid) key exchange group.
+fn hybrid_server_tls_config(material: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> Arc<ServerConfig> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let certificates = vec![CertificateDer::from(material.0.clone())];
+    let key = PrivateKeyDer::Pkcs8(material.1.clone().into());
+    Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("hybrid TLS version")
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .expect("fixture certificate/key"),
+    )
+}
+
 fn make_client(base_url: &str) -> ProviderHttpClient {
     let mut config = ProviderHttpConfig::new(base_url).expect("provider config");
     config.connect_timeout = Duration::from_millis(100);
@@ -1615,6 +1650,42 @@ async fn direct_https_uses_hostname_verified_explicit_test_root() {
             .expect_err("hostname verification failure"),
         TransportError::Tls
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn default_provider_https_negotiates_hybrid_direct_and_connect() {
+    for proxied in [false, true] {
+        let server = FixtureServer::https_hybrid(1);
+        let mut config = proxy_test_config(&server.https_url());
+        config
+            .additional_root_certificates
+            .push(server.tls_certificate.clone().expect("TLS root"));
+        let proxy = proxied.then(|| ProxyFixture::http_connect(true, 1));
+        let client = if let Some(proxy) = &proxy {
+            ProviderHttpClient::new_with_proxy(
+                config,
+                &format!("http://{}#proxy-user:proxy-pass", proxy.uri()),
+            )
+            .expect("authenticated CONNECT client")
+        } else {
+            ProviderHttpClient::new(config).expect("direct client")
+        };
+        let mut response = client
+            .send(Method::GET, "/hybrid", HeaderMap::new(), Bytes::new())
+            .await
+            .expect("hybrid-only origin response");
+        assert_eq!(response.status.as_u16(), 200);
+        assert_eq!(
+            response.body.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"ok")
+        );
+        if let Some(proxy) = &proxy {
+            assert_eq!(
+                proxy.targets(),
+                vec![format!("localhost:{}", server.port())]
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
