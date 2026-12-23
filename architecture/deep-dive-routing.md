@@ -147,8 +147,20 @@ account registered) and its state (`Enabled`, `Disabled`, or `Disabled (zero
 cap)`). `ProxyStatusSnapshot::capacity` and `eggpool runtime-status --json`
 report bounded `CapacityStatusSummary` entries (at most 256 keys): key kind
 and canonical key, active, `max_observed`, queued, wait buckets (≤10 ms,
-≤100 ms, ≤1 s, >1 s), and overflow count. The registry is process-owned: no
-cross-process coordination and no adaptive capping exist.
+≤100 ms, ≤1 s, >1 s), and overflow count. These remain the process-local M003
+registry view. In multi mode, after local admission and the probe check,
+`RoutingRouter::select_and_claim_with_preference` acquires a shared set through
+`SharedCoordination`, before shared hard-quota reservation and upstream
+submission. The typed operation in `rust/src/db/domains/coordination.rs`
+locks keys canonically and counts only unexpired permits joined to the live
+v88 node lease (`p.node_epoch = l.fencing_epoch`). A full shared cap releases
+the local lease and reuses `capacity_exhausted`/reselect; a store or lease
+error fails closed with the existing coordination error. Permit sets renew
+every 10 seconds against a 30-second database-time expiry, with bounded stale
+row cleanup and best-effort release. A lost lease fences new attempts while
+an admitted stream may drain under the bounded-overlap behavior. Single mode
+and SQLite retain the in-memory registry and issue no shared capacity SQL;
+there is no shared queue or adaptive cap learning.
 
 ## Eligibility gates
 

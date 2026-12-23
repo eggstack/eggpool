@@ -32,6 +32,11 @@ pub(crate) const LEADER_LEASE_TTL_SECONDS: f64 = 300.0;
 const NODE_LEASE_RENEW_SECONDS: u64 = 10;
 /// Clean up expired coordination rows at most this often per process.
 const PRUNE_INTERVAL_SECONDS: u64 = 60;
+/// Shared capacity permits expire in database time unless the holder's
+/// renewal loop extends them while its node lease remains live.
+const CAPACITY_PERMIT_TTL_SECONDS: f64 = 30.0;
+/// Renew an active shared capacity permit set at most this often.
+const CAPACITY_PERMIT_RENEW_SECONDS: u64 = 10;
 const LOGIN_WINDOW_SECONDS: f64 = 15.0 * 60.0;
 const LOGIN_USERNAME_LIMIT: i64 = 10;
 const LOGIN_IP_LIMIT: i64 = 30;
@@ -51,6 +56,8 @@ pub(crate) enum CoordinationError {
     Database,
     #[error("shared coordination lease was lost")]
     LeaseLost,
+    #[error("shared capacity permit input is invalid")]
+    InvalidCapacity,
 }
 
 #[derive(Debug)]
@@ -154,7 +161,7 @@ impl SharedCoordination {
         Ok(())
     }
 
-    pub(crate) async fn prune_expired(&self) -> Result<(), CoordinationError> {
+    pub(crate) async fn prune_expired(&self) -> Result<i64, CoordinationError> {
         coordination_db::prune_expired(&self.database)
             .await
             .map_err(coordination_error)
@@ -284,52 +291,58 @@ impl SharedCoordination {
             .map_err(coordination_error)
     }
 
-    /// Shared capacity permit port for a future deployment-wide cap.
+    /// Acquire one shared, lease-backed capacity permit for each applicable
+    /// `routing-policy-capacity` M003 cap key in one transaction.
     ///
-    /// M003's provider/provider-model/account caps are process-owned in
-    /// `routing::CapacityRegistry`; this leased/fenced seam remains for the
-    /// separate shared-capacity production-wiring pass and has no caller yet.
-    /// The scoped allowance disappears with its first caller.
-    #[allow(dead_code)]
-    pub(crate) async fn try_acquire_capacity(
+    /// A `None` result is a full cap: no permit row was written and the
+    /// caller follows its existing capacity exclusion and reselects. A storage
+    /// or lease failure is returned so the caller fails closed and never
+    /// falls back to process-local capacity state.
+    pub(crate) async fn acquire_capacity_permits(
         self: &Arc<Self>,
-        cap_kind: &str,
-        cap_key: &str,
-        slots: i64,
-        limit: i64,
-        ttl_seconds: f64,
-    ) -> Result<Option<CapacityPermit>, CoordinationError> {
-        if slots <= 0
-            || limit <= 0
-            || slots > limit
-            || !ttl_seconds.is_finite()
-            || ttl_seconds <= 0.0
-        {
-            return Ok(None);
-        }
-        let permit_id = coordination_db::try_acquire_capacity(
+        permits: &[crate::routing_policy::CapacityPermitPolicy],
+    ) -> Result<Option<SharedCapacityPermits>, CoordinationError> {
+        let keys = capacity_acquire_keys(permits)?;
+        let outcome = coordination_db::acquire_capacity_permits(
             &self.database,
             &self.node_id,
-            cap_kind,
-            cap_key,
-            slots,
-            limit,
-            ttl_seconds,
+            &keys,
+            CAPACITY_PERMIT_TTL_SECONDS,
         )
         .await
         .map_err(coordination_error)?;
-        Ok(permit_id.map(|permit_id| CapacityPermit {
-            permit_id,
-            coordination: Arc::clone(self),
-            released: AtomicBool::new(false),
-        }))
+        Ok(outcome.map(|outcome| SharedCapacityPermits::new(self, outcome)))
     }
 
-    #[allow(dead_code)]
-    async fn release_capacity(&self, permit_id: i64) -> Result<(), CoordinationError> {
-        coordination_db::release_capacity(&self.database, &self.node_id, permit_id)
-            .await
-            .map_err(coordination_error)
+    async fn renew_capacity_permits(
+        &self,
+        node_epoch: i64,
+        permit_ids: &[i64],
+    ) -> Result<(), CoordinationError> {
+        coordination_db::renew_capacity_permits(
+            &self.database,
+            &self.node_id,
+            node_epoch,
+            permit_ids,
+            CAPACITY_PERMIT_TTL_SECONDS,
+        )
+        .await
+        .map_err(coordination_error)
+    }
+
+    async fn release_capacity_permits(
+        &self,
+        node_epoch: i64,
+        permit_ids: &[i64],
+    ) -> Result<(), CoordinationError> {
+        coordination_db::release_capacity_permits(
+            &self.database,
+            &self.node_id,
+            node_epoch,
+            permit_ids,
+        )
+        .await
+        .map_err(coordination_error)
     }
 
     pub(crate) async fn acquire_leader(
@@ -733,15 +746,20 @@ impl Drop for SharedQuotaReservation {
     }
 }
 
-/// Leased, node-fenced permit for one shared capacity slot.
+/// One leased, node-fenced permit for one shared capacity slot.
 ///
-/// The scoped allow is the intentional shared-capacity seam above: until a
-/// production caller wires it, no production caller constructs a permit.
-#[allow(dead_code)]
+/// A permit is only built from a committed typed acquire, so it always
+/// carries the identity, node epoch, cap kind and key, slot count, and
+/// database-time expiry that renewal and release verify. It has no drop side
+/// effect of its own; the owning [`SharedCapacityPermits`] set releases the
+/// whole set.
 pub(crate) struct CapacityPermit {
     permit_id: i64,
-    coordination: Arc<SharedCoordination>,
-    released: AtomicBool,
+    node_epoch: i64,
+    cap_kind: String,
+    cap_key: String,
+    slots: i64,
+    expires_at: f64,
 }
 
 impl std::fmt::Debug for CapacityPermit {
@@ -749,47 +767,210 @@ impl std::fmt::Debug for CapacityPermit {
         formatter
             .debug_struct("CapacityPermit")
             .field("permit_id", &self.permit_id)
-            .field("released", &self.released.load(Ordering::Acquire))
+            .field("node_epoch", &self.node_epoch)
+            .field("cap_kind", &self.cap_kind)
+            .field("cap_key", &self.cap_key)
+            .field("slots", &self.slots)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
 
-#[allow(dead_code)]
-impl CapacityPermit {
-    pub(crate) async fn renew(&self, ttl_seconds: f64) -> Result<(), CoordinationError> {
-        if self.released.load(Ordering::Acquire) || !ttl_seconds.is_finite() || ttl_seconds <= 0.0 {
-            return Err(CoordinationError::LeaseLost);
-        }
-        coordination_db::renew_capacity(
-            &self.coordination.database,
-            &self.coordination.node_id,
-            self.permit_id,
-            ttl_seconds,
-        )
-        .await
-        .map_err(coordination_error)
+/// The typed shared capacity permit set one admitted request holds.
+///
+/// The set owns renewal and release. Release is idempotent and stops
+/// renewal. The guard captures the runtime handle at construction, so dropping
+/// it without an explicit release schedules the same best-effort deletion
+/// instead of relying on the current task runtime; if no runtime was captured,
+/// database-time expiry and bounded cleanup remain the backstop. A failed
+/// renewal marks the guard lease-lost.
+pub(crate) struct SharedCapacityPermits {
+    inner: Arc<CapacityPermitSet>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+struct CapacityPermitSet {
+    permits: Vec<CapacityPermit>,
+    coordination: Arc<SharedCoordination>,
+    released: AtomicBool,
+    lease_lost: AtomicBool,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for SharedCapacityPermits {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedCapacityPermits")
+            .field("permit_ids", &self.permit_ids())
+            .field("node_epoch", &self.node_epoch())
+            .field("released", &self.inner.released.load(Ordering::Acquire))
+            .field("lease_lost", &self.inner.lease_lost.load(Ordering::Acquire))
+            .finish()
     }
 }
 
-impl Drop for CapacityPermit {
-    fn drop(&mut self) {
-        if self.released.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let coordination = Arc::clone(&self.coordination);
-            let permit_id = self.permit_id;
+impl SharedCapacityPermits {
+    fn new(
+        coordination: &Arc<SharedCoordination>,
+        outcome: coordination_db::CapacityAcquireOutcome,
+    ) -> Self {
+        let node_epoch = outcome.node_epoch;
+        let permits = outcome
+            .permits
+            .into_iter()
+            .map(|record| CapacityPermit {
+                permit_id: record.permit_id,
+                node_epoch,
+                cap_kind: record.cap_kind,
+                cap_key: record.cap_key,
+                slots: record.slots,
+                expires_at: record.expires_at,
+            })
+            .collect::<Vec<_>>();
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let inner = Arc::new(CapacityPermitSet {
+            permits,
+            coordination: Arc::clone(coordination),
+            released: AtomicBool::new(false),
+            lease_lost: AtomicBool::new(false),
+            shutdown,
+        });
+        if let Some(handle) = runtime.clone() {
+            let weak = Arc::downgrade(&inner);
             handle.spawn(async move {
-                let _ = coordination.release_capacity(permit_id).await;
+                capacity_permit_renewal(weak, receiver).await;
             });
         }
+        Self { inner, runtime }
     }
+
+    /// Release the permit set now and stop renewal. Release is idempotent.
+    ///
+    /// The database delete is best effort: a failure is not surfaced here
+    /// because database-time expiry and bounded cleanup are the backstop, and a
+    /// lease-lost guard must never be treated as still holding capacity.
+    pub(crate) fn release(&self) {
+        if self.inner.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.inner.shutdown.send(true);
+        let Some(handle) = self.runtime.clone() else {
+            return;
+        };
+        let coordination = Arc::clone(&self.inner.coordination);
+        let node_epoch = self.node_epoch();
+        let permit_ids = self.permit_ids();
+        handle.spawn(async move {
+            let _ = coordination
+                .release_capacity_permits(node_epoch, &permit_ids)
+                .await;
+        });
+    }
+
+    /// Whether a failed renewal has fenced this permit set.
+    pub(crate) fn lease_lost(&self) -> bool {
+        self.inner.lease_lost.load(Ordering::Acquire)
+    }
+
+    /// Deterministic test companion to the best-effort drop path.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) async fn release_now(&self) {
+        if self.inner.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.inner.shutdown.send(true);
+        let _ = self
+            .inner
+            .coordination
+            .release_capacity_permits(self.node_epoch(), &self.permit_ids())
+            .await;
+    }
+
+    fn node_epoch(&self) -> i64 {
+        self.inner
+            .permits
+            .first()
+            .map_or(0, |permit| permit.node_epoch)
+    }
+
+    fn permit_ids(&self) -> Vec<i64> {
+        self.inner
+            .permits
+            .iter()
+            .map(|permit| permit.permit_id)
+            .collect()
+    }
+}
+
+impl Drop for SharedCapacityPermits {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+async fn capacity_permit_renewal(
+    weak: std::sync::Weak<CapacityPermitSet>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(CAPACITY_PERMIT_RENEW_SECONDS)) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if inner.released.load(Ordering::Acquire) {
+            return;
+        }
+        let permit_ids = inner
+            .permits
+            .iter()
+            .map(|permit| permit.permit_id)
+            .collect::<Vec<_>>();
+        let node_epoch = inner.permits.first().map_or(0, |permit| permit.node_epoch);
+        if inner
+            .coordination
+            .renew_capacity_permits(node_epoch, &permit_ids)
+            .await
+            .is_err()
+        {
+            inner.lease_lost.store(true, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn capacity_acquire_keys(
+    permits: &[crate::routing_policy::CapacityPermitPolicy],
+) -> Result<Vec<coordination_db::CapacityAcquireKey>, CoordinationError> {
+    if permits.is_empty() {
+        return Err(CoordinationError::InvalidCapacity);
+    }
+    let mut keys = Vec::with_capacity(permits.len());
+    for permit in permits {
+        let limit =
+            i64::try_from(permit.max_concurrent).map_err(|_| CoordinationError::InvalidCapacity)?;
+        keys.push(coordination_db::CapacityAcquireKey {
+            cap_kind: permit.key.kind().as_str().to_owned(),
+            cap_key: permit.key.canonical_id(),
+            slots: 1,
+            limit,
+        });
+    }
+    Ok(keys)
 }
 
 fn coordination_error(error: CoordinationStoreError) -> CoordinationError {
     match error {
         CoordinationStoreError::LeaseLost => CoordinationError::LeaseLost,
         CoordinationStoreError::Database => CoordinationError::Database,
+        CoordinationStoreError::Invalid => CoordinationError::InvalidCapacity,
     }
 }
 

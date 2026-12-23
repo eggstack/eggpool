@@ -474,12 +474,23 @@ Multi mode moves selected controls to fleet-wide PostgreSQL coordination:
   refresh is forced when 30 seconds have elapsed; a failed refresh refuses the
   admission rather than routing on stale state.
 
-The shared capacity-permit implementation in `coordination/` is lease-backed
-and remains a latent port with no production caller; multi mode does not
-change runtime transport behavior. The production capacity caps this release
-ships are process-owned and described under "Concurrency caps and overflow"
-below. The coordination layer carries no strict monetary or authorization
-state; those continue through their existing transactional persistence paths.
+In multi mode, with the operator-public profile, PostgreSQL backend, and the
+compiled `postgres` feature, the production router uses `SharedCoordination`
+to acquire a lease-backed shared permit set for a candidate. It does so after
+the local `routing-policy-capacity` M003 lease and probe check, and before the
+existing shared hard-quota reservation and upstream submission. Each applicable
+provider, provider-model, and account key is acquired all-or-nothing in
+canonical order; active shared usage counts only while the permit's node epoch
+matches a live node lease. Permits use database-time expiry (30 seconds) and
+are renewed every 10 seconds. A lost renewal fences new upstream attempts;
+already-admitted streams may drain under the bounded-overlap behavior.
+Release is best effort, with expiry and bounded cleanup as backstops, and a
+shared-capacity store or lease failure fails closed rather than falling back to
+local state. Single mode and SQLite retain their process-owned
+`CapacityRegistry` and execute no shared capacity SQL. This adds no runtime or
+transport-ceiling change. The coordination layer carries no strict monetary or
+authorization state; those continue through their existing transactional
+persistence paths.
 
 PostgreSQL is a shared availability dependency. Use a highly available database
 and operator-managed backups/PITR. Apply the binary's schema before routing
@@ -505,33 +516,50 @@ disabled row or a zero cap as disabled. Every applicable key of a candidate
 intersects, an absent row inherits uncapped, and a more specific key never
 widens a broader one.
 
-The admission path acquires every applicable permit synchronously with the
-selection claim in one canonical order (provider, provider-model, account),
-all-or-nothing: a request that cannot acquire every key acquires no
-permit. A request that meets a full cap holds no claim and no selection
-lock while it waits; it waits outside both for at most the smallest
-`wait_budget_ms` across its keys. A zero wait budget, a zero queue depth, or
-a full queue overflows immediately: the blocked account is excluded for that
-attempt with `capacity_exhausted` or `capacity_queue_full`, and the
-coordinator selects another eligible candidate. Priority is tried highest
-first; a rank descends only after that rank has no capacity to admit or
-queue. A wait-budget expiry excludes the waiting account and reselects; a
-cancelled or disconnected waiter leaves no permit and no queue entry.
+The process-owned M003 admission path acquires every applicable local permit
+synchronously with the selection claim in canonical order (provider,
+provider-model, account), all-or-nothing. A request that cannot acquire every
+local key acquires no permit. A request that meets a full local cap holds no
+claim and no selection lock while it waits; it waits outside both for at most
+the smallest `wait_budget_ms` across its keys. A zero wait budget, zero queue
+depth, or full local queue overflows immediately: the blocked account is
+excluded for that attempt with `capacity_exhausted` or `capacity_queue_full`,
+and the coordinator selects another eligible candidate. Priority is tried
+highest first; a rank descends only after that rank has no capacity to admit
+or queue. A wait-budget expiry excludes the waiting account and reselects; a
+cancelled or disconnected waiter leaves no local permit and no queue entry.
 
-A queued request holds its generation lease while it waits, so the wait adds
-at most `wait_budget_ms` to that generation's retirement; the capacity
-registry is process-owned and shared across generation swaps, so waiters
-drain under the cap they admitted with.
+In multi mode, after that local lease and the probe check, the router requests
+one shared permit for each same applicable key before shared hard-quota
+reservation and upstream submission. The typed operation in
+`rust/src/db/domains/coordination.rs` locks keys in canonical order, checks the
+complete set against active usage joined to the current unexpired v88 node
+lease (`node_epoch = fencing_epoch`), and inserts all rows or none in one
+transaction. A shared full-cap result writes no permit, releases the local
+lease, records the existing `capacity_exhausted` exclusion, and reselects; a
+store or lease error returns the existing coordination-unavailable error
+without submission or a local fallback. No shared queue or new refusal is
+introduced. Permit renewal is epoch-fenced every 10 seconds against a
+30-second database-time TTL; release is idempotent best effort, and the
+existing cleanup removes at most a fixed batch of expired or lease-dead rows
+per prune pass. A lost node lease stops its old permits from counting, while
+already-admitted streams may drain under the bounded-overlap behavior.
 
-`GET /api/status` and `eggpool runtime-status --json` report, per configured
-key, active permits, the observed maximum against the cap, queued waiters,
-the wait distribution (≤10 ms, ≤100 ms, ≤1 s, and >1 s), and the overflow
-count.
+A locally queued request holds its generation lease while it waits, so the
+wait adds at most `wait_budget_ms` to that generation's retirement; the local
+capacity registry is process-owned and shared across generation swaps, so
+waiters drain under the cap they admitted with.
 
-Capacity caps are process-owned and are not shared across processes or
-nodes; they bound one serving process and are not a deployment-wide limit.
-No cross-process coordination and no adaptive cap learning exists in this
-release.
+`GET /api/status` and `eggpool runtime-status --json` report the process-local
+M003 registry view per configured key: active permits, the observed maximum
+against the cap, queued waiters, the wait distribution (≤10 ms, ≤100 ms,
+≤1 s, and >1 s), and the overflow count. Shared permits add no metrics shape.
+
+In single mode, caps remain process-owned and bound one serving process.
+Multi-mode permits enforce the same configured cap set across nodes, subject
+to the bounded overlap when a node lease is lost; an expired or mismatched
+lease stops its permits from counting. The process-local registry metrics and
+queue stay unchanged, and no adaptive cap learning exists in this release.
 
 ## Public site
 

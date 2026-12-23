@@ -1,6 +1,8 @@
 # Public Production Milestone 17 — Capacity-permit production wiring corrective
 
-Status: blocked
+Status: superseded by `plans/implementation/public-production/018-shared-lease-backed-capacity-permits.md`
+
+The body below is the historical blocked contract and is not an execution handoff. `public-production` M018 replaces it with the shared lease-backed capacity permit path under ADR-0043.
 
 Repository baseline: `6c6913b8` (branch
 `feat/auto-20261217-281a7a49`), schema head v88 at writing. Rechecked at

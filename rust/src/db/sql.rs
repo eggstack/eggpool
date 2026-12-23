@@ -117,6 +117,8 @@ pub enum Error {
     },
     #[error("backend busy during {operation}: {detail}")]
     Busy { operation: String, detail: String },
+    #[error("backend serialization failure during {operation}: {detail}")]
+    Serialization { operation: String, detail: String },
     #[error("backend is read-only")]
     ReadOnly,
     #[error("backend connection is closed")]
@@ -1652,7 +1654,7 @@ mod pg {
                     detail,
                     conflict: false,
                 },
-                "40001" | "40P01" => Error::Busy {
+                "40001" | "40P01" => Error::Serialization {
                     operation: operation.to_owned(),
                     detail,
                 },

@@ -947,6 +947,14 @@ impl FiniteCoordinator {
                 };
             };
 
+            if claim.capacity_lease_lost() {
+                // A failed shared permit renewal fences new upstream attempts;
+                // the claim is rolled back through the ordinary path.
+                claim.rollback_claim()?;
+                return Err(FiniteCoordinatorError::Claim(
+                    crate::routing::ClaimError::CoordinationUnavailable,
+                ));
+            }
             let provider_id = claim.provider_id().to_owned();
             let Some(provider) = self.providers.get(&provider_id) else {
                 claim.rollback_claim()?;

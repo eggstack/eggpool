@@ -142,13 +142,16 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   disabled or zero cap contributes no permit, and every applicable key
   intersects. Do not add rank, window, or new capacity columns without
   their milestone.
-- Capacity caps are process-owned in `rust/src/routing/capacity.rs` and are
-  acquired synchronously with the selection claim in canonical order
-  `provider` < `provider_model` < `account`; a queued request holds no claim
-  and no selection lock, waits outside both for at most the minimum wait
-  budget, and overflows to another candidate on timeout or a full queue. The
-  registry is shared across generation handles and is not shared across
-  processes. Do not add a semaphore to `providers/client_pool.rs` or reuse
+- `routing-policy-capacity` M003 owns the closed `provider`, `provider_model`,
+  and `account` cap vocabulary. Single-mode caps remain process-owned in
+  `rust/src/routing/capacity.rs`; multi-mode enforcement also uses lease-backed
+  PostgreSQL v88 coordination permits from that same vocabulary. The router
+  acquires the canonical shared set after local admission and the probe check,
+  before shared quota; the live node lease fences shared usage and failures
+  fail closed. M003's process-owned queue/wait/overflow and metrics remain
+  unchanged; no shared queue or new refusal is introduced. Do not add a cap
+  kind, queue, refusal, schema, configuration leaf, or routing score. Do not
+  add a semaphore to `providers/client_pool.rs` or reuse
   `routing.inflight_penalty` as a cap.
 
 - The shared persistence contract lives in `rust/src/db/contract/` and the

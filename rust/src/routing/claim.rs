@@ -199,6 +199,7 @@ pub struct SelectionClaim {
     health: Option<HealthManager>,
     shared_quota: Option<Arc<crate::coordination::SharedQuotaReservation>>,
     capacity: Option<Arc<super::capacity::CapacityLease>>,
+    shared_capacity: Option<Arc<crate::coordination::SharedCapacityPermits>>,
 }
 
 impl SelectionClaim {
@@ -240,6 +241,7 @@ impl SelectionClaim {
             health,
             shared_quota,
             capacity: None,
+            shared_capacity: None,
         }
     }
 
@@ -251,9 +253,30 @@ impl SelectionClaim {
         self
     }
 
+    pub(crate) fn with_shared_capacity(
+        mut self,
+        shared_capacity: Option<Arc<crate::coordination::SharedCapacityPermits>>,
+    ) -> Self {
+        self.shared_capacity = shared_capacity;
+        self
+    }
+
+    /// Whether a failed shared permit renewal fenced this claim.
+    ///
+    /// A lease-lost guard never admits another upstream attempt; the claim is
+    /// rolled back through the ordinary terminal path.
+    pub(crate) fn capacity_lease_lost(&self) -> bool {
+        self.shared_capacity
+            .as_ref()
+            .is_some_and(|shared| shared.lease_lost())
+    }
+
     fn release_capacity(&self) {
         if let Some(capacity) = self.capacity.as_ref() {
             capacity.release();
+        }
+        if let Some(shared_capacity) = self.shared_capacity.as_ref() {
+            shared_capacity.release();
         }
     }
 

@@ -453,6 +453,14 @@ struct TransactionPhase {
     worker_finished_at: Instant,
 }
 
+/// Bounded replay budget for PostgreSQL serializable transactions.
+///
+/// A serializable transaction that loses an advisory-lock wait or a
+/// concurrent write conflict fails with SQLSTATE 40001. Replaying the
+/// whole transaction gives it a fresh snapshot; the bound keeps a hot
+/// conflict from becoming an unbounded retry loop.
+const SERIALIZATION_RETRY_ATTEMPTS: usize = 8;
+
 /// One async SQLite connection with a single serialized operation gate.
 #[derive(Clone)]
 pub struct Database {
@@ -1479,6 +1487,55 @@ impl Database {
         self.sql_transaction(spec, operation).await
     }
 
+    /// Resolve a stable coordination operation id and execute its checked
+    /// command with bounded serialization-failure retry.
+    ///
+    /// PostgreSQL serializable transactions can abort with SQLSTATE 40001
+    /// after an advisory-lock wait or a concurrent write to a shared row.
+    /// Replaying the whole transaction with a fresh snapshot is the
+    /// PostgreSQL-documented recovery path for that failure class.
+    pub async fn sql_coordination_transaction_by_name<F, R>(
+        &self,
+        operation_name: &'static str,
+        operation: F,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnMut(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        let spec =
+            crate::db::operation_catalog::operation_by_name(operation_name).ok_or_else(|| {
+                DatabaseError::OperationContract {
+                    operation: operation_name.to_owned(),
+                    reason: "operation id is absent from the domain catalog",
+                }
+            })?;
+        validate_operation_spec(spec)?;
+        if spec.kind != OperationKind::Command
+            || !matches!(
+                spec.concurrency,
+                ConcurrencyRequirement::AtomicCommand {
+                    locking: LockingRequirement::SerializedTransaction,
+                    ..
+                }
+            )
+        {
+            return Err(operation_contract_error(
+                spec,
+                "coordination entry requires an AtomicCommand/SerializedTransaction command",
+            ));
+        }
+        let fence = current_leader_fence();
+        self.sql_with_checked_transaction_retry(
+            TransactionKind::Other,
+            Some(spec),
+            fence,
+            operation,
+            SERIALIZATION_RETRY_ATTEMPTS,
+        )
+        .await
+    }
+
     pub(crate) async fn sql_with_named_transaction<F, R>(
         &self,
         kind: TransactionKind,
@@ -1506,6 +1563,28 @@ impl Database {
         F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
         R: Send + 'static,
     {
+        let mut operation = Some(operation);
+        let once = move |connection: &mut sql::Connection<'_>| {
+            operation
+                .take()
+                .expect("single-attempt transaction operation runs once")(connection)
+        };
+        self.sql_with_checked_transaction_retry(kind, spec, fence, once, 1)
+            .await
+    }
+
+    async fn sql_with_checked_transaction_retry<F, R>(
+        &self,
+        kind: TransactionKind,
+        spec: Option<OperationSpec>,
+        fence: Option<LeaderFence>,
+        operation: F,
+        max_attempts: usize,
+    ) -> Result<R, DatabaseError>
+    where
+        F: FnMut(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        R: Send + 'static,
+    {
         match self.inner.config.backend {
             DatabaseBackend::Sqlite => {
                 let captured: Arc<std::sync::Mutex<Option<sql::Error>>> =
@@ -1515,6 +1594,7 @@ impl Database {
                 let lease_lost_capture = Arc::clone(&lease_lost);
                 let timeout = self.inner.config.busy_timeout_ms;
                 let read_only = spec.is_some_and(|spec| spec.kind == OperationKind::Read);
+                let mut operation = operation;
                 let result = self
                     .with_transaction_kind(kind, read_only, move |connection| {
                         let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
@@ -1568,13 +1648,14 @@ impl Database {
             DatabaseBackend::Postgres => {
                 #[cfg(not(feature = "postgres"))]
                 {
-                    let _ = (kind, spec, fence, operation);
+                    let _ = (kind, spec, fence, operation, max_attempts);
                     Err(DatabaseError::UnsupportedCapability {
                         capability: "postgres feature",
                     })
                 }
                 #[cfg(feature = "postgres")]
                 {
+                    let max_attempts = max_attempts.max(1);
                     Box::pin(async move {
                         let _ = kind;
                         self.inner.calls.fetch_add(1, Ordering::Relaxed);
@@ -1593,69 +1674,98 @@ impl Database {
                         let mut cancellation = PostgresCancellation::new(Arc::clone(&cancelled));
                         let outcome = tokio::task::spawn_blocking(move || {
                             let mut transaction = PostgresTransactionGuard::new(lease, handle);
-                            transaction.begin()?;
-                            let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
-                            let result = {
-                                let session = transaction.session();
-                                let mut sql_connection =
-                                    sql::Connection::postgres_with_trace(&session, trace.clone());
-                                let transaction_setup = match spec.map(|spec| spec.concurrency) {
-                                    Some(ConcurrencyRequirement::SnapshotRead) => Some(
-                                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
-                                    ),
-                                    Some(ConcurrencyRequirement::AtomicCommand {
-                                        locking: LockingRequirement::SerializedTransaction,
-                                        ..
-                                    }) => Some("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
-                                    _ => None,
-                                };
-                                // PostgreSQL requires SET TRANSACTION before any
-                                // query in the transaction, including the fence
-                                // verification read.
-                                if let Some(setup) = transaction_setup {
-                                    sql_connection.execute_batch(setup)?;
+                            let mut operation = operation;
+                            let mut attempt = 0;
+                            loop {
+                                attempt += 1;
+                                if cancelled.load(Ordering::Acquire) {
+                                    let _ = transaction.rollback();
+                                    return Err(sql::Error::Closed);
                                 }
-                                check_leader_fence(
-                                    fence.as_ref(),
-                                    &mut sql_connection,
-                                    &lease_lost_capture,
-                                )
-                                .and_then(|()| operation(&mut sql_connection))
-                            };
-                            let execution_trace = trace.borrow().clone();
-                            if cancelled.load(Ordering::Acquire) {
-                                let _ = transaction.rollback();
-                                return Err(sql::Error::Closed);
-                            }
-                            match result {
-                                Ok(value) => {
-                                    if let Some(spec) = spec
-                                        && let Err(error) =
-                                            validate_execution_trace(spec, &execution_trace, false)
+                                transaction.begin()?;
+                                let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
+                                let result = {
+                                    let session = transaction.session();
+                                    let mut sql_connection = sql::Connection::postgres_with_trace(
+                                        &session,
+                                        trace.clone(),
+                                    );
+                                    let transaction_setup = match spec.map(|spec| spec.concurrency)
                                     {
-                                        let _ = transaction.rollback();
-                                        return Err(error);
-                                    }
-                                    let recheck = {
-                                        let session = transaction.session();
-                                        let mut sql_connection =
-                                            sql::Connection::postgres(&session);
+                                        Some(ConcurrencyRequirement::SnapshotRead) => Some(
+                                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                                        ),
+                                        Some(ConcurrencyRequirement::AtomicCommand {
+                                            locking: LockingRequirement::SerializedTransaction,
+                                            ..
+                                        }) => Some("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+                                        _ => None,
+                                    };
+                                    (|| -> Result<R, sql::Error> {
+                                        // PostgreSQL requires SET TRANSACTION before any
+                                        // query in the transaction, including the fence
+                                        // verification read.
+                                        if let Some(setup) = transaction_setup {
+                                            sql_connection.execute_batch(setup)?;
+                                        }
                                         check_leader_fence(
                                             fence.as_ref(),
                                             &mut sql_connection,
                                             &lease_lost_capture,
-                                        )
-                                    };
-                                    if let Err(error) = recheck {
-                                        let _ = transaction.rollback();
+                                        )?;
+                                        operation(&mut sql_connection)
+                                    })()
+                                };
+                                let execution_trace = trace.borrow().clone();
+                                if cancelled.load(Ordering::Acquire) {
+                                    let _ = transaction.rollback();
+                                    return Err(sql::Error::Closed);
+                                }
+                                let value = match result {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        let rollback = transaction.rollback();
+                                        if matches!(error, sql::Error::Serialization { .. })
+                                            && attempt < max_attempts
+                                            && rollback.is_ok()
+                                        {
+                                            continue;
+                                        }
                                         return Err(error);
                                     }
-                                    transaction.commit()?;
-                                    Ok(value)
-                                }
-                                Err(error) => {
+                                };
+                                if let Some(spec) = spec
+                                    && let Err(error) =
+                                        validate_execution_trace(spec, &execution_trace, false)
+                                {
                                     let _ = transaction.rollback();
-                                    Err(error)
+                                    return Err(error);
+                                }
+                                let recheck = {
+                                    let session = transaction.session();
+                                    let mut sql_connection = sql::Connection::postgres(&session);
+                                    check_leader_fence(
+                                        fence.as_ref(),
+                                        &mut sql_connection,
+                                        &lease_lost_capture,
+                                    )
+                                };
+                                if let Err(error) = recheck {
+                                    let _ = transaction.rollback();
+                                    return Err(error);
+                                }
+                                match transaction.commit() {
+                                    Ok(()) => return Ok(value),
+                                    Err(error) => {
+                                        let rollback = transaction.rollback();
+                                        if matches!(error, sql::Error::Serialization { .. })
+                                            && attempt < max_attempts
+                                            && rollback.is_ok()
+                                        {
+                                            continue;
+                                        }
+                                        return Err(error);
+                                    }
                                 }
                             }
                         })
@@ -3655,11 +3765,13 @@ fn map_sql_error(busy_timeout_ms: u32, operation: &str, error: sql::Error) -> Da
         }
         sql::Error::Closed => DatabaseError::Closed,
         sql::Error::ReadOnly => DatabaseError::ReadOnly,
-        sql::Error::Busy { detail, .. } => DatabaseError::BackendBusy {
-            operation: operation.to_owned(),
-            busy_timeout_ms,
-            detail,
-        },
+        sql::Error::Busy { detail, .. } | sql::Error::Serialization { detail, .. } => {
+            DatabaseError::BackendBusy {
+                operation: operation.to_owned(),
+                busy_timeout_ms,
+                detail,
+            }
+        }
         sql::Error::Unavailable { detail } => DatabaseError::Unavailable {
             operation: operation.to_owned(),
             detail,

@@ -320,7 +320,7 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `public-production` M005 -> `public-production` M006.
 - `public-production` M006 and ADR-0043 acceptance -> `public-production` M007.
 - `public-production` M008 -> `public-production` M009.
-- `routing-policy-capacity` M003 -> `public-production` M017.
+- `routing-policy-capacity` M003 -> `public-production` M018.
 
 ### Interface dependencies
 
@@ -330,6 +330,10 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `public-production` M007 consumes the concurrency-cap semantics owned by
   `routing-policy-capacity` M003 and the membership/limits policy owners; it
   does not edit that closed-scope plan.
+- `public-production` M018 consumes the same closed concurrency-cap semantics
+  and the PostgreSQL coordination permit and node-lease tables introduced by
+  `public-production` M007; it does not edit either closed-scope plan or
+  closure.
 - `public-production` M008 touches the coordinator, stream, settlement, and
   reconciliation owners whose repository calls move during
   `public-production` M004 and `public-production` M005; it may proceed in
@@ -963,20 +967,20 @@ representative-hardware qualification stay outside this milestone.
 
 Class: infrastructure
 
-Objective: after `routing-policy-capacity` M003 closes, wire its provider,
-provider-model, and account (and any explicitly defined member-profile) cap
-definitions into the production routing/admission path, with fenced lease-backed
-permit acquire/renew/release, bounded expiry cleanup, and two-node PostgreSQL
-contention/kill evidence.
+Objective: historical; superseded by `public-production` M018. The original
+scope was to wire `routing-policy-capacity` M003's provider, provider-model,
+and account caps into the production admission path with fenced lease-backed
+permits, bounded expiry cleanup, and two-node PostgreSQL evidence.
 
-Dependencies: hard: `routing-policy-capacity` M003 closure — satisfied at
+Dependencies: `routing-policy-capacity` M003 is implemented and closed at
 implementation `019af6377a86a9c3e35019e226db52510bb5c3b9` and closure
-`plans/closure/routing-policy-capacity/003-status.md`. The closed M003
-interface is process-owned and in-memory with no shared PostgreSQL permit,
-node-lease epoch/fence, shared queue, or shared expiry/cleanup. M017 remains
-blocked: its stop condition applies because the closed interface differs from
-its consumed contract; the plan must be revised or a separate shared-capacity
-design and paired migration registered before any implementation.
+`plans/closure/routing-policy-capacity/003-status.md`. That closed interface
+is process-owned and in-memory with no shared PostgreSQL permit, node-lease
+epoch/fence, shared queue, or shared expiry/cleanup. M017 was blocked by its
+stop condition because that closed interface differed from its planned shared
+contract. It is now superseded by `public-production` M018, which reuses the
+existing v88 coordination permit and node-lease tables and does not require a
+schema migration; no code or test from this plan is implemented.
 
 Deliverable boundary: remove the dead-code capacity seam and connect it to the
 existing production admission/submission path; verify permit renew/release with
@@ -991,8 +995,8 @@ User or operator value: a fleet cannot multiply a provider/account concurrency
 cap across nodes, a killed node's permits stop occupying the cap after bounded
 lease expiry/cleanup, and a stale node cannot free another node's permit.
 
-Exit conditions: M003 is closed and its cap interface is consumed without a
-second vocabulary; the dead-code seam is gone and production admitted requests
+Exit conditions: `routing-policy-capacity` M003 is closed and its cap
+interface is consumed without a second vocabulary; the dead-code seam is gone and production admitted requests
 acquire/release/renew permits while queued/denied requests hold none; stale
 renew/release changes zero rows and active usage excludes expired/lease-lost
 permits; cleanup is bounded; a two-node PostgreSQL production-path test proves
@@ -1001,9 +1005,63 @@ DB-outage behavior with observable barriers; focused/full serial/strict Clippy/
 no-default/tooling/selected PostgreSQL tests pass; docs, roadmap, registry, and
 closure agree; M007's closure is unchanged and M009 stays blocked.
 
-Deferred work: M003 cap policy/overflow/routing selection, a schema migration if
-needed (must be separately registered under ADR-0042), M009 representative-
-hardware qualification, and M013–M016 correctives stay outside this milestone.
+Deferred work: `routing-policy-capacity` M003 cap policy/overflow/routing
+selection, a schema migration if needed (must be separately registered under
+ADR-0042), M009 representative-hardware qualification, and M013–M016 correctives
+stay outside this milestone.
+
+### Milestone 18 — Shared lease-backed capacity permits
+
+Class: capability
+
+Objective: implement and wire shared, lease-backed provider, provider-model,
+and account concurrency permits over the existing PostgreSQL v88
+`coordination_capacity_permits` and `coordination_leases` tables, consuming
+`routing-policy-capacity` M003's closed cap vocabulary read-only. Single mode
+and SQLite keep the process-owned `CapacityRegistry`; multi mode enforces the
+same caps across nodes, fences renew/release with the node-lease epoch, bounds
+expiry cleanup, and fails closed on database or lease loss.
+
+Dependencies: hard: `routing-policy-capacity` M003 is implemented and closed
+through `plans/closure/routing-policy-capacity/003-status.md` at implementation
+`019af6377a86a9c3e35019e226db52510bb5c3b9`; its closed contract owns the cap
+kinds, key construction, integer limits, queue depth, wait budget, and
+overflow/reselect vocabulary. No new hard dependency. Operational: a disposable
+local PostgreSQL service for the two-node evidence. Advisory: none.
+
+Deliverable boundary: remove the dead-code shared permit seam and give it a
+production caller in the multi-mode admission path; atomically acquire, renew,
+and release each candidate's applicable `routing-policy-capacity` M003 permit set
+with node epoch/fence and database-time expiry; join active usage to the node
+lease; bound cleanup with a scalar count; preserve single-mode process-owned
+caps, `routing-policy-capacity` M003's queue/wait/overflow behavior, and the
+existing hard-quota reservation; add direct PostgreSQL and two-node
+production-path tests, docs, and a future closure record. No schema,
+migration, cap kind, queue, refusal/body, configuration leaf, route,
+runtime/ceiling, financial, or coordination-service change.
+
+User or operator value: a fleet cannot multiply a provider, provider-model, or
+account concurrency cap across nodes; a killed node's permits stop occupying
+the cap after bounded lease expiry; a stale node cannot renew or free another
+node's permit; and multi-mode database or lease loss fails closed instead of
+falling back to node-local capacity state.
+
+Exit conditions: the shared seam is production-reachable and the dead-code
+allowances are removed; one short transaction enforces all applicable keys in
+canonical order and inserts all or none; active usage joins the current node
+lease; renew/release verify the node epoch and stale operations change zero
+rows; cleanup is bounded and returns a scalar count; two-node PostgreSQL
+production-path tests prove contention, kill/lease expiry, renewal, stale
+operations, DB-outage fail-closed, and single-mode behavior with observable
+barriers; docs, `AGENTS.md`, roadmap, registry, and closure agree; no schema,
+migration, runtime/ceiling, M007 closure, or M009 claim changes.
+
+Deferred work: `routing-policy-capacity` M003 cap policy, limits, queue, or
+overflow changes; any member-profile cap not in `routing-policy-capacity`
+M003's closed vocabulary; a shared fleet-wide queue; M009 representative-
+hardware qualification; M013–M016 correctives; security-hardening decisions;
+financial/settlement changes; and historical closure rewrites stay outside this
+milestone.
 
 ## 8. Cross-cutting requirements
 
@@ -1176,6 +1234,11 @@ This roadmap closes only when:
 | public-production M014 — multi-instance leadership, upstream boundary, and convergence corrective | closed | [014](implementation/public-production/014-multi-instance-leadership-and-upstream-boundary-corrective.md) | [014](closure/public-production/014-status.md) | — |
 | public-production M015 — financial atomicity, replay-key scope, and hold-expiry corrective | closed | [015](implementation/public-production/015-financial-atomicity-replay-and-hold-expiry-corrective.md) | [015](closure/public-production/015-status.md) | — |
 | public-production M016 — persistence boundary, closure evidence, and changelog corrective | closed | [016](implementation/public-production/016-persistence-boundary-and-closure-evidence-corrective.md) | [016](closure/public-production/016-status.md) | — |
-| public-production M017 — capacity-permit production wiring corrective | blocked | [017](implementation/public-production/017-capacity-permit-production-wiring-corrective.md) | — | Stop condition: closed `routing-policy-capacity` M003 is process-owned; revise plan or register shared-capacity decision |
+| public-production M017 — capacity-permit production wiring corrective | superseded | [017](implementation/public-production/017-capacity-permit-production-wiring-corrective.md) | — | Superseded by public-production M018; the closed `routing-policy-capacity` M003 interface is consumed by M018 with the existing v88 shared permit tables |
+| public-production M018 — shared lease-backed capacity permits | closed | [018](implementation/public-production/018-shared-lease-backed-capacity-permits.md) | [018](closure/public-production/018-status.md) | — |
 
 Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked after `routing-policy-capacity` M003 closed through `plans/closure/routing-policy-capacity/003-status.md`: the closed M003 cap interface is process-owned and differs from M017's planned shared PostgreSQL permit, node-lease fence, expiry, and cleanup contract, so M017's stop condition applies pending a revised plan or a separate shared-capacity decision.
+
+Milestone 017 supersession and Milestone 018 registration note (2026-12-17, baseline `31b7111e`): `public-production` M017 is superseded by `public-production` M018 because the closed `routing-policy-capacity` M003 interface is process-owned. M018 is registered ready as the shared lease-backed capacity permit plan; it consumes the closed cap vocabulary read-only, reuses the existing v88 `coordination_capacity_permits` and `coordination_leases` tables, expects no schema migration, keeps single-mode/local caps process-owned, and leaves `public-production` M009 blocked on its representative-hardware and PostgreSQL service condition.
+
+Milestone 018 closure note (2026-12-17, baseline `31b7111e`): `public-production` M018 is implemented and closed through `plans/closure/public-production/018-status.md`. Multi-mode admission acquires, renews, releases, and prunes shared lease-backed permits over the existing v88 `coordination_capacity_permits` and `coordination_leases` tables, consuming `routing-policy-capacity` M003's closed `provider`, `provider_model`, and `account` vocabulary read-only; one short serializable transaction enforces every applicable key all-or-nothing in canonical order, joins active usage to the current unexpired node lease with matching epoch, fences renew and release by permit id, node id, node epoch, and fencing epoch, uses database-time expiry, bounds cleanup with a scalar count, releases the local lease and reuses the existing overflow/reselect on a full cap, and fails closed on database or lease loss with no local fallback. PostgreSQL coordination transactions replay at most eight times on serialization failure with a fresh snapshot, fence, cancellation, and trace validation each attempt; single mode and SQLite keep the process-owned `CapacityRegistry` and execute no shared capacity SQL. The six two-node production-path tests, direct PostgreSQL checks, focused and full serial workspace suites, strict Clippy, no-default check/clippy, tooling, schema-generation, and release-doc gates pass on disposable local PostgreSQL 17.12 only. No schema, migration, checksum, configuration leaf, route, body/status, dependency, runtime, transport ceiling, financial, or coordination-service change landed; M007's closure is unchanged, M017 remains superseded, and M009 remains blocked on its representative-hardware and PostgreSQL service condition.

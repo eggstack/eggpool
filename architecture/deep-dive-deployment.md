@@ -52,6 +52,17 @@ already-bound listener, then run the same migration preparation before
 coordination/tasks or accepting traffic; they cannot order the caller's prior
 bind.
 
+A valid multi-mode instance (operator-public profile, PostgreSQL backend, and
+compiled `postgres` feature) also uses the existing v88 coordination store for
+shared capacity permits. The router acquires a shared permit set after M003's
+local lease and the probe check, before shared hard-quota reservation and
+upstream submission. Permit usage is tied to the current unexpired node lease
+and fencing epoch; database-time expiry, renewal, and bounded cleanup recover
+permits after failure. A store or lease failure fails closed for new attempts,
+while an already-admitted stream may drain during lease loss. Single mode and
+SQLite retain the process-owned in-memory registry and run no shared capacity
+SQL.
+
 ## Installation
 
 ### `scripts/install.sh`

@@ -683,6 +683,7 @@ impl RoutingRouter {
             .filter(|_| self.state.policy.local_quota_mode == LocalQuotaMode::HardCap);
         let mut admitted_capacity = admitted_capacity;
         let mut pending_wait: Option<CapacityWait> = None;
+        let shared_capacity_coordination = self.state.shared_quota.as_ref();
         let mut tier_start = 0;
         while tier_start < ordered.len() {
             let priority = ordered[tier_start].priority;
@@ -746,6 +747,29 @@ impl RoutingRouter {
                     });
                     continue;
                 };
+                let shared_capacity = match shared_capacity_coordination {
+                    Some(coordination) if !permits.is_empty() => {
+                        match coordination.acquire_capacity_permits(&permits).await {
+                            Ok(Some(shared_capacity)) => Some(shared_capacity),
+                            Ok(None) => {
+                                self.release_probe(&candidate.account_name);
+                                drop(candidate_capacity);
+                                exclusions.push(super::RoutingExclusion {
+                                    account_name: candidate.account_name.clone(),
+                                    reason_code: "capacity_exhausted".into(),
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "shared capacity permit acquisition failed");
+                                self.release_probe(&candidate.account_name);
+                                drop(candidate_capacity);
+                                return Err(ClaimError::CoordinationUnavailable);
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 let projected_cost = self.state.estimator.estimate_cost(
                     &candidate.account_name,
                     &facts.canonical_model_id,
@@ -760,6 +784,7 @@ impl RoutingRouter {
                             .get_account_quota(&candidate.account_name)
                         else {
                             self.release_probe(&candidate.account_name);
+                            drop(shared_capacity);
                             drop(candidate_capacity);
                             exclusions.push(super::RoutingExclusion {
                                 account_name: candidate.account_name.clone(),
@@ -786,6 +811,7 @@ impl RoutingRouter {
                             Ok(Some(reservation)) => Some(reservation),
                             Ok(None) => {
                                 self.release_probe(&candidate.account_name);
+                                drop(shared_capacity);
                                 drop(candidate_capacity);
                                 exclusions.push(super::RoutingExclusion {
                                     account_name: candidate.account_name.clone(),
@@ -796,6 +822,7 @@ impl RoutingRouter {
                             Err(error) => {
                                 tracing::warn!(%error, "shared quota reservation failed");
                                 self.release_probe(&candidate.account_name);
+                                drop(shared_capacity);
                                 drop(candidate_capacity);
                                 return Err(ClaimError::CoordinationUnavailable);
                             }
@@ -809,6 +836,7 @@ impl RoutingRouter {
                     projected_cost,
                     shared_quota,
                     candidate_capacity,
+                    shared_capacity,
                 ));
                 break;
             }
@@ -823,8 +851,14 @@ impl RoutingRouter {
         if let Some(wait) = pending_wait.take() {
             wait.cancel();
         }
-        let Some((candidate, owns_probe, projected_cost, shared_quota, candidate_capacity)) =
-            accepted
+        let Some((
+            candidate,
+            owns_probe,
+            projected_cost,
+            shared_quota,
+            candidate_capacity,
+            shared_capacity,
+        )) = accepted
         else {
             return Ok(SelectionOutcome::NoCandidate);
         };
@@ -873,6 +907,7 @@ impl RoutingRouter {
             if owns_probe {
                 self.release_probe(&candidate.account_name);
             }
+            drop(shared_capacity);
             drop(candidate_capacity);
             return Err(ClaimError::Quota(error));
         }
@@ -894,7 +929,8 @@ impl RoutingRouter {
             self.state.health.clone(),
             shared_quota.map(Arc::new),
         )
-        .with_capacity(candidate_capacity.map(Arc::new));
+        .with_capacity(candidate_capacity.map(Arc::new))
+        .with_shared_capacity(shared_capacity.map(Arc::new));
         let published = match claim::publish(&self.state.claims, selection) {
             Ok(published) => published,
             Err(error) => {
