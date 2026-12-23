@@ -969,10 +969,14 @@ definitions into the production routing/admission path, with fenced lease-backed
 permit acquire/renew/release, bounded expiry cleanup, and two-node PostgreSQL
 contention/kill evidence.
 
-Dependencies: hard: `routing-policy-capacity` M003 closure. M003 remains ready,
-has no closure record, and explicitly keeps cross-process/multi-node coordination
-out of scope; M017 cannot start before its cap kinds/keys/limits/overflow
-interface is fixed.
+Dependencies: hard: `routing-policy-capacity` M003 closure — satisfied at
+implementation `019af6377a86a9c3e35019e226db52510bb5c3b9` and closure
+`plans/closure/routing-policy-capacity/003-status.md`. The closed M003
+interface is process-owned and in-memory with no shared PostgreSQL permit,
+node-lease epoch/fence, shared queue, or shared expiry/cleanup. M017 remains
+blocked: its stop condition applies because the closed interface differs from
+its consumed contract; the plan must be revised or a separate shared-capacity
+design and paired migration registered before any implementation.
 
 Deliverable boundary: remove the dead-code capacity seam and connect it to the
 existing production admission/submission path; verify permit renew/release with
@@ -1172,6 +1176,6 @@ This roadmap closes only when:
 | public-production M014 — multi-instance leadership, upstream boundary, and convergence corrective | closed | [014](implementation/public-production/014-multi-instance-leadership-and-upstream-boundary-corrective.md) | [014](closure/public-production/014-status.md) | — |
 | public-production M015 — financial atomicity, replay-key scope, and hold-expiry corrective | closed | [015](implementation/public-production/015-financial-atomicity-replay-and-hold-expiry-corrective.md) | [015](closure/public-production/015-status.md) | — |
 | public-production M016 — persistence boundary, closure evidence, and changelog corrective | closed | [016](implementation/public-production/016-persistence-boundary-and-closure-evidence-corrective.md) | [016](closure/public-production/016-status.md) | — |
-| public-production M017 — capacity-permit production wiring corrective | blocked | [017](implementation/public-production/017-capacity-permit-production-wiring-corrective.md) | — | Hard: routing-policy-capacity M003 closure |
+| public-production M017 — capacity-permit production wiring corrective | blocked | [017](implementation/public-production/017-capacity-permit-production-wiring-corrective.md) | — | Stop condition: closed `routing-policy-capacity` M003 is process-owned; revise plan or register shared-capacity decision |
 
-Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked on `routing-policy-capacity` M003 closure.
+Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked after `routing-policy-capacity` M003 closed through `plans/closure/routing-policy-capacity/003-status.md`: the closed M003 cap interface is process-owned and differs from M017's planned shared PostgreSQL permit, node-lease fence, expiry, and cleanup contract, so M017's stop condition applies pending a revised plan or a separate shared-capacity decision.

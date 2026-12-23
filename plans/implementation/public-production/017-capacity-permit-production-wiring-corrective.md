@@ -3,8 +3,13 @@
 Status: blocked
 
 Repository baseline: `6c6913b8` (branch
-`feat/auto-20261217-281a7a49`), schema head v88. This milestone claims no
-migration and no schema change unless a separate paired-migration decision is
+`feat/auto-20261217-281a7a49`), schema head v88 at writing. Rechecked at
+baseline `019af6377a86a9c3e35019e226db52510bb5c3b9` against
+`plans/closure/routing-policy-capacity/003-status.md`: schema head v90
+SQLite and v91 PostgreSQL, and the hard dependency is satisfied. The
+milestone remains blocked because the stop condition in section 14 applies
+to the closed M003 interface (section 2). This milestone claims no migration
+and no schema change unless a separate paired-migration decision is
 registered before implementation.
 
 Corrective pass over:
@@ -67,28 +72,69 @@ This plan is blocked until `routing-policy-capacity` M003 is closed.
 
 ## 2. Why this milestone is blocked
 
-Hard dependency: `routing-policy-capacity` M003 — capacity caps and overflow
-— is not closed. At baseline `6c6913b8`, `plans/registry.md:435` still lists
-M003 as `ready`, and no
-`plans/closure/routing-policy-capacity/003-status.md` exists. M003's plan
-`plans/implementation/routing-policy-capacity/003-capacity-caps-and-overflow.md:46-77`
-keeps cross-process and multi-node coordination explicitly out of scope and
-has not delivered the stable cap kinds, keys, limits, overflow/admission
-result, or production selection contract M017 must consume. Writing those
-now would fork the cap vocabulary and duplicate M003's decision; acquiring a
-permit against a guessed key/limit would be a correctness bug.
+Hard dependency: `routing-policy-capacity` M003 is satisfied. M003 is
+implemented at `019af6377a86a9c3e35019e226db52510bb5c3b9` and closed
+through `plans/closure/routing-policy-capacity/003-status.md` (schema head
+v90 SQLite and v91 PostgreSQL).
+
+M017 is nevertheless not ready: its own stop condition applies because the
+closed M003 interface is not the interface this plan consumes.
+
+- **M003 is process-owned, not shared.** The closed M003 contract is an
+  in-memory `CapacityRegistry` on `ProcessRuntime`
+  (`rust/src/runtime_lifecycle/process.rs:39`), shared across generation
+  handles and acquired synchronously inside the existing selection lock;
+  queued waits return to the coordinator loops and resolve outside the lock.
+  It fixes cap kinds `provider`, `provider_model`, and `account`, key
+  construction, integer limits, bounded queue depth, wait budget, and
+  overflow/reselect results (M003 closure section 2). M003 explicitly keeps
+  cross-process and multi-node coordination out of scope. Its closure and
+  code contain no shared PostgreSQL permit, no node-lease epoch/fence, no
+  shared queue state, no database-time permit expiry, and no bounded shared
+  cleanup. The v88 `coordination_capacity_permits` and
+  `coordination_leases` seam remains behind `#[allow(dead_code)]` with no
+  production caller (`rust/src/coordination/mod.rs:293`, `:740`); its
+  comments now state that the shared seam is for a separate
+  deployment-wide pass.
+- **This plan assumes a different contract.** Sections 2-6 require
+  consuming a shared PostgreSQL permit with a permit id, node id, lease
+  epoch/fence, database-time expiry, fenced renew/release, active usage
+  joined to the node lease, bounded expiry cleanup, and two-node
+  production-path contention/kill tests. Wiring the closed M003 registry to
+  those requirements would need a new shared-capacity mechanism, a new
+  queue/refusal/lease behavior, a new multi-key atomic PostgreSQL operation
+  with fenced SQL, and a schema change (or a second coordination service)
+  beyond the closed M003 interface and beyond this plan's allowed scope.
+  That is this plan's stop condition: "the closed M003 interface differs
+  from this plan's consumed cap kinds/keys/limits/overflow contract";
+  "wiring requires a new cap, queue, refusal, routing selection, or policy
+  behavior"; and "a schema change, new coordination service, or database
+  lock across provider I/O would be required".
+- **The earlier evidence is stale.** The plan's baseline and the
+  `docs/deployment.md` no-production-caller statement described the tree at
+  `6c6913b8`; M003's closure now records the process-owned capacity layer
+  and migration v90/v91, and the shared permit seam is still unused.
 
 Operational verification also needs a disposable PostgreSQL service with
-`EGGPOOL_TEST_POSTGRES_URL` (or a scoped `EGGPOOL_TEST_POSTGRES_URL_*`) for
-the two-node contention/kill test. That is a verification prerequisite,
-not the blocking decision; local disposable PostgreSQL is sufficient for the
-required evidence and no hosted-CI or representative-hardware claim is made.
+`EGGPOOL_TEST_POSTGRES_URL` (or a scoped `EGGPOOL_TEST_POSTGRES_URL_*`)
+for any selected PostgreSQL run. That is a verification prerequisite after
+a valid plan exists, not the blocking decision; local disposable PostgreSQL
+is sufficient for the required evidence and no hosted-CI or
+representative-hardware claim is made.
 
-Unblock condition: M003 is implemented and closed through its own closure
-record, its cap vocabulary/limits/overflow/admission interface is fixed and
-readable, and this plan is rechecked against that closure. Only then may
-M017 move from `blocked` to `ready`/implementation. M009 remains blocked on
-its own representative-hardware condition and is not unblocked by M017.
+Required next decision before implementation:
+
+- revise this plan to consume only the closed M003 interface (process-owned,
+  single-process caps) and restate the milestone's claimed outcome without
+  a deployment-wide or shared-permit guarantee; or
+- register a separate ADR-0042 paired-migration design and plan for shared
+  lease-backed permits with two-node capacity, which a later plan could
+  consume as a new closed interface.
+
+Until one of those decisions is accepted, M017 remains `Status: blocked`
+and no code or test from sections 5-11 is implemented. M009 remains blocked
+on its own representative-hardware and PostgreSQL service condition and is
+not unblocked by this recheck.
 
 ### Why earlier verification missed it
 
@@ -321,12 +367,16 @@ Intent: M017 consumes one closed cap contract instead of duplicating it.
 Required changes: confirm
 `plans/closure/routing-policy-capacity/003-status.md` exists, read the
 closed cap kinds/keys/limits/overflow interface, record the closure
-baseline, and recheck this plan's unblock condition. This package is
-currently blocked; no code or registry promotion occurs before it.
+baseline, and recheck this plan's unblock condition. Performed at closure
+baseline `019af6377a86a9c3e35019e226db52510bb5c3b9`: the closure exists
+and records a process-owned in-memory cap contract with no shared
+PostgreSQL permit, node-lease epoch/fence, shared queue, or shared
+expiry/cleanup. The closed interface differs from this plan's consumed
+contract, so section 14's stop condition applies; no code, registry
+promotion, or implementation work starts.
 
 Acceptance evidence: the M003 closure record and baseline are named; the
-cap interface is recorded; any mismatch with the provisional pre-closure
-scope is corrected or stops the plan.
+cap interface is recorded; the mismatch stops the plan (section 2).
 
 ### Work package B — Fenced permit lifecycle and active-usage query
 
@@ -519,8 +569,8 @@ claim hosted CI or representative hardware from a local run.
 ## 14. Stop conditions
 
 Stop and report rather than improvise when: `routing-policy-capacity` M003 is
-not closed (the current state); the closed M003 interface differs from this
-plan's consumed cap kinds/keys/limits/overflow contract; wiring requires a
+not closed; the closed M003 interface differs from this plan's consumed
+cap kinds/keys/limits/overflow contract; wiring requires a
 new cap, queue, refusal, routing selection, or policy behavior; a schema
 change, new coordination service, or database lock across provider I/O
 would be required; a two-node PostgreSQL test cannot be run without fixed
@@ -543,9 +593,14 @@ changed.
 
 ## 16. Handoff notes
 
-- Do not start implementation while M003 is `ready` or before its closure
-  exists. Read the closure and record its baseline; if the interface differs,
-  revise or stop this plan rather than guessing.
+- Do not start implementation while `routing-policy-capacity` M003 is
+  `ready` or before its closure exists. Its closure now exists at
+  `plans/closure/routing-policy-capacity/003-status.md` (implementation
+  `019af6377a86a9c3e35019e226db52510bb5c3b9`); the closed process-owned
+  interface differs from the shared PostgreSQL permit contract this plan
+  consumes, so the stop condition applies. Revise the plan or register a
+  separate shared-capacity decision rather than guessing or implementing
+  sections 5-11.
 - Consume M003's cap vocabulary/limits/overflow result; do not create a
   second cap plan or copy provisional pre-closure values.
 - Reuse `coordination_capacity_permits` and the node lease; add no schema
