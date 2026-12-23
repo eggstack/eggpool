@@ -24,6 +24,7 @@ jobs:
       - name: Stage exact outbound candidate and temporary provider route qualification
         run: |
           cargo update --manifest-path rust/Cargo.toml -p spki@0.8.0 --precise 0.8.1
+          cargo update --manifest-path rust/Cargo.toml -p crypto-bigint@0.7.10 --precise 0.7.11
           python3 - <<'PY'
           from pathlib import Path
           import re, json
