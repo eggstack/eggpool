@@ -88,6 +88,7 @@
     "0086_public_site_support_contact.sql": "72fd67e48c389efc51464c81c6be1168c53ddd4ebe0fa4ac9548b2c7637dbc95",
     "0087_retention_retirement_indexes.sql": "1a0dc90bf24d2930aa2f7d7eaeb7e560c9c730acc2d58258f8bd059e7fa3c893",
     "0088_security_event_payment_codes.sql": "bd929fdcbbaaec7135026c41968c554277bc22484ecd6db98039e870675705fd",
-    "0089_payment_replay_account_scope.sql": "e137471166754c01624725ff36f0addc713ac2938ac02a66d9517c3e2ce356b5"
+    "0089_payment_replay_account_scope.sql": "e137471166754c01624725ff36f0addc713ac2938ac02a66d9517c3e2ce356b5",
+    "0090_capacity_policy.sql": "32c57c662c0dbf146b9aae2f7ea4fef1e7ab33eb0ad2e8d5d50268386648660b"
   }
 }

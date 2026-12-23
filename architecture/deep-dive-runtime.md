@@ -56,14 +56,22 @@ Inference handlers (`rust/src/server/inference.rs:119-154`) make exactly one `co
 
 `rust/src/runtime_lifecycle/` splits by ownership, re-exported from `mod.rs` so callers never depend on file layout:
 
-- `process.rs` — `ProcessRuntime`: database handle, affinity, wire resolver, task supervisor, metrics coalescer, update-checker state. Built via `new` / `new_with_config` / `with_config_path_and_config`.
+- `process.rs` — `ProcessRuntime`: database handle, affinity, wire resolver, task supervisor, metrics coalescer, update-checker state, and the process-owned `CapacityRegistry` (`capacity_registry()` clones the same handle for every generation). Built via `new` / `new_with_config` / `with_config_path_and_config`.
 - `generation.rs` — `RuntimeGeneration` (immutable snapshot: config, digest, inference state, provider pool, finalization), `RuntimeGenerationFactory::prepare` / `prepare_with_durable_accounts` (single construction path), `PreparedGeneration` (`transfer` exactly once, `abort` with wire-preference rollback), `CandidateOwnership` (`Prepared`/`Transferred`/`Aborting`/`Aborted`).
 - `lease.rs` — `GenerationSlot` (`GenerationSlotState`: `Active`/`Retiring`/`DrainingFinalization`/`Closing`/`Closed`/`FailedClose`), `GenerationLease` (pins one generation across awaits), `GenerationFinalizationGuard` (retained terminal reference, rejected once drain begins), `GenerationAcquireError`, `GenerationStageError`, `GenerationSwapError`.
 - `manager.rs` — `RuntimeManager` (`ArcSwap` active pointer, publication epoch, retiring queue, retirement tasks): `acquire` (gated lease), `stage` (closes admission, transfers candidate), `StagedGenerationSwap` (`commit_pointer` → `accept` / `rollback`, plus `accept_during_shutdown` and fail-closed `fail_closed`), `schedule_retirement`, `close_for_shutdown`, `drain_retirements_with_deadline`.
 - `recovery.rs` — `reconcile` plus `StartupRecoveryReport` / `StartupRecoveryError`.
-- `diagnostics.rs` — secret-free projections (`RuntimeDiagnosticsSnapshot`, `ActiveGenerationDiagnostics`, `PublicationDiagnostics`, `RetiringGenerationDiagnostics`, `ReloadDiagnostics`, `TaskDiagnostics`, `ShutdownDiagnostics`, `RuntimeDiagnosticCounters`).
+- `diagnostics.rs` — secret-free projections (`RuntimeDiagnosticsSnapshot`, `ActiveGenerationDiagnostics`, `PublicationDiagnostics`, `RetiringGenerationDiagnostics`, `ReloadDiagnostics`, `TaskDiagnostics`, `ShutdownDiagnostics`, `RuntimeDiagnosticCounters`, `CapacityDiagnostics`).
 
 State machine: `candidate built -> staged -> pointer committed -> accepted` (or `rolled back`); `old active -> retiring -> lease/finalization drain -> close -> retired`. Publishing a replacement never interrupts leases held on the retiring generation. Bounded constants in `rust/src/runtime_lifecycle/mod.rs:52-56`: `MAX_RETIRING_GENERATIONS` (4), `DEFAULT_GENERATION_CLOSE_TIMEOUT` (1s), `MAX_STARTUP_RECONCILIATION_PASSES` (1024). Slot states (`Active`/`Retiring`/`DrainingFinalization`/`Closing`/`Closed`/`FailedClose`) live at `rust/src/runtime_lifecycle/lease.rs:21-28`.
+
+The capacity registry is process-owned and shared across generation handles:
+a request queued on a capacity cap holds its generation lease across the
+wait, so the wait adds at most `wait_budget_ms` to that generation's
+retirement and waiters drain under the cap they admitted with before the old
+generation closes. `RuntimeDiagnosticsSnapshot.capacity` carries the bounded
+`CapacityDiagnostics` projection (rendered as the runtime panel's "Routing
+capacity", with "No capacity activity recorded." when empty).
 
 ## Reload and publication
 

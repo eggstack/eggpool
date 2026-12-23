@@ -96,6 +96,7 @@ fn live_snapshot() -> status_service::ProxyStatusSnapshot {
             db: "ok".to_owned(),
             retiring: 0,
         },
+        capacity: Vec::new(),
     }
 }
 

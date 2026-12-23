@@ -218,7 +218,8 @@ admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/billing/topup/reenable`,
 `/admin/routing/mode`, `/admin/routing/model-policy`,
 `/admin/routing/model-policy/remove`, `/admin/routing/metadata`,
-`/admin/routing/metadata/remove`; statics at
+`/admin/routing/metadata/remove`, `/admin/routing/capacity`,
+`/admin/routing/capacity/remove`; statics at
 `/static/dashboard.css`, `/static/dashboard.js`, `/static/chart.js`,
 `/static/favicon.svg`, `/static/theme.css`. The per-surface behavior of each
 family is owned by its deep dive, not by this index.
@@ -408,7 +409,7 @@ checked entry points enforce `OperationSpec` declarations for calls routed
 through them, not every SQL closure. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
-Migrations (`rust/assets/db/migrations/`, currently v1–v89 with
+Migrations (`rust/assets/db/migrations/`, currently v1–v90 with
 `checksums.json`) are embedded and immutable; commit or ownership ambiguity
 fails closed; startup reconciliation repairs only covered states.
 Repositories accept no unbounded diagnostic content and never store

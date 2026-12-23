@@ -284,12 +284,12 @@ impl SharedCoordination {
             .map_err(coordination_error)
     }
 
-    /// Shared capacity permit port for the `routing-policy-capacity` M003 caps.
+    /// Shared capacity permit port for a future deployment-wide cap.
     ///
-    /// M003 owns the provider/provider-model/account cap policy store and
-    /// has not shipped its cap vocabulary yet, so no production caller
-    /// acquires a permit. This is the intentional leased/fenced seam M003
-    /// consumes; the scoped allowance disappears with its first caller.
+    /// M003's provider/provider-model/account caps are process-owned in
+    /// `routing::CapacityRegistry`; this leased/fenced seam remains for the
+    /// separate shared-capacity production-wiring pass and has no caller yet.
+    /// The scoped allowance disappears with its first caller.
     #[allow(dead_code)]
     pub(crate) async fn try_acquire_capacity(
         self: &Arc<Self>,
@@ -735,9 +735,8 @@ impl Drop for SharedQuotaReservation {
 
 /// Leased, node-fenced permit for one shared capacity slot.
 ///
-/// The scoped allow is the intentional M003 seam above: until the
-/// `routing-policy-capacity` caps ship, no production caller constructs
-/// a permit.
+/// The scoped allow is the intentional shared-capacity seam above: until a
+/// production caller wires it, no production caller constructs a permit.
 #[allow(dead_code)]
 pub(crate) struct CapacityPermit {
     permit_id: i64,

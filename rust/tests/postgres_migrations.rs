@@ -256,7 +256,7 @@ fn required_postgres_url() -> String {
 fn migration_case_for_test_name(test_name: &str) -> MigrationCase {
     match test_name {
         "postgres_empty_to_head_migrates_once_then_noops" => MigrationCase::EmptyToHead,
-        "postgres_existing_v87_upgrades_with_v88_and_v89" => MigrationCase::ExistingV87Upgrade,
+        "postgres_existing_v87_upgrades_through_v91" => MigrationCase::ExistingV87Upgrade,
         "postgres_version_ahead_is_refused" => MigrationCase::VersionAhead,
         "postgres_concurrent_migrators_serialize" => MigrationCase::ConcurrentMigrators,
         "postgres_baseline_failure_rolls_back" => MigrationCase::Rollback,
@@ -318,11 +318,11 @@ async fn scalar_bool(database: &Database, statement: &'static str) -> bool {
 }
 
 #[cfg(feature = "postgres")]
-async fn assert_three_migration_ledger_rows(database: &Database) {
+async fn assert_postgres_migration_ledger_rows(database: &Database) {
     assert_eq!(
         scalar_i64(database, "SELECT COUNT(*)::bigint FROM _migrations").await,
-        4,
-        "all four PostgreSQL migrations are recorded exactly once"
+        5,
+        "all five PostgreSQL migrations are recorded exactly once"
     );
     assert_eq!(
         scalar_i64(database, "SELECT MIN(version) FROM _migrations").await,
@@ -330,7 +330,7 @@ async fn assert_three_migration_ledger_rows(database: &Database) {
     );
     assert_eq!(
         scalar_i64(database, "SELECT MAX(version) FROM _migrations").await,
-        90
+        91
     );
 }
 
@@ -401,6 +401,44 @@ async fn assert_security_event_payment_codes(database: &Database) {
 }
 
 #[cfg(feature = "postgres")]
+async fn assert_capacity_policy_objects(database: &Database) {
+    assert!(
+        scalar_bool(
+            database,
+            "SELECT to_regclass('public.capacity_policy') IS NOT NULL"
+        )
+        .await,
+        "the v91 capacity_policy table exists"
+    );
+    assert!(
+        scalar_bool(
+            database,
+            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'capacity_policy_key')"
+        )
+        .await,
+        "the v91 capacity_policy unique key index exists"
+    );
+    for trigger in [
+        "capacity_policy_revision_insert",
+        "capacity_policy_revision_update",
+        "capacity_policy_revision_delete",
+    ] {
+        assert!(
+            scalar_bool(
+                database,
+                match trigger {
+                    "capacity_policy_revision_insert" => "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'capacity_policy_revision_insert' AND NOT tgisinternal)",
+                    "capacity_policy_revision_update" => "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'capacity_policy_revision_update' AND NOT tgisinternal)",
+                    _ => "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'capacity_policy_revision_delete' AND NOT tgisinternal)",
+                }
+            )
+            .await,
+            "the v91 capacity policy revision trigger exists"
+        );
+    }
+}
+
+#[cfg(feature = "postgres")]
 async fn run_migration_case(test_name: &str, case: MigrationCase) {
     match case {
         MigrationCase::EmptyToHead => {
@@ -409,20 +447,21 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .run()
                 .await
                 .expect("empty PostgreSQL database migrates to head");
-            assert_eq!(first.applied_this_run, vec![87, 88, 89, 90]);
-            assert_eq!(first.applied_versions, vec![87, 88, 89, 90]);
-            assert_three_migration_ledger_rows(&database).await;
+            assert_eq!(first.applied_this_run, vec![87, 88, 89, 90, 91]);
+            assert_eq!(first.applied_versions, vec![87, 88, 89, 90, 91]);
+            assert_postgres_migration_ledger_rows(&database).await;
             assert_baseline_objects(&database).await;
             assert_coordination_objects(&database).await;
             assert_security_event_payment_codes(&database).await;
+            assert_capacity_policy_objects(&database).await;
 
             let second = MigrationRunner::new(&database)
                 .run()
                 .await
                 .expect("a second migration run succeeds");
             assert!(second.applied_this_run.is_empty());
-            assert_eq!(second.applied_versions, vec![87, 88, 89, 90]);
-            assert_three_migration_ledger_rows(&database).await;
+            assert_eq!(second.applied_versions, vec![87, 88, 89, 90, 91]);
+            assert_postgres_migration_ledger_rows(&database).await;
             database.close().await.expect("migration pool closes");
         }
         MigrationCase::ExistingV87Upgrade => {
@@ -449,12 +488,13 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .run()
                 .await
                 .expect("an existing v87 database upgrades");
-            assert_eq!(upgrade.applied_this_run, vec![88, 89, 90]);
-            assert_eq!(upgrade.applied_versions, vec![87, 88, 89, 90]);
-            assert_three_migration_ledger_rows(&database).await;
+            assert_eq!(upgrade.applied_this_run, vec![88, 89, 90, 91]);
+            assert_eq!(upgrade.applied_versions, vec![87, 88, 89, 90, 91]);
+            assert_postgres_migration_ledger_rows(&database).await;
             assert_baseline_objects(&database).await;
             assert_coordination_objects(&database).await;
             assert_security_event_payment_codes(&database).await;
+            assert_capacity_policy_objects(&database).await;
             database.close().await.expect("migration pool closes");
         }
         MigrationCase::VersionAhead => {
@@ -466,7 +506,7 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
             database
                 .sql_call(|connection| {
                     connection.execute_batch(
-                        "INSERT INTO _migrations (version, name, applied_at) VALUES (91, 'future_migration', 'test')",
+                        "INSERT INTO _migrations (version, name, applied_at) VALUES (92, 'future_migration', 'test')",
                     )
                 })
                 .await
@@ -477,7 +517,7 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 .await
                 .expect_err("a binary refuses a database newer than its migration head");
             assert!(
-                matches!(error, DatabaseError::UnknownMigration { version: 91 }),
+                matches!(error, DatabaseError::UnknownMigration { version: 92 }),
                 "expected typed unknown migration refusal, got {error:?}"
             );
             database.close().await.expect("migration pool closes");
@@ -491,24 +531,25 @@ async fn run_migration_case(test_name: &str, case: MigrationCase) {
                 tokio::join!(first_runner.run(), second_runner.run());
             let first = first_result.expect("first concurrent migrator completes");
             let second = second_result.expect("second concurrent migrator completes");
-            assert_eq!(first.applied_versions, vec![87, 88, 89, 90]);
-            assert_eq!(second.applied_versions, vec![87, 88, 89, 90]);
+            assert_eq!(first.applied_versions, vec![87, 88, 89, 90, 91]);
+            assert_eq!(second.applied_versions, vec![87, 88, 89, 90, 91]);
             assert_ne!(
                 first.applied_this_run.is_empty(),
                 second.applied_this_run.is_empty(),
                 "exactly one migrator applies all migrations"
             );
             assert!(
-                (first.applied_this_run == vec![87, 88, 89, 90]
+                (first.applied_this_run == vec![87, 88, 89, 90, 91]
                     && second.applied_this_run.is_empty())
-                    || (second.applied_this_run == vec![87, 88, 89, 90]
+                    || (second.applied_this_run == vec![87, 88, 89, 90, 91]
                         && first.applied_this_run.is_empty()),
-                "one migrator applies v87 through v90 and the other reports no new migration"
+                "one migrator applies v87 through v91 and the other reports no new migration"
             );
-            assert_three_migration_ledger_rows(&first_database).await;
+            assert_postgres_migration_ledger_rows(&first_database).await;
             assert_baseline_objects(&first_database).await;
             assert_coordination_objects(&first_database).await;
             assert_security_event_payment_codes(&first_database).await;
+            assert_capacity_policy_objects(&first_database).await;
             first_database
                 .close()
                 .await
@@ -652,7 +693,7 @@ macro_rules! postgres_migration_test {
 postgres_migration_test!(postgres_empty_to_head_migrates_once_then_noops, EmptyToHead);
 #[cfg(feature = "postgres")]
 postgres_migration_test!(
-    postgres_existing_v87_upgrades_with_v88_and_v89,
+    postgres_existing_v87_upgrades_through_v91,
     ExistingV87Upgrade
 );
 #[cfg(feature = "postgres")]

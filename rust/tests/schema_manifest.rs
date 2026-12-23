@@ -23,29 +23,29 @@ fn table<'a>(manifest: &'a mut SchemaManifest, name: &str) -> &'a mut eggpool::d
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn embedded_manifest_matches_v89_sqlite_schema() {
+async fn embedded_manifest_matches_v90_sqlite_schema() {
     let database = migrated_database().await;
     let report = validate_live_schema(&database)
         .await
-        .expect("v89 manifest validates against live SQLite");
-    assert_eq!(report.schema_version, 89);
-    assert_eq!(report.tables, 83);
-    assert_eq!(report.columns, 902);
-    assert_eq!(report.checks, 260);
-    assert_eq!(report.indexes, 135);
+        .expect("v90 manifest validates against live SQLite");
+    assert_eq!(report.schema_version, 90);
+    assert_eq!(report.tables, 84);
+    assert_eq!(report.columns, 913);
+    assert_eq!(report.checks, 270);
+    assert_eq!(report.indexes, 136);
     assert_eq!(report.foreign_keys, 61);
-    assert_eq!(report.triggers, 42);
+    assert_eq!(report.triggers, 45);
 
     let manifest = SchemaManifest::embedded().expect("embedded manifest parses");
-    assert_eq!(manifest.schema_version, 89);
-    assert_eq!(manifest.tables.len(), 90);
+    assert_eq!(manifest.schema_version, 90);
+    assert_eq!(manifest.tables.len(), 91);
     assert_eq!(
         manifest
             .tables
             .iter()
             .filter(|table| table.scope == BackendScope::Shared)
             .count(),
-        83
+        84
     );
     assert_eq!(
         manifest
@@ -84,8 +84,8 @@ async fn embedded_manifest_matches_v89_sqlite_schema() {
     assert!(!stats_enabled.nullable);
 
     let migrations = MigrationRunner::migrations();
-    assert_eq!(migrations.len(), 89);
-    assert_eq!(migrations.last().expect("last migration").version, 89);
+    assert_eq!(migrations.len(), 90);
+    assert_eq!(migrations.last().expect("last migration").version, 90);
     MigrationRunner::validate_embedded_checksums().expect("migration checksums unchanged");
 }
 

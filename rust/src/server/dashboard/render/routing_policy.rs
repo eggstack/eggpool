@@ -3,18 +3,24 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::EffectiveModelLimits;
-use crate::db::routing_policy::{ExposureMode, MetadataOverride, RoutingPolicyAuditRow};
+use crate::db::routing_policy::{
+    CapacityKey, CapacityPolicyRow, ExposureMode, MetadataOverride, RoutingPolicyAuditRow,
+};
 
 /// Operator routing policy page.
 ///
 /// The page states the precedence rule once, then shows every stored override
 /// beside its revert action. Upstream facts stay on the model and account
 /// pages; this surface owns only what the operator explicitly changed.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::server::dashboard) fn render_routing_policy(
     mode: ExposureMode,
     model_policy: &[(String, String, bool)],
     metadata: &[(String, Option<String>, MetadataOverride)],
+    capacity: &[CapacityPolicyRow],
     catalog_pairs: &[(String, String)],
+    accounts: &[String],
+    known_providers: &[String],
     effective_limits: &BTreeMap<(String, Option<String>), EffectiveModelLimits>,
     audit: &[RoutingPolicyAuditRow],
     csrf: &str,
@@ -130,6 +136,97 @@ pub(in crate::server::dashboard) fn render_routing_policy(
             .collect::<String>()
     };
 
+    let pair_set = catalog_pairs
+        .iter()
+        .map(|(model_id, provider_id)| (model_id.as_str(), provider_id.as_str()))
+        .collect::<BTreeSet<_>>();
+    let provider_set = known_providers
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let account_set = accounts.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let capacity_rows = if capacity.is_empty() {
+        "<tr><td colspan=\"8\">No capacity overrides. Every provider, model, and account is uncapped.</td></tr>"
+            .to_owned()
+    } else {
+        capacity
+            .iter()
+            .map(|row| {
+                let (kind, scope, upstream, provider_value, model_value, account_value) =
+                    match &row.key {
+                        CapacityKey::Provider(provider_id) => (
+                            "Provider",
+                            html_escape(provider_id),
+                            if provider_set.contains(provider_id.as_str()) {
+                                "provider in catalog".to_owned()
+                            } else {
+                                "provider not in catalog".to_owned()
+                            },
+                            provider_id.clone(),
+                            String::new(),
+                            String::new(),
+                        ),
+                        CapacityKey::ProviderModel {
+                            provider_id,
+                            model_id,
+                        } => (
+                            "Provider model",
+                            format!(
+                                "{} / {}",
+                                html_escape(provider_id),
+                                html_escape(model_id)
+                            ),
+                            if pair_set.contains(&(model_id.as_str(), provider_id.as_str())) {
+                                "pair in catalog".to_owned()
+                            } else {
+                                "pair not in catalog".to_owned()
+                            },
+                            provider_id.clone(),
+                            model_id.clone(),
+                            String::new(),
+                        ),
+                        CapacityKey::Account(account_name) => (
+                            "Account",
+                            html_escape(account_name),
+                            if account_set.contains(account_name.as_str()) {
+                                "account registered".to_owned()
+                            } else {
+                                "account not registered".to_owned()
+                            },
+                            String::new(),
+                            String::new(),
+                            account_name.clone(),
+                        ),
+                    };
+                let state_label = if !row.enabled {
+                    "Disabled"
+                } else if row.max_concurrent == 0 {
+                    "Disabled (zero cap)"
+                } else {
+                    "Enabled"
+                };
+                format!(
+                    "<tr><th scope=\"row\">{kind}</th><td>{scope}</td><td>{}</td><td>{}</td><td>{}</td>\
+                     <td>{state_label}</td><td>{upstream}</td><td>\
+                     <form method=\"post\" action=\"/admin/routing/capacity/remove\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"key_kind\" value=\"{}\">\
+                     <input type=\"hidden\" name=\"provider\" value=\"{}\">\
+                     <input type=\"hidden\" name=\"model\" value=\"{}\">\
+                     <input type=\"hidden\" name=\"account\" value=\"{}\">\
+                     <button type=\"submit\">Revert to uncapped</button></form></td></tr>",
+                    row.max_concurrent,
+                    row.queue_depth,
+                    row.wait_budget_ms,
+                    html_escape(row.key.kind().as_str()),
+                    html_escape(&provider_value),
+                    html_escape(&model_value),
+                    html_escape(&account_value),
+                )
+            })
+            .collect::<String>()
+    };
+
     let audit_rows = if audit.is_empty() {
         "<tr><td colspan=\"5\">No policy changes recorded.</td></tr>".to_owned()
     } else {
@@ -190,6 +287,30 @@ pub(in crate::server::dashboard) fn render_routing_policy(
          {DASHBOARD_TABLE_OPEN}<thead><tr><th>Model</th><th>Scope</th><th>Display name</th>\
          <th>Context</th><th>Input</th><th>Output</th><th>Action</th></tr></thead>\
          <tbody>{metadata_rows}</tbody></table></div></section>\
+         <section class=\"panel\"><h2>Capacity</h2>\
+         <p>A cap counts live upstream work. Every applicable key intersects; a more specific key never \
+         widens a broader cap. A zero max or a disabled row removes the cap. Overflow reselects another \
+         eligible candidate after the bounded wait budget.</p>\
+         <form method=\"post\" action=\"/admin/routing/capacity\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <div class=\"form-field\"><label>Key kind</label>\
+         <select name=\"key_kind\">\
+         <option value=\"provider\">Provider</option>\
+         <option value=\"provider_model\">Provider model</option>\
+         <option value=\"account\">Account</option>\
+         </select></div>\
+         <label>Provider <input name=\"provider\" list=\"policy-providers\"></label>\
+         <label>Model <input name=\"model\" list=\"policy-models\"></label>\
+         <label>Account <input name=\"account\"></label>\
+         <label>Max concurrent <input name=\"max_concurrent\" inputmode=\"numeric\" required></label>\
+         <label>Queue depth <input name=\"queue_depth\" inputmode=\"numeric\" required></label>\
+         <label>Wait budget ms <input name=\"wait_budget_ms\" inputmode=\"numeric\" required></label>\
+         <label><input type=\"checkbox\" name=\"enabled\" value=\"1\" checked> Enabled</label>\
+         <button type=\"submit\">Save capacity</button></form>\
+         <div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Capacity overrides\">\
+         {DASHBOARD_TABLE_OPEN}<thead><tr><th>Key kind</th><th>Scope</th><th>Max concurrent</th>\
+         <th>Queue depth</th><th>Wait budget ms</th><th>State</th><th>Upstream fact</th>\
+         <th>Action</th></tr></thead><tbody>{capacity_rows}</tbody></table></div></section>\
          <section class=\"panel\"><h2>Recent policy changes</h2>\
          <div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Routing policy audit\">\
          {DASHBOARD_TABLE_OPEN}<thead><tr><th>UTC time</th><th>Actor</th><th>Action</th>\
@@ -208,7 +329,10 @@ mod tests {
             ExposureMode::Separate,
             &[("provider<script>".into(), "model<&>".into(), false)],
             &[],
+            &[],
             &[("model<&>".into(), "provider<script>".into())],
+            &[],
+            &[],
             &BTreeMap::new(),
             &[],
             "csrf-token",
@@ -230,12 +354,16 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
+            &[],
+            &[],
             &BTreeMap::new(),
             &[],
             "csrf-token",
         );
         assert!(body.contains("No provider-model overrides"));
         assert!(body.contains("No metadata overrides"));
+        assert!(body.contains("No capacity overrides"));
         assert!(body.contains("No policy changes recorded"));
     }
 
@@ -272,6 +400,9 @@ mod tests {
                 Some("provider<script>".to_owned()),
                 overlay,
             )],
+            &[],
+            &[],
+            &[],
             &[],
             &effective,
             &[],
@@ -311,6 +442,9 @@ mod tests {
                 overlay,
             )],
             &[],
+            &[],
+            &[],
+            &[],
             &BTreeMap::new(),
             &[],
             "csrf-token",
@@ -343,6 +477,9 @@ mod tests {
             &[],
             &[("model-a".to_owned(), None, overlay)],
             &[],
+            &[],
+            &[],
+            &[],
             &effective,
             &[],
             "csrf-token",
@@ -361,7 +498,10 @@ mod tests {
             ExposureMode::Separate,
             &[],
             &[],
+            &[],
             &[("model-a".to_owned(), "provider-a".to_owned())],
+            &[],
+            &[],
             &BTreeMap::new(),
             &[],
             "csrf-token",
@@ -378,5 +518,139 @@ mod tests {
             ),
             "{body}"
         );
+    }
+
+    fn capacity_row(
+        key: CapacityKey,
+        max_concurrent: i64,
+        queue_depth: i64,
+        wait_budget_ms: i64,
+        enabled: bool,
+    ) -> CapacityPolicyRow {
+        CapacityPolicyRow {
+            key,
+            max_concurrent,
+            queue_depth,
+            wait_budget_ms,
+            enabled,
+            updated_by: Some("admin-1".into()),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn capacity_rows_escape_scope_identifiers_and_offer_revert() {
+        let rows = [
+            capacity_row(
+                CapacityKey::Provider("provider-<a>".into()),
+                4,
+                2,
+                250,
+                true,
+            ),
+            capacity_row(
+                CapacityKey::ProviderModel {
+                    provider_id: "provider-a".into(),
+                    model_id: "model-<a>".into(),
+                },
+                2,
+                1,
+                100,
+                false,
+            ),
+            capacity_row(CapacityKey::Account("account-<a>".into()), 0, 3, 50, true),
+        ];
+        let body = render_routing_policy(
+            ExposureMode::Consolidated,
+            &[],
+            &[],
+            &rows,
+            &[("model-b".to_owned(), "provider-b".to_owned())],
+            &["account-b".to_owned()],
+            &["provider-b".to_owned()],
+            &BTreeMap::new(),
+            &[],
+            "csrf-token",
+        );
+        assert!(body.contains("<th scope=\"row\">Provider</th>"), "{body}");
+        assert!(
+            body.contains("<th scope=\"row\">Provider model</th>"),
+            "{body}"
+        );
+        assert!(body.contains("<th scope=\"row\">Account</th>"), "{body}");
+        assert!(body.contains("<td>provider-&lt;a&gt;</td>"), "{body}");
+        assert!(
+            body.contains("<td>provider-a / model-&lt;a&gt;</td>"),
+            "{body}"
+        );
+        assert!(body.contains("<td>account-&lt;a&gt;</td>"), "{body}");
+        for forbidden in ["provider-<a>", "model-<a>", "account-<a>"] {
+            assert!(!body.contains(forbidden), "raw {forbidden:?} rendered");
+        }
+        assert!(body.contains("<td>provider not in catalog</td>"), "{body}");
+        assert!(body.contains("<td>pair not in catalog</td>"), "{body}");
+        assert!(body.contains("<td>account not registered</td>"), "{body}");
+        assert!(body.contains("<td>Enabled</td>"), "{body}");
+        assert!(body.contains("<td>Disabled</td>"), "{body}");
+        assert!(body.contains("<td>Disabled (zero cap)</td>"), "{body}");
+        assert!(body.contains("<td>4</td><td>2</td><td>250</td>"), "{body}");
+        assert!(
+            body.contains("<form method=\"post\" action=\"/admin/routing/capacity/remove\">"),
+            "{body}"
+        );
+        assert!(body.contains("Revert to uncapped"), "{body}");
+        assert!(body.contains("value=\"provider_model\""), "{body}");
+        assert!(body.contains("value=\"account\""), "{body}");
+        assert!(
+            body.contains("<input type=\"hidden\" name=\"provider\" value=\"provider-&lt;a&gt;\">"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<input type=\"hidden\" name=\"model\" value=\"model-&lt;a&gt;\">"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<input type=\"hidden\" name=\"account\" value=\"account-&lt;a&gt;\">"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<input type=\"hidden\" name=\"csrf\" value=\"csrf-token\">"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn capacity_rows_report_known_upstream_facts() {
+        let rows = [
+            capacity_row(CapacityKey::Provider("provider-a".into()), 1, 1, 100, true),
+            capacity_row(
+                CapacityKey::ProviderModel {
+                    provider_id: "provider-a".into(),
+                    model_id: "model-a".into(),
+                },
+                1,
+                1,
+                100,
+                true,
+            ),
+            capacity_row(CapacityKey::Account("account-a".into()), 1, 1, 100, true),
+        ];
+        let body = render_routing_policy(
+            ExposureMode::Consolidated,
+            &[],
+            &[],
+            &rows,
+            &[("model-a".to_owned(), "provider-a".to_owned())],
+            &["account-a".to_owned()],
+            &["provider-a".to_owned()],
+            &BTreeMap::new(),
+            &[],
+            "csrf-token",
+        );
+        assert!(body.contains("<td>provider in catalog</td>"), "{body}");
+        assert!(body.contains("<td>pair in catalog</td>"), "{body}");
+        assert!(body.contains("<td>account registered</td>"), "{body}");
+        assert!(!body.contains("not in catalog"), "{body}");
+        assert!(!body.contains("not registered"), "{body}");
     }
 }

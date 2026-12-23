@@ -21,8 +21,31 @@ use crate::db::{
 };
 
 pub use crate::db::routing_policy::{
+    CapacityKey, CapacityKeyKind, CapacityPolicy, CapacityPolicyRow,
     MetadataOverride as ModelMetadataOverride, RoutingPolicyAuditRow,
 };
+
+/// Effective cap for one candidate key, resolved from the request snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapacityPermitPolicy {
+    pub key: CapacityKey,
+    pub max_concurrent: usize,
+    pub queue_depth: usize,
+    pub wait_budget_ms: u64,
+}
+
+/// Operator input for one capacity override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapacityPolicyInput {
+    pub key_kind: CapacityKeyKind,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub account_name: Option<String>,
+    pub max_concurrent: i64,
+    pub queue_depth: i64,
+    pub wait_budget_ms: i64,
+    pub enabled: bool,
+}
 
 /// Bounded policy failures. The unavailable variant is the fail-closed signal:
 /// a configured disable must never be silently ignored because the store could
@@ -46,6 +69,8 @@ pub struct RoutingPolicySnapshot {
     provider_metadata: BTreeMap<String, BTreeMap<String, MetadataOverride>>,
     /// model_id -> overlay for the global scope.
     global_metadata: BTreeMap<String, MetadataOverride>,
+    /// Canonical key -> stored capacity override.
+    capacity: BTreeMap<CapacityKey, CapacityPolicy>,
 }
 
 impl RoutingPolicySnapshot {
@@ -80,6 +105,7 @@ impl RoutingPolicySnapshot {
             model_policy,
             provider_metadata,
             global_metadata,
+            capacity: rows.capacity,
         }
     }
 
@@ -137,6 +163,60 @@ impl RoutingPolicySnapshot {
         }
         rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         rows
+    }
+
+    /// Every durable capacity override, keyed deterministically.
+    pub fn capacity_rows(&self) -> Vec<CapacityPolicyRow> {
+        self.capacity
+            .iter()
+            .map(|(key, policy)| CapacityPolicyRow {
+                key: key.clone(),
+                max_concurrent: policy.max_concurrent,
+                queue_depth: policy.queue_depth,
+                wait_budget_ms: policy.wait_budget_ms,
+                enabled: policy.enabled,
+                updated_by: policy.updated_by.clone(),
+                updated_at: policy.updated_at.clone(),
+            })
+            .collect()
+    }
+
+    /// Resolve every applicable cap for one candidate. The account key is
+    /// always considered, the provider key and provider-model key join when
+    /// configured, and every returned cap intersects. A more specific key
+    /// never widens a broader one; the unique key prevents a same-kind
+    /// conflict. Disabled and zero-limit rows contribute no permit.
+    pub fn capacity_permits(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        account_name: &str,
+    ) -> Vec<CapacityPermitPolicy> {
+        let keys = [
+            CapacityKey::Provider(provider_id.to_owned()),
+            CapacityKey::ProviderModel {
+                provider_id: provider_id.to_owned(),
+                model_id: model_id.to_owned(),
+            },
+            CapacityKey::Account(account_name.to_owned()),
+        ];
+        let mut permits = Vec::new();
+        for key in keys {
+            let Some(policy) = self.capacity.get(&key) else {
+                continue;
+            };
+            if !policy.enabled || policy.max_concurrent <= 0 {
+                continue;
+            }
+            permits.push(CapacityPermitPolicy {
+                key,
+                max_concurrent: usize::try_from(policy.max_concurrent).unwrap_or(usize::MAX),
+                queue_depth: usize::try_from(policy.queue_depth).unwrap_or(0),
+                wait_budget_ms: u64::try_from(policy.wait_budget_ms).unwrap_or(0),
+            });
+        }
+        permits.sort_by(|left, right| left.key.cmp(&right.key));
+        permits
     }
 }
 
@@ -249,6 +329,55 @@ impl RoutingPolicyService {
         Ok(removed)
     }
 
+    pub async fn set_capacity_policy(
+        &self,
+        input: &CapacityPolicyInput,
+        actor_id: &str,
+    ) -> Result<(), RoutingPolicyError> {
+        let actor_id = validate_actor(actor_id)?.to_owned();
+        let key = validate_capacity_key(
+            input.key_kind,
+            input.provider_id.as_deref(),
+            input.model_id.as_deref(),
+            input.account_name.as_deref(),
+        )?;
+        validate_capacity_limits(
+            input.max_concurrent,
+            input.queue_depth,
+            input.wait_budget_ms,
+        )?;
+        crate::db::domains::routing_policy::set_capacity_policy(
+            &self.database,
+            key,
+            input.max_concurrent,
+            input.queue_depth,
+            input.wait_budget_ms,
+            input.enabled,
+            actor_id,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_capacity_policy(
+        &self,
+        key_kind: CapacityKeyKind,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        account_name: Option<&str>,
+        actor_id: &str,
+    ) -> Result<bool, RoutingPolicyError> {
+        let actor_id = validate_actor(actor_id)?.to_owned();
+        let key = validate_capacity_key(key_kind, provider_id, model_id, account_name)?;
+        let removed = crate::db::domains::routing_policy::remove_capacity_policy(
+            &self.database,
+            key,
+            actor_id,
+        )
+        .await?;
+        Ok(removed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn set_metadata(
         &self,
@@ -324,6 +453,95 @@ fn validate_model_id(value: &str) -> Result<&str, RoutingPolicyError> {
     repository::validate_model_id(value).map_err(RoutingPolicyError::InvalidInput)
 }
 
+fn trimmed_option(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn validate_capacity_key(
+    kind: CapacityKeyKind,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    account_name: Option<&str>,
+) -> Result<CapacityKey, RoutingPolicyError> {
+    let provider_id = trimmed_option(provider_id);
+    let model_id = trimmed_option(model_id);
+    let account_name = trimmed_option(account_name);
+    let key = match kind {
+        CapacityKeyKind::Provider => {
+            if model_id.is_some() || account_name.is_some() {
+                return Err(RoutingPolicyError::InvalidInput(
+                    "provider capacity accepts only a provider id",
+                ));
+            }
+            let provider_id = provider_id.ok_or(RoutingPolicyError::InvalidInput(
+                "provider capacity requires a provider id",
+            ))?;
+            CapacityKey::Provider(validate_provider_id(provider_id)?.to_owned())
+        }
+        CapacityKeyKind::ProviderModel => {
+            if account_name.is_some() {
+                return Err(RoutingPolicyError::InvalidInput(
+                    "provider-model capacity does not accept an account name",
+                ));
+            }
+            let provider_id = provider_id.ok_or(RoutingPolicyError::InvalidInput(
+                "provider-model capacity requires a provider id",
+            ))?;
+            let model_id = model_id.ok_or(RoutingPolicyError::InvalidInput(
+                "provider-model capacity requires a model id",
+            ))?;
+            CapacityKey::ProviderModel {
+                provider_id: validate_provider_id(provider_id)?.to_owned(),
+                model_id: validate_model_id(model_id)?.to_owned(),
+            }
+        }
+        CapacityKeyKind::Account => {
+            if provider_id.is_some() || model_id.is_some() {
+                return Err(RoutingPolicyError::InvalidInput(
+                    "account capacity accepts only an account name",
+                ));
+            }
+            let account_name = account_name.ok_or(RoutingPolicyError::InvalidInput(
+                "account capacity requires an account name",
+            ))?;
+            CapacityKey::Account(
+                repository::validate_account_name(account_name)
+                    .map_err(RoutingPolicyError::InvalidInput)?
+                    .to_owned(),
+            )
+        }
+    };
+    if key.canonical_id().len() > 512 {
+        return Err(RoutingPolicyError::InvalidInput(
+            "capacity key must be between 1 and 512 bytes",
+        ));
+    }
+    Ok(key)
+}
+
+fn validate_capacity_limits(
+    max_concurrent: i64,
+    queue_depth: i64,
+    wait_budget_ms: i64,
+) -> Result<(), RoutingPolicyError> {
+    if !(0..=100_000).contains(&max_concurrent) {
+        return Err(RoutingPolicyError::InvalidInput(
+            "max concurrency must be between 0 and 100000",
+        ));
+    }
+    if !(0..=1_024).contains(&queue_depth) {
+        return Err(RoutingPolicyError::InvalidInput(
+            "queue depth must be between 0 and 1024",
+        ));
+    }
+    if !(0..=60_000).contains(&wait_budget_ms) {
+        return Err(RoutingPolicyError::InvalidInput(
+            "wait budget must be between 0 and 60000 milliseconds",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_metadata(overlay: &MetadataOverride) -> Result<MetadataOverride, RoutingPolicyError> {
     let display_name = match overlay.display_name.as_deref() {
         Some(value) => Some(
@@ -342,4 +560,126 @@ fn validate_metadata(overlay: &MetadataOverride) -> Result<MetadataOverride, Rou
         output_tokens: repository::validate_limit(overlay.output_tokens)
             .map_err(RoutingPolicyError::InvalidInput)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(
+        max_concurrent: i64,
+        queue_depth: i64,
+        wait_budget_ms: i64,
+        enabled: bool,
+    ) -> CapacityPolicy {
+        CapacityPolicy {
+            max_concurrent,
+            queue_depth,
+            wait_budget_ms,
+            enabled,
+            updated_by: Some("admin-1".into()),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn capacity_permits_resolve_each_kind_in_canonical_order() {
+        let mut rows = RoutingPolicyRows {
+            revision: 4,
+            exposure_mode: ExposureMode::Consolidated,
+            ..RoutingPolicyRows::default()
+        };
+        rows.capacity.insert(
+            CapacityKey::Account("account-a".into()),
+            policy(4, 2, 50, true),
+        );
+        rows.capacity.insert(
+            CapacityKey::ProviderModel {
+                provider_id: "provider-a".into(),
+                model_id: "model-a".into(),
+            },
+            policy(3, 1, 40, true),
+        );
+        rows.capacity.insert(
+            CapacityKey::Provider("provider-a".into()),
+            policy(2, 1, 30, true),
+        );
+        let snapshot = RoutingPolicySnapshot::from_rows(rows);
+        let permits = snapshot.capacity_permits("provider-a", "model-a", "account-a");
+        assert_eq!(
+            permits
+                .iter()
+                .map(|permit| permit.key.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                CapacityKey::Provider("provider-a".into()),
+                CapacityKey::ProviderModel {
+                    provider_id: "provider-a".into(),
+                    model_id: "model-a".into(),
+                },
+                CapacityKey::Account("account-a".into()),
+            ],
+            "effective permits follow the canonical acquisition order"
+        );
+        assert_eq!(
+            permits
+                .iter()
+                .map(|permit| permit.max_concurrent)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4],
+            "each key kind keeps its configured ceiling and intersection is the minimum"
+        );
+        assert_eq!(
+            permits
+                .iter()
+                .map(|permit| (permit.queue_depth, permit.wait_budget_ms))
+                .collect::<Vec<_>>(),
+            vec![(1, 30), (1, 40), (2, 50)]
+        );
+        assert!(
+            snapshot
+                .capacity_permits("provider-b", "model-a", "account-b")
+                .is_empty(),
+            "an unrelated candidate matches no stored key"
+        );
+        let listed = snapshot.capacity_rows();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].key, CapacityKey::Provider("provider-a".into()));
+        assert_eq!(
+            listed[2].key,
+            CapacityKey::Account("account-a".into()),
+            "stored rows list deterministically"
+        );
+    }
+
+    #[test]
+    fn disabled_zero_and_absent_capacity_rows_contribute_no_permit() {
+        let mut rows = RoutingPolicyRows::default();
+        rows.capacity.insert(
+            CapacityKey::Provider("provider-a".into()),
+            policy(0, 4, 100, true),
+        );
+        rows.capacity.insert(
+            CapacityKey::ProviderModel {
+                provider_id: "provider-a".into(),
+                model_id: "model-a".into(),
+            },
+            policy(5, 4, 100, false),
+        );
+        rows.capacity.insert(
+            CapacityKey::Account("account-a".into()),
+            policy(2, 3, 25, true),
+        );
+        let snapshot = RoutingPolicySnapshot::from_rows(rows);
+        let permits = snapshot.capacity_permits("provider-a", "model-a", "account-a");
+        assert_eq!(
+            permits.len(),
+            1,
+            "zero maximum and disabled rows are not permits"
+        );
+        assert_eq!(permits[0].key, CapacityKey::Account("account-a".into()));
+        assert_eq!(permits[0].max_concurrent, 2);
+        assert_eq!(permits[0].queue_depth, 3);
+        assert_eq!(permits[0].wait_budget_ms, 25);
+    }
 }

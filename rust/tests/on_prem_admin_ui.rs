@@ -2107,6 +2107,14 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
             "/admin/routing/metadata/remove",
             "model=model-a&provider=provider-a",
         ),
+        (
+            "/admin/routing/capacity",
+            "key_kind=provider&provider=provider-a&max_concurrent=2&queue_depth=1&wait_budget_ms=100&enabled=1",
+        ),
+        (
+            "/admin/routing/capacity/remove",
+            "key_kind=provider&provider=provider-a",
+        ),
     ];
     for (path, fields) in mutations {
         let forged = format!("{fields}&csrf=forged-token");
@@ -2170,7 +2178,7 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
         revision, 1,
         "a refused mutation never advances the revision"
     );
-    let counts: (i64, i64, i64) = database
+    let counts: (i64, i64, i64, i64) = database
         .call(|connection| {
             let policies =
                 connection.query_row("SELECT COUNT(*) FROM provider_model_policy", [], |row| {
@@ -2185,13 +2193,16 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
                 connection.query_row("SELECT COUNT(*) FROM routing_policy_audit", [], |row| {
                     row.get(0)
                 })?;
-            Ok((policies, metadata, audit))
+            let capacity =
+                connection
+                    .query_row("SELECT COUNT(*) FROM capacity_policy", [], |row| row.get(0))?;
+            Ok((policies, metadata, audit, capacity))
         })
         .await
         .unwrap();
     assert_eq!(
         counts,
-        (0, 0, 0),
+        (0, 0, 0, 0),
         "a refused mutation writes no policy and no audit row"
     );
     let mode: String = database

@@ -38,17 +38,18 @@ use dashboard::{
     delete_profile, events_page, grouped_timeseries_api, invitations_page, issue_admin_token,
     latency_page, model_detail_page, models_page, my_account_page, my_models_page, overview,
     pings_page, plans_page, profiles_page, registration_page, reliability_page,
-    remove_instance_budget, remove_member_upstream, remove_profile_rule, remove_routing_metadata,
-    remove_routing_model_policy, remove_upstream_account, remove_user_override,
-    reset_user_password, retry_billing_settlement, revoke_invitation, revoke_personal_token,
-    revoke_user_tokens, routing_page, routing_policy_page, runtime_page, set_billing_tariff,
-    set_default_member_profile, set_instance_budget, set_prepaid_profile, set_profile_preference,
-    set_profile_rule, set_registration_settings, set_routing_metadata, set_routing_mode,
-    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
-    set_user_override, set_user_state, static_chart_js, static_css, static_favicon, static_js,
-    stats_cache_observability, stats_cache_stability, stats_request_segmentation,
-    stats_request_shaping, stats_transcoding, summary, sync_accounts, theme_css, timeseries_api,
-    timeseries_page, traces_page, unassign_user_plan, update_profile, usage_page, users_page,
+    remove_instance_budget, remove_member_upstream, remove_profile_rule, remove_routing_capacity,
+    remove_routing_metadata, remove_routing_model_policy, remove_upstream_account,
+    remove_user_override, reset_user_password, retry_billing_settlement, revoke_invitation,
+    revoke_personal_token, revoke_user_tokens, routing_page, routing_policy_page, runtime_page,
+    set_billing_tariff, set_default_member_profile, set_instance_budget, set_prepaid_profile,
+    set_profile_preference, set_profile_rule, set_registration_settings, set_routing_capacity,
+    set_routing_metadata, set_routing_mode, set_routing_model_policy, set_upstream_default,
+    set_upstream_grant, set_user_budget, set_user_override, set_user_state, static_chart_js,
+    static_css, static_favicon, static_js, stats_cache_observability, stats_cache_stability,
+    stats_request_segmentation, stats_request_shaping, stats_transcoding, summary, sync_accounts,
+    theme_css, timeseries_api, timeseries_page, traces_page, unassign_user_plan, update_profile,
+    usage_page, users_page,
 };
 use dashboard::{
     create_plan, offering_page, preview_markdown_page, remove_markdown_page, save_markdown_page,
@@ -1808,6 +1809,11 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/admin/routing/metadata/remove",
                 post(remove_routing_metadata),
+            )
+            .route("/admin/routing/capacity", post(set_routing_capacity))
+            .route(
+                "/admin/routing/capacity/remove",
+                post(remove_routing_capacity),
             )
             .route("/admin/users/create", post(create_user))
             .route("/admin/users/state", post(set_user_state))

@@ -181,9 +181,13 @@ CAPACITY_VOCABULARY = (
 
 def test_capacity_vocabulary_has_one_owner() -> None:
     owners: list[str] = []
+    # Match whole identifiers: the routing capacity waiter method
+    # (`resolve_capacity_wait`) is not the deployment-capacity posture
+    # vocabulary even though it shares a prefix.
+    patterns = [re.compile(rf"\b{re.escape(name)}\b") for name in CAPACITY_VOCABULARY]
     for path in sorted(RUST_SRC.rglob("*.rs")):
         text = path.read_text(encoding="utf-8")
-        if any(name in text for name in CAPACITY_VOCABULARY):
+        if any(pattern.search(text) for pattern in patterns):
             owners.append(path.relative_to(ROOT).as_posix())
     assert owners == [
         "rust/src/config.rs",

@@ -1,5 +1,5 @@
 {
-  "schema_version": 89,
+  "schema_version": 90,
   "seed_rows": [
     {
       "table": "billing_tariff_state",
@@ -1696,6 +1696,127 @@
           "on_delete": "CASCADE"
         }
       ]
+    },
+    {
+      "name": "capacity_policy",
+      "scope": "shared",
+      "columns": [
+        {
+          "name": "account_name",
+          "logical_type": "text",
+          "nullable": true
+        },
+        {
+          "name": "enabled",
+          "logical_type": "boolean",
+          "nullable": false
+        },
+        {
+          "name": "id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "key_kind",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "max_concurrent",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "model_id",
+          "logical_type": "text",
+          "nullable": true
+        },
+        {
+          "name": "provider_id",
+          "logical_type": "text",
+          "nullable": true
+        },
+        {
+          "name": "queue_depth",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "updated_at",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "updated_by",
+          "logical_type": "text",
+          "nullable": true
+        },
+        {
+          "name": "wait_budget_ms",
+          "logical_type": "integer",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "unique_constraints": [],
+      "indexes": [
+        {
+          "name": "capacity_policy_key",
+          "columns": [
+            "key_kind",
+            "coalesce(provider_id,'')",
+            "coalesce(model_id,'')",
+            "coalesce(account_name,'')"
+          ],
+          "unique": true,
+          "predicate": null
+        }
+      ],
+      "checks": [
+        {
+          "column": null,
+          "expression": "(key_kind = 'provider' and provider_id is not null and model_id is null and account_name is null) or(key_kind = 'provider_model' and provider_id is not null and model_id is not null and account_name is null) or(key_kind = 'account' and account_name is not null and provider_id is null and model_id is null)"
+        },
+        {
+          "column": "account_name",
+          "expression": "account_name is null or length(account_name) between 1 and 128"
+        },
+        {
+          "column": "enabled",
+          "expression": "enabled in(0,1)"
+        },
+        {
+          "column": "key_kind",
+          "expression": "key_kind in('provider','provider_model','account')"
+        },
+        {
+          "column": "max_concurrent",
+          "expression": "max_concurrent between 0 and 100000"
+        },
+        {
+          "column": "model_id",
+          "expression": "model_id is null or length(model_id) between 1 and 512"
+        },
+        {
+          "column": "provider_id",
+          "expression": "provider_id is null or length(provider_id) between 1 and 128"
+        },
+        {
+          "column": "queue_depth",
+          "expression": "queue_depth between 0 and 1024"
+        },
+        {
+          "column": "updated_by",
+          "expression": "updated_by is null or length(updated_by) between 1 and 128"
+        },
+        {
+          "column": "wait_budget_ms",
+          "expression": "wait_budget_ms between 0 and 60000"
+        }
+      ],
+      "foreign_keys": []
     },
     {
       "name": "catalog_refresh_state",
@@ -9350,6 +9471,78 @@
             "current_timestamp"
           ],
           "guard": "not exists(select 1 from billing_balance_cache where account_id = new.account_id and bucket = new.bucket)"
+        }
+      ]
+    },
+    {
+      "name": "capacity_policy_revision_delete",
+      "table": "capacity_policy",
+      "scope": "sqlite",
+      "mechanism": "sqlite_trigger",
+      "timing": "after",
+      "event": "delete",
+      "update_columns": [],
+      "condition": null,
+      "effects": [
+        {
+          "kind": "update",
+          "table": "routing_policy_state",
+          "assignments": [
+            {
+              "kind": "increment",
+              "column": "revision",
+              "delta": 1
+            }
+          ],
+          "predicate": "singleton = 1"
+        }
+      ]
+    },
+    {
+      "name": "capacity_policy_revision_insert",
+      "table": "capacity_policy",
+      "scope": "sqlite",
+      "mechanism": "sqlite_trigger",
+      "timing": "after",
+      "event": "insert",
+      "update_columns": [],
+      "condition": null,
+      "effects": [
+        {
+          "kind": "update",
+          "table": "routing_policy_state",
+          "assignments": [
+            {
+              "kind": "increment",
+              "column": "revision",
+              "delta": 1
+            }
+          ],
+          "predicate": "singleton = 1"
+        }
+      ]
+    },
+    {
+      "name": "capacity_policy_revision_update",
+      "table": "capacity_policy",
+      "scope": "sqlite",
+      "mechanism": "sqlite_trigger",
+      "timing": "after",
+      "event": "update",
+      "update_columns": [],
+      "condition": null,
+      "effects": [
+        {
+          "kind": "update",
+          "table": "routing_policy_state",
+          "assignments": [
+            {
+              "kind": "increment",
+              "column": "revision",
+              "delta": 1
+            }
+          ],
+          "predicate": "singleton = 1"
         }
       ]
     },

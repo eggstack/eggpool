@@ -1694,6 +1694,7 @@ pub(crate) async fn build_inference_state_with_shared(
     provider_profiles: BTreeMap<String, Vec<ConfiguredWireProfile>>,
     config_path: Option<&std::path::Path>,
     coordination: Option<Arc<SharedCoordination>>,
+    capacity_registry: crate::routing::CapacityRegistry,
 ) -> Result<InferenceState, String> {
     build_inference_state_with_shared_and_accounts(
         config,
@@ -1706,6 +1707,7 @@ pub(crate) async fn build_inference_state_with_shared(
         None,
         config_path,
         coordination,
+        capacity_registry,
     )
     .await
 }
@@ -1726,6 +1728,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     durable_accounts_override: Option<Vec<Account>>,
     config_path: Option<&std::path::Path>,
     coordination: Option<Arc<SharedCoordination>>,
+    capacity_registry: crate::routing::CapacityRegistry,
 ) -> Result<InferenceState, String> {
     let credentials = CredentialStore::from_config_near(config, config_path);
     let durable_accounts: Vec<Account> = match durable_accounts_override {
@@ -1878,7 +1881,8 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     .with_durable_health(DurableHealth::new(
         backoff_repository,
         quarantine_repository,
-    ));
+    ))
+    .with_capacity_registry(capacity_registry);
     let router = match coordination {
         Some(coordination) => {
             let visibility =
@@ -2173,6 +2177,7 @@ mod routing_policy_projection_tests {
             exposure_mode: ExposureMode::Separate,
             model_policy,
             metadata: BTreeMap::new(),
+            capacity: BTreeMap::new(),
         }
     }
 

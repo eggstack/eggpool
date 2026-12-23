@@ -45,6 +45,8 @@ pub enum ClaimError {
     Poisoned,
     #[error("claim book is at its retention cap and no retained record was releasable")]
     CapacityExhausted,
+    #[error("capacity wait is required before a claim can be published")]
+    CapacityQueued,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +198,7 @@ pub struct SelectionClaim {
     estimator: QuotaEstimator,
     health: Option<HealthManager>,
     shared_quota: Option<Arc<crate::coordination::SharedQuotaReservation>>,
+    capacity: Option<Arc<super::capacity::CapacityLease>>,
 }
 
 impl SelectionClaim {
@@ -236,6 +239,21 @@ impl SelectionClaim {
             estimator,
             health,
             shared_quota,
+            capacity: None,
+        }
+    }
+
+    pub(crate) fn with_capacity(
+        mut self,
+        capacity: Option<Arc<super::capacity::CapacityLease>>,
+    ) -> Self {
+        self.capacity = capacity;
+        self
+    }
+
+    fn release_capacity(&self) {
+        if let Some(capacity) = self.capacity.as_ref() {
+            capacity.release();
         }
     }
 
@@ -304,6 +322,7 @@ impl SelectionClaim {
         if state != ClaimState::Pending {
             return Ok(ClaimTransition::AlreadyTransitioned);
         }
+        self.release_capacity();
         self.release_shared_quota();
         ensure_active_ownership(&book, &self.account_name)?;
         self.estimator.release_pending_claim(
@@ -363,6 +382,7 @@ impl SelectionClaim {
         if matches!(claim.state, ClaimState::Released | ClaimState::RolledBack) {
             return Ok(ClaimTransition::AlreadyTransitioned);
         }
+        self.release_capacity();
         self.release_shared_quota();
         if claim.state == ClaimState::Pending {
             ensure_active_ownership(&book, &self.account_name)?;

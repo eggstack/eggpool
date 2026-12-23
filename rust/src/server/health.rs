@@ -558,6 +558,7 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
                     db: "unknown".to_owned(),
                     retiring: 0,
                 },
+                capacity: Vec::new(),
             };
         }
     };
@@ -788,6 +789,25 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
             },
             retiring: retiring_count,
         },
+        capacity: router
+            .capacity_registry()
+            .map(|registry| {
+                registry
+                    .metrics()
+                    .into_iter()
+                    .take(256)
+                    .map(|metrics| status_service::CapacityStatusSummary {
+                        key_kind: metrics.key.kind().as_str().to_owned(),
+                        key: metrics.key.canonical_id(),
+                        active: metrics.active,
+                        max_observed: metrics.max_observed,
+                        queued: metrics.queued,
+                        wait_samples: metrics.wait_samples,
+                        overflow_count: metrics.overflow_count,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
