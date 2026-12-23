@@ -30,18 +30,7 @@ jobs:
           p=Path("rust/Cargo.toml")
           s=p.read_text()
           source='git = "https://github.com/eggstack/eggress.git", rev = "03753e55729c8adc8db2f86e0defb1688e124694"'
-          s=re.sub(r'(?m)^(eggress-[\w-]+ = )"=1\.0\.12"        run: |
-          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-          cargo check --manifest-path rust/Cargo.toml --all-targets --no-default-features
-          git diff -- rust/Cargo.lock
-      - name: Test provider TLS and policy on loopback
-        run: |
-          set -euo pipefail
-          for case in strict_proxy_uses_production_connector_and_independent_origin_tls default_provider_https_negotiates_hybrid_direct_and_connect direct_https_uses_hostname_verified_explicit_test_root direct_https_rejects_a_server_signed_by_an_untrusted_root authenticated_http_connect_preserves_provider_tls_verification response_body_is_incremental_and_read_timeout_is_classified cancelling_request_while_physical_capacity_is_saturated_preserves_client_recovery; do
-            cargo test --manifest-path rust/Cargo.toml --locked --test provider_transport "$case" -- --exact --nocapture | tee "$RUNNER_TEMP/$case.log"
-            grep -F "test $case ... ok" "$RUNNER_TEMP/$case.log"
-          done
-, lambda m:m[1]+'{ '+source+' }', s)
+          s=re.sub(r'(?m)^(eggress-[\w-]+ = )"=1\.0\.12"$', lambda m:m[1]+'{ '+source+' }', s)
           s=re.sub(r'(?m)^(eggress-[\w-]+ = \{ )version = "=1\.0\.12"', lambda m:m[1]+source, s)
           assert s.count('rev = "03753e55729c8adc8db2f86e0defb1688e124694"') >= 8
           s=s.replace('"pproxy-compat",\n    "pproxy-legacy",','"pproxy-compat",\n    "pqc",\n    "pproxy-legacy",',1)
@@ -68,7 +57,7 @@ jobs:
       - name: Test provider TLS and policy on loopback
         run: |
           set -euo pipefail
-          for case in default_provider_https_negotiates_hybrid_direct_and_connect direct_https_uses_hostname_verified_explicit_test_root direct_https_rejects_a_server_signed_by_an_untrusted_root authenticated_http_connect_preserves_provider_tls_verification response_body_is_incremental_and_read_timeout_is_classified cancelling_request_while_physical_capacity_is_saturated_preserves_client_recovery; do
+          for case in strict_proxy_uses_production_connector_and_independent_origin_tls default_provider_https_negotiates_hybrid_direct_and_connect direct_https_uses_hostname_verified_explicit_test_root direct_https_rejects_a_server_signed_by_an_untrusted_root authenticated_http_connect_preserves_provider_tls_verification response_body_is_incremental_and_read_timeout_is_classified cancelling_request_while_physical_capacity_is_saturated_preserves_client_recovery; do
             cargo test --manifest-path rust/Cargo.toml --locked --test provider_transport "$case" -- --exact --nocapture | tee "$RUNNER_TEMP/$case.log"
             grep -F "test $case ... ok" "$RUNNER_TEMP/$case.log"
           done
