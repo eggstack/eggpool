@@ -54,7 +54,7 @@ POSTGRES_GATE_TESTS = {
 
 POSTGRES_MIGRATION_GATE_TESTS = (
     "postgres_empty_to_head_migrates_once_then_noops",
-    "postgres_existing_v87_upgrades_with_v88_and_v89",
+    "postgres_existing_v87_upgrades_through_v91",
     "postgres_version_ahead_is_refused",
     "postgres_concurrent_migrators_serialize",
     "postgres_baseline_failure_rolls_back",

@@ -19,6 +19,23 @@ pub struct RuntimeDiagnosticsSnapshot {
     /// The bounded retention projection, once a tick has run.
     pub retention: Option<RetentionStatus>,
     pub metrics: crate::operations::metrics::MetricsSnapshot,
+    pub capacity: Vec<CapacityDiagnostics>,
+}
+
+/// One capacity key's live counters and bounded wait/overflow metrics.
+///
+/// `wait_buckets` is a four-bucket histogram with inclusive upper bounds of
+/// 10 ms, 100 ms, 1 s, and greater than 1 s. `queued` is the current
+/// bounded queue depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CapacityDiagnostics {
+    pub key_kind: String,
+    pub key: String,
+    pub active: usize,
+    pub max_observed: usize,
+    pub queued: usize,
+    pub wait_buckets: [u64; 4],
+    pub overflow_count: u64,
 }
 
 /// The bounded retention projection.

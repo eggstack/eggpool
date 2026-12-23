@@ -771,6 +771,7 @@ impl RuntimeGenerationFactory {
                     Some(accounts),
                     process.config_path(),
                     process.coordination(),
+                    process.capacity_registry(),
                 )
                 .await
             }
@@ -785,6 +786,7 @@ impl RuntimeGenerationFactory {
                     provider_profiles,
                     process.config_path(),
                     process.coordination(),
+                    process.capacity_registry(),
                 )
                 .await
             }

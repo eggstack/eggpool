@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use eggpool::config::{ProviderConfig, ProviderWireSurfaceConfig};
@@ -29,13 +30,16 @@ use eggpool::{
     accounts::{AccountRegistry, CredentialStore},
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
     config::{AccountConfig, ModelRouteConfig, ModelRouterConfig, ProviderAuthConfig},
-    db::{Account, Database, DatabaseConfig, MigrationRunner},
+    db::{
+        Account, Database, DatabaseConfig, MigrationRunner,
+        routing_policy::{CapacityKey, CapacityKeyKind},
+    },
     model_router::ModelRouterAffinity,
     providers::ProviderClientPool,
     quota::{AccountQuota, QuotaEstimator},
     request::{AdmissionOptions, admit_request},
-    routing::{EligibilityPolicy, RoutingRouter},
-    routing_policy::RoutingPolicyService,
+    routing::{CapacityRegistry, EligibilityPolicy, RoutingRouter},
+    routing_policy::{CapacityPolicyInput, RoutingPolicyService},
     wire::{ConfiguredWireProfile, WireCodecId, WireProfileDefinition, WireRuntime, WireSurface},
 };
 use http::HeaderMap;
@@ -150,6 +154,7 @@ fn profile(surface: WireSurface) -> ConfiguredWireProfile {
 struct Fixture {
     database: Database,
     state: InferenceState,
+    capacity: CapacityRegistry,
 }
 
 /// Build one installation from the given providers.
@@ -244,13 +249,15 @@ async fn build_fixture(base_url: &str) -> Fixture {
     for identity in registry.all() {
         health.register_account(identity.account_id, &identity.account_name);
     }
+    let capacity = CapacityRegistry::new();
     let router = RoutingRouter::new(
         registry,
         catalog,
         estimator,
         Some(health),
         EligibilityPolicy::default(),
-    );
+    )
+    .with_capacity_registry(capacity.clone());
     let provider_profiles: BTreeMap<String, Vec<ConfiguredWireProfile>> = BTreeMap::from([(
         PROVIDER.to_owned(),
         vec![
@@ -302,7 +309,11 @@ async fn build_fixture(base_url: &str) -> Fixture {
         10 * 1024 * 1024,
         router,
     );
-    Fixture { database, state }
+    Fixture {
+        database,
+        state,
+        capacity,
+    }
 }
 
 fn chat_body(stream: bool) -> Bytes {
@@ -645,4 +656,288 @@ async fn the_selector_refuses_a_disabled_pin_without_dispatching() {
         "a disabled pin is refused before the internal call"
     );
     fixture.database.close().await.expect("database closes");
+}
+
+// ---------------------------------------------------------------------------
+// Sustained load and operational loopback evidence
+// ---------------------------------------------------------------------------
+
+/// A loopback upstream that keeps every connection open for a fixed delay and
+/// records the peak number of concurrent upstream requests.
+struct SlowUpstream {
+    port: u16,
+    requests: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl SlowUpstream {
+    fn start(body: Vec<u8>, delay: Duration) -> Self {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("slow fixture listener");
+        listener
+            .set_nonblocking(true)
+            .expect("slow fixture nonblocking");
+        let port = listener.local_addr().expect("slow fixture address").port();
+        let listener = tokio::net::TcpListener::from_std(listener).expect("slow tokio listener");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (shutdown, mut stop) = tokio::sync::oneshot::channel();
+        let accepted_requests = Arc::clone(&requests);
+        let accepted_max = Arc::clone(&max_active);
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut socket, _)) = accepted else {
+                    continue;
+                };
+                let requests = Arc::clone(&accepted_requests);
+                let max_active = Arc::clone(&accepted_max);
+                let active = Arc::clone(&active);
+                let body = body.clone();
+                tokio::spawn(async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    let mut scratch = [0_u8; 4096];
+                    let _ = socket.read(&mut scratch).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.flush().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            port,
+            requests,
+            max_active,
+            shutdown: Some(shutdown),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for SlowUpstream {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+}
+
+/// One capacity override and the key it governs.
+fn capacity_input(kind: CapacityKeyKind) -> (CapacityPolicyInput, CapacityKey) {
+    match kind {
+        CapacityKeyKind::Provider => (
+            CapacityPolicyInput {
+                key_kind: kind,
+                provider_id: Some(PROVIDER.to_owned()),
+                model_id: None,
+                account_name: None,
+                max_concurrent: 2,
+                queue_depth: 16,
+                wait_budget_ms: 5_000,
+                enabled: true,
+            },
+            CapacityKey::Provider(PROVIDER.to_owned()),
+        ),
+        CapacityKeyKind::ProviderModel => (
+            CapacityPolicyInput {
+                key_kind: kind,
+                provider_id: Some(PROVIDER.to_owned()),
+                model_id: Some(MODEL.to_owned()),
+                account_name: None,
+                max_concurrent: 2,
+                queue_depth: 16,
+                wait_budget_ms: 5_000,
+                enabled: true,
+            },
+            CapacityKey::ProviderModel {
+                provider_id: PROVIDER.to_owned(),
+                model_id: MODEL.to_owned(),
+            },
+        ),
+        CapacityKeyKind::Account => (
+            CapacityPolicyInput {
+                key_kind: kind,
+                provider_id: None,
+                model_id: None,
+                account_name: Some(ACCOUNT.to_owned()),
+                max_concurrent: 2,
+                queue_depth: 16,
+                wait_budget_ms: 5_000,
+                enabled: true,
+            },
+            CapacityKey::Account(ACCOUNT.to_owned()),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn sustained_load_never_exceeds_each_configured_capacity_key() {
+    for kind in [
+        CapacityKeyKind::Provider,
+        CapacityKeyKind::ProviderModel,
+        CapacityKeyKind::Account,
+    ] {
+        let upstream = SlowUpstream::start(chat_completion_body(), Duration::from_millis(75));
+        let mut fixture = build_fixture(&upstream.base_url()).await;
+        let service = RoutingPolicyService::new(fixture.database.clone());
+        attach(&mut fixture, service.clone());
+        let (input, key) = capacity_input(kind);
+        service
+            .set_capacity_policy(&input, "admin-1")
+            .await
+            .expect("the capacity cap saves");
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let state = fixture.state.clone();
+            tasks.spawn(async move {
+                let outcome = execute_endpoint(
+                    &state,
+                    ClientSurface::ChatCompletions,
+                    chat_body(false),
+                    HeaderMap::new(),
+                    None,
+                    new_proxy_request_id(),
+                )
+                .await
+                .expect("a capped request routes");
+                let EndpointExecution::Finite(execution, _) = outcome else {
+                    panic!("the fixture made a finite request");
+                };
+                complete(*execution).await;
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            joined.expect("a request task completes");
+        }
+        let metrics = fixture
+            .capacity
+            .metrics()
+            .into_iter()
+            .find(|metrics| metrics.key == key)
+            .unwrap_or_else(|| panic!("the {kind:?} key has metrics"));
+        assert!(
+            upstream.max_active() <= 2,
+            "the upstream never sees more than the configured cap for {kind:?}: {}",
+            upstream.max_active()
+        );
+        assert_eq!(
+            upstream.max_active(),
+            2,
+            "the sustained load reaches the configured cap for {kind:?}"
+        );
+        assert_eq!(upstream.requests(), 16);
+        assert_eq!(metrics.max_observed, 2, "observed max for {kind:?}");
+        assert_eq!(metrics.active, 0);
+        assert_eq!(metrics.queued, 0);
+        assert_eq!(metrics.overflow_count, 0);
+        assert!(
+            metrics.wait_count() > 0,
+            "queued requests waited on {kind:?}"
+        );
+        fixture.database.close().await.expect("database closes");
+    }
+}
+
+fn duration_percentile(sorted: &[Duration], fraction: f64) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+    sorted[index]
+}
+
+async fn measure_loopback(
+    state: &InferenceState,
+    requests: usize,
+) -> (Duration, Duration, Duration) {
+    let mut samples = Vec::with_capacity(requests);
+    for _ in 0..requests {
+        let started = Instant::now();
+        let outcome = execute_endpoint(
+            state,
+            ClientSurface::ChatCompletions,
+            chat_body(false),
+            HeaderMap::new(),
+            None,
+            new_proxy_request_id(),
+        )
+        .await
+        .expect("a loopback request routes");
+        let EndpointExecution::Finite(execution, _) = outcome else {
+            panic!("the loopback fixture made a finite request");
+        };
+        complete(*execution).await;
+        samples.push(started.elapsed());
+    }
+    samples.sort();
+    let p50 = duration_percentile(&samples, 0.50);
+    let p95 = duration_percentile(&samples, 0.95);
+    let total: Duration = samples.iter().sum();
+    let mean = total / u32::try_from(samples.len()).unwrap_or(1);
+    (p50, p95, mean)
+}
+
+#[tokio::test]
+#[ignore = "operational loopback timing run; use --ignored --nocapture"]
+async fn loopback_capacity_hot_path_cost_against_the_baseline() {
+    const REQUESTS: usize = 200;
+    let upstream = SlowUpstream::start(chat_completion_body(), Duration::ZERO);
+
+    let mut baseline = build_fixture(&upstream.base_url()).await;
+    let service = RoutingPolicyService::new(baseline.database.clone());
+    attach(&mut baseline, service);
+    let (baseline_p50, baseline_p95, baseline_mean) =
+        measure_loopback(&baseline.state, REQUESTS).await;
+    baseline.database.close().await.expect("database closes");
+
+    let mut capped = build_fixture(&upstream.base_url()).await;
+    let service = RoutingPolicyService::new(capped.database.clone());
+    attach(&mut capped, service.clone());
+    let (input, key) = capacity_input(CapacityKeyKind::Provider);
+    service
+        .set_capacity_policy(&input, "admin-1")
+        .await
+        .expect("the capacity cap saves");
+    let (capped_p50, capped_p95, capped_mean) = measure_loopback(&capped.state, REQUESTS).await;
+    let metrics = capped
+        .capacity
+        .metrics()
+        .into_iter()
+        .find(|metrics| metrics.key == key)
+        .expect("the provider key has metrics");
+    assert_eq!(metrics.max_observed, 1);
+    assert_eq!(metrics.active, 0);
+    assert_eq!(metrics.queued, 0);
+    println!(
+        "capacity loopback hot-path N={REQUESTS} (warm, serial): baseline empty-capacity p50={baseline_p50:?} p95={baseline_p95:?} mean={baseline_mean:?}; provider-cap p50={capped_p50:?} p95={capped_p95:?} mean={capped_mean:?}"
+    );
+    capped.database.close().await.expect("database closes");
 }

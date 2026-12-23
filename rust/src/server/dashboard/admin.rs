@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
     Extension, Form,
@@ -263,6 +263,28 @@ pub(in crate::server) struct RoutingMetadataRemoveForm {
     csrf: String,
 }
 
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingCapacityForm {
+    key_kind: String,
+    provider: Option<String>,
+    model: Option<String>,
+    account: Option<String>,
+    max_concurrent: String,
+    queue_depth: String,
+    wait_budget_ms: String,
+    enabled: Option<String>,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingCapacityRemoveForm {
+    key_kind: String,
+    provider: Option<String>,
+    model: Option<String>,
+    account: Option<String>,
+    csrf: String,
+}
+
 pub(super) fn csrf_valid(
     state: &AppState,
     session: &crate::web_session::Principal,
@@ -492,6 +514,20 @@ pub(in crate::server) async fn routing_policy_page(
     catalog_pairs.dedup();
     let model_policy_rows = snapshot.model_policy_rows();
     let metadata_rows = snapshot.metadata_rows();
+    let capacity_rows = snapshot.capacity_rows();
+    let identities = router.all_account_identities();
+    let accounts = identities
+        .iter()
+        .map(|identity| identity.account_name.clone())
+        .collect::<Vec<_>>();
+    let mut known_providers = catalog_pairs
+        .iter()
+        .map(|(_, provider_id)| provider_id.clone())
+        .collect::<BTreeSet<_>>();
+    for identity in &identities {
+        known_providers.insert(identity.provider_id.clone());
+    }
+    let known_providers = known_providers.into_iter().collect::<Vec<_>>();
     // Stored rows render beside the effective upstream fact they depart from.
     // A row whose pair is not in the catalog has no entry here and renders as
     // orphaned rather than as an invented value.
@@ -507,7 +543,10 @@ pub(in crate::server) async fn routing_policy_page(
         snapshot.exposure_mode(),
         &model_policy_rows,
         &metadata_rows,
+        &capacity_rows,
         &catalog_pairs,
+        &accounts,
+        &known_providers,
         &effective_limits,
         &audit,
         &csrf,
@@ -666,6 +705,89 @@ pub(in crate::server) async fn remove_routing_metadata(
         Ok(_) => mutation_redirect("/routing/policy"),
         Err(error) => mutation_error(error, "Could not revert the model metadata."),
     }
+}
+
+pub(in crate::server) async fn set_routing_capacity(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingCapacityForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Some(key_kind) = crate::db::routing_policy::CapacityKeyKind::parse(&form.key_kind) else {
+        return bad_request("Invalid capacity key kind.");
+    };
+    let max_concurrent =
+        match parse_capacity_integer(&form.max_concurrent, "Max concurrency must be an integer.") {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        };
+    let queue_depth =
+        match parse_capacity_integer(&form.queue_depth, "Queue depth must be an integer.") {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        };
+    let wait_budget_ms =
+        match parse_capacity_integer(&form.wait_budget_ms, "Wait budget must be an integer.") {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        };
+    let input = crate::routing_policy::CapacityPolicyInput {
+        key_kind,
+        provider_id: form.provider,
+        model_id: form.model,
+        account_name: form.account,
+        max_concurrent,
+        queue_depth,
+        wait_budget_ms,
+        enabled: form.enabled.as_deref() == Some("1"),
+    };
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .set_capacity_policy(&input, &session.user_id)
+        .await
+    {
+        Ok(()) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not save the capacity override."),
+    }
+}
+
+pub(in crate::server) async fn remove_routing_capacity(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingCapacityRemoveForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Some(key_kind) = crate::db::routing_policy::CapacityKeyKind::parse(&form.key_kind) else {
+        return bad_request("Invalid capacity key kind.");
+    };
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .remove_capacity_policy(
+            key_kind,
+            form.provider.as_deref(),
+            form.model.as_deref(),
+            form.account.as_deref(),
+            &session.user_id,
+        )
+        .await
+    {
+        Ok(_) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not revert the capacity override."),
+    }
+}
+
+fn parse_capacity_integer(value: &str, message: &'static str) -> Result<i64, &'static str> {
+    value.trim().parse::<i64>().map_err(|_| message)
 }
 
 fn parse_optional_token_limit(value: Option<&str>) -> Result<Option<u64>, &'static str> {

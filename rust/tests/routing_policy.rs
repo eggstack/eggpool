@@ -10,9 +10,9 @@ use eggpool::{
     coordinator::EndpointError,
     db::{
         Database, DatabaseConfig, MigrationRunner,
-        routing_policy::{ExposureMode, MetadataOverride},
+        routing_policy::{CapacityKey, CapacityKeyKind, ExposureMode, MetadataOverride},
     },
-    routing_policy::{RoutingPolicyError, RoutingPolicyService},
+    routing_policy::{CapacityPolicyInput, RoutingPolicyError, RoutingPolicyService},
 };
 
 fn temporary_database_path(label: &str) -> PathBuf {
@@ -529,5 +529,470 @@ async fn concurrent_readers_observe_one_complete_snapshot() {
             Some(512)
         );
     }
+    let _ = std::fs::remove_file(path);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capacity_input(
+    key_kind: CapacityKeyKind,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    account_name: Option<&str>,
+    max_concurrent: i64,
+    queue_depth: i64,
+    wait_budget_ms: i64,
+    enabled: bool,
+) -> CapacityPolicyInput {
+    CapacityPolicyInput {
+        key_kind,
+        provider_id: provider_id.map(str::to_owned),
+        model_id: model_id.map(str::to_owned),
+        account_name: account_name.map(str::to_owned),
+        max_concurrent,
+        queue_depth,
+        wait_budget_ms,
+        enabled,
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_policy_create_edit_disable_and_revert_are_audited() {
+    let (database, path) = migrated_database("capacity-crud").await;
+    let service = RoutingPolicyService::new(database.clone());
+    let provider = capacity_input(
+        CapacityKeyKind::Provider,
+        Some("provider-a"),
+        None,
+        None,
+        2,
+        1,
+        100,
+        true,
+    );
+    service
+        .set_capacity_policy(&provider, "admin-1")
+        .await
+        .expect("capacity creates");
+    let snapshot = service.snapshot().await.expect("snapshot loads");
+    assert_eq!(snapshot.revision(), 2, "one trigger bump per mutation");
+    assert_eq!(snapshot.capacity_rows().len(), 1);
+    let permits = snapshot.capacity_permits("provider-a", "model-a", "account-a");
+    assert_eq!(permits.len(), 1);
+    assert_eq!(permits[0].key, CapacityKey::Provider("provider-a".into()));
+    assert_eq!(permits[0].max_concurrent, 2);
+    assert_eq!(permits[0].queue_depth, 1);
+    assert_eq!(permits[0].wait_budget_ms, 100);
+
+    let edited = capacity_input(
+        CapacityKeyKind::Provider,
+        Some("provider-a"),
+        None,
+        None,
+        4,
+        2,
+        250,
+        false,
+    );
+    service
+        .set_capacity_policy(&edited, "admin-2")
+        .await
+        .expect("capacity edit saves");
+    let snapshot = service.snapshot().await.expect("snapshot reloads");
+    assert_eq!(snapshot.revision(), 3);
+    let rows = snapshot.capacity_rows();
+    assert_eq!(
+        rows.len(),
+        1,
+        "editing the same canonical key replaces the row"
+    );
+    assert_eq!(rows[0].max_concurrent, 4);
+    assert_eq!(rows[0].queue_depth, 2);
+    assert_eq!(rows[0].wait_budget_ms, 250);
+    assert!(!rows[0].enabled);
+    assert_eq!(rows[0].updated_by.as_deref(), Some("admin-2"));
+    assert!(
+        snapshot
+            .capacity_permits("provider-a", "model-a", "account-a")
+            .is_empty(),
+        "a disabled row contributes no permit"
+    );
+
+    let model = capacity_input(
+        CapacityKeyKind::ProviderModel,
+        Some("provider-a"),
+        Some("model-a"),
+        None,
+        2,
+        1,
+        200,
+        true,
+    );
+    service
+        .set_capacity_policy(&model, "admin-1")
+        .await
+        .expect("provider-model capacity saves");
+    let account = capacity_input(
+        CapacityKeyKind::Account,
+        None,
+        None,
+        Some("account-a"),
+        3,
+        2,
+        300,
+        true,
+    );
+    service
+        .set_capacity_policy(&account, "admin-1")
+        .await
+        .expect("account capacity saves");
+    let snapshot = service.snapshot().await.expect("snapshot reloads");
+    assert_eq!(snapshot.capacity_rows().len(), 3);
+    let permits = snapshot.capacity_permits("provider-a", "model-a", "account-a");
+    assert_eq!(
+        permits
+            .iter()
+            .map(|permit| permit.key.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            CapacityKey::ProviderModel {
+                provider_id: "provider-a".into(),
+                model_id: "model-a".into(),
+            },
+            CapacityKey::Account("account-a".into()),
+        ],
+        "a disabled provider row no longer contributes"
+    );
+    assert_eq!(
+        permits
+            .iter()
+            .map(|permit| permit.max_concurrent)
+            .collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+
+    assert!(
+        service
+            .remove_capacity_policy(
+                CapacityKeyKind::Account,
+                None,
+                None,
+                Some("account-a"),
+                "admin-3",
+            )
+            .await
+            .expect("account revert")
+    );
+    assert!(
+        !service
+            .remove_capacity_policy(
+                CapacityKeyKind::Account,
+                None,
+                None,
+                Some("account-a"),
+                "admin-3",
+            )
+            .await
+            .expect("a missing row is a no-op")
+    );
+    let snapshot = service.snapshot().await.expect("snapshot reloads");
+    assert_eq!(snapshot.revision(), 6);
+    assert_eq!(snapshot.capacity_rows().len(), 2);
+
+    let audit = service.recent_audit(50).await.expect("audit loads");
+    assert_eq!(audit.len(), 5, "the no-op delete writes no audit row");
+    assert_eq!(audit[0].action, "revert_capacity_policy");
+    assert_eq!(audit[0].target_kind, "account");
+    assert_eq!(audit[0].target_id, "account:account-a");
+    assert_eq!(audit[1].action, "set_capacity_policy");
+    assert_eq!(audit[1].target_kind, "account");
+    assert_eq!(
+        audit[1].detail.as_deref(),
+        Some("max_concurrent=3;queue_depth=2;wait_budget_ms=300;enabled=true")
+    );
+    assert_eq!(audit[2].action, "set_capacity_policy");
+    assert_eq!(audit[2].target_kind, "provider_model");
+    assert_eq!(audit[2].target_id, "provider_model:provider-a:model-a");
+    assert_eq!(audit[3].action, "set_capacity_policy");
+    assert_eq!(audit[3].actor_id, "admin-2");
+    assert_eq!(audit[3].target_id, "provider:provider-a");
+    assert_eq!(
+        audit[3].detail.as_deref(),
+        Some("max_concurrent=4;queue_depth=2;wait_budget_ms=250;enabled=false")
+    );
+    assert_eq!(audit[4].actor_id, "admin-1");
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_input_validation_rejects_before_writing() {
+    let (database, path) = migrated_database("capacity-validation").await;
+    let service = RoutingPolicyService::new(database.clone());
+    let invalids = [
+        capacity_input(CapacityKeyKind::Provider, None, None, None, 1, 1, 1, true),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some("provider-a"),
+            Some("model-a"),
+            None,
+            1,
+            1,
+            1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::ProviderModel,
+            Some("provider-a"),
+            None,
+            None,
+            1,
+            1,
+            1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::ProviderModel,
+            Some("provider-a"),
+            Some("model-a"),
+            Some("account-a"),
+            1,
+            1,
+            1,
+            true,
+        ),
+        capacity_input(CapacityKeyKind::Account, None, None, None, 1, 1, 1, true),
+        capacity_input(
+            CapacityKeyKind::Account,
+            Some("provider-a"),
+            None,
+            Some("account-a"),
+            1,
+            1,
+            1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some("provider-a"),
+            None,
+            None,
+            -1,
+            1,
+            1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some("provider-a"),
+            None,
+            None,
+            100_001,
+            1,
+            1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some("provider-a"),
+            None,
+            None,
+            1,
+            -1,
+            1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some("provider-a"),
+            None,
+            None,
+            1,
+            1_025,
+            1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some("provider-a"),
+            None,
+            None,
+            1,
+            1,
+            -1,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some("provider-a"),
+            None,
+            None,
+            1,
+            1,
+            60_001,
+            true,
+        ),
+        capacity_input(
+            CapacityKeyKind::Provider,
+            Some(" "),
+            None,
+            None,
+            1,
+            1,
+            1,
+            true,
+        ),
+    ];
+    for input in invalids {
+        assert!(
+            matches!(
+                service.set_capacity_policy(&input, "admin-1").await,
+                Err(RoutingPolicyError::InvalidInput(_))
+            ),
+            "input must be rejected: {input:?}"
+        );
+    }
+    assert!(
+        service
+            .set_capacity_policy(
+                &capacity_input(
+                    CapacityKeyKind::Provider,
+                    Some("provider-a"),
+                    None,
+                    None,
+                    1,
+                    1,
+                    1,
+                    true,
+                ),
+                " ",
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .remove_capacity_policy(CapacityKeyKind::Account, None, None, None, "admin-1")
+            .await
+            .is_err()
+    );
+    let snapshot = service.snapshot().await.expect("snapshot loads");
+    assert_eq!(snapshot.revision(), 1);
+    assert!(snapshot.capacity_rows().is_empty());
+    let audit = service.recent_audit(10).await.expect("audit loads");
+    assert!(audit.is_empty());
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn capacity_policy_migration_upgrades_a_populated_v77_database() {
+    let path = temporary_database_path("capacity-v77");
+    let database = Database::open(DatabaseConfig {
+        path: path.to_string_lossy().into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    let through_77 = MigrationRunner::migrations()
+        .iter()
+        .take(77)
+        .map(|migration| (migration.version as i64, migration.name, migration.sql))
+        .collect::<Vec<_>>();
+    assert_eq!(through_77.len(), 77);
+
+    database
+        .with_transaction(move |connection| {
+            connection.execute_batch(
+                "CREATE TABLE _migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )",
+            )?;
+            for (version, name, sql) in through_77 {
+                connection.execute_batch(sql)?;
+                connection.execute(
+                    "INSERT INTO _migrations (version, name) VALUES (?1, ?2)",
+                    (version, name),
+                )?;
+            }
+            connection.execute(
+                "UPDATE routing_policy_state SET revision = 7, exposure_mode = 'separate' \
+                 WHERE singleton = 1",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO provider_model_policy (provider_id, model_id, enabled) \
+                 VALUES ('provider-a', 'model-a', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("a populated v77 database is created");
+
+    let state = MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("the capacity migration applies");
+    assert_eq!(
+        state.applied_this_run,
+        vec![78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90]
+    );
+    let preserved = database
+        .call(|connection| {
+            let (revision, mode): (i64, String) = connection.query_row(
+                "SELECT revision, exposure_mode FROM routing_policy_state WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let enabled: bool = connection.query_row(
+                "SELECT enabled FROM provider_model_policy \
+                 WHERE provider_id = 'provider-a' AND model_id = 'model-a'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((revision, mode, enabled))
+        })
+        .await
+        .expect("existing routing policy survives the upgrade");
+    assert_eq!(
+        preserved,
+        (8, "separate".into(), false),
+        "the pre-existing policy row and its trigger bump survive the upgrade"
+    );
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO capacity_policy \
+                 (key_kind, provider_id, max_concurrent, queue_depth, wait_budget_ms, enabled) \
+                 VALUES ('provider', 'provider-a', 2, 1, 100, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("a capacity row inserts after the upgrade");
+    assert_eq!(
+        revision(&database).await,
+        9,
+        "the capacity insert trigger advances the revision"
+    );
+    database
+        .call(|connection| {
+            connection.execute(
+                "DELETE FROM capacity_policy \
+                 WHERE key_kind = 'provider' AND provider_id = 'provider-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the capacity row deletes");
+    assert_eq!(
+        revision(&database).await,
+        10,
+        "the capacity delete trigger advances the revision"
+    );
+    database.close().await.expect("database closes");
     let _ = std::fs::remove_file(path);
 }

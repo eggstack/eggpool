@@ -220,8 +220,58 @@ pub(in crate::server::dashboard) fn render_runtime_page(
         metric(&["metrics", "total_flushed"]),
         metric(&["metrics", "total_dropped"]),
     );
+    let capacity_rows = match diag.get("capacity").and_then(Value::as_array) {
+        Some(rows) if !rows.is_empty() => {
+            let body = rows
+                .iter()
+                .map(|row| {
+                    let text = |field: &str| {
+                        row.get(field)
+                            .and_then(Value::as_u64)
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "0".to_owned())
+                    };
+                    let waits = row
+                        .get("wait_buckets")
+                        .and_then(Value::as_array)
+                        .map(|buckets| {
+                            buckets
+                                .iter()
+                                .map(|value| value.as_u64().unwrap_or(0).to_string())
+                                .collect::<Vec<_>>()
+                                .join(" / ")
+                        })
+                        .unwrap_or_else(|| "0 / 0 / 0 / 0".to_owned());
+                    format!(
+                        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{waits}</td><td>{}</td></tr>",
+                        html_escape(
+                            row.get("key_kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                        ),
+                        html_escape(
+                            row.get("key")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                        ),
+                        text("active"),
+                        text("max_observed"),
+                        text("queued"),
+                        text("overflow_count"),
+                    )
+                })
+                .collect::<String>();
+            format!(
+                "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Routing capacity\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Key kind</th><th>Key</th><th>Active</th><th>Max observed</th><th>Queued</th><th>Wait buckets (≤10ms / ≤100ms / ≤1s / &gt;1s)</th><th>Overflow</th></tr></thead><tbody>{body}</tbody></table></div>"
+            )
+        }
+        _ => "<p class=\"empty\">No capacity activity recorded.</p>".to_owned(),
+    };
+    let capacity_panel = format!(
+        "<section class=\"panel\"><h3>Routing capacity</h3><p class=\"sub\">Live counts and bounded queue metrics per capacity key; wait buckets are inclusive 10ms, 100ms, 1s, then over 1s.</p>{capacity_rows}</section>"
+    );
     format!(
-        "<h2>Runtime</h2><p class=\"sub\">Process-level diagnostics for the running EggPool instance.</p>{server_cards}{memory_cards}<section class=\"panel\"><h3>Background tasks</h3>{task_rows}</section>{database_cards}{retention_cards}{routing_cards}{network_cards}{transcoding_panel}{runtime_snapshot}{reload_cards}<section class=\"panel\"><h3>Health states</h3><p class=\"empty\">No health state data.</p></section>",
+        "<h2>Runtime</h2><p class=\"sub\">Process-level diagnostics for the running EggPool instance.</p>{server_cards}{memory_cards}<section class=\"panel\"><h3>Background tasks</h3>{task_rows}</section>{database_cards}{retention_cards}{routing_cards}{network_cards}{transcoding_panel}{capacity_panel}{runtime_snapshot}{reload_cards}<section class=\"panel\"><h3>Health states</h3><p class=\"empty\">No health state data.</p></section>",
     )
 }
 

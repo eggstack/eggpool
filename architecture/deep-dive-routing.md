@@ -54,9 +54,9 @@ configuration baseline and then the upstream catalog fact, so reverting is a
 row delete rather than a sentinel value.
 
 Precedence is policy row, then configuration, then the upstream catalog entry.
-The overlay currently carries the exposure mode, per-provider-model
-enablement, and metadata overrides. It deliberately has no rank, window, or
-capacity column: those arrive in later milestones.
+The overlay carries the exposure mode, per-provider-model enablement,
+metadata overrides, and the v90 capacity overrides. It has no rank or window
+column: those remain with the blocked M002 plan.
 
 Every mutating table carries insert, update, and delete triggers that advance a
 singleton revision. Admission calls `RoutingPolicyService::snapshot()`, which
@@ -91,6 +91,64 @@ value is an ordinary committed mutation, so it is audited and advances the
 revision. The metadata table shows every stored field beside the effective
 upstream value and the source tag that value came from, and reports a row the
 catalog does not know as `orphaned` rather than inventing a fact.
+
+## Capacity caps and overflow
+
+`rust/src/db/routing_policy.rs` owns the v90 `capacity_policy` rows, added by
+`0090_capacity_policy.sql` with PostgreSQL pairing `091_capacity_policy.sql`.
+A row is keyed by one of three kinds — `provider`, `provider_model`, or
+`account` — with the target columns constrained by the kind, `max_concurrent`
+bounded 0–100000, `queue_depth` bounded 0–1024, `wait_budget_ms` bounded
+0–60000, and `enabled`. Insert, update, and delete triggers advance the same
+`routing_policy_state` revision the rest of the overlay uses, so a cap edit
+invalidates the cached request snapshot exactly like any other policy edit.
+Absence means uncapped; a disabled row or `max_concurrent = 0` contributes no
+permit; a more specific key never widens a broader one.
+
+`RoutingPolicySnapshot::capacity_permits(provider, model, account)` resolves
+every applicable key for one candidate in canonical order `provider` <
+`provider_model` < `account`. Every applicable key intersects: a candidate
+must acquire all of them or none.
+
+`rust/src/routing/capacity.rs` owns the process-owned `CapacityRegistry`,
+constructed once on `ProcessRuntime` and attached to the router, so every
+generation handle shares the same active counts, FIFO queues, and metrics.
+Acquire is synchronous and non-blocking inside the existing selection lock:
+for one candidate it either returns a `CapacityLease` holding every key, a
+`CapacityWait` naming the blocked key and the minimum wait budget across the
+keys, or an immediate `CapacityOverflow { key, queue_full }` when a key has
+zero budget, zero queue depth, or a full queue. A request that queues or
+overflows acquires no permit and no claim. The waiter is returned to the
+coordinator and awaited outside the selection lock and outside any claim;
+promotion reserves the active counts before notifying it, so a timed-out or
+cancelled waiter releases only its own grant and leaves no queue entry.
+Release is idempotent — an atomic flag with a drop backstop — and rides the
+claim lifecycle: `rollback_claim`, `release_active_claim`, and `release_all`
+release the lease, while `convert_claim_after_durable_publication` keeps it
+until finalization releases it.
+
+`rust/src/coordinator/finite.rs` and
+`rust/src/coordinator/streaming/coordinator.rs` handle
+`SelectionOutcome::Queued(wait)` by calling
+`RoutingRouter::resolve_capacity_wait` and reselecting with the excluded
+account; a wait timeout returns the same exclusion. A granted wait calls
+`select_and_claim_for_account_with_capacity` for the granted account without
+taking a second permit. Priority tiers are tried highest first: within one
+tier a retained wait is returned before descending, a later same-tier
+admission cancels the earlier wait, and only overflow exclusions
+(`capacity_exhausted`, `capacity_queue_full`) let the loop continue within
+the tier and descend after that tier has no capacity.
+
+The operator surface is one capacity section on `/routing/policy`, with
+`/admin/routing/capacity` and `/admin/routing/capacity/remove` mutations that
+are admin-scoped, CSRF-protected, and audited like the rest of the overlay.
+Each row shows the upstream fact (provider in catalog, pair in catalog,
+account registered) and its state (`Enabled`, `Disabled`, or `Disabled (zero
+cap)`). `ProxyStatusSnapshot::capacity` and `eggpool runtime-status --json`
+report bounded `CapacityStatusSummary` entries (at most 256 keys): key kind
+and canonical key, active, `max_observed`, queued, wait buckets (≤10 ms,
+≤100 ms, ≤1 s, >1 s), and overflow count. The registry is process-owned: no
+cross-process coordination and no adaptive capping exist.
 
 ## Eligibility gates
 
@@ -263,8 +321,8 @@ reset on restart; in multi mode their state is shared in PostgreSQL across
 nodes. Neither rate enters candidate scoring or changes account health/backoff. None of
 these member-level gates enters candidate scoring or changes account health or
 backoff. They provide no per-model downstream tier; upstream provider capacity
-is separate and remains an unimplemented milestone (`routing-policy-capacity
-M003`).
+is a separate, process-owned layer (`routing-policy-capacity M003`) that
+admits or overflows an actual provider attempt and is not a rate ceiling.
 
 ## Shared hard quota in multi mode
 
@@ -309,6 +367,9 @@ shared reservation through the claim lifecycle.
 ```bash
 cargo test --manifest-path rust/Cargo.toml --test routing_domain -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test routing_claims -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test routing_capacity -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test routing_policy -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test routing_policy_enforcement -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test backoff_policy_adoption -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test quota -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test model_router -- --test-threads=1

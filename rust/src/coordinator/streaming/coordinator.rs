@@ -20,7 +20,7 @@ const MAX_CLIENT_ERROR_BYTES: usize = 512;
 use crate::{
     accounts::CredentialStore,
     config::ProviderConfig,
-    routing::{RoutingRouter, SelectionClaim},
+    routing::{CapacityWaitResolution, RoutingRouter, SelectionClaim, SelectionOutcome},
     wire::ir::{CanonicalUsage, ClientSurface},
     wire::{ConfiguredWireProfile, WireRuntime, WireRuntimeContext, WireSurface},
 };
@@ -261,14 +261,31 @@ impl StreamingCoordinator {
         let request_bytes = request.raw_body.len();
 
         loop {
-            let claim = if let Some(account_name) = preferred_account.as_deref() {
-                self.router
-                    .select_and_claim_for_account(&request.routing_facts, account_name)
-                    .await?
-            } else {
-                self.router
-                    .select_and_claim(&request.routing_facts, &excluded_accounts)
-                    .await?
+            let claim = loop {
+                let outcome = if let Some(account_name) = preferred_account.as_deref() {
+                    self.router
+                        .select_and_claim_for_account_outcome(&request.routing_facts, account_name)
+                        .await?
+                } else {
+                    self.router
+                        .select_and_claim_outcome(&request.routing_facts, &excluded_accounts)
+                        .await?
+                };
+                match outcome {
+                    SelectionOutcome::Claimed(claim) => break Some(claim),
+                    SelectionOutcome::NoCandidate => break None,
+                    SelectionOutcome::Queued(wait) => match self
+                        .router
+                        .resolve_capacity_wait(&request.routing_facts, wait)
+                        .await?
+                    {
+                        CapacityWaitResolution::Claimed(claim) => break Some(*claim),
+                        CapacityWaitResolution::Excluded { account_name } => {
+                            excluded_accounts.insert(account_name);
+                            preferred_account = None;
+                        }
+                    },
+                }
             };
             let Some(claim) = claim else {
                 if let (Some(identity), Some(last)) = (last_identity.clone(), last_upstream.clone())

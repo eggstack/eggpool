@@ -406,10 +406,11 @@ after five seconds. PostgreSQL never falls back to SQLite and never creates a
 SQLite file. Migrations run at startup or with `eggpool migrate` under a
 PostgreSQL advisory lock. The frozen v87 baseline remains the PostgreSQL
 foundation; PostgreSQL-only v88 coordination tables, paired v89 security-event
-CHECK migration, and paired PostgreSQL v90 payment-replay migration apply over
-it. SQLite migration `0089_payment_replay_account_scope.sql` advances the
-logical schema manifest to v89; PostgreSQL `090` is numbered independently and
-does not create a SQLite or logical schema v90. The migrator validates embedded
+CHECK migration, paired PostgreSQL v90 payment-replay migration, and paired
+PostgreSQL v91 capacity-policy migration apply over it. SQLite migration
+`0090_capacity_policy.sql` advances the logical schema manifest to v90;
+PostgreSQL `091` is numbered independently and does not create a SQLite or
+logical schema v91. The migrator validates embedded
 checksums and refuses unknown/newer applied versions or migration-name
 mismatches, so a node does not serve against an unsupported schema. There is no
 automatic SQLite import or dual write, so switching backends starts from an
@@ -473,14 +474,12 @@ Multi mode moves selected controls to fleet-wide PostgreSQL coordination:
   refresh is forced when 30 seconds have elapsed; a failed refresh refuses the
   admission rather than routing on stale state.
 
-The shared capacity-permit implementation is lease-backed. During a
-PostgreSQL partition, a node may still drain already-admitted streams as
-replacement permits become available after expiry, so overlap is bounded
-rather than impossible. This port currently has no production
-provider/account/model-cap caller. The coordination layer carries no strict
-monetary or authorization state; those continue through their existing
-transactional persistence paths. Multi mode does not change runtime transport
-behavior.
+The shared capacity-permit implementation in `coordination/` is lease-backed
+and remains a latent port with no production caller; multi mode does not
+change runtime transport behavior. The production capacity caps this release
+ships are process-owned and described under "Concurrency caps and overflow"
+below. The coordination layer carries no strict monetary or authorization
+state; those continue through their existing transactional persistence paths.
 
 PostgreSQL is a shared availability dependency. Use a highly available database
 and operator-managed backups/PITR. Apply the binary's schema before routing
@@ -493,6 +492,46 @@ node lease expires after 30 seconds of database time.
 The PostgreSQL coordination checks in the runtime test suite use
 `EGGPOOL_TEST_POSTGRES_URL`; without it the fixture-backed cases return without
 connecting.
+
+### Concurrency caps and overflow
+
+Operators can cap concurrent upstream work for one provider, one
+provider-model pair, or one account on the routing policy page
+(`/routing/policy`, backed by `/admin/routing/capacity`). Each cap row
+carries `max_concurrent`, a bounded `queue_depth`, a `wait_budget_ms`, and
+an `enabled` flag; the admin form shows the upstream fact beside the row
+(provider in catalog, pair in catalog, account registered) and labels a
+disabled row or a zero cap as disabled. Every applicable key of a candidate
+intersects, an absent row inherits uncapped, and a more specific key never
+widens a broader one.
+
+The admission path acquires every applicable permit synchronously with the
+selection claim in one canonical order (provider, provider-model, account),
+all-or-nothing: a request that cannot acquire every key acquires no
+permit. A request that meets a full cap holds no claim and no selection
+lock while it waits; it waits outside both for at most the smallest
+`wait_budget_ms` across its keys. A zero wait budget, a zero queue depth, or
+a full queue overflows immediately: the blocked account is excluded for that
+attempt with `capacity_exhausted` or `capacity_queue_full`, and the
+coordinator selects another eligible candidate. Priority is tried highest
+first; a rank descends only after that rank has no capacity to admit or
+queue. A wait-budget expiry excludes the waiting account and reselects; a
+cancelled or disconnected waiter leaves no permit and no queue entry.
+
+A queued request holds its generation lease while it waits, so the wait adds
+at most `wait_budget_ms` to that generation's retirement; the capacity
+registry is process-owned and shared across generation swaps, so waiters
+drain under the cap they admitted with.
+
+`GET /api/status` and `eggpool runtime-status --json` report, per configured
+key, active permits, the observed maximum against the cap, queued waiters,
+the wait distribution (≤10 ms, ≤100 ms, ≤1 s, and >1 s), and the overflow
+count.
+
+Capacity caps are process-owned and are not shared across processes or
+nodes; they bound one serving process and are not a deployment-wide limit.
+No cross-process coordination and no adaptive cap learning exists in this
+release.
 
 ## Public site
 
@@ -1255,8 +1294,9 @@ already used by budget holds; a declared ceiling without that proof is refused.
 All three ceiling refusals return HTTP 429. The minute and second buckets reset
 on process restart; concurrency uses durable reservations. These are admission
 decisions, not provider-capacity tiers: refusals do not mark a provider
-unhealthy. There is no per-model downstream tier; upstream provider capacity is
-separate and remains unimplemented (`routing-policy-capacity M003`).
+unhealthy. There is no per-model downstream tier; upstream provider capacity is a
+separate, process-owned concurrency layer (see "Concurrency caps and
+overflow") and is not a rate ceiling.
 
 ### Operator-public member default rate tier
 

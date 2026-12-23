@@ -23,6 +23,9 @@ use crate::{
 };
 
 use super::{
+    capacity::{
+        CapacityAcquire, CapacityLease, CapacityRegistry, CapacityWait, CapacityWaitOutcome,
+    },
     claim::{self, ClaimError, SelectionClaim},
     eligibility::{
         self, EligibilityPolicy, FairnessMode, FairnessScope, LocalQuotaMode, RoutingCandidate,
@@ -62,6 +65,20 @@ impl PolicyBackoff {
     }
 }
 type RecoveryCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// One granted lease matches a candidate only when it carries exactly the
+/// canonical permit keys that candidate resolves to.
+fn lease_matches_permits(
+    lease: &CapacityLease,
+    permits: &[crate::routing_policy::CapacityPermitPolicy],
+) -> bool {
+    lease.keys().len() == permits.len()
+        && lease
+            .keys()
+            .iter()
+            .zip(permits)
+            .all(|(key, permit)| key == &permit.key)
+}
 
 /// Non-persistent trace value passed to M7 for durable routing-decision
 /// publication. Accepted traces are immutable claim snapshots; no request
@@ -138,6 +155,7 @@ struct RoutingState {
     personal_bindings: crate::personal_upstream::PersonalUpstreamSnapshot,
     visibility: Option<Arc<super::visibility::SharedVisibility>>,
     shared_quota: Option<Arc<SharedCoordination>>,
+    capacity: Option<CapacityRegistry>,
 }
 
 /// Owns the in-memory routing state for one migration generation.
@@ -145,6 +163,24 @@ struct RoutingState {
 pub struct RoutingRouter {
     state: Arc<RoutingState>,
     selection_lock: Arc<AsyncMutex<()>>,
+}
+
+/// One selection transaction outcome. A queued waiter holds no claim and no
+/// selection lock; the coordinator waits outside both and re-enters selection.
+#[derive(Debug)]
+pub enum SelectionOutcome {
+    Claimed(SelectionClaim),
+    NoCandidate,
+    Queued(CapacityWait),
+}
+
+/// The result of waiting for one queued capacity grant outside the selection
+/// lock: either a claim for the granted account or an instruction to exclude
+/// that account for the rest of this request.
+#[derive(Debug)]
+pub enum CapacityWaitResolution {
+    Claimed(Box<SelectionClaim>),
+    Excluded { account_name: String },
 }
 
 impl std::fmt::Debug for RoutingRouter {
@@ -201,9 +237,19 @@ impl RoutingRouter {
                 personal_bindings: crate::personal_upstream::PersonalUpstreamSnapshot::default(),
                 visibility: None,
                 shared_quota: None,
+                capacity: None,
             }),
             selection_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    pub fn with_capacity_registry(mut self, registry: CapacityRegistry) -> Self {
+        Arc::make_mut(&mut self.state).capacity = Some(registry);
+        self
+    }
+
+    pub fn capacity_registry(&self) -> Option<CapacityRegistry> {
+        self.state.capacity.clone()
     }
 
     pub fn with_random_source(mut self, random: Arc<dyn FairnessRandom>) -> Self {
@@ -490,7 +536,27 @@ impl RoutingRouter {
         facts: &RoutingRequestFacts,
         exclude_accounts: &std::collections::BTreeSet<String>,
     ) -> Result<Option<SelectionClaim>, ClaimError> {
-        self.select_and_claim_with_preference(facts, exclude_accounts, None)
+        match self
+            .select_and_claim_with_preference(facts, exclude_accounts, None, None)
+            .await?
+        {
+            SelectionOutcome::Claimed(claim) => Ok(Some(claim)),
+            SelectionOutcome::NoCandidate => Ok(None),
+            SelectionOutcome::Queued(wait) => {
+                wait.cancel();
+                Err(ClaimError::CapacityQueued)
+            }
+        }
+    }
+
+    /// Select and return the typed outcome, including a bounded capacity
+    /// wait that carries no claim and holds no selection lock.
+    pub async fn select_and_claim_outcome(
+        &self,
+        facts: &RoutingRequestFacts,
+        exclude_accounts: &std::collections::BTreeSet<String>,
+    ) -> Result<SelectionOutcome, ClaimError> {
+        self.select_and_claim_with_preference(facts, exclude_accounts, None, None)
             .await
     }
 
@@ -502,10 +568,74 @@ impl RoutingRouter {
         facts: &RoutingRequestFacts,
         account_name: &str,
     ) -> Result<Option<SelectionClaim>, ClaimError> {
+        match self
+            .select_and_claim_for_account_outcome(facts, account_name)
+            .await?
+        {
+            SelectionOutcome::Claimed(claim) => Ok(Some(claim)),
+            SelectionOutcome::NoCandidate => Ok(None),
+            SelectionOutcome::Queued(wait) => {
+                wait.cancel();
+                Err(ClaimError::CapacityQueued)
+            }
+        }
+    }
+
+    pub async fn select_and_claim_for_account_outcome(
+        &self,
+        facts: &RoutingRequestFacts,
+        account_name: &str,
+    ) -> Result<SelectionOutcome, ClaimError> {
         self.select_and_claim_with_preference(
             facts,
             &std::collections::BTreeSet::new(),
             Some(account_name),
+            None,
+        )
+        .await
+    }
+
+    /// Wait outside the selection lock up to the admitted budget, then
+    /// re-enter selection for the granted account with the granted lease.
+    pub async fn resolve_capacity_wait(
+        &self,
+        facts: &RoutingRequestFacts,
+        wait: CapacityWait,
+    ) -> Result<CapacityWaitResolution, ClaimError> {
+        let account_name = wait.account_name().to_owned();
+        match wait.wait().await {
+            CapacityWaitOutcome::Granted(lease) => match self
+                .select_and_claim_for_account_with_capacity(facts, &account_name, lease)
+                .await?
+            {
+                SelectionOutcome::Claimed(claim) => {
+                    Ok(CapacityWaitResolution::Claimed(Box::new(claim)))
+                }
+                SelectionOutcome::NoCandidate => {
+                    Ok(CapacityWaitResolution::Excluded { account_name })
+                }
+                SelectionOutcome::Queued(extra) => {
+                    extra.cancel();
+                    Ok(CapacityWaitResolution::Excluded { account_name })
+                }
+            },
+            CapacityWaitOutcome::TimedOut => Ok(CapacityWaitResolution::Excluded { account_name }),
+        }
+    }
+
+    /// Re-enter selection for the account a capacity wait was granted for,
+    /// consuming the granted lease instead of taking a second permit.
+    pub async fn select_and_claim_for_account_with_capacity(
+        &self,
+        facts: &RoutingRequestFacts,
+        account_name: &str,
+        capacity: CapacityLease,
+    ) -> Result<SelectionOutcome, ClaimError> {
+        self.select_and_claim_with_preference(
+            facts,
+            &std::collections::BTreeSet::new(),
+            Some(account_name),
+            Some(capacity),
         )
         .await
     }
@@ -515,7 +645,8 @@ impl RoutingRouter {
         facts: &RoutingRequestFacts,
         exclude_accounts: &std::collections::BTreeSet<String>,
         preferred_account: Option<&str>,
-    ) -> Result<Option<SelectionClaim>, ClaimError> {
+        admitted_capacity: Option<CapacityLease>,
+    ) -> Result<SelectionOutcome, ClaimError> {
         self.maybe_recover_missing_support(facts, exclude_accounts);
         let _guard = self.selection_lock.lock().await;
         let active = claim::active_snapshot(&self.state.claims);
@@ -550,80 +681,163 @@ impl RoutingRouter {
             .shared_quota
             .as_ref()
             .filter(|_| self.state.policy.local_quota_mode == LocalQuotaMode::HardCap);
-        for candidate in ordered {
-            let Some(owns_probe) = self.acquire_probe(&candidate, facts) else {
-                exclusions.push(super::RoutingExclusion {
-                    account_name: candidate.account_name,
-                    reason_code: "probe_unavailable".into(),
-                });
-                continue;
-            };
-            let projected_cost = self.state.estimator.estimate_cost(
-                &candidate.account_name,
-                &facts.canonical_model_id,
-                facts.projected_tokens.max(0),
-                facts.now as f64,
-            );
-            let shared_quota = match shared_hard_cap {
-                Some(coordination) => {
-                    let Some(quota) = self
-                        .state
-                        .estimator
-                        .get_account_quota(&candidate.account_name)
-                    else {
-                        self.release_probe(&candidate.account_name);
-                        exclusions.push(super::RoutingExclusion {
-                            account_name: candidate.account_name,
-                            reason_code: "quota_exhausted".into(),
-                        });
-                        continue;
-                    };
-                    let account_id = self
-                        .state
-                        .registry
-                        .get(&candidate.account_name)
-                        .map_or(0, |identity| identity.account_id);
-                    match coordination
-                        .try_reserve_quota(
-                            account_id,
+        let mut admitted_capacity = admitted_capacity;
+        let mut pending_wait: Option<CapacityWait> = None;
+        let mut tier_start = 0;
+        while tier_start < ordered.len() {
+            let priority = ordered[tier_start].priority;
+            let mut tier_end = tier_start + 1;
+            while tier_end < ordered.len() && ordered[tier_end].priority == priority {
+                tier_end += 1;
+            }
+            for candidate in &ordered[tier_start..tier_end] {
+                let permits = facts
+                    .routing_policy
+                    .as_deref()
+                    .map_or_else(Vec::new, |policy| {
+                        policy.capacity_permits(
+                            &candidate.provider_id,
+                            &candidate.canonical_model_id,
                             &candidate.account_name,
-                            facts.projected_tokens.max(0),
-                            projected_cost,
-                            quota.weight,
-                            quota.policy,
                         )
-                        .await
-                    {
-                        Ok(Some(reservation)) => Some(reservation),
-                        Ok(None) => {
-                            self.release_probe(&candidate.account_name);
+                    });
+                if let Some(lease) = admitted_capacity.as_ref()
+                    && !lease_matches_permits(lease, &permits)
+                {
+                    // An unmatched grant belongs to a candidate the current
+                    // eligibility no longer offers; release it before
+                    // acquiring the current candidate's own permits.
+                    admitted_capacity = None;
+                }
+                let candidate_capacity = if admitted_capacity.is_some() {
+                    admitted_capacity.take()
+                } else if let Some(registry) =
+                    self.state.capacity.as_ref().filter(|_| !permits.is_empty())
+                {
+                    match registry.acquire(&candidate.account_name, &permits) {
+                        CapacityAcquire::Acquired(lease) => Some(lease),
+                        CapacityAcquire::Queued(wait) => {
+                            match pending_wait.as_mut() {
+                                Some(_) => wait.cancel(),
+                                None => pending_wait = Some(wait),
+                            }
+                            continue;
+                        }
+                        CapacityAcquire::Overflow(overflow) => {
                             exclusions.push(super::RoutingExclusion {
-                                account_name: candidate.account_name,
-                                reason_code: "quota_exhausted".into(),
+                                account_name: candidate.account_name.clone(),
+                                reason_code: if overflow.queue_full {
+                                    "capacity_queue_full".into()
+                                } else {
+                                    "capacity_exhausted".into()
+                                },
                             });
                             continue;
                         }
-                        Err(error) => {
-                            tracing::warn!(%error, "shared quota reservation failed");
+                    }
+                } else {
+                    None
+                };
+                let Some(owns_probe) = self.acquire_probe(candidate, facts) else {
+                    drop(candidate_capacity);
+                    exclusions.push(super::RoutingExclusion {
+                        account_name: candidate.account_name.clone(),
+                        reason_code: "probe_unavailable".into(),
+                    });
+                    continue;
+                };
+                let projected_cost = self.state.estimator.estimate_cost(
+                    &candidate.account_name,
+                    &facts.canonical_model_id,
+                    facts.projected_tokens.max(0),
+                    facts.now as f64,
+                );
+                let shared_quota = match shared_hard_cap {
+                    Some(coordination) => {
+                        let Some(quota) = self
+                            .state
+                            .estimator
+                            .get_account_quota(&candidate.account_name)
+                        else {
                             self.release_probe(&candidate.account_name);
-                            return Err(ClaimError::CoordinationUnavailable);
+                            drop(candidate_capacity);
+                            exclusions.push(super::RoutingExclusion {
+                                account_name: candidate.account_name.clone(),
+                                reason_code: "quota_exhausted".into(),
+                            });
+                            continue;
+                        };
+                        let account_id = self
+                            .state
+                            .registry
+                            .get(&candidate.account_name)
+                            .map_or(0, |identity| identity.account_id);
+                        match coordination
+                            .try_reserve_quota(
+                                account_id,
+                                &candidate.account_name,
+                                facts.projected_tokens.max(0),
+                                projected_cost,
+                                quota.weight,
+                                quota.policy,
+                            )
+                            .await
+                        {
+                            Ok(Some(reservation)) => Some(reservation),
+                            Ok(None) => {
+                                self.release_probe(&candidate.account_name);
+                                drop(candidate_capacity);
+                                exclusions.push(super::RoutingExclusion {
+                                    account_name: candidate.account_name.clone(),
+                                    reason_code: "quota_exhausted".into(),
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "shared quota reservation failed");
+                                self.release_probe(&candidate.account_name);
+                                drop(candidate_capacity);
+                                return Err(ClaimError::CoordinationUnavailable);
+                            }
                         }
                     }
-                }
-                None => None,
-            };
-            accepted = Some((candidate, owns_probe, projected_cost, shared_quota));
-            break;
+                    None => None,
+                };
+                accepted = Some((
+                    candidate,
+                    owns_probe,
+                    projected_cost,
+                    shared_quota,
+                    candidate_capacity,
+                ));
+                break;
+            }
+            if accepted.is_some() {
+                break;
+            }
+            if let Some(wait) = pending_wait.take() {
+                return Ok(SelectionOutcome::Queued(wait));
+            }
+            tier_start = tier_end;
         }
-        let Some((candidate, owns_probe, projected_cost, shared_quota)) = accepted else {
-            return Ok(None);
+        if let Some(wait) = pending_wait.take() {
+            wait.cancel();
+        }
+        let Some((candidate, owns_probe, projected_cost, shared_quota, candidate_capacity)) =
+            accepted
+        else {
+            return Ok(SelectionOutcome::NoCandidate);
         };
+
         let rejected_accounts = exclusions
             .iter()
             .filter(|exclusion| {
                 matches!(
                     exclusion.reason_code.as_str(),
-                    "probe_unavailable" | "quota_exhausted"
+                    "probe_unavailable"
+                        | "quota_exhausted"
+                        | "capacity_exhausted"
+                        | "capacity_queue_full"
                 )
             })
             .map(|exclusion| exclusion.account_name.as_str())
@@ -634,7 +848,7 @@ impl RoutingRouter {
             .cloned()
             .collect::<Vec<_>>();
         accepted_fairness =
-            self.accepted_fairness(accepted_fairness, &candidate, &rejected_accounts);
+            self.accepted_fairness(accepted_fairness, candidate, &rejected_accounts);
         let account_id = self
             .state
             .registry
@@ -645,7 +859,7 @@ impl RoutingRouter {
             trace_candidates,
             exclusions,
             accepted_fairness.clone(),
-            &candidate,
+            candidate,
             account_id,
         );
         if let Err(error) = self.state.estimator.add_pending_claim(
@@ -659,6 +873,7 @@ impl RoutingRouter {
             if owns_probe {
                 self.release_probe(&candidate.account_name);
             }
+            drop(candidate_capacity);
             return Err(ClaimError::Quota(error));
         }
         let selection = SelectionClaim::new(
@@ -678,7 +893,8 @@ impl RoutingRouter {
             self.state.estimator.clone(),
             self.state.health.clone(),
             shared_quota.map(Arc::new),
-        );
+        )
+        .with_capacity(candidate_capacity.map(Arc::new));
         let published = match claim::publish(&self.state.claims, selection) {
             Ok(published) => published,
             Err(error) => {
@@ -706,7 +922,7 @@ impl RoutingRouter {
         if let Some(fairness) = accepted_fairness.filter(|decision| decision.applied) {
             self.commit_fairness(&fairness, fairness.candidate_count);
         }
-        Ok(Some(published))
+        Ok(SelectionOutcome::Claimed(published))
     }
 
     pub fn trace_for(

@@ -1,6 +1,6 @@
 //! The logical schema authority and its live database validators.
 //!
-//! The manifest is a backend-neutral description of the shared v89 logical
+//! The manifest is a backend-neutral description of the shared v90 logical
 //! schema plus backend-scoped PostgreSQL coordination tables. SQLite compares
 //! only shared tables; PostgreSQL compares shared and PostgreSQL-scoped tables.
 
@@ -205,7 +205,7 @@ impl SchemaManifest {
     }
 }
 
-/// Validate the committed manifest, migration checksums, and the live v89
+/// Validate the committed manifest, migration checksums, and the live v90
 /// SQLite schema against each other.
 pub async fn validate_live_schema(
     database: &Database,
@@ -230,9 +230,9 @@ fn migrations_head() -> Result<i64, SchemaManifestError> {
         .last()
         .map(|migration| i64::from(migration.version))
         .unwrap_or(0);
-    if migrations.len() != 89 || head != 89 {
+    if migrations.len() != 90 || head != 90 {
         return Err(SchemaManifestError::Migration(format!(
-            "expected 89 migrations with head 89, found {} with head {head}",
+            "expected 90 migrations with head 90, found {} with head {head}",
             migrations.len()
         )));
     }
@@ -1520,9 +1520,9 @@ mod postgres {
             .last()
             .map(|migration| i64::from(migration.version))
             .unwrap_or(0);
-        if migrations.len() != 4 || head != 90 {
+        if migrations.len() != 5 || head != 91 {
             return Err(SchemaManifestError::Migration(format!(
-                "expected 4 PostgreSQL migrations with head 90, found {} with head {head}",
+                "expected 5 PostgreSQL migrations with head 91, found {} with head {head}",
                 migrations.len()
             )));
         }
@@ -3318,26 +3318,26 @@ mod tests {
     }
 
     #[test]
-    fn migration_inventory_keeps_v89_head_and_checksums() {
-        assert_eq!(MigrationRunner::migrations().len(), 89);
+    fn migration_inventory_keeps_v90_head_and_checksums() {
+        assert_eq!(MigrationRunner::migrations().len(), 90);
         assert_eq!(
             MigrationRunner::migrations()
                 .last()
                 .expect("last migration")
                 .version,
-            89
+            90
         );
         MigrationRunner::validate_embedded_checksums().expect("checksums unchanged");
         let manifest = SchemaManifest::embedded().expect("embedded manifest parses");
-        assert_eq!(manifest.schema_version, 89);
-        assert_eq!(manifest.tables.len(), 90);
+        assert_eq!(manifest.schema_version, 90);
+        assert_eq!(manifest.tables.len(), 91);
         assert_eq!(
             manifest
                 .tables
                 .iter()
                 .filter(|table| table.scope == BackendScope::Shared)
                 .count(),
-            83
+            84
         );
         assert_eq!(
             manifest
@@ -3347,26 +3347,26 @@ mod tests {
                 .count(),
             7
         );
-        assert_eq!(manifest.triggers.len(), 42);
+        assert_eq!(manifest.triggers.len(), 45);
     }
 
     #[cfg(feature = "postgres")]
     #[test]
-    fn postgres_migration_inventory_has_v90_head() {
+    fn postgres_migration_inventory_has_v91_head() {
         assert_eq!(
             postgres::postgres_migrations_head().expect("PostgreSQL migration head"),
-            90
+            91
         );
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn embedded_manifest_validates_against_live_v89_schema() {
+    async fn embedded_manifest_validates_against_live_v90_schema() {
         let database = migrated_database().await;
         let report = validate_live_schema(&database)
             .await
             .expect("manifest validates against live schema");
-        assert_eq!(report.schema_version, 89);
-        assert_eq!(report.tables, 83);
+        assert_eq!(report.schema_version, 90);
+        assert_eq!(report.tables, 84);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3376,7 +3376,7 @@ mod tests {
         let raw = introspect_raw(&database).await.expect("schema introspects");
         let manifest =
             manifest_from_raw(&raw, raw.applied_schema_version).expect("manifest builds");
-        assert_eq!(manifest.schema_version, 89);
+        assert_eq!(manifest.schema_version, 90);
         let json = serde_json::to_string_pretty(&manifest).expect("manifest serializes");
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),

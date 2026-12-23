@@ -36,6 +36,7 @@ use super::{
 pub struct ProcessRuntime {
     database: Database,
     model_router_affinity: Arc<ModelRouterAffinity>,
+    capacity_registry: crate::routing::CapacityRegistry,
     wire_profile_resolver: WireResolver,
     config_path: Option<PathBuf>,
     task_supervisor: RuntimeTaskSupervisor,
@@ -56,6 +57,7 @@ impl Clone for ProcessRuntime {
         Self {
             database: self.database.clone(),
             model_router_affinity: Arc::clone(&self.model_router_affinity),
+            capacity_registry: self.capacity_registry.clone(),
             wire_profile_resolver: self.wire_profile_resolver.clone(),
             config_path: self.config_path.clone(),
             task_supervisor: self.task_supervisor.clone(),
@@ -117,6 +119,7 @@ impl ProcessRuntime {
         Ok(Self {
             database,
             model_router_affinity: Arc::new(ModelRouterAffinity::new()),
+            capacity_registry: crate::routing::CapacityRegistry::new(),
             wire_profile_resolver: WireResolver::new(WireResolverConfig::default()),
             config_path: None,
             task_supervisor: RuntimeTaskSupervisor::with_callbacks(callbacks),
@@ -247,6 +250,12 @@ impl ProcessRuntime {
 
     pub fn config_path(&self) -> Option<&Path> {
         self.config_path.as_deref()
+    }
+
+    /// The process-lifetime capacity registry. Every generation shares this
+    /// handle so a reload never duplicates counters or strands waiters.
+    pub fn capacity_registry(&self) -> crate::routing::CapacityRegistry {
+        self.capacity_registry.clone()
     }
 
     pub fn task_supervisor(&self) -> RuntimeTaskSupervisor {
@@ -477,6 +486,21 @@ impl ProcessRuntime {
             counters: diagnostics.counters,
             retention: self.retention_status.status(),
             metrics: self.metrics_coalescer.snapshot(),
+            capacity: self
+                .capacity_registry
+                .metrics()
+                .into_iter()
+                .take(256)
+                .map(|metrics| super::CapacityDiagnostics {
+                    key_kind: metrics.key.kind().as_str().to_owned(),
+                    key: metrics.key.canonical_id(),
+                    active: metrics.active,
+                    max_observed: metrics.max_observed,
+                    queued: metrics.queued,
+                    wait_buckets: metrics.wait_samples,
+                    overflow_count: metrics.overflow_count,
+                })
+                .collect(),
         }
     }
 }

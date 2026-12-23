@@ -22,7 +22,10 @@ use crate::{
     request::{
         AdmissionError, AdmittedRequest, CompactAdmittedRequest, StaticRoutingFacts, admit_request,
     },
-    routing::{ClaimTransition, RoutingRequestFacts, RoutingRouter, SelectionClaim},
+    routing::{
+        CapacityWaitResolution, ClaimTransition, RoutingRequestFacts, RoutingRouter,
+        SelectionClaim, SelectionOutcome,
+    },
     wire::{
         ConfiguredWireProfile, FiniteResponseOutcome, WireRuntime, WireRuntimeContext, WireSurface,
         ir::{CacheCounterStatus, CanonicalUsage, ClientSurface, ProviderErrorEvidence},
@@ -801,14 +804,31 @@ impl FiniteCoordinator {
         let mut embedding_capability_missed = false;
 
         loop {
-            let claim = if let Some(account_name) = preferred_account.as_deref() {
-                self.router
-                    .select_and_claim_for_account(&request.routing_facts, account_name)
-                    .await?
-            } else {
-                self.router
-                    .select_and_claim(&request.routing_facts, &excluded_accounts)
-                    .await?
+            let claim = loop {
+                let outcome = if let Some(account_name) = preferred_account.as_deref() {
+                    self.router
+                        .select_and_claim_for_account_outcome(&request.routing_facts, account_name)
+                        .await?
+                } else {
+                    self.router
+                        .select_and_claim_outcome(&request.routing_facts, &excluded_accounts)
+                        .await?
+                };
+                match outcome {
+                    SelectionOutcome::Claimed(claim) => break Some(claim),
+                    SelectionOutcome::NoCandidate => break None,
+                    SelectionOutcome::Queued(wait) => match self
+                        .router
+                        .resolve_capacity_wait(&request.routing_facts, wait)
+                        .await?
+                    {
+                        CapacityWaitResolution::Claimed(claim) => break Some(*claim),
+                        CapacityWaitResolution::Excluded { account_name } => {
+                            excluded_accounts.insert(account_name);
+                            preferred_account = None;
+                        }
+                    },
+                }
             };
             let Some(claim) = claim else {
                 // No eligible account remains. Prefer the last real upstream

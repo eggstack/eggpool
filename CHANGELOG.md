@@ -612,6 +612,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another pair. Both routes exist only under an operator-public deployment
   profile and reuse the existing disclosure limits.
 
+- **Concurrency caps wait briefly and then overflow to another candidate.**
+  Operators can now cap concurrent upstream work per provider, per
+  provider-model pair, and per account from the routing policy page
+  (`/routing/policy`), with a bounded queue and a wait budget for each cap.
+  Every applicable cap intersects; an absent row inherits uncapped, and a
+  disabled row or a zero cap contributes no permit. A request acquires every
+  applicable permit synchronously with its selection claim, in one canonical
+  order, and a request that meets a full cap waits outside the selection
+  lock and outside any claim for at most the smallest wait budget before it
+  is excluded for that attempt and another eligible candidate is selected.
+  A full queue or a zero wait budget overflows immediately, and a queue
+  wait delays the old generation's retirement by at most the wait budget.
+  The registry is process-owned: caps bound one serving process, are not
+  shared across nodes, and add no cross-process coordination or adaptive
+  capping. `GET /api/status` and `eggpool runtime-status --json` report
+  active permits, the observed maximum, queue depth, wait distribution, and
+  overflow counts per key. Migration 90 adds the `capacity_policy` table
+  (PostgreSQL 091); no configuration leaf or public protocol shape
+  changes.
+
 ### Changed
 
 - **PostgreSQL TLS and startup fail closed.** TCP connections require

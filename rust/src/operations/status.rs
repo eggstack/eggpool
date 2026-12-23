@@ -156,6 +156,22 @@ pub struct RuntimeHealthSummary {
     pub retiring: usize,
 }
 
+/// One capacity key's live counters and bounded wait/overflow metrics.
+///
+/// `wait_samples` is a four-bucket histogram with inclusive upper bounds of
+/// 10 ms, 100 ms, 1 s, and greater than 1 s. `queued` is the current
+/// bounded queue depth. No identifier is a credential or prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityStatusSummary {
+    pub key_kind: String,
+    pub key: String,
+    pub active: usize,
+    pub max_observed: usize,
+    pub queued: usize,
+    pub wait_samples: [u64; 4],
+    pub overflow_count: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProxyStatusSnapshot {
     pub schema_version: u32,
@@ -163,6 +179,7 @@ pub struct ProxyStatusSnapshot {
     pub proxy: ProxyHealthSummary,
     pub providers: Vec<ProviderHealthSummary>,
     pub runtime: RuntimeHealthSummary,
+    pub capacity: Vec<CapacityStatusSummary>,
 }
 
 /// Locally-known provider facts used to build the CLI's offline fallback.
@@ -248,6 +265,7 @@ pub fn offline_snapshot(
             db: "unknown".to_owned(),
             retiring: 0,
         },
+        capacity: Vec::new(),
     }
 }
 
