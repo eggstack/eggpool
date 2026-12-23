@@ -317,16 +317,23 @@ vocabularies for the operator payment boundary.
 
 M003 adds SQLite migration 90 (`0090_capacity_policy.sql`) and paired
 PostgreSQL `091_capacity_policy.sql` for the `capacity_policy` overrides.
-The capacity registry is process-owned in memory; no shared coordination
-table or cross-node permit is added.
+Those rows remain the source of the closed cap vocabulary and limits. Multi
+mode uses the existing v88 `coordination_capacity_permits` and
+`coordination_leases` tables for shared enforcement; single mode and SQLite
+keep the process-owned `CapacityRegistry` and run no shared capacity SQL.
 
 `rust/src/coordination/mod.rs::SharedCoordination` is the one PostgreSQL
 implementation of the coordination ports. It uses PostgreSQL database time,
 short transactions, and transaction-scoped advisory locks for shared updates.
-The process selects it only in `cluster.mode = "multi"`; single mode keeps
-the existing process-local implementations. This layer does not become a
-second policy core: authorization and monetary/billing state remain in their
-ordinary transactional domain operations and are never leased or cached.
+Capacity acquire, renewal, release, and cleanup use typed operations in
+`rust/src/db/domains/coordination.rs`; SQL stays behind the `db/` boundary.
+Active capacity usage joins the v88 permit row to the current unexpired node
+lease with the matching fencing epoch, and a multi-key acquire inserts all
+permits or none. The process selects shared coordination only in
+`cluster.mode = "multi"`; single mode keeps process-local implementations.
+This layer does not become a second policy core: authorization and
+monetary/billing state remain in their ordinary transactional domain
+operations and are never leased or cached.
 
 ## Connection and gate
 

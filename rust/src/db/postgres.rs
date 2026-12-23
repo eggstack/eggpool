@@ -340,11 +340,13 @@ fn duration_ms(duration: Duration) -> u32 {
 
 fn map_connect_error(operation: &str, error: &tokio_postgres::Error) -> DatabaseError {
     match sql::classify_pg_error(operation, error) {
-        sql::Error::Busy { detail, .. } => DatabaseError::BackendBusy {
-            operation: operation.to_owned(),
-            busy_timeout_ms: 0,
-            detail,
-        },
+        sql::Error::Busy { detail, .. } | sql::Error::Serialization { detail, .. } => {
+            DatabaseError::BackendBusy {
+                operation: operation.to_owned(),
+                busy_timeout_ms: 0,
+                detail,
+            }
+        }
         sql::Error::Unavailable { detail } | sql::Error::Backend { detail } => {
             DatabaseError::Unavailable {
                 operation: operation.to_owned(),

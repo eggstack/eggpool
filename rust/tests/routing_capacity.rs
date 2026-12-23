@@ -14,8 +14,9 @@ use eggpool::{
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
     config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
     db::{
-        Account, Database, DatabaseConfig,
+        Account, Database, DatabaseConfig, MigrationRunner,
         routing_policy::{CapacityKey, CapacityPolicy, ExposureMode, RoutingPolicyRows},
+        sql,
     },
     health::HealthManager,
     quota::{AccountQuota, QuotaEstimator},
@@ -800,5 +801,73 @@ async fn process_owned_registry_shares_waiters_across_generation_handles() {
         0
     );
     drop(process);
+    database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn single_mode_capacity_claim_runs_without_shared_coordination_tables() {
+    let database = Database::open(DatabaseConfig::default())
+        .await
+        .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("SQLite migrations apply");
+    let coordination_tables = database
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name LIKE 'coordination_%'",
+                sql::params![],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .await
+        .expect("SQLite schema is readable");
+    assert_eq!(
+        coordination_tables, 0,
+        "single-mode SQLite has no shared coordination tables"
+    );
+    let fixture = fixture(&[("provider-a", 0, &["account-a"])]);
+    let policy = snapshot([(account_key("account-a"), 1, 0, 0, true)]);
+    let facts = facts("model-a", Some(policy));
+
+    let first = claim(&fixture.router, &facts).await;
+    assert_eq!(first.account_name(), "account-a");
+    assert_eq!(
+        fixture.registry.active_count(&account_key("account-a")),
+        1,
+        "the process-owned registry holds the permitted slot"
+    );
+    let outcome = fixture
+        .router
+        .select_and_claim_outcome(&facts, &BTreeSet::new())
+        .await
+        .expect("selection outcome");
+    assert!(
+        matches!(outcome, SelectionOutcome::NoCandidate),
+        "the process-owned cap refuses a second request without coordination: {outcome:?}"
+    );
+    let metrics = key_metrics(&fixture.registry, &account_key("account-a"));
+    assert_eq!(metrics.overflow_count, 1);
+    assert_eq!(metrics.active, 1);
+    assert_eq!(fixture.registry.active_count(&account_key("account-a")), 1);
+    first.rollback_claim().expect("release claim");
+    assert_eq!(fixture.registry.active_count(&account_key("account-a")), 0);
+    let remaining_tables = database
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name LIKE 'coordination_%'",
+                sql::params![],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .await
+        .expect("SQLite schema stays readable");
+    assert_eq!(
+        remaining_tables, 0,
+        "single-mode capacity claims execute no shared coordination SQL"
+    );
     database.close().await.expect("database closes");
 }

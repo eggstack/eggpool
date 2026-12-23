@@ -400,6 +400,14 @@ impl StreamingCoordinator {
                 };
             };
 
+            if claim.capacity_lease_lost() {
+                // A failed shared permit renewal fences new upstream attempts;
+                // an already-admitted stream keeps draining on its own path.
+                claim.rollback_claim()?;
+                return Err(StreamingCoordinatorError::Claim(
+                    crate::routing::ClaimError::CoordinationUnavailable,
+                ));
+            }
             let provider_id = claim.provider_id().to_owned();
             let Some(provider) = self.providers.get(&provider_id) else {
                 claim.rollback_claim()?;

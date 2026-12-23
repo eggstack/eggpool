@@ -319,6 +319,174 @@ impl Cluster {
             .expect("coordination lease query succeeds")
     }
 
+    async fn seed_account_capacity_policy(
+        &self,
+        account_name: &str,
+        max_concurrent: i64,
+        queue_depth: i64,
+        wait_budget_ms: i64,
+    ) {
+        let schema = self.schema.clone();
+        let account_name = account_name.to_owned();
+        self.admin
+            .sql_call(move |connection| {
+                connection.execute_batch(&format!("SET search_path TO {schema}, public"))?;
+                connection.execute(
+                    "INSERT INTO capacity_policy (key_kind, account_name, max_concurrent, queue_depth, wait_budget_ms, enabled, updated_by)
+                     VALUES ('account', ?1, ?2, ?3, ?4, TRUE, 'multi-instance-test')",
+                    sql::params![account_name, max_concurrent, queue_depth, wait_budget_ms],
+                )?;
+                connection.execute_batch("RESET search_path")
+            })
+            .await
+            .expect("account capacity policy is seeded");
+    }
+
+    async fn active_capacity_permits(&self, cap_key: &str) -> i64 {
+        let query = format!(
+            "SELECT COUNT(*) FROM {}.coordination_capacity_permits p
+             JOIN {}.coordination_leases l
+               ON l.lease_kind = 'node' AND l.lease_key = p.node_id
+              AND l.fencing_epoch = p.node_epoch
+             WHERE p.cap_kind = 'account' AND p.cap_key = ?1
+               AND p.expires_at > EXTRACT(EPOCH FROM clock_timestamp())
+               AND l.expires_at > EXTRACT(EPOCH FROM clock_timestamp())",
+            self.schema, self.schema
+        );
+        self.count_text(query, cap_key.to_owned()).await
+    }
+
+    async fn capacity_permit_rows(&self, cap_key: &str) -> i64 {
+        let query = format!(
+            "SELECT COUNT(*) FROM {}.coordination_capacity_permits
+             WHERE cap_kind = 'account' AND cap_key = ?1",
+            self.schema
+        );
+        self.count_text(query, cap_key.to_owned()).await
+    }
+
+    async fn capacity_permit_expiry(&self, cap_key: &str, node_id: &str) -> f64 {
+        let query = format!(
+            "SELECT COALESCE(MAX(expires_at), 0.0)
+             FROM {}.coordination_capacity_permits
+             WHERE cap_kind = 'account' AND cap_key = ?1 AND node_id = ?2",
+            self.schema
+        );
+        let cap_key = cap_key.to_owned();
+        let node_id = node_id.to_owned();
+        self.admin
+            .sql_call(move |connection| {
+                connection.query_row(&query, sql::params![cap_key, node_id], |row| row.get(0))
+            })
+            .await
+            .expect("capacity permit expiry query succeeds")
+    }
+
+    async fn wait_for_capacity_permits(&self, cap_key: &str, expected: i64) {
+        let query = format!(
+            "SELECT COUNT(*) FROM {}.coordination_capacity_permits p
+             JOIN {}.coordination_leases l
+               ON l.lease_kind = 'node' AND l.lease_key = p.node_id
+              AND l.fencing_epoch = p.node_epoch
+             WHERE p.cap_kind = 'account' AND p.cap_key = ?1
+               AND p.expires_at > EXTRACT(EPOCH FROM clock_timestamp())
+               AND l.expires_at > EXTRACT(EPOCH FROM clock_timestamp())",
+            self.schema, self.schema
+        );
+        let admin = self.admin.clone();
+        let cap_key = cap_key.to_owned();
+        wait_for(
+            Duration::from_secs(30),
+            "active shared capacity permits reach the expected count",
+            move || {
+                let admin = admin.clone();
+                let query = query.clone();
+                let cap_key = cap_key.clone();
+                async move {
+                    let count = admin
+                        .sql_call(move |connection| {
+                            connection.query_row(&query, sql::params![cap_key], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                        })
+                        .await
+                        .ok()?;
+                    (count == expected).then_some(())
+                }
+            },
+        )
+        .await;
+    }
+
+    async fn wait_for_capacity_rows(&self, cap_key: &str, expected: i64) {
+        let query = format!(
+            "SELECT COUNT(*) FROM {}.coordination_capacity_permits
+             WHERE cap_kind = 'account' AND cap_key = ?1",
+            self.schema
+        );
+        let admin = self.admin.clone();
+        let cap_key = cap_key.to_owned();
+        wait_for(
+            Duration::from_secs(30),
+            "shared capacity permit rows reach the expected count",
+            move || {
+                let admin = admin.clone();
+                let query = query.clone();
+                let cap_key = cap_key.clone();
+                async move {
+                    let count = admin
+                        .sql_call(move |connection| {
+                            connection.query_row(&query, sql::params![cap_key], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                        })
+                        .await
+                        .ok()?;
+                    (count == expected).then_some(())
+                }
+            },
+        )
+        .await;
+    }
+
+    async fn wait_for_capacity_expiry_after(
+        &self,
+        cap_key: &str,
+        node_id: &str,
+        threshold: f64,
+    ) -> f64 {
+        let query = format!(
+            "SELECT COALESCE(MAX(expires_at), 0.0)
+             FROM {}.coordination_capacity_permits
+             WHERE cap_kind = 'account' AND cap_key = ?1 AND node_id = ?2",
+            self.schema
+        );
+        let admin = self.admin.clone();
+        let cap_key = cap_key.to_owned();
+        let node_id = node_id.to_owned();
+        wait_for(
+            Duration::from_secs(30),
+            "shared capacity permit expiry advances on renewal",
+            move || {
+                let admin = admin.clone();
+                let query = query.clone();
+                let cap_key = cap_key.clone();
+                let node_id = node_id.clone();
+                async move {
+                    let expiry: f64 = admin
+                        .sql_call(move |connection| {
+                            connection
+                                .query_row(&query, sql::params![cap_key, node_id], |row| row.get(0))
+                        })
+                        .await
+                        .ok()?;
+                    (expiry > threshold).then_some(expiry)
+                }
+            },
+        )
+        .await
+    }
+
     async fn shutdown(&mut self) {
         for node in &mut self.nodes {
             node.stop().await;
@@ -962,6 +1130,40 @@ async fn provider_arrivals(provider: &ProviderFixture, count: usize) {
     .await;
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StatusCapacity {
+    active: i64,
+    max_observed: i64,
+    queued: i64,
+    overflow_count: i64,
+}
+
+async fn status_capacity(address: SocketAddr, key_kind: &str, key: &str) -> Option<StatusCapacity> {
+    let response = request(
+        address,
+        HttpRequest {
+            bearer: Some(SERVER_KEY),
+            ..HttpRequest::get("/api/status")
+        },
+    )
+    .await
+    .ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let snapshot: Value = serde_json::from_slice(&response.decoded_body()).ok()?;
+    let entry = snapshot.get("capacity")?.as_array()?.iter().find(|entry| {
+        entry.get("key_kind").and_then(Value::as_str) == Some(key_kind)
+            && entry.get("key").and_then(Value::as_str) == Some(key)
+    })?;
+    Some(StatusCapacity {
+        active: entry.get("active")?.as_i64()?,
+        max_observed: entry.get("max_observed")?.as_i64()?,
+        queued: entry.get("queued")?.as_i64()?,
+        overflow_count: entry.get("overflow_count")?.as_i64()?,
+    })
+}
+
 #[derive(Clone)]
 struct CatalogHold {
     arrivals: Arc<AtomicUsize>,
@@ -976,6 +1178,8 @@ struct ProviderFixture {
     arrivals: Arc<AtomicUsize>,
     hold_enabled: Arc<AtomicBool>,
     hold_gate: Arc<Semaphore>,
+    stream_hold_enabled: Arc<AtomicBool>,
+    stream_gate: Arc<Semaphore>,
     catalog: CatalogHold,
     task: Option<JoinHandle<()>>,
 }
@@ -991,6 +1195,8 @@ impl ProviderFixture {
         let arrivals = Arc::new(AtomicUsize::new(0));
         let hold_enabled = Arc::new(AtomicBool::new(false));
         let hold_gate = Arc::new(Semaphore::new(0));
+        let stream_hold_enabled = Arc::new(AtomicBool::new(false));
+        let stream_gate = Arc::new(Semaphore::new(0));
         let catalog = CatalogHold {
             arrivals: Arc::new(AtomicUsize::new(0)),
             hold_first: Arc::new(AtomicBool::new(false)),
@@ -1001,6 +1207,8 @@ impl ProviderFixture {
         let task_arrivals = Arc::clone(&arrivals);
         let task_hold = Arc::clone(&hold_enabled);
         let task_gate = Arc::clone(&hold_gate);
+        let task_stream_hold = Arc::clone(&stream_hold_enabled);
+        let task_stream_gate = Arc::clone(&stream_gate);
         let task_catalog = catalog.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -1011,9 +1219,20 @@ impl ProviderFixture {
                         let arrivals = Arc::clone(&task_arrivals);
                         let hold = Arc::clone(&task_hold);
                         let gate = Arc::clone(&task_gate);
+                        let stream_hold = Arc::clone(&task_stream_hold);
+                        let stream_gate = Arc::clone(&task_stream_gate);
                         let catalog = task_catalog.clone();
                         connections.spawn(async move {
-                            serve_provider_connection(stream, arrivals, hold, gate, catalog).await;
+                            serve_provider_connection(
+                                stream,
+                                arrivals,
+                                hold,
+                                gate,
+                                stream_hold,
+                                stream_gate,
+                                catalog,
+                            )
+                            .await;
                         });
                     }
                     joined = connections.join_next(), if !connections.is_empty() => {
@@ -1027,6 +1246,8 @@ impl ProviderFixture {
             arrivals,
             hold_enabled,
             hold_gate,
+            stream_hold_enabled,
+            stream_gate,
             catalog,
             task: Some(task),
         }
@@ -1065,6 +1286,15 @@ impl ProviderFixture {
         self.hold_gate.add_permits(64);
     }
 
+    fn hold_stream_body(&self) {
+        self.stream_hold_enabled.store(true, Ordering::SeqCst);
+    }
+
+    fn release_stream_body(&self) {
+        self.stream_hold_enabled.store(false, Ordering::SeqCst);
+        self.stream_gate.add_permits(1);
+    }
+
     async fn stop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -1090,6 +1320,8 @@ async fn serve_provider_connection(
     arrivals: Arc<AtomicUsize>,
     hold_enabled: Arc<AtomicBool>,
     hold_gate: Arc<Semaphore>,
+    stream_hold_enabled: Arc<AtomicBool>,
+    stream_gate: Arc<Semaphore>,
     catalog: CatalogHold,
 ) {
     let Some((path, body)) = read_provider_request(&mut stream).await else {
@@ -1152,13 +1384,19 @@ async fn serve_provider_connection(
         if stream.write_all(head).await.is_err() {
             return;
         }
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             let prefix = format!("{:X}\r\n", event.len());
             if stream.write_all(prefix.as_bytes()).await.is_err()
                 || stream.write_all(event).await.is_err()
                 || stream.write_all(b"\r\n").await.is_err()
             {
                 return;
+            }
+            if index == 0 && stream_hold_enabled.load(Ordering::SeqCst) {
+                let Ok(permit) = stream_gate.acquire().await else {
+                    return;
+                };
+                permit.forget();
             }
         }
         let _ = stream.write_all(b"0\r\n\r\n").await;
@@ -1810,6 +2048,672 @@ async fn shared_hard_quota_reservation_refuses_other_node_and_reclaims() {
         1,
         "exhausted request never reaches provider"
     );
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn shared_capacity_permit_limits_upstream_submissions_across_nodes() {
+    let Some(mut cluster) = Cluster::new(
+        "shared_capacity_permit_limits_upstream_submissions_across_nodes",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(2);
+    cluster.start_node(0).await;
+    cluster
+        .seed_account_capacity_policy("account-a", 1, 0, 0)
+        .await;
+    cluster.start_node(1).await;
+    cluster.provider.hold();
+    let held_body = chat_body("hold-model", false);
+    let held_address = cluster.node_addr(0);
+    let held_task = tokio::spawn(async move {
+        request(
+            held_address,
+            make_inference_request(held_body.as_bytes(), Some(SERVER_KEY)),
+        )
+        .await
+    });
+    provider_arrivals(&cluster.provider, 1).await;
+    cluster
+        .wait_for_capacity_permits("account:account-a", 1)
+        .await;
+    assert_eq!(
+        cluster.capacity_permit_rows("account:account-a").await,
+        1,
+        "held request owns a single shared capacity permit row"
+    );
+    let counters = status_capacity(cluster.node_addr(0), "account", "account:account-a")
+        .await
+        .expect("node 0 status reports the account capacity key");
+    assert_eq!(counters.active, 1, "the held request owns one local permit");
+    assert_eq!(
+        counters.max_observed, 1,
+        "the shared permit is not counted a second time in process metrics"
+    );
+    assert_eq!(counters.queued, 0);
+    assert_eq!(counters.overflow_count, 0);
+
+    let refused_body = chat_body("model-a", false);
+    let refused = request(
+        cluster.node_addr(1),
+        make_inference_request(refused_body.as_bytes(), Some(SERVER_KEY)),
+    )
+    .await
+    .expect("shared-cap refusal responds");
+    assert_eq!(
+        refused.status, 503,
+        "the other node cannot exceed the shared capacity cap"
+    );
+    assert!(
+        refused.text().contains("No eligible account was available"),
+        "shared-cap refusal uses the existing no-eligible-account response"
+    );
+    assert_eq!(
+        cluster.provider.arrivals(),
+        1,
+        "refused request never reaches the provider"
+    );
+    assert_eq!(
+        cluster.active_capacity_permits("account:account-a").await,
+        1,
+        "refusal releases its local permit and leaves the holder's shared permit"
+    );
+    assert_eq!(
+        cluster.capacity_permit_rows("account:account-a").await,
+        1,
+        "refusal inserts no shared permit row"
+    );
+    let refused_counters = status_capacity(cluster.node_addr(1), "account", "account:account-a")
+        .await
+        .expect("node 1 status reports the account capacity key");
+    assert_eq!(
+        refused_counters.active, 0,
+        "shared-cap refusal releases the node's local capacity lease"
+    );
+    assert_eq!(refused_counters.queued, 0);
+
+    cluster.provider.release_held();
+    let held = held_task
+        .await
+        .expect("held capacity request task joins")
+        .expect("held capacity request responds");
+    assert_eq!(held.status, 200, "held request completes after release");
+    assert!(held.text().contains("shared-ok"));
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    cluster.wait_for_capacity_rows("account:account-a", 0).await;
+
+    let admitted_body = chat_body("model-a", false);
+    let admitted = request(
+        cluster.node_addr(1),
+        make_inference_request(admitted_body.as_bytes(), Some(SERVER_KEY)),
+    )
+    .await
+    .expect("released capacity admits the other node");
+    assert_eq!(admitted.status, 200, "capacity is admitted after release");
+    assert!(admitted.text().contains("shared-ok"));
+    assert_eq!(
+        cluster.provider.arrivals(),
+        2,
+        "only the admitted request adds an upstream submission"
+    );
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    cluster.wait_for_capacity_rows("account:account-a", 0).await;
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn queued_capacity_request_holds_no_shared_permit_and_expires_without_submission() {
+    let Some(mut cluster) = Cluster::new(
+        "queued_capacity_request_holds_no_shared_permit_and_expires_without_submission",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(1);
+    cluster.start_node(0).await;
+    cluster
+        .seed_account_capacity_policy("account-a", 2, 1, 2_000)
+        .await;
+    cluster.provider.hold();
+    let held_body = chat_body("hold-model", false);
+    let address = cluster.node_addr(0);
+    let first_body = held_body.clone();
+    let mut first_task = tokio::spawn(async move {
+        request(
+            address,
+            make_inference_request(first_body.as_bytes(), Some(SERVER_KEY)),
+        )
+        .await
+    });
+    let second_body = held_body.clone();
+    let mut second_task = tokio::spawn(async move {
+        request(
+            address,
+            make_inference_request(second_body.as_bytes(), Some(SERVER_KEY)),
+        )
+        .await
+    });
+    {
+        let arrivals = provider_arrivals(&cluster.provider, 2);
+        tokio::pin!(arrivals);
+        let early = tokio::select! {
+            () = &mut arrivals => None,
+            result = &mut first_task => Some(("first", result)),
+            result = &mut second_task => Some(("second", result)),
+        };
+        if let Some((name, result)) = early {
+            let detail = match result {
+                Ok(Ok(response)) => format!("status={} body={}", response.status, response.text()),
+                Ok(Err(())) => "transport error".to_owned(),
+                Err(error) => format!("join error: {error}"),
+            };
+            let logs = cluster.nodes[0]
+                .log_snapshot()
+                .into_iter()
+                .rev()
+                .take(80)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace(&cluster.scoped_url, "[redacted-db-url]")
+                .replace(SERVER_KEY, "[redacted-api-key]");
+            panic!(
+                "{name} request settled before two provider arrivals: {detail}; node log tail:\n{logs}"
+            );
+        }
+    }
+    cluster
+        .wait_for_capacity_permits("account:account-a", 2)
+        .await;
+    let queued_body = chat_body("hold-model", false);
+    let mut queued_task = tokio::spawn(async move {
+        request(
+            address,
+            make_inference_request(queued_body.as_bytes(), Some(SERVER_KEY)),
+        )
+        .await
+    });
+    let mut last_counters = None;
+    let queued = timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(counters) = status_capacity(address, "account", "account:account-a").await {
+                if counters.queued == 1 {
+                    return counters;
+                }
+                last_counters = Some(counters);
+            }
+            tokio::select! {
+                () = sleep(WAIT_INTERVAL) => {}
+                result = &mut queued_task => {
+                    let detail = match result {
+                        Ok(Ok(response)) => format!("status={} body={}", response.status, response.text()),
+                        Ok(Err(())) => "transport error".to_owned(),
+                        Err(error) => format!("join error: {error}"),
+                    };
+                    let logs = cluster.nodes[0]
+                        .log_snapshot()
+                        .into_iter()
+                        .rev()
+                        .take(80)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .replace(&cluster.scoped_url, "[redacted-db-url]")
+                        .replace(SERVER_KEY, "[redacted-api-key]");
+                    panic!("the queued request settled before the queue was observed: {detail}; last status capacity: {last_counters:?}; node log tail:\n{logs}");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the local capacity queue admits one waiter; last status capacity: {last_counters:?}")
+    });
+    assert_eq!(queued.active, 2, "the two admitted requests remain active");
+    assert_eq!(
+        queued.queued, 1,
+        "the third request waits in the local queue"
+    );
+    assert_eq!(
+        cluster.provider.arrivals(),
+        2,
+        "a locally queued request submits nothing upstream"
+    );
+    assert_eq!(
+        cluster.active_capacity_permits("account:account-a").await,
+        2,
+        "a queued request holds no shared capacity permit"
+    );
+    assert_eq!(
+        cluster.capacity_permit_rows("account:account-a").await,
+        2,
+        "a queued request creates no shared permit row"
+    );
+
+    let expired = timeout(Duration::from_secs(30), queued_task)
+        .await
+        .expect("the queued request settles within its bounded wait")
+        .expect("the queued request task joins")
+        .expect("the expired queue wait responds");
+    assert_eq!(
+        expired.status, 503,
+        "an expired wait follows the existing capacity refusal"
+    );
+    assert!(
+        expired.text().contains("No eligible account was available"),
+        "the expired waiter reports no eligible account"
+    );
+    assert_eq!(
+        cluster.provider.arrivals(),
+        2,
+        "the expired waiter never reaches the provider"
+    );
+    assert_eq!(
+        cluster.active_capacity_permits("account:account-a").await,
+        2,
+        "the held requests still own their shared permits"
+    );
+    assert_eq!(cluster.capacity_permit_rows("account:account-a").await, 2);
+    let after_expiry = status_capacity(address, "account", "account:account-a")
+        .await
+        .expect("status remains available");
+    assert_eq!(after_expiry.queued, 0, "the expired waiter left the queue");
+    assert_eq!(after_expiry.active, 2, "the held requests remain active");
+
+    cluster.provider.release_held();
+    for task in [first_task, second_task] {
+        let response = task
+            .await
+            .expect("held capacity request task joins")
+            .expect("held capacity request responds");
+        assert_eq!(response.status, 200, "held request completes");
+    }
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    cluster.wait_for_capacity_rows("account:account-a", 0).await;
+    assert_eq!(
+        cluster.provider.arrivals(),
+        2,
+        "no expired waiter adds a late submission"
+    );
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn cancelled_stream_releases_its_shared_capacity_permit() {
+    let Some(mut cluster) = Cluster::new(
+        "cancelled_stream_releases_its_shared_capacity_permit",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(1);
+    cluster.start_node(0).await;
+    cluster
+        .seed_account_capacity_policy("account-a", 1, 0, 0)
+        .await;
+    cluster.provider.hold_stream_body();
+    let body = chat_body("model-a", true);
+    let address = cluster.node_addr(0);
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("stream client connects");
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {SERVER_KEY}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("stream request head writes");
+    stream
+        .write_all(body.as_bytes())
+        .await
+        .expect("stream request body writes");
+    let response_head = timeout(Duration::from_secs(30), async {
+        let mut bytes = Vec::new();
+        loop {
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                return String::from_utf8_lossy(&bytes[..position]).into_owned();
+            }
+            let mut chunk = [0_u8; 1024];
+            let read = stream.read(&mut chunk).await.expect("stream response read");
+            assert!(read > 0, "server closes before response headers");
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+    })
+    .await
+    .expect("stream response headers arrive");
+    assert!(
+        response_head.starts_with("HTTP/1.1 200"),
+        "streaming request is admitted: {response_head}"
+    );
+    provider_arrivals(&cluster.provider, 1).await;
+    cluster
+        .wait_for_capacity_permits("account:account-a", 1)
+        .await;
+    drop(stream);
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    assert_eq!(
+        cluster.provider.arrivals(),
+        1,
+        "cancelled stream makes a single upstream submission"
+    );
+    assert_eq!(
+        cluster.capacity_permit_rows("account:account-a").await,
+        0,
+        "client disconnect releases the shared permit row while the provider stream is held"
+    );
+    cluster.provider.release_stream_body();
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn held_request_renews_its_shared_capacity_permit() {
+    let Some(mut cluster) = Cluster::new(
+        "held_request_renews_its_shared_capacity_permit",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(1);
+    let node_id = cluster.start_node(0).await;
+    cluster
+        .seed_account_capacity_policy("account-a", 1, 0, 0)
+        .await;
+    cluster.provider.hold();
+    let held_body = chat_body("hold-model", false);
+    let held_address = cluster.node_addr(0);
+    let held_task = tokio::spawn(async move {
+        request(
+            held_address,
+            make_inference_request(held_body.as_bytes(), Some(SERVER_KEY)),
+        )
+        .await
+    });
+    provider_arrivals(&cluster.provider, 1).await;
+    cluster
+        .wait_for_capacity_permits("account:account-a", 1)
+        .await;
+    let initial_expiry = cluster
+        .capacity_permit_expiry("account:account-a", &node_id)
+        .await;
+    assert!(
+        initial_expiry > current_epoch_seconds(),
+        "the shared permit starts with a database-time expiry"
+    );
+    let renewed_expiry = cluster
+        .wait_for_capacity_expiry_after("account:account-a", &node_id, initial_expiry + 0.5)
+        .await;
+    assert!(
+        renewed_expiry > initial_expiry + 0.5,
+        "the held request's shared permit expiry advances"
+    );
+    assert_eq!(
+        cluster.capacity_permit_rows("account:account-a").await,
+        1,
+        "renewal extends the existing permit without inserting another row"
+    );
+    assert_eq!(
+        cluster.active_capacity_permits("account:account-a").await,
+        1,
+        "the renewed permit remains the holder's only active permit"
+    );
+    cluster.provider.release_held();
+    let held = held_task
+        .await
+        .expect("held capacity request task joins")
+        .expect("held capacity request responds");
+    assert_eq!(held.status, 200);
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    cluster.wait_for_capacity_rows("account:account-a", 0).await;
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn killed_node_stops_counting_after_lease_expiry_and_survivor_admits() {
+    let Some(mut cluster) = Cluster::new(
+        "killed_node_stops_counting_after_lease_expiry_and_survivor_admits",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(2);
+    let holder_node_id = cluster.start_node(0).await;
+    cluster
+        .seed_account_capacity_policy("account-a", 1, 0, 0)
+        .await;
+    cluster.start_node(1).await;
+    cluster.provider.hold();
+    let held_body = chat_body("hold-model", false);
+    let held_address = cluster.node_addr(0);
+    let held_task = tokio::spawn(async move {
+        request(
+            held_address,
+            make_inference_request(held_body.as_bytes(), Some(SERVER_KEY)),
+        )
+        .await
+    });
+    provider_arrivals(&cluster.provider, 1).await;
+    cluster
+        .wait_for_capacity_permits("account:account-a", 1)
+        .await;
+
+    cluster.nodes[0].kill().await;
+    cluster.provider.release_held();
+    let _ = timeout(Duration::from_secs(10), held_task).await;
+
+    let refused_body = chat_body("model-a", false);
+    let refused = request(
+        cluster.node_addr(1),
+        make_inference_request(refused_body.as_bytes(), Some(SERVER_KEY)),
+    )
+    .await
+    .expect("refusal while the dead node's lease is live responds");
+    assert_eq!(
+        refused.status, 503,
+        "the dead node's lease-backed permit still counts before its lease expires"
+    );
+    assert!(
+        refused.text().contains("No eligible account was available"),
+        "the pre-expiry refusal uses the existing capacity response"
+    );
+    assert_eq!(
+        cluster.provider.arrivals(),
+        1,
+        "the pre-expiry refusal submits nothing upstream"
+    );
+
+    let lease_query = format!(
+        "SELECT COUNT(*) FROM {}.coordination_leases
+         WHERE lease_kind = 'node' AND lease_key = ?1
+           AND expires_at <= EXTRACT(EPOCH FROM clock_timestamp())",
+        cluster.schema
+    );
+    let admin = cluster.admin.clone();
+    let dead_id = holder_node_id.clone();
+    wait_for(
+        Duration::from_secs(50),
+        "killed node lease expires",
+        move || {
+            let admin = admin.clone();
+            let query = lease_query.clone();
+            let node_id = dead_id.clone();
+            async move {
+                let count = admin
+                    .sql_call(move |connection| {
+                        connection
+                            .query_row(&query, sql::params![node_id], |row| row.get::<_, i64>(0))
+                    })
+                    .await
+                    .ok()?;
+                (count > 0).then_some(())
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        cluster.active_capacity_permits("account:account-a").await,
+        0,
+        "an expired node lease excludes its permit from active usage"
+    );
+
+    let admitted_body = chat_body("model-a", false);
+    let admitted = request(
+        cluster.node_addr(1),
+        make_inference_request(admitted_body.as_bytes(), Some(SERVER_KEY)),
+    )
+    .await
+    .expect("survivor admits after the dead node lease expires");
+    assert_eq!(
+        admitted.status, 200,
+        "the survivor replaces the dead node's permit"
+    );
+    assert!(admitted.text().contains("shared-ok"));
+    assert_eq!(
+        cluster.provider.arrivals(),
+        2,
+        "the survivor submits exactly one upstream request"
+    );
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    cluster.wait_for_capacity_rows("account:account-a", 0).await;
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn shared_capacity_fails_closed_during_database_outage() {
+    let Some(mut cluster) = Cluster::new(
+        "shared_capacity_fails_closed_during_database_outage",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(1);
+    let mut relay = PgRelay::start(&cluster.base_url).await;
+    let relay_url = relay.node_url(&cluster.base_url, &cluster.schema);
+    cluster.start_node_with_url(0, relay_url).await;
+    cluster
+        .seed_account_capacity_policy("account-a", 1, 0, 0)
+        .await;
+    let body = chat_body("model-a", false);
+    let first = request(
+        cluster.node_addr(0),
+        make_inference_request(body.as_bytes(), Some(SERVER_KEY)),
+    )
+    .await
+    .expect("pre-outage inference responds");
+    assert_eq!(first.status, 200, "node serves before database outage");
+    assert!(first.text().contains("shared-ok"));
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    assert_eq!(cluster.capacity_permit_rows("account:account-a").await, 0);
+    let initial_arrivals = cluster.provider.arrivals();
+
+    relay.cut();
+    let outage = request(
+        cluster.node_addr(0),
+        make_inference_request(body.as_bytes(), Some(SERVER_KEY)),
+    )
+    .await
+    .expect("fail-closed outage response arrives");
+    assert!(
+        matches!(outage.status, 500 | 503),
+        "shared capacity database outage maps to a server error"
+    );
+    let outage_text = outage.text();
+    assert!(
+        outage_text.contains("Authentication service unavailable.")
+            || outage_text.contains("Coordination service unavailable")
+            || outage_text.contains("Routing policy is unavailable"),
+        "outage response uses an existing fail-closed message: {outage_text}"
+    );
+    assert!(
+        !outage_text.contains("postgres://") && !outage_text.contains("tokio-postgres"),
+        "outage response discloses no database detail"
+    );
+    assert_eq!(
+        cluster.provider.arrivals(),
+        initial_arrivals,
+        "database outage submits nothing upstream"
+    );
+    assert!(
+        node_local_database_files(&cluster, true).is_empty(),
+        "multi-mode outage creates no local database fallback"
+    );
+    assert_eq!(
+        cluster.active_capacity_permits("account:account-a").await,
+        0,
+        "no permit is held during the outage"
+    );
+
+    relay.restore();
+    let address = cluster.node_addr(0);
+    let recovered = wait_for(
+        Duration::from_secs(15),
+        "node recovers admission after PostgreSQL returns",
+        move || {
+            let body = chat_body("model-a", false);
+            async move {
+                let response = request(
+                    address,
+                    HttpRequest {
+                        timeout: Some(Duration::from_secs(5)),
+                        ..make_inference_request(body.as_bytes(), Some(SERVER_KEY))
+                    },
+                )
+                .await
+                .ok()?;
+                (response.status == 200).then_some(response)
+            }
+        },
+    )
+    .await;
+    assert!(recovered.text().contains("shared-ok"));
+    assert_eq!(
+        cluster.provider.arrivals(),
+        initial_arrivals + 1,
+        "only a successful post-recovery request is forwarded"
+    );
+    cluster
+        .wait_for_capacity_permits("account:account-a", 0)
+        .await;
+    relay.stop().await;
     cluster.shutdown().await;
 }
 

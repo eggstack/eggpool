@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Multi-mode concurrency caps now use shared lease-backed permits.** In
+  multi mode, the router acquires an atomic PostgreSQL permit set for the
+  existing provider, provider-model, and account cap keys after local
+  admission and the probe check, before shared hard-quota reservation and
+  upstream submission. The permits are fenced by the live node lease, renewed
+  using database time, and fail closed if coordination is unavailable. Single
+  mode retains process-owned caps and M003's local queue/overflow behavior;
+  no shared queue, new cap kind, refusal, schema, or configuration leaf was
+  added.
+
 - **A declared public capacity posture states its own admission-rate
   scenario.** An instance that declared `[deployment].capacity = "public"`
   now prints one informational line in `eggpool check-config` and in the

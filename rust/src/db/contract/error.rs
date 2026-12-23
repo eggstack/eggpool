@@ -156,11 +156,13 @@ impl PersistenceError {
         match error {
             sql::Error::Closed => Self::Closed,
             sql::Error::ReadOnly => Self::ReadOnly,
-            sql::Error::Busy { detail, .. } => Self::Busy {
-                operation,
-                busy_timeout_ms: 0,
-                detail,
-            },
+            sql::Error::Busy { detail, .. } | sql::Error::Serialization { detail, .. } => {
+                Self::Busy {
+                    operation,
+                    busy_timeout_ms: 0,
+                    detail,
+                }
+            }
             sql::Error::Unavailable { detail } => Self::Unavailable { operation, detail },
             sql::Error::Constraint {
                 detail,
