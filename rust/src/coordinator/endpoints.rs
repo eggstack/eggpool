@@ -58,9 +58,9 @@ use crate::{
 };
 
 use super::{
-    AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator, FiniteExecution,
-    FiniteRequest, PublicationService, RetryPolicy, StreamRequest, StreamingCoordinator,
-    StreamingExecution, WireResolver,
+    AttemptBuilder, DurableFinalizer, FinalizationError, FinalizationSupervisor, FiniteCoordinator,
+    FiniteExecution, FiniteRequest, PublicationService, RetryPolicy, StreamRequest,
+    StreamingCoordinator, StreamingExecution, WireResolver,
     semantic::{SelectionSource, SemanticSelector},
 };
 
@@ -151,6 +151,8 @@ pub enum EndpointError {
     Attempt,
     #[error("Finalization failed")]
     Finalization,
+    #[error("Service temporarily busy")]
+    BackendBusy,
     #[error("Internal effect application failed")]
     Internal,
     #[error("Routing policy is unavailable")]
@@ -217,9 +219,10 @@ impl EndpointError {
             // Funded accounting is a payment condition, not a rate limit: the
             // client can resolve it by adding balance and retrying.
             Self::InsufficientFunds { .. } => StatusCode::PAYMENT_REQUIRED,
-            Self::NoEligibleRoute | Self::Attempt | Self::RoutingPolicyUnavailable => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::NoEligibleRoute
+            | Self::Attempt
+            | Self::RoutingPolicyUnavailable
+            | Self::BackendBusy => StatusCode::SERVICE_UNAVAILABLE,
             // The endpoint exists and is implemented, but no eligible provider
             // surface advertises the capability it needs. That is a missing
             // capability, not a temporarily unavailable route, so it carries
@@ -231,6 +234,15 @@ impl EndpointError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             Self::PublicationConflict | Self::ModelNotPriced => StatusCode::CONFLICT,
+        }
+    }
+
+    /// Bounded client retry hint for an endpoint error, if the error reports
+    /// one. Only the PostgreSQL overload boundary reports a hint today.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::BackendBusy => Some(5),
+            _ => None,
         }
     }
 }
@@ -317,6 +329,7 @@ pub fn endpoint_error_body_for(surface: ClientSurface, error: &EndpointError) ->
             "model_not_priced",
             "This model is not priced by the operator",
         )),
+        EndpointError::BackendBusy => Some(("service_busy", "Service temporarily busy")),
         _ => None,
     };
     let Some((code, message)) = stable_code else {
@@ -785,7 +798,7 @@ pub struct InferenceOutcome {
 }
 
 /// Map a finite coordinator error to a thin endpoint error.
-fn map_finite_error(error: super::FiniteCoordinatorError) -> EndpointError {
+pub(crate) fn map_finite_error(error: super::FiniteCoordinatorError) -> EndpointError {
     use super::FiniteCoordinatorError as Finite;
     match error {
         Finite::Admission(_) | Finite::InvalidFacts => EndpointError::Admission,
@@ -799,12 +812,13 @@ fn map_finite_error(error: super::FiniteCoordinatorError) -> EndpointError {
         Finite::Publication(error) => map_publication_error(error),
         Finite::Claim(_) => EndpointError::Claim,
         Finite::Attempt(_) => EndpointError::Attempt,
+        Finite::Finalization(FinalizationError::BackendBusy) => EndpointError::BackendBusy,
         Finite::Finalization(_) => EndpointError::Finalization,
         Finite::Effects(_) => EndpointError::Internal,
     }
 }
 
-fn map_stream_error(error: super::StreamingCoordinatorError) -> EndpointError {
+pub(crate) fn map_stream_error(error: super::StreamingCoordinatorError) -> EndpointError {
     use super::StreamingCoordinatorError as Stream;
     match error {
         Stream::Admission(_) | Stream::InvalidFacts => EndpointError::Admission,
@@ -816,6 +830,7 @@ fn map_stream_error(error: super::StreamingCoordinatorError) -> EndpointError {
         Stream::Publication(error) => map_publication_error(error),
         Stream::Claim(_) => EndpointError::Claim,
         Stream::Attempt(_) => EndpointError::Attempt,
+        Stream::Finalization(FinalizationError::BackendBusy) => EndpointError::BackendBusy,
         Stream::Finalization(_) => EndpointError::Finalization,
         Stream::Effects(_) => EndpointError::Internal,
     }
@@ -837,6 +852,9 @@ fn map_publication_error(error: super::PublicationError) -> EndpointError {
         super::PublicationError::ClaimIdentity(_)
         | super::PublicationError::Claim(_)
         | super::PublicationError::Compensation { .. } => EndpointError::Claim,
+        super::PublicationError::Database(crate::db::DatabaseError::BackendBusy { .. }) => {
+            EndpointError::BackendBusy
+        }
         super::PublicationError::Database(_)
         | super::PublicationError::PostCommit { .. }
         | super::PublicationError::Injected { .. }
@@ -2341,5 +2359,157 @@ mod insufficient_funds_refusal_tests {
             assert!(!text.contains("credential"));
             assert!(!text.contains("microdollars"));
         }
+    }
+}
+
+#[cfg(test)]
+mod backend_busy_mapping_tests {
+    use super::{
+        ClientSurface, EndpointError, endpoint_error_body_for, map_finite_error,
+        map_publication_error, map_stream_error,
+    };
+    use crate::coordinator::{
+        FinalizationError, FiniteCoordinatorError, PublicationError, StreamingCoordinatorError,
+    };
+    use crate::db::DatabaseError;
+    use crate::routing::ClaimError;
+    use axum::http::StatusCode;
+    use serde_json::Value;
+
+    fn busy_database(operation: &str) -> DatabaseError {
+        DatabaseError::BackendBusy {
+            operation: operation.to_owned(),
+            busy_timeout_ms: 5_000,
+            detail: "PostgreSQL connection pool is saturated".to_owned(),
+        }
+    }
+
+    fn body(surface: ClientSurface, error: &EndpointError) -> (String, Value) {
+        let encoded = endpoint_error_body_for(surface, error);
+        let text = String::from_utf8(encoded.clone()).expect("error body is UTF-8");
+        let value: Value = serde_json::from_slice(&encoded).expect("error body is JSON");
+        (text, value)
+    }
+
+    #[test]
+    fn direct_busy_publication_and_finalization_are_the_overload_error() {
+        let publication =
+            map_publication_error(PublicationError::Database(busy_database("publication")));
+        assert!(matches!(publication, EndpointError::BackendBusy));
+        assert_eq!(publication.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(publication.retry_after_seconds(), Some(5));
+        assert_eq!(publication.to_string(), "Service temporarily busy");
+
+        let finite = map_finite_error(FiniteCoordinatorError::Finalization(
+            FinalizationError::BackendBusy,
+        ));
+        assert!(matches!(finite, EndpointError::BackendBusy));
+        assert_eq!(finite.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(finite.retry_after_seconds(), Some(5));
+
+        let stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::BackendBusy,
+        ));
+        assert!(matches!(stream, EndpointError::BackendBusy));
+        assert_eq!(stream.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stream.retry_after_seconds(), Some(5));
+    }
+
+    #[test]
+    fn generic_database_internal_and_sqlite_busy_failures_stay_non_overload() {
+        let unavailable =
+            map_publication_error(PublicationError::Database(DatabaseError::Unavailable {
+                operation: "publication".to_owned(),
+                detail: "server unreachable".to_owned(),
+            }));
+        assert!(matches!(unavailable, EndpointError::Internal));
+        assert_eq!(unavailable.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(unavailable.retry_after_seconds(), None);
+
+        let sqlite_busy = map_publication_error(PublicationError::Database(DatabaseError::Busy {
+            operation: "publication".to_owned(),
+            busy_timeout_ms: 5_000,
+            source: Box::new(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows),
+        }));
+        assert!(matches!(sqlite_busy, EndpointError::Internal));
+        assert_eq!(sqlite_busy.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(sqlite_busy.retry_after_seconds(), None);
+
+        let finalization_database = FinalizationError::Database(DatabaseError::Unavailable {
+            operation: "finalization".to_owned(),
+            detail: "server unreachable".to_owned(),
+        });
+        let finite = map_finite_error(FiniteCoordinatorError::Finalization(finalization_database));
+        assert!(matches!(finite, EndpointError::Finalization));
+        assert_eq!(finite.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(finite.retry_after_seconds(), None);
+
+        let stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::RetryExhausted("sanitized failure".to_owned()),
+        ));
+        assert!(matches!(stream, EndpointError::Finalization));
+        assert_eq!(stream.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(stream.retry_after_seconds(), None);
+    }
+
+    #[test]
+    fn compensation_failure_keeps_its_claim_mapping_even_with_a_busy_primary() {
+        let error = map_publication_error(PublicationError::Compensation {
+            primary: Box::new(PublicationError::Database(busy_database("publication"))),
+            compensation: ClaimError::CapacityExhausted,
+        });
+        assert!(matches!(error, EndpointError::Claim));
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.retry_after_seconds(), None);
+    }
+
+    #[test]
+    fn busy_body_is_stable_and_carries_no_database_detail() {
+        let error = EndpointError::BackendBusy;
+        for surface in [ClientSurface::ChatCompletions, ClientSurface::Messages] {
+            let (text, value) = body(surface, &error);
+            if surface == ClientSurface::Messages {
+                assert_eq!(value["type"], "error");
+                assert_eq!(value["error"]["type"], "api_error");
+                assert_eq!(value["error"]["code"], "service_busy");
+                assert_eq!(value["error"]["message"], "Service temporarily busy");
+            } else {
+                assert_eq!(value["error"]["code"], "service_busy");
+                assert_eq!(value["error"]["message"], "Service temporarily busy");
+            }
+            for forbidden in [
+                "PostgreSQL",
+                "connection pool",
+                "saturated",
+                "busy_timeout",
+                "publication",
+                "finalization",
+                "SELECT",
+                "INSERT",
+                "operation",
+                "detail",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "client body leaked {forbidden:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_busy_errors_never_report_a_retry_hint() {
+        for error in [
+            EndpointError::Internal,
+            EndpointError::Claim,
+            EndpointError::Finalization,
+            EndpointError::Admission,
+            EndpointError::ModelNotPriced,
+        ] {
+            assert_eq!(error.retry_after_seconds(), None, "{error:?}");
+        }
+        let (text, value) = body(ClientSurface::ChatCompletions, &EndpointError::Internal);
+        assert!(value["error"].get("code").is_none());
+        assert!(!text.contains("service_busy"));
     }
 }

@@ -93,6 +93,7 @@ jobs:
           toolchain: stable
       - run: test -n "$EGGPOOL_TEST_POSTGRES_URL" || { echo "EGGPOOL_TEST_POSTGRES_URL is required for PostgreSQL CI" >&2; exit 1; }
       - run: cargo test --manifest-path rust/Cargo.toml --test persistence_contract -- --ignored --test-threads=1 --skip postgres_contract_case_worker
+      - run: cargo test --manifest-path rust/Cargo.toml --test postgres_read_compatibility -- --ignored --test-threads=1 --skip postgres_read_compat_case_worker
       - run: cargo test --manifest-path rust/Cargo.toml --test postgres_migrations -- --ignored --test-threads=1 --skip postgres_migrations_case_worker --skip postgres_migrations_case_cleanup
       - run: cargo test --manifest-path rust/Cargo.toml --test postgres_configuration -- --test-threads=1
       - run: cargo test --manifest-path rust/Cargo.toml --test schema_manifest_postgres -- --ignored --test-threads=1 --skip postgres_schema_manifest_case_worker --skip postgres_schema_manifest_case_cleanup
@@ -100,4 +101,7 @@ jobs:
       - run: cargo test --manifest-path rust/Cargo.toml --test multi_instance -- --ignored --test-threads=1
       - run: cargo test --manifest-path rust/Cargo.toml --test cluster_mode -- --test-threads=1
       - run: cargo test --manifest-path rust/Cargo.toml --lib coordination::postgres_tests::postgres_coordination_fixture_uses_a_disposable_schema -- --ignored --exact --test-threads=1 --skip postgres_coordination_child_checks
+      - run: cargo test --manifest-path rust/Cargo.toml --lib coordination::postgres_tests::postgres_coordination_concurrent_admission_remains_available -- --ignored --exact --test-threads=1 --skip postgres_coordination_concurrent_admission_child
       - run: cargo test --manifest-path rust/Cargo.toml --lib task_supervisor::postgres_maintenance_tests::postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env -- --ignored --exact --test-threads=1 --skip postgres_maintenance_child_checks
+      - run: cargo test --manifest-path rust/Cargo.toml --lib db::postgres::tests::postgres_pool_capacity_invariant_holds_under_churn -- --ignored --exact --test-threads=1
+      - run: cargo test --manifest-path rust/Cargo.toml --lib db::postgres::tests::postgres_statement_cache_follows_slot_lifecycle -- --ignored --exact --test-threads=1

@@ -85,6 +85,16 @@ with no balance and settles at zero. Both refusals are answered before any
 upstream submission, write no request or attempt row, and do not mark a
 provider unhealthy.
 
+**Overload boundary.** When a PostgreSQL pool is saturated or the driver
+classifies busy/serialization, a direct publication or finite/stream
+finalization failure answers `503 Service Unavailable` with `Retry-After: 5`
+and the stable code `service_busy` in the same OpenAI or Messages envelope.
+Generic database errors, SQLite busy, injected faults, and compensation
+failures keep their existing status and carry no `Retry-After`. The body never
+contains a database operation, DSN, SQLSTATE, or raw error detail, and the
+retry hint is advisory rather than a guarantee. See
+[deployment](deployment.md) for the operator scaling and overload boundaries.
+
 `/v1/models` remains the standard OpenAI-compatible model-list contract. It is
 not a Codex-private remote catalog and does not claim Codex reasoning,
 context, shell, or tool metadata.
@@ -361,8 +371,20 @@ published model figures with their window labels and disclosure limits.
 | `GET` | `/api/stats/request-shaping` | Dashboard-gated (`?period=1h\|24h\|7d\|30d`) | Cache coverage, segmentation counts, and reporting-only routing guardrails |
 | `GET` | `/api/timeseries` | Dashboard-gated (`?period=1h\|24h\|7d\|30d`) | Bounded request/usage buckets for the dashboard chart |
 | `GET` | `/api/timeseries/grouped` | Dashboard-gated (`period`, `group_by=provider_model\|provider\|model\|account`, bounded `limit`; `metric` retained for compatibility) | Grouped request-count chart series and bucket totals |
-| `GET` | `/api/stats/runtime` | Always key | Runtime metrics, routing guardrails, background task summaries, stream diagnostics, and `finalization_supervisor` snapshot |
+| `GET` | `/api/stats/runtime` | Always key | Runtime metrics, routing guardrails, background task summaries, stream diagnostics, and bounded `finalization_supervisor` and `database_pool` snapshots |
 | `GET` | `/api/stats/update` | Always key | Release update-check status |
+
+The runtime response keeps its additive diagnostics shape: `finalization_supervisor`
+is a bounded scalar object (`active_jobs`, `waiting_registrations`, `capacity`,
+`capacity_waits`, `abandoned_registrations`, `refused_registrations`,
+`failed_jobs`, `last_failure_present`) or `null` when no active generation
+exists, and `database_pool` is a bounded scalar object (`capacity`, `in_use`,
+`idle`, `acquire_count`, `wait_count`, `wait_total_ms`, `wait_max_ms`) or
+`null` for SQLite or a build without the `postgres` feature. Neither projection
+exposes raw failure text, identifiers, credentials, or connection details. When
+present, `runtime_manager.startup_recovery` also carries the additive scalar
+`billing_splits_released` count; the persisted `crash_recovery` operational-event
+JSON keeps its existing keys.
 
 Both timeseries endpoints measure time to first token over the same
 population and the same storage layer: the raw request table, averaged over

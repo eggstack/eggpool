@@ -209,7 +209,7 @@ impl MigrationRunner {
         let mut cancellation = PostgresCancellation::new(Arc::clone(&cancelled));
         let outcome = tokio::task::spawn_blocking(move || -> Result<MigrationState, DatabaseError> {
             let mut lease = lease;
-            let session = sql::PgSession::new(lease.client(), handle);
+            let session = sql::PgSession::new(lease.client(), handle, lease.statements());
             let map = |error: sql::Error| DatabaseError::MigrationFailed {
                 detail: error.to_string(),
             };

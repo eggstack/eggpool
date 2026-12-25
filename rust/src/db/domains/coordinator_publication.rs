@@ -38,7 +38,7 @@ pub const fn coordinator_publication_operation_spec(
                     "requests.proxy_request_id and (request_id, attempt_number) unique keys make replay idempotent",
                     "reservation and routing-decision unique keys prevent duplicate durable attempts",
                     "retry request update is conditioned on status='pending'; admission writes and ledger split commit together",
-                    "token-rate admission commits in its existing pre-insert position and is process-local",
+                    "token-rate admission commits in its existing pre-insert position; single mode uses the process-local bucket and shared multi-node mode charges the shared token-rate bucket inside this transaction through shared coordination",
                     "no transaction is held across provider submission or streaming",
                 ],
             },
@@ -199,7 +199,7 @@ fn insert_attempt_rows(
             rows.prepared.reservation_expiry_modifier,
         ],
     )?;
-    let reservation_id = connection.last_insert_rowid();
+    let reservation_id = connection.last_insert_rowid()?;
 
     fail_sql(injector, PublicationStage::AttemptInsert)?;
     crate::db::hot_statements::execute(
@@ -217,7 +217,7 @@ fn insert_attempt_rows(
             i64::from(rows.input.streamed),
         ],
     )?;
-    let attempt_id = connection.last_insert_rowid();
+    let attempt_id = connection.last_insert_rowid()?;
 
     fail_sql(injector, PublicationStage::RoutingDecisionInsert)?;
     crate::db::hot_statements::execute(
@@ -247,7 +247,7 @@ fn insert_attempt_rows(
             rows.prepared.score_components_json,
         ],
     )?;
-    let routing_decision_id = connection.last_insert_rowid();
+    let routing_decision_id = connection.last_insert_rowid()?;
 
     fail_sql(injector, PublicationStage::BeforeCommit)?;
     Ok(TransactionOutcome::Created {
@@ -795,7 +795,7 @@ pub(crate) async fn publish(
                         plan_assignment_version, input.client_country,
                     ],
                 )?;
-                let request_id = connection.last_insert_rowid();
+                let request_id = connection.last_insert_rowid()?;
                 if let (Some(user_id), Some(split)) =
                     (ledger_account.as_deref(), ledger_split.as_ref())
                 {

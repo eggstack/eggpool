@@ -1,6 +1,6 @@
 # Public Production Roadmap
 
-Status: active
+Status: closed
 
 Long-term references:
 
@@ -319,8 +319,10 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `public-production` M004 -> `public-production` M005.
 - `public-production` M005 -> `public-production` M006.
 - `public-production` M006 and ADR-0043 acceptance -> `public-production` M007.
-- `public-production` M008 -> `public-production` M009.
+- `public-production` M008 (its Linux paced-stream condition observed through `public-production` M020) -> `public-production` M009.
 - `routing-policy-capacity` M003 -> `public-production` M018.
+- `public-production` M019 has no hard dependency; it is a functional-only split from `public-production` M009.
+- `public-production` M020, M021, M022, and M023 have no hard dependency; they are correctives over closed milestones (M020 over M008/M006/M007, M021 over M006/M007, M022 over M004/M008/M015, and M023 over M006/M007/M013/M014/M018). `public-production` M023 resolves the coordination defect exposed by `public-production` M009 and its final evidence runs on the corrected binary.
 
 ### Interface dependencies
 
@@ -340,6 +342,18 @@ Repository baseline for the evidence below is `6f0b158c`.
   parallel against the current owners and must be rebased onto the contract.
 - `public-production` M009 extends the harnesses of `public-deployment` M008 and
   `deployment-capacity` M009.
+- `public-production` M020 extends the M008 supervisor and M006/M007 PostgreSQL
+  pool read-only and extends the non-shipping M009 runner/fixtures without
+  changing production behavior.
+- `public-production` M021 corrects shared read SQL in the M006/M007 backend and
+  persistence contract; `public-production` M022 corrects M004/M008/M015 crash
+  reconciliation on the same shared persistence contract; `public-production`
+  M023 corrects M006/M007/M013/M014/M018 coordination transaction lock ordering
+  without changing their interfaces or schema.
+- `public-production` M019 extends the non-shipping
+  `scripts/qualification_public_scale.py` harness against the shipped M006/M007
+  backend and cluster configuration and the closed M018 shared-permit path
+  without editing those closed-scope plans or closures.
 - `public-production` M010 consumes the nine security-hardening plans and their
   current evidence; `public-production` M011 consumes the payment-boundary
   plan/closure; `public-production` M012 consumed the four implemented
@@ -363,10 +377,17 @@ Repository baseline for the evidence below is `6f0b158c`.
 
 ### Operational dependencies
 
-- `public-production` M009 needs a representative Linux host and a PostgreSQL
-  test service; SQLite/mini workloads should also be run on the existing
-  qualification runner. A virtualized host can provide functional evidence but
-  cannot by itself satisfy the representative-hardware capacity gate.
+- `public-production` M009 needed a representative Linux host and a real
+  PostgreSQL service; both were supplied for execution, and a virtualized host
+  can provide functional evidence only, not the representative-hardware
+  serving-envelope gate. `public-production` M020 and M023 also used the
+  representative Linux host for their focused reproduction and matrix rerun.
+  The local functional-only split `public-production` M019 is closed through
+  `plans/closure/public-production/019-status.md` and does not satisfy this
+  operational dependency.
+- `public-production` M019 needed a disposable local PostgreSQL service for its
+  PostgreSQL single-node and two-node startup smokes; it is closed on local
+  PostgreSQL 17.12 evidence only and makes no serving-envelope claim.
 - `public-production` M010 needs a disposable systemd Linux host for the service
   unit evidence of `security-hardening` M007; without it that milestone cannot
   claim a full closure.
@@ -633,38 +654,57 @@ lost or double-debited; full serial suite and tooling pass.
 Deferred work: multi-instance qualification under load (Milestone 9); runtime/
 ceiling changes only through a separate evidence-gated ADR.
 
-### Milestone 9 — Public-scale qualification on PostgreSQL and multi-instance
+### Milestone 9 — Public-scale serving-envelope qualification on PostgreSQL and multi-instance
 
 Class: infrastructure
 
-Objective: extend the paced-stream and SQLite qualification harness to a public
-posture on single-node PostgreSQL and a multi-node PostgreSQL cluster, measure
-capacity, latency, failures, database contention/pool wait, shared-limit
-overhead, lease behavior, and settlement correctness, and record evidence
-without changing production ceilings or runtime automatically.
+Objective: measure and record the public-scale serving envelope of a
+declared-public instance on representative Linux hardware with a real PostgreSQL
+service, on single-node PostgreSQL and multi-node PostgreSQL deployments:
+per-node and fleet throughput, latency, error behavior, database contention and
+pool wait, shared-limit and lease overhead, failover behavior, and settlement
+correctness at 64, 256, and 1,024 client concurrency per node and aggregate load
+across nodes, with finite and paced-stream workloads and explicit failure
+scenarios. This milestone owns only the representative-hardware serving-envelope
+matrix; local functional-only SQLite/PostgreSQL startup and health qualification
+was split into `public-production` M019 and its reports are not capacity
+evidence. No production runtime, schema, configuration, protocol, or ceiling
+change is made automatically.
 
-Dependencies: `public-production` M008 (hard); representative Linux hardware
-and PostgreSQL service (operational). `public-production` M007 is closed through
-`plans/closure/public-production/007-status.md`.
+Dependencies: `public-production` M008's paced-stream condition (observed
+through `public-production` M020); representative Linux hardware and a real
+PostgreSQL service (operational, supplied). `public-production` M006, M007,
+M018, M019, M020, M021, M022, and M023 are closed. `public-production` M009
+executed the 51-cell matrix on the representative Linux host and PostgreSQL
+16.16; the raw multi-instance load cells exposed the `public-production` M023
+coordination defect, and the final evidence is the rerun on the corrected
+binary.
 
-Deliverable boundary: qualification runner extensions, workload/profile matrix,
-machine-readable + narrative evidence artifact set, failure/layer analysis, and
-operator deployment capacity notes. Any capacity claim remains evidence-scoped;
+Deliverable boundary: representative-hardware execution of the 51-cell matrix
+and evidence index, machine-readable + narrative serving-envelope evidence,
+failure/layer and binding-limit analysis, and operator deployment capacity notes.
+The non-shipping runner, fixtures, matrix, sanitizer, and local functional
+startup path already exist. Any capacity claim remains evidence-scoped;
 production runtime/ceilings stay as shipped.
 
 User or operator value: an operator knows the measured per-node and fleet
 behavior, the binding limits, failure modes, and prerequisites before promising
-public scale.
+public scale, and can distinguish a representative-hardware envelope from local
+functional startup evidence.
 
-Exit conditions: runs cover SQLite regression, single-node PostgreSQL, and
-multi-node PostgreSQL at 64/256/1024 client concurrency per node and aggregate
-load across nodes, with finite and open-stream workloads, shared limits/caps
-enabled, auth/budget/plan/settlement active, and failure/lease scenarios;
-evidence shows correctness (no double-spend/lost settlement, no stranded
-reservations, one task leader) and records where throughput/latency/fail over
-behavior degrades; all artifacts are reproducible from a recorded commit/config
-and contain no secrets or raw prompts; no published guarantee exceeds measured
-evidence; full test/tooling gates pass.
+Exit conditions: `public-production` M008 is fully closed; runs on
+representative Linux hardware with a real PostgreSQL service cover SQLite
+regression, single-node PostgreSQL, and multi-node PostgreSQL at 64/256/1024
+client concurrency per node and aggregate load across nodes, with finite and
+open-stream workloads, shared limits/caps enabled, auth/budget/plan/settlement
+active, and failure/lease scenarios; evidence shows correctness (no
+double-spend/lost settlement, no stranded reservations, one task leader) and
+records where throughput/latency/failover behavior degrades; all artifacts are
+reproducible from a recorded commit/config and contain no secrets or raw
+prompts; no published guarantee exceeds measured evidence; full test/tooling
+gates pass. A virtualized/developer host or `public-production` M019
+`functional_only` report never satisfies these exit conditions and makes no
+serving-envelope claim.
 
 Deferred work: any runtime flavour, transport ceiling, fan-in, or capacity
 default change requires a new accepted ADR comparing baseline and candidate
@@ -1063,6 +1103,354 @@ hardware qualification; M013–M016 correctives; security-hardening decisions;
 financial/settlement changes; and historical closure rewrites stay outside this
 milestone.
 
+### Milestone 19 — Functional public-scale qualification on local PostgreSQL and SQLite
+
+Class: infrastructure
+
+Objective: split the locally closable functional qualification out of
+`public-production` M009. Extend the non-shipping
+`scripts/qualification_public_scale.py --functional-only` path to render every
+node's config with unique loopback ports, validate all configs through the
+shipped parser, run the SQLite single-node HTTP health smoke, and — only when
+`EGGPOOL_QUALIFICATION_DATABASE_URL` supplies a disposable local PostgreSQL
+database — start the released binary for single-node PostgreSQL or a two-node
+multi-mode PostgreSQL deployment, observe bounded health, and reap every child.
+Retain sanitized reports labelled `evidence_class: functional_only` and
+`qualification_evidence: false`.
+
+Dependencies: none hard. Interface: consumes the shipped `public-production`
+M006 PostgreSQL backend, `public-production` M007 multi-instance cluster
+configuration, and `public-production` M018 shared-permit path read-only, and
+extends the existing qualification runner/fixtures without changing them.
+Operational: a disposable local PostgreSQL service for the PostgreSQL smoke;
+local PostgreSQL 17.12 was used for the retained evidence. No dependency on
+`public-production` M008 closure for a bounded startup health check; the M008
+condition is recorded and not claimed closed.
+
+Deliverable boundary: multi-node functional config rendering and per-node
+environment, supplied local database URL handling for PostgreSQL topologies
+only, bounded sequential startup/health/reaping, focused tooling tests, three
+sanitized functional-only reports plus evidence index, and the planning split
+(plan, closure, narrowed M009 plan, roadmap, registry, deployment docs, citation
+guard). No production runtime, schema, migration, configuration leaf, protocol,
+route, status, dependency, or ceiling change; no change to
+`scripts/qualification_sbc.py` or the 51-cell matrix vocabulary.
+
+User or operator value: a local operator or developer can verify that the
+shipped binary parses each node's public-posture configuration and reaches a
+healthy HTTP/database boundary on SQLite or local disposable PostgreSQL without
+turning a functional smoke into a capacity claim.
+
+Exit conditions: every node config is validated; SQLite single health passes;
+PostgreSQL single and two-node multi health pass only when a disposable local
+database URL is supplied, otherwise PostgreSQL remains parser-only and blocked;
+all children are reaped and no DSN or secret appears in artifacts; all 51 matrix
+cells stay `not_run` with `functional_only_is_not_qualification`; focused/full
+tooling, ruff, pyright, release-doc, and diff gates pass; plan, closure,
+roadmap, registry, and docs agree; `public-production` M009 stays blocked and
+`public-production` M008's condition remains recorded.
+
+Deferred work: load, capacity, latency, throughput, failover, lease,
+reconciliation, and settlement audits (owned by `public-production` M009 and
+requiring representative Linux hardware and a real PostgreSQL service); closing
+`public-production` M008's Linux paced-stream condition; hosted CI execution;
+any production runtime/schema/configuration/ceiling change; and any change to
+`scripts/qualification_sbc.py` or the physical-SBC refusal stay outside this
+milestone.
+
+### Milestone 20 — Finalization-supervisor and PostgreSQL pool diagnostics corrective
+
+Class: infrastructure
+
+Objective: correct the missing additive diagnostics the representative-hardware
+qualification depends on and observe the remaining M008 Linux paced-stream
+condition. Expose the existing supervisor snapshot as a bounded scalar
+`finalization_supervisor` object on `/api/stats/runtime`, expose bounded
+PostgreSQL pool capacity and wait counters as a top-level `database_pool`
+object with null behavior for SQLite or a build without the backend feature,
+and extend the non-shipping `scripts/qualification_public_scale.py` with the
+paced-stream 1,024/1,025 reproduction mode and matrix execution scaffolding.
+Run the reproduction on representative Linux hardware with the shipped release
+binary and retain the sanitized report.
+
+Dependencies: none hard. Interface: consumes the closed M008 finalization
+supervisor and the closed M006/M007 PostgreSQL pool read-only, and extends the
+non-shipping qualification runner/fixtures without changing production behavior.
+Operational: representative Linux hardware for the reproduction; the focused
+mode records the PostgreSQL service probe as `not_measured` and exercises the
+SQLite single-node topology only.
+
+Deliverable boundary: additive scalar diagnostics and process-local pool wait
+observations, runner reproduction/matrix scaffolding with fixture prerequisites,
+a sanitized representative Linux report and evidence index, documentation, and
+planning/closure records. No runtime flavour, transport ceiling, admission
+default, finalization capacity, PostgreSQL pool default, schema, migration,
+configuration leaf, protocol, route, public status, dependency, or
+`scripts/qualification_sbc.py` change; no full serving-envelope claim.
+
+User or operator value: an operator can inspect finalization capacity and pool
+wait behavior from bounded scalar diagnostics without raw failure text, and the
+M008 Linux paced-stream condition is observed from executed evidence instead of
+inferred.
+
+Exit conditions: `/api/stats/runtime` exposes both bounded scalar objects with
+documented null behavior and no auth change; the Linux reproduction captures
+`capacity_waits` and `abandoned_registrations`, observes zero pending requests,
+zero active reservations, and zero active splits after the bounded window at
+1,024 and 1,025, and records the exact status counts including any transport
+error; focused/full gates pass; the M008 roadmap row closes through M020 while
+its closure record stays conditionally closed and immutable; no ceiling change.
+
+Deferred work: the full 51-cell SQLite/PostgreSQL single/multi serving-envelope
+matrix under M009; any runtime or transport-ceiling decision under a separate
+accepted ADR; hosted CI execution.
+
+### Milestone 21 — PostgreSQL shared-SQL read-path compatibility corrective
+
+Class: invariant
+
+Objective: correct the shared domain read SQL that PostgreSQL rejects while
+SQLite accepts so one shared persistence implementation executes on both
+backends: replace bare boolean aggregates with conditional sums and give
+nullable filter parameters explicit text casts without changing query results.
+Add executable SQLite and PostgreSQL read-path regression coverage, a static
+guard against reintroducing either dialect defect, and CI/gating registration;
+update the architecture, deployment guide, and agent persistence guidance.
+
+Dependencies: none hard. Interface: corrective over the closed M006/M007
+PostgreSQL backend and shared persistence contract; consumes the closed M008/M020
+reproduction observation and the available representative Linux host and real
+PostgreSQL service for verification. It does not reopen M006/M007 closures.
+
+Deliverable boundary: portable shared read SQL in the affected DB domain modules
+and SQLite-only test query, a new `postgres_read_compatibility` regression
+target with a disposable-schema PostgreSQL worker subprocess, a Python static
+portability guard with negative tests, gating/CI registration, documentation,
+and planning/closure records. No schema, migration, manifest, configuration
+leaf, protocol, route, public status, dependency, runtime flavour, transport
+ceiling, or domain-semantics change.
+
+User or operator value: public and console read paths that previously failed on
+PostgreSQL — billing delivery counts, observability statistics, exports,
+personal-upstream bindings, model/ping/operator filter queries — execute on
+PostgreSQL as they do on SQLite.
+
+Exit conditions: affected reads execute on both backends with matching results;
+the SQLite test runs in the serial suite and the PostgreSQL target passes
+against local and representative-host PostgreSQL; the static guard rejects both
+reintroduced forms; the new gating/CI target is explicit; full gates pass; no
+historical closure or accepted ADR is rewritten.
+
+Deferred work: PostgreSQL/multi-instance performance and serving-envelope
+measurement (M009); index, query-plan, schema, and capacity changes require a
+separate evidence-backed scope.
+
+### Milestone 22 — Crash reconciliation billing split release corrective
+
+Class: invariant
+
+Objective: close the crash-recovery gap exposed by the M009 `node_kill` matrix
+cell where startup reconciliation interrupted requests and released reservations
+and budget holds but left their `billing_reservation_splits` rows active.
+Classify pending and already-interrupted requests holding an active split and
+release up to the batch limit active splits belonging to interrupted requests in
+the same reconciliation transaction on SQLite and PostgreSQL, recording
+`released_at` without posting a ledger entry, moving a balance, folding usage,
+or granting credit.
+
+Dependencies: none hard. Interface: corrective over the closed M004/M008/M015
+reconciliation, settlement, and ledger owners; the M009 matrix node-kill cell
+supplies the defect evidence, and representative Linux hardware plus real
+PostgreSQL supply verification. It does not reopen M004/M008/M015 closures and
+keeps M021 limited to shared-SQL read-path portability.
+
+Deliverable boundary: bounded classification and active-split release in the
+existing reconciliation transaction, additive report/startup counts with an
+unchanged persisted event JSON, SQLite crash/leftover/batch tests, a PostgreSQL
+concurrency split-release case, startup recovery aggregation test, docs, and
+planning/closure records. No schema, migration, configuration leaf, protocol,
+route, public status, runtime, ceiling, financial semantics, or new settlement
+policy change.
+
+User or operator value: a killed public node converges with zero stranded active
+billing splits while preserving settlement evidence and balances.
+
+Exit conditions: active splits on interrupted requests release in bounded passes
+on both backends with no money movement and idempotent convergence; a leftover
+split on an already-interrupted request releases on the next pass; pending
+requests are not released in the same pass; report/startup counts are additive
+and event JSON is unchanged; SQLite and PostgreSQL regression tests pass;
+representative-host node-kill cells pass with zero active splits; full gates
+pass; historical closures stay immutable.
+
+Deferred work: any serving-envelope capacity/performance claim (M009); any
+settlement/expiry policy change beyond startup crash reconciliation requires a
+separate evidence-backed plan.
+
+### Milestone 23 — PostgreSQL shared-coordination lock ordering and concurrency corrective
+
+Class: invariant
+
+Objective: correct the PostgreSQL shared-coordination transaction path so
+concurrent multi-instance requests do not fix a serializable snapshot before an
+advisory-lock wait and exhaust bounded serialization replay attempts, returning
+`503` or internal storage failures as `public-production` M009 exposed. Acquire
+each operation's sorted, deduplicated advisory lock keys at session level before
+`BEGIN`, preserve `SERIALIZABLE` isolation and the existing in-transaction
+locks as reentrant defense, release in reverse order on every exit, and discard
+the pooled lease on any partial-acquire or unlock failure.
+
+Dependencies: none hard. Interface: corrective over the closed
+`public-production` M006, M007, M013, M014, and M018 coordination and
+persistence owners; the first representative M009 matrix supplies the defect
+evidence, and representative Linux hardware with real PostgreSQL supplies
+verification. It does not reopen those closures and keeps M021/M022 scopes
+unchanged.
+
+Deliverable boundary: session-lock-before-snapshot coordination transaction
+handling in `rust/src/db/connection.rs`, centralized lock keys and per-operation
+lock sets in `rust/src/db/domains/coordination.rs`, a focused concurrent
+PostgreSQL regression test covering authentication, fairness, raw-body,
+capacity, quota, leader, cleanup, lock inventory, and cancellation, docs, and
+planning/closure records. No schema, migration, checksum, configuration leaf,
+protocol, route, public status, dependency, runtime, transport ceiling,
+financial, or coordination-service change.
+
+User or operator value: multi-instance public requests under concurrent load no
+longer fail authentication and admission with spurious `503` responses from
+snapshot-before-lock serialization retries.
+
+Exit conditions: the focused baseline-failing concurrency test passes across
+all covered phases with zero residual advisory locks; existing coordination,
+concurrency, SQLite, tooling, and full gates pass; the corrected binary reruns
+the M020 reproduction and all 51 M009 matrix cells on representative Linux
+hardware; residual degradation and binding limits are recorded truthfully; no
+schema, config, route, ceiling, financial, or historical closure change.
+
+Deferred work: any redesign of shared coordination throughput, pool sizing, or
+capacity envelope; any further production change requires evidence-backed scope
+or a separate accepted ADR under ADR-0039/ADR-0040.
+
+### Milestone 24 — PostgreSQL pool coherence and qualification-evidence corrective
+
+Class: invariant
+
+Objective: close the actionable findings from independent review of the staged
+M009/M020–M023 work without rewriting historical closures: enforce the
+PostgreSQL pool capacity invariant and one coherent diagnostics snapshot, add
+the missing node pre-lock to capacity permit acquisition, preserve per-node
+status/category counts in qualification sanitization, reject incoherent pool
+snapshots in runtime diagnostics validation, append a truth-preserving M009
+evidence erratum, and correct the stale token-rate publication metadata with a
+concurrent PostgreSQL regression test.
+
+Dependencies: none hard. Interface: corrective over closed M006, M007, M018,
+M020, M023, and M009 owners. It does not reopen those closures, does not change
+M021/M022 scope, and does not change runtime, ceilings, or the qualification
+runner's historical outputs.
+
+Deliverable boundary: `PostgresPool` state coherence and coherent
+`PostgresPoolDiagnostics`, the node key in capacity session pre-locks,
+sanitizer depth 8 with per-node metrics regression, runtime pool-snapshot
+validation, the M009 README erratum, corrected publication spec text plus a
+concurrent READ COMMITTED token-rate test, focused/full verification, docs, and
+planning/closure records. No schema, migration, configuration leaf, protocol,
+route, runtime, transport ceiling, dependency, or financial change.
+
+User or operator value: pool saturation and admission evidence become truthful
+and bounded; operator diagnostics cannot report more live connections than the
+pool capacity and retained evidence no longer silently hides per-node counts.
+
+Exit conditions: pool invariant holds under concurrent acquire/drop/discard/
+close; capacity pre-lock matches transaction work; sanitizer retains documented
+per-node counts within its depth bound; validation rejects malformed/incoherent
+pool snapshots; README erratum records all named caveats while historical JSON
+and closures stay unchanged; concurrent token-rate publication test and all
+gates pass.
+
+Deferred work: shared-coordination hot-path optimization (M025); overload
+response mapping and operator scaling guidance (M026); any full matrix rerun.
+
+### Milestone 25 — PostgreSQL coordination hot-path scaling improvement
+
+Class: infrastructure
+
+Objective: reduce PostgreSQL shared-coordination cost per public request by
+reusing prepared statements per physical pool connection, deferring
+`eggpool_lastval()` until identity is read, replacing per-request exclusive
+node-lease writes with read-only active-lease verification under shared node
+advisory locks with renewal as sole writer, and replacing per-request global
+expiry cleanup with active-row filters plus the existing bounded background
+prune.
+
+Dependencies: hard on M024's pool-state invariant. Interface: extends the
+closed M006/M007/M018/M023 coordination, pool, lease, and session-lock owners;
+Gates 1,024 ceilings and Tokio `current_thread` remain ADR-0039/ADR-0040 facts.
+
+Deliverable boundary: per-slot bounded statement cache, lazy fallible
+`last_insert_rowid` retrieval, typed shared/exclusive session lock keys and
+normalization, renewal-only node lease writes with read-only hot-path lease
+verification, expiry-filtered coordination reads with `prune_expired`
+retention, focused disposable-PostgreSQL lifecycle/concurrency tests, docs, and
+planning/closure records. No schema, migration, index, configuration leaf,
+protocol, route, runtime, transport ceiling, dependency, capacity vocabulary,
+or financial change.
+
+User or operator value: lower per-request round trips, writes, and node
+serialization on the shared PostgreSQL path while preserving exact shared
+limits and fail-closed fencing; operators get a documented fail-closed renewal
+window rather than accidental per-request lease extension.
+
+Exit conditions: prepared cache is bounded and slot-scoped; lazy identity is
+fallible and preserves insert semantics; hot operations verify live leases
+read-only under shared node locks while renewal stays exclusive/sole-writer;
+expired rows never count as active and bounded prune reclaims them; focused
+PostgreSQL tests and all gates pass with zero residual advisory locks and no
+capacity claim.
+
+Deferred work: transport/runtime/provider fan-in changes, shared capacity
+queue, new schema/indexes, HTTP overload mapping and broad operator guidance
+(M026), and any new capacity qualification matrix.
+
+### Milestone 26 — Overload BackendBusy mapping and operator scaling guidance
+
+Class: infrastructure
+
+Objective: map `DatabaseError::BackendBusy` during publication and finalization
+to HTTP 503 with a bounded `Retry-After` and a stable secret-free client code,
+while keeping generic database/internal failures as 500, and consolidate
+measured public-serving ceilings, pool sizing, overload retry semantics,
+multi-instance topology, provider fan-in, finalization capacity, raw-body, and
+fairness/admission boundaries into operator guidance without changing runtime
+or transport ceilings.
+
+Dependencies: hard on M024 for coherent pool diagnostics; interface on M025 for
+documented renewal/lease-loss behavior. Interface: consumes closed M006/M009/
+M020 persistence and runtime diagnostics owners and the existing endpoint error
+surface.
+
+Deliverable boundary: typed `EndpointError::BackendBusy`, narrow
+publication/finalization mapping from `DatabaseError::BackendBusy`, stable
+`service_busy` body code, `Retry-After: 5` header through one server response
+helper, endpoint/middleware tests, consolidated deployment/architecture
+guidance, concise AGENTS convention if needed, and planning/closure records. No
+schema, migration, configuration leaf, dependency, route, runtime, transport
+ceiling, provider, SQLite gate, or new retry engine change.
+
+User or operator value: pool saturation is distinguishable from a defect for
+clients and operators, retry advice is explicit, and the published scaling
+boundaries match retained measured facts rather than implying a zero-error
+capacity SLA.
+
+Exit conditions: only `BackendBusy` maps to the overload 503/body/header path
+with no database detail; generic database/internal failures keep 500 and no
+retry header; existing 429/503 and request-id behavior is unchanged; docs state
+all named boundaries and no capacity guarantee; all gates pass; historical
+closures, evidence JSON, and `scripts/qualification_sbc.py` remain unchanged.
+
+Deferred work: any transport-ceiling, runtime-flavour, provider-fan-in, SQLite
+gate, or shared capacity queue change; any new qualification matrix run.
+
 ## 8. Cross-cutting requirements
 
 - **Storage and migration:** SQLite v1-v87 migrations remain immutable and
@@ -1095,7 +1483,9 @@ milestone.
 - **Performance:** SQLite local path and runtime/ceilings stay unchanged;
   PostgreSQL/shared-coordination overhead is measured in Milestone 9; no
   unmeasured guarantee is published; hot rows and pool limits are explicit
-  design/qualification items.
+  design/qualification items. Local functional-only startup/health evidence
+  (Milestone 19) is separated from the representative-hardware serving-envelope
+  matrix and is never a capacity claim.
 - **Documentation and operations:** operator docs cover PostgreSQL config and
   env credential, schema migration/backup/PITR boundaries, multi-node topology
   and load balancing, shared limits/permit semantics (including partition
@@ -1127,7 +1517,10 @@ milestone.
   single-node and multi-node workloads, with machine-readable artifacts,
   failure/layer attribution, and correctness assertions during load; existing
   SQLite qualification regression included. Runner tests cover report shape and
-  no-secret assertions.
+  no-secret assertions. Local functional-only startup/health smokes (Milestone
+  19) are labelled `functional_only` and `qualification_evidence: false`; they
+  never substitute for representative-hardware matrix execution or correctness
+  assertions.
 - **Tooling/planning gates:** `cargo fmt`, strict Clippy default and
   no-default, `cargo check --no-default-features`, full serial test suite,
   locked release build and `cargo deny` when dependencies change, ruff,
@@ -1156,10 +1549,19 @@ milestone.
   connection capacity, TLS, and failover are operator-owned; EggPool fails
   closed and never falls back to SQLite. Documentation must be explicit.
 - **Coordination contention and correctness.** Shared global counters and
-  capacity permits may become hot rows; Milestone 9 measures them. Lease expiry
-  during partition has a documented bounded overlap for capacity permits, while
-  monetary/auth state never uses leases. If the trade-off is unacceptable,
-  revise ADR-0043 before shipping.
+  capacity permits are serialized shared-coordination hot paths; Milestone 9
+  measured them on the representative Linux host and PostgreSQL 16.16 after
+  `public-production` M023 fixed the snapshot-before-lock retry storm. The
+  final matrix records residual PostgreSQL degradation and binding limits —
+  PostgreSQL single 1,024-client cells returned 460/450 `500` responses with
+  5,002 ms maximum pool waits, and PostgreSQL multi cells include 1,090–1,703
+  errors at 1,024 plus residual `500`/`503` outcomes in paced 64 and fleet 256
+  cells with aggregate pool waits up to 39,965,475 ms — while all correctness
+  audits and bounded convergence pass. Operators must size from those measured
+  limits and must not treat the matrix as a zero-error capacity guarantee; any
+  throughput, pool, or transport-ceiling change needs a separate accepted ADR
+  and evidence plan. Lease expiry during partition has a documented bounded
+  overlap for capacity permits, while monetary/auth state never uses leases.
 - **Hidden process-local state.** Milestone 7 must inventory every stateful
   limiter/throttle/cache/task; a missed bound silently multiplies with node
   count. The integration matrix should fail when a safety limit is node-local.
@@ -1181,6 +1583,12 @@ milestone.
   `public-production` M009 need representative Linux hardware; a virtualized
   developer host supplies functional evidence only. No ceiling claim is made
   from an inadequate host.
+- **Functional-only evidence boundary.** `public-production` M019 is closed on
+  local SQLite and disposable local PostgreSQL startup/health smokes labelled
+  `functional_only`; those reports are not capacity, latency, throughput,
+  failover, reconciliation, or serving-envelope evidence and do not close the
+  `public-production` M008 convergence condition or `public-production` M009's
+  representative-hardware requirement.
 - **Payment external condition.** The live operator billing run remains external
   to the repository; tests and procedures reduce risk but cannot substitute.
 
@@ -1203,8 +1611,10 @@ This roadmap closes only when:
   `require_self_service: false`, with no runtime/ceiling change without its own
   accepted decision;
 - high-concurrency pending-request convergence is fixed and regression-tested;
-- Milestone 9 qualification evidence records measured per-node and fleet
-  behavior and limits on representative hardware, with no unsupported guarantee;
+- Milestone 9 serving-envelope qualification evidence records measured per-node
+  and fleet behavior and limits on representative hardware, with no unsupported
+  guarantee; Milestone 19's closed functional-only local SQLite/PostgreSQL
+  startup evidence is retained separately and does not substitute for it;
 - the security-hardening implemented milestones are honestly closed or have
   corrective plans, and the blocked M006/M008 decisions remain visible and
   unwaived;
@@ -1225,8 +1635,8 @@ This roadmap closes only when:
 | public-production M005 — port public, telemetry, health, and read-model persistence | closed | [005](implementation/public-production/005-port-public-telemetry-health-and-read-model-persistence.md) | [005](closure/public-production/005-status.md) | — |
 | public-production M006 — PostgreSQL backend for single-node public deployments | closed | [006](implementation/public-production/006-postgresql-backend-for-single-node-public-deployments.md) | [006](closure/public-production/006-status.md) | — |
 | public-production M007 — multi-instance public serving over PostgreSQL | closed | [007](implementation/public-production/007-multi-instance-public-serving-over-postgresql.md) | [007](closure/public-production/007-status.md) | — |
-| public-production M008 — pending-request convergence at high concurrency | conditionally closed | [008](implementation/public-production/008-pending-request-convergence-at-high-concurrency.md) | [008](closure/public-production/008-status.md) | Conditional: Linux paced-stream 1,024/1,025 reproduction and exact historical attribution unavailable on this macOS host; deterministic regression and ownership fix landed |
-| public-production M009 — public-scale qualification on PostgreSQL and multi-instance | blocked | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | — | Hard: public-production M008; operational representative Linux hardware and PostgreSQL service |
+| public-production M008 — pending-request convergence at high concurrency | closed (through M020) | [008](implementation/public-production/008-pending-request-convergence-at-high-concurrency.md) | [008](closure/public-production/008-status.md) | — (the original closure record remains conditionally closed; its Linux paced-stream 1,024/1,025 reproduction and exact attribution condition is observed through public-production M020) |
+| public-production M009 — public-scale serving-envelope qualification on PostgreSQL and multi-instance | closed | [009](implementation/public-production/009-public-scale-qualification-on-postgresql-and-multi-instance.md) | [009](closure/public-production/009-status.md) | — (51 cells executed on representative Linux hardware and PostgreSQL 16.16; raw degradation and binding limits recorded truthfully; the exposed coordination defect is corrected by public-production M023) |
 | public-production M010 — security hardening closure and decision gates | closed | [010](implementation/public-production/010-security-hardening-closure-and-decision-gates.md) | [010](closure/public-production/010-status.md) | — |
 | public-production M011 — payment-boundary qualification evidence | closed | [011](implementation/public-production/011-payment-boundary-qualification-evidence.md) | [011](closure/public-production/011-status.md) | — |
 | public-production M012 — public presentation milestone closure | closed | [012](implementation/public-production/012-public-presentation-milestone-closure.md) | [012](closure/public-production/012-status.md) | — |
@@ -1236,9 +1646,23 @@ This roadmap closes only when:
 | public-production M016 — persistence boundary, closure evidence, and changelog corrective | closed | [016](implementation/public-production/016-persistence-boundary-and-closure-evidence-corrective.md) | [016](closure/public-production/016-status.md) | — |
 | public-production M017 — capacity-permit production wiring corrective | superseded | [017](implementation/public-production/017-capacity-permit-production-wiring-corrective.md) | — | Superseded by public-production M018; the closed `routing-policy-capacity` M003 interface is consumed by M018 with the existing v88 shared permit tables |
 | public-production M018 — shared lease-backed capacity permits | closed | [018](implementation/public-production/018-shared-lease-backed-capacity-permits.md) | [018](closure/public-production/018-status.md) | — |
+| public-production M019 — functional public-scale qualification on local PostgreSQL and SQLite | closed | [019](implementation/public-production/019-functional-public-scale-qualification-on-local-postgresql.md) | [019](closure/public-production/019-status.md) | — |
+| public-production M020 — finalization-supervisor and PostgreSQL pool diagnostics corrective | closed | [020](implementation/public-production/020-finalization-supervisor-and-postgresql-pool-diagnostics-corrective.md) | [020](closure/public-production/020-status.md) | — |
+| public-production M021 — PostgreSQL shared-SQL read-path compatibility corrective | closed | [021](implementation/public-production/021-postgresql-shared-sql-read-path-compatibility-corrective.md) | [021](closure/public-production/021-status.md) | — |
+| public-production M022 — crash reconciliation billing split release corrective | closed | [022](implementation/public-production/022-crash-reconciliation-billing-split-release-corrective.md) | [022](closure/public-production/022-status.md) | — |
+| public-production M023 — PostgreSQL shared-coordination lock ordering and concurrency corrective | closed | [023](implementation/public-production/023-postgresql-shared-coordination-lock-ordering-and-concurrency-corrective.md) | [023](closure/public-production/023-status.md) | — |
+| public-production M024 — PostgreSQL pool coherence and qualification-evidence corrective | closed | [024](implementation/public-production/024-postgresql-pool-coherence-and-qualification-evidence-corrective.md) | [024](closure/public-production/024-status.md) | — (M009 evidence erratum; no full matrix rerun) |
+| public-production M025 — PostgreSQL coordination hot-path scaling improvement | closed | [025](implementation/public-production/025-postgresql-coordination-hot-path-scaling-improvement.md) | [025](closure/public-production/025-status.md) | hard M024; improvement only, no capacity claim |
+| public-production M026 — overload BackendBusy mapping and operator scaling guidance | closed | [026](implementation/public-production/026-overload-backend-busy-mapping-and-scaling-guidance.md) | [026](closure/public-production/026-status.md) | hard M024; interface M025 |
 
 Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked after `routing-policy-capacity` M003 closed through `plans/closure/routing-policy-capacity/003-status.md`: the closed M003 cap interface is process-owned and differs from M017's planned shared PostgreSQL permit, node-lease fence, expiry, and cleanup contract, so M017's stop condition applies pending a revised plan or a separate shared-capacity decision.
 
 Milestone 017 supersession and Milestone 018 registration note (2026-12-17, baseline `31b7111e`): `public-production` M017 is superseded by `public-production` M018 because the closed `routing-policy-capacity` M003 interface is process-owned. M018 is registered ready as the shared lease-backed capacity permit plan; it consumes the closed cap vocabulary read-only, reuses the existing v88 `coordination_capacity_permits` and `coordination_leases` tables, expects no schema migration, keeps single-mode/local caps process-owned, and leaves `public-production` M009 blocked on its representative-hardware and PostgreSQL service condition.
 
 Milestone 018 closure note (2026-12-17, baseline `31b7111e`): `public-production` M018 is implemented and closed through `plans/closure/public-production/018-status.md`. Multi-mode admission acquires, renews, releases, and prunes shared lease-backed permits over the existing v88 `coordination_capacity_permits` and `coordination_leases` tables, consuming `routing-policy-capacity` M003's closed `provider`, `provider_model`, and `account` vocabulary read-only; one short serializable transaction enforces every applicable key all-or-nothing in canonical order, joins active usage to the current unexpired node lease with matching epoch, fences renew and release by permit id, node id, node epoch, and fencing epoch, uses database-time expiry, bounds cleanup with a scalar count, releases the local lease and reuses the existing overflow/reselect on a full cap, and fails closed on database or lease loss with no local fallback. PostgreSQL coordination transactions replay at most eight times on serialization failure with a fresh snapshot, fence, cancellation, and trace validation each attempt; single mode and SQLite keep the process-owned `CapacityRegistry` and execute no shared capacity SQL. The six two-node production-path tests, direct PostgreSQL checks, focused and full serial workspace suites, strict Clippy, no-default check/clippy, tooling, schema-generation, and release-doc gates pass on disposable local PostgreSQL 17.12 only. No schema, migration, checksum, configuration leaf, route, body/status, dependency, runtime, transport ceiling, financial, or coordination-service change landed; M007's closure is unchanged, M017 remains superseded, and M009 remains blocked on its representative-hardware and PostgreSQL service condition.
+
+Milestone 009 scope split and Milestone 019 closure note (2026-12-17, baseline `d61f67ae`): `public-production` M009 was narrowed to the representative-hardware serving-envelope qualification on PostgreSQL and multi-instance and at that baseline remained `blocked` on `public-production` M008 full closure, representative Linux hardware, and a real PostgreSQL service. `public-production` M019 is implemented and closed through `plans/closure/public-production/019-status.md`: the non-shipping `scripts/qualification_public_scale.py --functional-only` path renders per-node configs with unique loopback ports, validates every config through the shipped parser, runs the SQLite single health smoke, and runs PostgreSQL single or two-node startup health only when `EGGPOOL_QUALIFICATION_DATABASE_URL` supplies a disposable local PostgreSQL database; without it PostgreSQL stays parser-only and blocked. Three retained functional-only reports label `evidence_class: functional_only`, `qualification_evidence: false`, keep all 51 matrix cells `not_run` with `functional_only_is_not_qualification`, record `child_reaped: true`, and make no capacity, latency, throughput, failover, reconciliation, or serving-envelope claim. Focused and full tooling tests, ruff, pyright, release-doc validation, and `git diff --check` pass; no production runtime, schema, migration, configuration leaf, protocol, route, status, dependency, or ceiling change landed, `scripts/qualification_sbc.py` is unchanged, `public-production` M008 remains conditionally closed, and historical M009 evidence reports stay unchanged with a split note.
+
+Milestone 020, 021, 022, 023, and 009 closure note (2026-12-24, baseline `d61f67ae`): `public-production` M020 is implemented and closed through `plans/closure/public-production/020-status.md`: the additive bounded `finalization_supervisor` and process-local PostgreSQL `database_pool` diagnostics and the non-shipping paced-stream reproduction are in place, and the final release binary rerun on the representative Linux host passed both 1,024 and 1,025 runs with zero pending requests, zero active reservations, and zero active splits (1,024 HTTP 200 at 1,024; 1,024 HTTP 200 plus one transport error at 1,025, recorded truthfully). `public-production` M021 is implemented and closed through `plans/closure/public-production/021-status.md`: shared read SQL uses portable conditional aggregates and typed nullable filters, with executable SQLite/PostgreSQL read-compatibility coverage and a static portability guard. `public-production` M022 is implemented and closed through `plans/closure/public-production/022-status.md`: bounded startup crash reconciliation releases active billing splits on interrupted requests without posting ledger entries or moving balances, and the matrix node-kill cells converge with zero active splits. `public-production` M023 is implemented and closed through `plans/closure/public-production/023-status.md`: PostgreSQL shared-coordination transactions acquire sorted session advisory locks before `BEGIN` so the serializable snapshot follows the lock wait, eliminating the multi-instance 503 retry storm exposed by M009 while preserving serializable isolation, lease/fencing semantics, and fail-closed behavior. `public-production` M009 is implemented and closed through `plans/closure/public-production/009-status.md`: all 51 cells executed on the representative Linux host and PostgreSQL 16.16 on the final binary, correctness audits pass, and raw load-cell latencies, error counts, pool waits, and residual PostgreSQL degradation across single-instance and multi-instance cells are recorded as measured binding limits rather than a capacity guarantee. Milestone 8's roadmap row closes through M020 while its closure record stays conditionally closed and immutable. The roadmap is closed; no runtime, transport-ceiling, schema, migration, configuration-leaf, route, or dependency change was authorized by this closure.
+
+Milestone 024, 025, and 026 implementation and closure note (2026-12-25, baseline `d61f67ae`): `public-production` M024 is implemented and closed through `plans/closure/public-production/024-status.md`: the PostgreSQL pool state is one mutex-protected invariant with coherent diagnostics, capacity permit acquisition pre-locks the node advisory key, qualification sanitization depth is 8 so per-node status and category counts survive, runtime diagnostics validation rejects malformed or incoherent pool snapshots, the M009 evidence index carries an appended erratum with exact recounted figures while every retained report and historical closure remains unchanged, and the token-rate publication metadata plus concurrent PostgreSQL regression match multi-mode shared coordination. `public-production` M025 is implemented and closed through `plans/closure/public-production/025-status.md`: per-slot bounded prepared-statement caches, lazy fallible identity retrieval, typed shared/exclusive session locks with read-only live-lease verification and renewal as sole node-lease writer, and expiry-filtered coordination reads with bounded pruning reduce avoidable hot-path work without changing exact limits, fail-closed fencing, schema, configuration, runtime, or ceilings. `public-production` M026 is implemented and closed through `plans/closure/public-production/026-status.md`: direct PostgreSQL `BackendBusy` publication/finalization failures map to HTTP 503, `Retry-After: 5`, and stable `service_busy` code through one response helper and a typed supervisor channel, while operator guidance states the ADR-0039/ADR-0040 ceilings, pool behavior, measured M009 limits, and overload boundaries without claiming a capacity SLA. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, disposable PostgreSQL tests, tooling checks, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, dependency, runtime flavour, transport ceiling, or capacity qualification rerun landed; M006/M007/M009/M018/M020/M023 closures stay immutable, and the roadmap is closed.

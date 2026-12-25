@@ -276,8 +276,10 @@ pub async fn delivery_counts(database: &Database) -> Result<(i64, i64, i64), Bil
     Ok(database
         .sql_call(|connection| {
             connection.query_row(
-                "SELECT COALESCE(SUM(state = 'pending'), 0), COALESCE(SUM(state = 'delivered'), 0),
-                    COALESCE(SUM(state = 'failed'), 0) FROM billing_settlement_delivery",
+                "SELECT COALESCE(SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'delivered' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0)
+                    FROM billing_settlement_delivery",
                 sql::params![],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -360,9 +362,10 @@ pub async fn export_jsonl_range(
     let valid_range = database
         .sql_call(move |connection| {
             connection.query_row(
-                "SELECT CASE WHEN (?1 IS NULL OR julianday(?1) IS NOT NULL)
-                     AND (?2 IS NULL OR julianday(?2) IS NOT NULL)
-                     AND (?1 IS NULL OR ?2 IS NULL OR julianday(?1) <= julianday(?2))
+                "SELECT CASE WHEN (CAST(?1 AS TEXT) IS NULL OR julianday(CAST(?1 AS TEXT)) IS NOT NULL)
+                     AND (CAST(?2 AS TEXT) IS NULL OR julianday(CAST(?2 AS TEXT)) IS NOT NULL)
+                     AND (CAST(?1 AS TEXT) IS NULL OR CAST(?2 AS TEXT) IS NULL
+                          OR julianday(CAST(?1 AS TEXT)) <= julianday(CAST(?2 AS TEXT)))
                      THEN 1 ELSE 0 END",
                 params![since_check, until_check],
                 |row| row.get::<_, i64>(0),
@@ -382,8 +385,10 @@ pub async fn export_jsonl_range(
                     d.state, d.attempts, d.last_outcome, d.reference, d.delivered_at,
                     d.next_attempt_at, d.manual_retries
              FROM billing_settlements AS s JOIN billing_settlement_delivery AS d USING (settlement_id)
-             WHERE (?2 IS NULL OR julianday(s.created_at) >= julianday(?2))
-               AND (?3 IS NULL OR julianday(s.created_at) <= julianday(?3))
+             WHERE (CAST(?2 AS TEXT) IS NULL
+                    OR julianday(s.created_at) >= julianday(CAST(?2 AS TEXT)))
+               AND (CAST(?3 AS TEXT) IS NULL
+                    OR julianday(s.created_at) <= julianday(CAST(?3 AS TEXT)))
              ORDER BY s.created_at ASC, s.settlement_id ASC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit, since, until], |row| {

@@ -30,7 +30,7 @@ pub const fn coordinator_reconciliation_operation_spec(
                 locking: LockingRequirement::RowLock,
                 constraints: &[
                     "each bounded update rechecks pending/active/nonterminal state in its WHERE predicate",
-                    "requests, attempts, reservations, and active user/instance holds change in one transaction",
+                    "requests, attempts, reservations, billing reservation splits, and active user/instance holds change in one transaction",
                     "row locks on selected request/attempt/reservation/hold rows serialize racing passes; a loser fixes zero rows",
                     "repair inserts no rows and does not mutate usage or settlement evidence",
                 ],
@@ -117,6 +117,24 @@ pub(crate) async fn classify_bounded(
                 [batch],
                 |row| row.get(0),
             )?;
+            let pending_with_billing_split: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                      WHERE r.status = 'pending'
+                        AND EXISTS (SELECT 1 FROM billing_reservation_splits s
+                                    WHERE s.request_id = r.id AND s.state = 'active')
+                      ORDER BY r.id LIMIT ?1)",
+                [batch],
+                |row| row.get(0),
+            )?;
+            let interrupted_with_billing_split: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                      WHERE r.status = 'interrupted'
+                        AND EXISTS (SELECT 1 FROM billing_reservation_splits s
+                                    WHERE s.request_id = r.id AND s.state = 'active')
+                      ORDER BY r.id LIMIT ?1)",
+                [batch],
+                |row| row.get(0),
+            )?;
             Ok(ReconciliationClassification {
                 pending_requests_without_attempt: pending_without_attempt.max(0) as usize,
                 pending_requests_with_open_attempt: pending_with_open.max(0) as usize,
@@ -127,6 +145,11 @@ pub(crate) async fn classify_bounded(
                 pending_requests_with_active_user_hold: pending_with_user_hold.max(0) as usize,
                 pending_requests_with_active_instance_hold: pending_with_instance_hold.max(0)
                     as usize,
+                pending_requests_with_active_billing_split: pending_with_billing_split.max(0)
+                    as usize,
+                interrupted_requests_with_active_billing_split: interrupted_with_billing_split
+                    .max(0)
+                    as usize,
                 converged_terminal_requests: converged_terminal.max(0) as usize,
             })
         })
@@ -136,7 +159,7 @@ pub(crate) async fn classify_bounded(
 pub(crate) async fn fix_bounded(
     database: &Database,
     batch: i64,
-) -> Result<(usize, usize, usize, usize, usize), DatabaseError> {
+) -> Result<(usize, usize, usize, usize, usize, usize), DatabaseError> {
     database
         .sql_transaction_by_name("coordinator_reconciliation.fix_bounded",move |connection| {
             let lock = connection.row_lock_clause();
@@ -179,7 +202,24 @@ pub(crate) async fn fix_bounded(
                 &format!("UPDATE instance_budget_reservations SET status = 'released' WHERE status = 'active' AND request_id IN (SELECT id FROM requests WHERE status = 'interrupted' ORDER BY id LIMIT ?1{lock})"),
                 [batch],
             )?;
-            Ok((requests, reservations, attempts, user_holds, instance_holds))
+            // Active billing reservation splits hold account funds for a
+            // request that can never settle after interruption. Release them
+            // in the same transaction without posting anything, preserving
+            // settlement evidence and cached balances. Bounding the subquery
+            // by active split rows prevents a request with no split from
+            // starving later splits; only interrupted requests are eligible.
+            let billing_splits = connection.execute(
+                &format!("UPDATE billing_reservation_splits SET state = 'released', released_at = datetime('now') WHERE state = 'active' AND request_id IN (SELECT s.request_id FROM billing_reservation_splits s WHERE s.state = 'active' AND s.request_id IN (SELECT r.id FROM requests r WHERE r.status = 'interrupted') ORDER BY s.request_id LIMIT ?1{lock})"),
+                [batch],
+            )?;
+            Ok((
+                requests,
+                reservations,
+                attempts,
+                user_holds,
+                instance_holds,
+                billing_splits,
+            ))
         })
         .await
 }

@@ -232,7 +232,13 @@ not travel through the provider-failure classifier or the account backoff, so a
 member out of money cannot mark a provider unhealthy or push an account into
 cooldown.
 
-An admission hold moves no money. Only settlement does.
+An admission hold moves no money. Only settlement does. Startup crash
+reconciliation is the exception for dead work: when it interrupts a pending
+request it also moves that request's active reservation split to `released`
+with `released_at` set and posts nothing, and an already-interrupted request's
+leftover active split is released on a later bounded pass. Cached balances,
+ledger postings, and settled splits are untouched; normal finalization
+settlement and release behavior is unchanged.
 
 ## The free row and the unpriced refusal
 

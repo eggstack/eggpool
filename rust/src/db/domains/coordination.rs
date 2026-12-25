@@ -3,6 +3,7 @@
 //! This module owns SQL, row mapping, and transaction boundaries for shared
 //! leases, permits, buckets, throttles, and visibility revisions.
 
+use crate::db::connection::SessionLockKey;
 use crate::db::contract::{
     ConcurrencyRequirement, LockingRequirement, OperationKind, OperationSpec,
 };
@@ -130,6 +131,8 @@ const LOGIN_IP_KIND: &str = "login-ip";
 const PERSONAL_TOKEN_KIND: &str = "personal-token-ip";
 const QUOTA_PERMIT_KIND: &str = "quota_reservation";
 pub(crate) const CAPACITY_PRUNE_BATCH: i64 = 256;
+/// Maximum expired coordination rows one prune tick deletes from a table.
+const COORDINATION_PRUNE_BATCH: i64 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoordinationStoreError {
@@ -277,6 +280,41 @@ fn verify_leader_tx(
     }
 }
 
+const FAIRNESS_LOCK_KEY: &str = "eggpool:fairness";
+const RAW_BODY_LOCK_KEY: &str = "eggpool:raw-body";
+const LOGIN_THROTTLE_LOCK_KEY: &str = "eggpool:throttle:login";
+const REGISTRATION_THROTTLE_LOCK_KEY: &str = "eggpool:throttle:registration";
+
+fn node_lock_key(node_id: &str) -> String {
+    format!("eggpool:node:{node_id}")
+}
+
+fn quota_lock_key(account_id: i64) -> String {
+    format!("eggpool:quota:{account_id}")
+}
+
+fn capacity_lock_key(cap_kind: &str, cap_key: &str) -> String {
+    format!("eggpool:capacity:{cap_kind}:{cap_key}")
+}
+
+/// Session advisory keys a capacity acquisition pre-locks before BEGIN. The
+/// shared node key is included because the transaction verifies the live node
+/// lease, so the session pre-lock inventory matches the transaction's lock
+/// work; every capacity key stays exclusive.
+fn capacity_session_locks(node_id: &str, keys: &[CapacityAcquireKey]) -> Vec<SessionLockKey> {
+    let mut locks = Vec::with_capacity(keys.len() + 1);
+    locks.push(SessionLockKey::shared(node_lock_key(node_id)));
+    locks.extend(
+        keys.iter()
+            .map(|key| SessionLockKey::exclusive(capacity_lock_key(&key.cap_kind, &key.cap_key))),
+    );
+    locks
+}
+
+fn leader_lock_key(task_kind: &str) -> String {
+    format!("eggpool:leader:{task_kind}")
+}
+
 fn advisory_lock(connection: &mut sql::Connection<'_>, key: &str) -> Result<(), sql::Error> {
     connection.query_row(
         "SELECT pg_advisory_xact_lock(hashtextextended(?1, 0))",
@@ -290,7 +328,7 @@ fn ensure_node_lease_tx(
     node_id: &str,
     now: f64,
 ) -> Result<i64, sql::Error> {
-    advisory_lock(connection, &format!("eggpool:node:{node_id}"))?;
+    advisory_lock(connection, &node_lock_key(node_id))?;
     let existing = load_lease_tx(connection, "node", node_id)?;
     match existing {
         None => {
@@ -332,18 +370,50 @@ fn ensure_node_lease_tx(
     }
 }
 
-fn verify_node_lease_tx(
+/// Read-only active-node-lease lookup: loads holder, fencing epoch, expiry,
+/// and database time in one query. Returns `None` when the lease is missing,
+/// expired, held by another node, or does not match the expected epoch.
+fn active_node_lease_tx(
     connection: &mut sql::Connection<'_>,
     node_id: &str,
-    epoch: i64,
-    now: f64,
-) -> Result<bool, sql::Error> {
-    let existing = load_lease_tx(connection, "node", node_id)?;
-    Ok(matches!(
-        existing,
-        Some((holder, current_epoch, expires_at))
-            if holder == node_id && current_epoch == epoch && expires_at > now
-    ))
+    expected_epoch: Option<i64>,
+) -> Result<Option<(i64, f64)>, sql::Error> {
+    let now_expression = if connection.is_postgres() {
+        "CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)"
+    } else {
+        "CAST(unixepoch('now', 'subsec') AS DOUBLE PRECISION)"
+    };
+    let query = format!(
+        "SELECT holder_id, fencing_epoch, expires_at, {now_expression} FROM coordination_leases WHERE lease_kind = 'node' AND lease_key = ?1"
+    );
+    let existing = connection
+        .query_row(&query, params![node_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+            ))
+        })
+        .optional()?;
+    Ok(match existing {
+        Some((holder, epoch, expires_at, now))
+            if holder == node_id
+                && expires_at > now
+                && expected_epoch.is_none_or(|expected| epoch == expected) =>
+        {
+            Some((epoch, now))
+        }
+        _ => None,
+    })
+}
+
+fn verify_active_node_lease_tx(
+    connection: &mut sql::Connection<'_>,
+    node_id: &str,
+    expected_epoch: Option<i64>,
+) -> Result<(i64, f64), sql::Error> {
+    active_node_lease_tx(connection, node_id, expected_epoch)?.ok_or_else(lease_lost_error)
 }
 
 fn load_lease_tx(
@@ -365,42 +435,51 @@ pub(crate) async fn renew_node_lease(
 ) -> Result<(), CoordinationStoreError> {
     let node_id = node_id.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.renew_node_lease", move |connection| {
-            let now = database_now(connection)?;
-            ensure_node_lease_tx(connection, &node_id, now)?;
-            Ok(())
-        })
+        .sql_coordination_transaction_by_name(
+            "coordination.renew_node_lease",
+            vec![SessionLockKey::exclusive(node_lock_key(&node_id))],
+            move |connection| {
+                let now = database_now(connection)?;
+                ensure_node_lease_tx(connection, &node_id, now)?;
+                Ok(())
+            },
+        )
         .await
         .map_err(map_database_error)
 }
 
 pub(crate) async fn prune_expired(database: &Database) -> Result<i64, CoordinationStoreError> {
     database
-        .sql_coordination_transaction_by_name("coordination.prune_expired", move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.prune_expired",
+            Vec::new(),
+            move |connection| {
             let now = database_now(connection)?;
+            // Every table drains one bounded batch per tick so maintenance can
+            // never hold one unbounded delete under public traffic.
             connection.execute(
-                "DELETE FROM coordination_buckets WHERE expires_at <= ?1",
-                params![now],
+                "DELETE FROM coordination_buckets WHERE (bucket_kind, bucket_key) IN (SELECT bucket_kind, bucket_key FROM coordination_buckets WHERE expires_at <= ?1 ORDER BY expires_at, bucket_kind, bucket_key LIMIT ?2)",
+                params![now, COORDINATION_PRUNE_BATCH],
             )?;
             connection.execute(
-                "DELETE FROM coordination_throttles WHERE expires_at <= ?1",
-                params![now],
+                "DELETE FROM coordination_throttles WHERE (throttle_kind, throttle_key) IN (SELECT throttle_kind, throttle_key FROM coordination_throttles WHERE expires_at <= ?1 ORDER BY expires_at, throttle_kind, throttle_key LIMIT ?2)",
+                params![now, COORDINATION_PRUNE_BATCH],
             )?;
             let capacity_removed = connection.execute(
                 "DELETE FROM coordination_capacity_permits WHERE permit_id IN (SELECT p.permit_id FROM coordination_capacity_permits p WHERE p.expires_at <= ?1 OR NOT EXISTS (SELECT 1 FROM coordination_leases l WHERE l.lease_kind = 'node' AND l.lease_key = p.node_id AND l.fencing_epoch = p.node_epoch AND l.expires_at > ?1) ORDER BY p.permit_id LIMIT ?2)",
                 params![now, CAPACITY_PRUNE_BATCH],
             )?;
             connection.execute(
-                "DELETE FROM coordination_raw_body_reservations WHERE expires_at <= ?1",
-                params![now],
+                "DELETE FROM coordination_raw_body_reservations WHERE reservation_id IN (SELECT reservation_id FROM coordination_raw_body_reservations WHERE expires_at <= ?1 ORDER BY reservation_id LIMIT ?2)",
+                params![now, COORDINATION_PRUNE_BATCH],
             )?;
             connection.execute(
-                "DELETE FROM coordination_flush_events WHERE created_at <= ?1",
-                params![now - FLUSH_EVENT_RETENTION_SECONDS],
+                "DELETE FROM coordination_flush_events WHERE event_id IN (SELECT event_id FROM coordination_flush_events WHERE created_at <= ?1 ORDER BY event_id LIMIT ?2)",
+                params![now - FLUSH_EVENT_RETENTION_SECONDS, COORDINATION_PRUNE_BATCH],
             )?;
             connection.execute(
-                "DELETE FROM coordination_leases WHERE lease_kind = 'node' AND expires_at <= ?1",
-                params![now - NODE_LEASE_RETENTION_SECONDS],
+                "DELETE FROM coordination_leases WHERE (lease_kind, lease_key) IN (SELECT lease_kind, lease_key FROM coordination_leases WHERE lease_kind = 'node' AND expires_at <= ?1 ORDER BY lease_key LIMIT ?2)",
+                params![now - NODE_LEASE_RETENTION_SECONDS, COORDINATION_PRUNE_BATCH],
             )?;
             Ok(i64::try_from(capacity_removed).unwrap_or(i64::MAX))
         })
@@ -417,9 +496,16 @@ pub(crate) async fn admit_fairness(
     let node_id = node_id.to_owned();
     let principal_key = principal_key.map(str::to_owned);
     database
-        .sql_coordination_transaction_by_name("coordination.admit_fairness", move |connection| {
-            admit_fairness_tx(connection, &node_id, policy, principal_key.as_deref())
-        })
+        .sql_coordination_transaction_by_name(
+            "coordination.admit_fairness",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(FAIRNESS_LOCK_KEY),
+            ],
+            move |connection| {
+                admit_fairness_tx(connection, &node_id, policy, principal_key.as_deref())
+            },
+        )
         .await
         .map_err(map_database_error)
 }
@@ -435,15 +521,16 @@ pub(crate) async fn reserve_raw_body(
     let node_id = node_id.to_owned();
     let principal_key = principal_key.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.reserve_raw_body",move |connection| {
-            let now = database_now(connection)?;
-            let epoch = ensure_node_lease_tx(connection, &node_id, now)?;
-            advisory_lock(connection, "eggpool:raw-body")?;
-            connection.execute(
-                "DELETE FROM coordination_raw_body_reservations WHERE expires_at <= ?1",
-                params![now],
-            )?;
-            let current = principal_bytes(connection, &principal_key)?;
+        .sql_coordination_transaction_by_name(
+            "coordination.reserve_raw_body",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(RAW_BODY_LOCK_KEY),
+            ],
+            move |connection| {
+            let (epoch, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+            advisory_lock(connection, RAW_BODY_LOCK_KEY)?;
+            let current = principal_bytes(connection, &principal_key, now)?;
             let next = current.checked_add(amount).ok_or_else(|| sql::Error::Backend {
                 detail: "raw body reservation overflow".to_owned(),
             })?;
@@ -455,15 +542,15 @@ pub(crate) async fn reserve_raw_body(
             }
             let exists: Option<i64> = connection
                 .query_row(
-                    "SELECT reservation_id FROM coordination_raw_body_reservations WHERE principal_key = ?1 LIMIT 1",
-                    params![principal_key],
+                    "SELECT reservation_id FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND expires_at > ?2 LIMIT 1",
+                    params![principal_key, now],
                     |row| row.get(0),
                 )
                 .optional()?;
             if exists.is_none() {
                 let count: i64 = connection.query_row(
-                    "SELECT COUNT(DISTINCT principal_key) FROM coordination_raw_body_reservations",
-                    params![],
+                    "SELECT COUNT(DISTINCT principal_key) FROM coordination_raw_body_reservations WHERE expires_at > ?1",
+                    params![now],
                     |row| row.get(0),
                 )?;
                 if usize::try_from(count).unwrap_or(usize::MAX) >= max_tracked {
@@ -474,7 +561,7 @@ pub(crate) async fn reserve_raw_body(
                 "INSERT INTO coordination_raw_body_reservations (principal_key, node_id, node_epoch, bytes, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![principal_key, node_id, epoch, amount, now, now + RAW_BODY_TTL_SECONDS],
             )?;
-            let id = connection.last_insert_rowid();
+            let id = connection.last_insert_rowid()?;
             Ok(Ok(Some((id, epoch))))
         })
         .await
@@ -491,12 +578,19 @@ pub(crate) async fn grow_raw_body(
 ) -> Result<RawBodyGrowOutcome, CoordinationStoreError> {
     let node_id = node_id.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.grow_raw_body",move |connection| {
-            let now = database_now(connection)?;
-            if !verify_node_lease_tx(connection, &node_id, node_epoch, now)? {
+        .sql_coordination_transaction_by_name(
+            "coordination.grow_raw_body",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(RAW_BODY_LOCK_KEY),
+            ],
+            move |connection| {
+            let Some((_, now)) =
+                active_node_lease_tx(connection, &node_id, Some(node_epoch))?
+            else {
                 return Ok(RawBodyGrowOutcome::LeaseLost);
-            }
-            advisory_lock(connection, "eggpool:raw-body")?;
+            };
+            advisory_lock(connection, RAW_BODY_LOCK_KEY)?;
             let row: Option<(String, i64, f64)> = connection
                 .query_row(
                     "SELECT principal_key, bytes, expires_at FROM coordination_raw_body_reservations WHERE reservation_id = ?1 AND node_id = ?2",
@@ -511,8 +605,8 @@ pub(crate) async fn grow_raw_body(
                 return Ok(RawBodyGrowOutcome::LeaseLost);
             }
             let others: i64 = connection.query_row(
-                "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND reservation_id <> ?2",
-                params![principal_key, reservation_id],
+                "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND reservation_id <> ?2 AND expires_at > ?3",
+                params![principal_key, reservation_id, now],
                 |row| row.get(0),
             )?;
             let next_bytes = bytes.checked_add(additional).ok_or_else(|| sql::Error::Backend {
@@ -544,7 +638,10 @@ pub(crate) async fn release_raw_body(
 ) -> Result<(), CoordinationStoreError> {
     let node_id = node_id.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.release_raw_body",move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.release_raw_body",
+            Vec::new(),
+            move |connection| {
             connection.execute(
                 "DELETE FROM coordination_raw_body_reservations WHERE reservation_id = ?1 AND node_id = ?2",
                 params![reservation_id, node_id],
@@ -580,14 +677,15 @@ pub(crate) async fn try_reserve_quota(
     let projected_tokens = projected_tokens.max(0);
     let projected_cost_microdollars = projected_cost_microdollars.max(0);
     database
-        .sql_coordination_transaction_by_name("coordination.try_reserve_quota",move |connection| {
-            let now = database_now(connection)?;
-            let epoch = ensure_node_lease_tx(connection, &node_id, now)?;
-            advisory_lock(connection, &format!("eggpool:quota:{account_id}"))?;
-            connection.execute(
-                "DELETE FROM coordination_capacity_permits WHERE cap_kind = ?1 AND cap_key IN (?2, ?3, ?4) AND expires_at <= ?5",
-                params![QUOTA_PERMIT_KIND, token_key, request_key, cost_key, now],
-            )?;
+        .sql_coordination_transaction_by_name(
+            "coordination.try_reserve_quota",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(quota_lock_key(account_id)),
+            ],
+            move |connection| {
+            let (epoch, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+            advisory_lock(connection, &quota_lock_key(account_id))?;
             let snapshot =
                 crate::db::domains::usage::query_account_usage_windows(connection, account_id, now.floor() as i64)?;
             let mut quota = AccountQuota::new(account_name.clone());
@@ -626,7 +724,7 @@ pub(crate) async fn try_reserve_quota(
                     "INSERT INTO coordination_capacity_permits (cap_kind, cap_key, node_id, node_epoch, slots, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![QUOTA_PERMIT_KIND, cap_key, node_id, epoch, slots, now, expires_at],
                 )?;
-                permit_ids.push(connection.last_insert_rowid());
+                permit_ids.push(connection.last_insert_rowid()?);
             }
             Ok(Some(permit_ids))
         })
@@ -712,7 +810,10 @@ pub(crate) async fn release_quota_permits(
     let node_id = node_id.to_owned();
     let ids = permit_ids.to_vec();
     database
-        .sql_coordination_transaction_by_name("coordination.release_quota_permits",move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.release_quota_permits",
+            Vec::new(),
+            move |connection| {
             for permit_id in &ids {
                 connection.execute(
                     "DELETE FROM coordination_capacity_permits WHERE permit_id = ?1 AND node_id = ?2 AND cap_kind = ?3",
@@ -748,22 +849,21 @@ pub(crate) async fn acquire_capacity_permits(
             .cmp(&capacity_kind_rank(&right.cap_kind))
             .then_with(|| left.cap_key.cmp(&right.cap_key))
     });
+    let session_locks = capacity_session_locks(node_id, &ordered);
     let node_id = node_id.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.try_acquire_capacity", move |connection| {
-            let now = database_now(connection)?;
-            let epoch = ensure_node_lease_tx(connection, &node_id, now)?;
+        .sql_coordination_transaction_by_name(
+            "coordination.try_acquire_capacity",
+            session_locks,
+            move |connection| {
+            let (epoch, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
             for key in &ordered {
                 advisory_lock(
                     connection,
-                    &format!("eggpool:capacity:{}:{}", key.cap_kind, key.cap_key),
+                    &capacity_lock_key(&key.cap_kind, &key.cap_key),
                 )?;
             }
             for key in &ordered {
-                connection.execute(
-                    "DELETE FROM coordination_capacity_permits WHERE permit_id IN (SELECT p.permit_id FROM coordination_capacity_permits p WHERE p.cap_kind = ?1 AND p.cap_key = ?2 AND (p.expires_at <= ?3 OR NOT EXISTS (SELECT 1 FROM coordination_leases l WHERE l.lease_kind = 'node' AND l.lease_key = p.node_id AND l.fencing_epoch = p.node_epoch AND l.expires_at > ?3)) ORDER BY p.permit_id LIMIT ?4)",
-                    params![&key.cap_kind, &key.cap_key, now, CAPACITY_PRUNE_BATCH],
-                )?;
                 let used = capacity_active_slots(connection, &key.cap_kind, &key.cap_key, now)?;
                 let next = used.checked_add(key.slots).ok_or_else(|| sql::Error::Backend {
                     detail: "capacity permit overflow".to_owned(),
@@ -780,7 +880,7 @@ pub(crate) async fn acquire_capacity_permits(
                     params![&key.cap_kind, &key.cap_key, &node_id, epoch, key.slots, now, expires_at],
                 )?;
                 permits.push(CapacityPermitRecord {
-                    permit_id: connection.last_insert_rowid(),
+                    permit_id: connection.last_insert_rowid()?,
                     cap_kind: key.cap_kind.clone(),
                     cap_key: key.cap_key.clone(),
                     slots: key.slots,
@@ -808,7 +908,10 @@ pub(crate) async fn release_capacity_permits(
     let node_id = node_id.to_owned();
     let permit_ids = permit_ids.to_vec();
     database
-        .sql_coordination_transaction_by_name("coordination.release_capacity", move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.release_capacity",
+            Vec::new(),
+            move |connection| {
             for permit_id in &permit_ids {
                 connection.execute(
                     "DELETE FROM coordination_capacity_permits WHERE permit_id = ?1 AND node_id = ?2 AND node_epoch = ?3",
@@ -829,9 +932,12 @@ pub(crate) async fn acquire_leader(
 ) -> Result<Option<i64>, CoordinationStoreError> {
     let node_id = node_id.to_owned();
     let task_kind = task_kind.to_owned();
-    let lock_key = format!("eggpool:leader:{task_kind}");
+    let lock_key = leader_lock_key(&task_kind);
     database
-        .sql_coordination_transaction_by_name("coordination.acquire_leader",move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.acquire_leader",
+            vec![SessionLockKey::exclusive(lock_key.clone())],
+            move |connection| {
             let now = database_now(connection)?;
             advisory_lock(connection, &lock_key)?;
             let existing = load_lease_tx(connection, "leader", &task_kind)?;
@@ -874,9 +980,12 @@ pub(crate) async fn renew_leader(
 ) -> Result<(), CoordinationStoreError> {
     let node_id = node_id.to_owned();
     let task_kind = task_kind.to_owned();
-    let lock_key = format!("eggpool:leader:{task_kind}");
+    let lock_key = leader_lock_key(&task_kind);
     database
-        .sql_coordination_transaction_by_name("coordination.renew_leader",move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.renew_leader",
+            vec![SessionLockKey::exclusive(lock_key.clone())],
+            move |connection| {
             let now = database_now(connection)?;
             advisory_lock(connection, &lock_key)?;
             let existing = load_lease_tx(connection, "leader", &task_kind)?;
@@ -906,9 +1015,11 @@ pub(crate) async fn verify_leader(
     let node_id = node_id.to_owned();
     let task_kind = task_kind.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.verify_leader", move |connection| {
-            verify_leader_tx(connection, &node_id, &task_kind, epoch)
-        })
+        .sql_coordination_transaction_by_name(
+            "coordination.verify_leader",
+            Vec::new(),
+            move |connection| verify_leader_tx(connection, &node_id, &task_kind, epoch),
+        )
         .await
         .map_err(map_database_error)
 }
@@ -922,7 +1033,10 @@ pub(crate) async fn release_leader(
     let node_id = node_id.to_owned();
     let task_kind = task_kind.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.release_leader",move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.release_leader",
+            Vec::new(),
+            move |connection| {
             connection.execute(
                 "DELETE FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = ?1 AND holder_id = ?2 AND fencing_epoch = ?3",
                 params![task_kind, node_id, epoch],
@@ -946,7 +1060,10 @@ pub(crate) async fn renew_capacity_permits(
     let node_id = node_id.to_owned();
     let permit_ids = permit_ids.to_vec();
     database
-        .sql_coordination_transaction_by_name("coordination.renew_capacity", move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.renew_capacity",
+            Vec::new(),
+            move |connection| {
             let now = database_now(connection)?;
             let expires_at = now + ttl_seconds;
             for permit_id in &permit_ids {
@@ -989,6 +1106,7 @@ pub(crate) async fn mark_visibility_changed(
     database
         .sql_coordination_transaction_by_name(
             "coordination.mark_visibility_changed",
+            Vec::new(),
             move |connection| bump_visibility(connection, &namespace),
         )
         .await
@@ -1005,7 +1123,10 @@ pub(crate) async fn record_flush_event(
     let event_kind = event_kind.to_owned();
     let event_key = event_key.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.record_flush_event",move |connection| {
+        .sql_coordination_transaction_by_name(
+            "coordination.record_flush_event",
+            Vec::new(),
+            move |connection| {
             let now = database_now(connection)?;
             let inserted = connection.execute(
                 "INSERT INTO coordination_flush_events (node_id, event_kind, event_key, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(node_id, event_kind, event_key) DO NOTHING",
@@ -1028,18 +1149,19 @@ pub(crate) async fn check_registration_throttle(
     let node_id = node_id.to_owned();
     let key = key.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.check_registration_throttle",move |connection| {
-            let now = database_now(connection)?;
-            ensure_node_lease_tx(connection, &node_id, now)?;
-            advisory_lock(connection, "eggpool:throttle:registration")?;
-            connection.execute(
-                "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND expires_at <= ?2",
-                params![REGISTRATION_THROTTLE_KIND, now],
-            )?;
+        .sql_coordination_transaction_by_name(
+            "coordination.check_registration_throttle",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(REGISTRATION_THROTTLE_LOCK_KEY),
+            ],
+            move |connection| {
+            let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+            advisory_lock(connection, REGISTRATION_THROTTLE_LOCK_KEY)?;
             let existing: Option<i64> = connection
                 .query_row(
-                    "SELECT attempts FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2",
-                    params![REGISTRATION_THROTTLE_KIND, key],
+                    "SELECT attempts FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at > ?3",
+                    params![REGISTRATION_THROTTLE_KIND, key, now],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -1054,13 +1176,17 @@ pub(crate) async fn check_registration_throttle(
                 return Ok(ThrottleVerdict::Admitted);
             }
             let count: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = ?1",
-                params![REGISTRATION_THROTTLE_KIND],
+                "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = ?1 AND expires_at > ?2",
+                params![REGISTRATION_THROTTLE_KIND, now],
                 |row| row.get(0),
             )?;
             if usize::try_from(count).unwrap_or(usize::MAX) >= bucket_limit {
                 return Ok(ThrottleVerdict::AtCapacity);
             }
+            connection.execute(
+                "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at <= ?3",
+                params![REGISTRATION_THROTTLE_KIND, key, now],
+            )?;
             connection.execute(
                 "INSERT INTO coordination_throttles (throttle_kind, throttle_key, attempts, window_started, expires_at) VALUES (?1, ?2, 1, ?3, ?4)",
                 params![REGISTRATION_THROTTLE_KIND, key, now, now + window_seconds],
@@ -1083,16 +1209,21 @@ pub(crate) async fn login_allowed(
     let account_key = account_key.to_owned();
     let ip_key = ip_key.to_owned();
     database
-        .sql_coordination_transaction_by_name("coordination.login_allowed", move |connection| {
-            let now = database_now(connection)?;
-            ensure_node_lease_tx(connection, &node_id, now)?;
-            advisory_lock(connection, "eggpool:throttle:login")?;
-            cleanup_login_throttles(connection, now)?;
-            let account = login_attempts(connection, LOGIN_ACCOUNT_KIND, &account_key)?;
-            let ip = login_attempts(connection, LOGIN_IP_KIND, &ip_key)?;
-            Ok(account.is_none_or(|attempts| attempts < account_limit)
-                && ip.is_none_or(|attempts| attempts < ip_limit))
-        })
+        .sql_coordination_transaction_by_name(
+            "coordination.login_allowed",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
+            ],
+            move |connection| {
+                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
+                let account = login_attempts(connection, LOGIN_ACCOUNT_KIND, &account_key, now)?;
+                let ip = login_attempts(connection, LOGIN_IP_KIND, &ip_key, now)?;
+                Ok(account.is_none_or(|attempts| attempts < account_limit)
+                    && ip.is_none_or(|attempts| attempts < ip_limit))
+            },
+        )
         .await
         .map_err(map_database_error)
 }
@@ -1116,11 +1247,13 @@ pub(crate) async fn record_login_failure(
     database
         .sql_coordination_transaction_by_name(
             "coordination.record_login_failure",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
+            ],
             move |connection| {
-                let now = database_now(connection)?;
-                ensure_node_lease_tx(connection, &node_id, now)?;
-                advisory_lock(connection, "eggpool:throttle:login")?;
-                cleanup_login_throttles(connection, now)?;
+                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
                 record_login_bucket(
                     connection,
                     LOGIN_ACCOUNT_KIND,
@@ -1154,6 +1287,7 @@ pub(crate) async fn clear_login_failures(
     database
         .sql_coordination_transaction_by_name(
             "coordination.clear_login_failures",
+            Vec::new(),
             move |connection| {
                 connection.execute(
                 "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2",
@@ -1177,12 +1311,14 @@ pub(crate) async fn personal_token_allowed(
     database
         .sql_coordination_transaction_by_name(
             "coordination.personal_token_allowed",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
+            ],
             move |connection| {
-                let now = database_now(connection)?;
-                ensure_node_lease_tx(connection, &node_id, now)?;
-                advisory_lock(connection, "eggpool:throttle:login")?;
-                cleanup_login_throttles(connection, now)?;
-                let attempts = login_attempts(connection, PERSONAL_TOKEN_KIND, &key)?;
+                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
+                let attempts = login_attempts(connection, PERSONAL_TOKEN_KIND, &key, now)?;
                 Ok(attempts.is_none_or(|attempts| attempts < limit))
             },
         )
@@ -1203,11 +1339,13 @@ pub(crate) async fn record_personal_token_failure(
     database
         .sql_coordination_transaction_by_name(
             "coordination.record_personal_token_failure",
+            vec![
+                SessionLockKey::shared(node_lock_key(&node_id)),
+                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
+            ],
             move |connection| {
-                let now = database_now(connection)?;
-                ensure_node_lease_tx(connection, &node_id, now)?;
-                advisory_lock(connection, "eggpool:throttle:login")?;
-                cleanup_login_throttles(connection, now)?;
+                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
                 record_login_bucket(
                     connection,
                     PERSONAL_TOKEN_KIND,
@@ -1256,10 +1394,11 @@ fn bucket_row(
     connection: &mut sql::Connection<'_>,
     bucket_kind: &str,
     bucket_key: &str,
+    now: f64,
 ) -> Result<Option<(f64, f64)>, sql::Error> {
     connection.query_row(
-        "SELECT tokens, updated_at FROM coordination_buckets WHERE bucket_kind = ?1 AND bucket_key = ?2",
-        params![bucket_kind, bucket_key],
+        "SELECT tokens, updated_at FROM coordination_buckets WHERE bucket_kind = ?1 AND bucket_key = ?2 AND expires_at > ?3",
+        params![bucket_kind, bucket_key, now],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
@@ -1271,29 +1410,24 @@ fn admit_fairness_tx(
     policy: AdmissionFairnessPolicy,
     principal_key: Option<&str>,
 ) -> Result<AdmissionFairnessDecision, sql::Error> {
-    let now = database_now(connection)?;
-    ensure_node_lease_tx(connection, node_id, now)?;
-    advisory_lock(connection, "eggpool:fairness")?;
-    connection.execute(
-        "DELETE FROM coordination_buckets WHERE bucket_kind IN (?1, ?2) AND expires_at <= ?3",
-        params![FAIRNESS_PRINCIPAL_KIND, FAIRNESS_GLOBAL_KIND, now],
-    )?;
+    let (_, now) = verify_active_node_lease_tx(connection, node_id, None)?;
+    advisory_lock(connection, FAIRNESS_LOCK_KEY)?;
     let principal_capacity = policy.requests_per_minute_per_principal;
     let principal_existing = match (principal_capacity, principal_key) {
-        (Some(_), Some(key)) => bucket_row(connection, FAIRNESS_PRINCIPAL_KIND, key)?,
+        (Some(_), Some(key)) => bucket_row(connection, FAIRNESS_PRINCIPAL_KIND, key, now)?,
         _ => None,
     };
     if principal_capacity.is_some() && principal_key.is_some() && principal_existing.is_none() {
         let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind = ?1",
-            params![FAIRNESS_PRINCIPAL_KIND],
+            "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at > ?2",
+            params![FAIRNESS_PRINCIPAL_KIND, now],
             |row| row.get(0),
         )?;
         if usize::try_from(count).unwrap_or(usize::MAX) >= policy.max_tracked_principals {
             let earliest: Option<f64> = connection
                 .query_row(
-                    "SELECT MIN(expires_at) FROM coordination_buckets WHERE bucket_kind = ?1",
-                    params![FAIRNESS_PRINCIPAL_KIND],
+                    "SELECT MIN(expires_at) FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at > ?2",
+                    params![FAIRNESS_PRINCIPAL_KIND, now],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -1316,7 +1450,7 @@ fn admit_fairness_tx(
         _ => None,
     };
     let mut global_bucket = match policy.global_requests_per_minute {
-        Some(capacity) => match bucket_row(connection, FAIRNESS_GLOBAL_KIND, "global")? {
+        Some(capacity) => match bucket_row(connection, FAIRNESS_GLOBAL_KIND, "global", now)? {
             Some((tokens, updated_at)) => Some((
                 refill_tokens(tokens, capacity, FAIRNESS_WINDOW_SECONDS, updated_at, now),
                 capacity,
@@ -1375,14 +1509,12 @@ pub(crate) fn consume_token_rate(
     max_tracked_principals: usize,
 ) -> Result<TokenRateDecision, sql::Error> {
     let key = crate::coordination::hash_key("token-rate-principal", user_id);
-    let now = database_now(connection)?;
-    ensure_node_lease_tx(connection, node_id, now)?;
+    // Publication composes this charge in a READ COMMITTED transaction with
+    // no session lock: the live-lease check is a point-in-time fail-closed
+    // gate and every later shared operation verifies the lease again.
+    let (_, now) = verify_active_node_lease_tx(connection, node_id, None)?;
     advisory_lock(connection, &format!("eggpool:token-rate:{key}"))?;
-    connection.execute(
-        "DELETE FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at <= ?2",
-        params![TOKEN_RATE_KIND, now],
-    )?;
-    let existing = bucket_row(connection, TOKEN_RATE_KIND, &key)?;
+    let existing = bucket_row(connection, TOKEN_RATE_KIND, &key, now)?;
     let capacity = f64::from(limit);
     let required = (tokens.max(1)) as f64;
     let available = match existing {
@@ -1392,8 +1524,8 @@ pub(crate) fn consume_token_rate(
         None => {
             let bound = max_tracked_principals.max(1);
             let count: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind = ?1",
-                params![TOKEN_RATE_KIND],
+                "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at > ?2",
+                params![TOKEN_RATE_KIND, now],
                 |row| row.get(0),
             )?;
             let count = usize::try_from(count).unwrap_or(usize::MAX);
@@ -1401,8 +1533,8 @@ pub(crate) fn consume_token_rate(
                 let excess = count - bound + 1;
                 let excess = i64::try_from(excess).unwrap_or(i64::MAX);
                 connection.execute(
-                    "DELETE FROM coordination_buckets WHERE bucket_kind = ?1 AND bucket_key IN (SELECT bucket_key FROM coordination_buckets WHERE bucket_kind = ?1 ORDER BY updated_at ASC LIMIT ?2)",
-                    params![TOKEN_RATE_KIND, excess],
+                    "DELETE FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at > ?2 AND bucket_key IN (SELECT bucket_key FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at > ?2 ORDER BY updated_at ASC, bucket_key ASC LIMIT ?3)",
+                    params![TOKEN_RATE_KIND, now, excess],
                 )?;
             }
             capacity
@@ -1426,34 +1558,25 @@ pub(crate) fn consume_token_rate(
 fn principal_bytes(
     connection: &mut sql::Connection<'_>,
     principal_key: &str,
+    now: f64,
 ) -> Result<i64, sql::Error> {
     connection.query_row(
-        "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM coordination_raw_body_reservations WHERE principal_key = ?1",
-        params![principal_key],
+        "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND expires_at > ?2",
+        params![principal_key, now],
         |row| row.get(0),
     )
-}
-
-fn cleanup_login_throttles(
-    connection: &mut sql::Connection<'_>,
-    now: f64,
-) -> Result<(), sql::Error> {
-    connection.execute(
-        "DELETE FROM coordination_throttles WHERE throttle_kind IN (?1, ?2, ?3) AND expires_at <= ?4",
-        params![LOGIN_ACCOUNT_KIND, LOGIN_IP_KIND, PERSONAL_TOKEN_KIND, now],
-    )?;
-    Ok(())
 }
 
 fn login_attempts(
     connection: &mut sql::Connection<'_>,
     throttle_kind: &str,
     throttle_key: &str,
+    now: f64,
 ) -> Result<Option<i64>, sql::Error> {
     connection
         .query_row(
-            "SELECT attempts FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2",
-            params![throttle_kind, throttle_key],
+            "SELECT attempts FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at > ?3",
+            params![throttle_kind, throttle_key, now],
             |row| row.get(0),
         )
         .optional()
@@ -1484,20 +1607,22 @@ fn record_login_bucket(
             )?;
             return Ok(());
         }
+        // Reset only the matching expired row; expired peers are ignored by
+        // every read and reclaimed by the bounded background prune.
         connection.execute(
             "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2",
             params![throttle_kind, throttle_key],
         )?;
     }
     let count: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind IN (?1, ?2, ?3)",
-        params![LOGIN_ACCOUNT_KIND, LOGIN_IP_KIND, PERSONAL_TOKEN_KIND],
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind IN (?1, ?2, ?3) AND expires_at > ?4",
+        params![LOGIN_ACCOUNT_KIND, LOGIN_IP_KIND, PERSONAL_TOKEN_KIND, now],
         |row| row.get(0),
     )?;
     if usize::try_from(count).unwrap_or(usize::MAX) >= bucket_limit {
         connection.execute(
-            "DELETE FROM coordination_throttles WHERE throttle_kind IN (?1, ?2, ?3) AND throttle_key IN (SELECT throttle_key FROM coordination_throttles WHERE throttle_kind IN (?1, ?2, ?3) ORDER BY window_started ASC LIMIT 1)",
-            params![LOGIN_ACCOUNT_KIND, LOGIN_IP_KIND, PERSONAL_TOKEN_KIND],
+            "DELETE FROM coordination_throttles WHERE (throttle_kind, throttle_key) IN (SELECT throttle_kind, throttle_key FROM coordination_throttles WHERE throttle_kind IN (?1, ?2, ?3) AND expires_at > ?4 ORDER BY window_started ASC, throttle_kind ASC, throttle_key ASC LIMIT 1)",
+            params![LOGIN_ACCOUNT_KIND, LOGIN_IP_KIND, PERSONAL_TOKEN_KIND, now],
         )?;
     }
     connection.execute(
@@ -1583,4 +1708,39 @@ pub(crate) async fn expire_node_lease_fixture(
         })
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::connection::SessionLockMode;
+
+    fn capacity_key(kind: &str, key: &str) -> CapacityAcquireKey {
+        CapacityAcquireKey {
+            cap_kind: kind.to_owned(),
+            cap_key: key.to_owned(),
+            slots: 1,
+            limit: 4,
+        }
+    }
+
+    #[test]
+    fn capacity_session_locks_include_node_key_and_every_capacity_key() {
+        let ordered = vec![
+            capacity_key("provider", "upstream-a"),
+            capacity_key("account", "7"),
+        ];
+        let locks = capacity_session_locks("node-a", &ordered);
+        assert_eq!(locks.len(), 3);
+        assert_eq!(locks[0].key(), "eggpool:node:node-a");
+        assert_eq!(locks[0].mode(), SessionLockMode::Shared);
+        assert!(locks.iter().any(|entry| {
+            entry.key() == "eggpool:capacity:provider:upstream-a"
+                && entry.mode() == SessionLockMode::Exclusive
+        }));
+        assert!(locks.iter().any(|entry| {
+            entry.key() == "eggpool:capacity:account:7"
+                && entry.mode() == SessionLockMode::Exclusive
+        }));
+    }
 }

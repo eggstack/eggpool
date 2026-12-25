@@ -223,7 +223,11 @@ pub(crate) fn insert_posting(
             actor,
         ],
     )?;
-    Ok((inserted == 1).then(|| connection.last_insert_rowid()))
+    if inserted == 1 {
+        Ok(Some(connection.last_insert_rowid()?))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn lock_account(

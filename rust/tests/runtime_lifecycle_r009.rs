@@ -93,6 +93,26 @@ async fn bind_failure_follows_database_migration_without_serving() {
 }
 
 #[tokio::test]
+async fn diagnostics_project_scalar_finalization_supervisor_and_sqlite_pool_null() {
+    let (_directory, database, runtime) = runtime_fixture(Duration::from_millis(250)).await;
+    let diagnostics = runtime.diagnostics();
+    assert_eq!(diagnostics.finalization_supervisor.active_jobs, 0);
+    assert_eq!(diagnostics.finalization_supervisor.waiting_registrations, 0);
+    assert!(diagnostics.finalization_supervisor.capacity > 0);
+    assert_eq!(diagnostics.finalization_supervisor.capacity_waits, 0);
+    assert_eq!(
+        diagnostics.finalization_supervisor.abandoned_registrations,
+        0
+    );
+    assert!(!diagnostics.finalization_supervisor.last_failure_present);
+    let serialized = serde_json::to_string(&diagnostics.finalization_supervisor)
+        .expect("supervisor projection serializes");
+    assert!(!serialized.contains("last_failure\""));
+    assert!(database.postgres_pool_diagnostics().is_none());
+    database.close().await.expect("database closes");
+}
+
+#[tokio::test]
 async fn shutdown_request_is_idempotent_and_closes_database_last() {
     let (_directory, database, runtime) = runtime_fixture(Duration::from_millis(250)).await;
     let handle = runtime.handle();

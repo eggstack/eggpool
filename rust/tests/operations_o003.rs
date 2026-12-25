@@ -123,6 +123,8 @@ async fn runtime_status_is_always_authenticated_and_bounded_projection() {
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("valid status JSON");
     assert_eq!(value["server"]["configured_server_threads"], 1);
     assert!(value["runtime_manager"].is_null());
+    assert!(value["finalization_supervisor"].is_null());
+    assert!(value["database_pool"].is_null());
     assert_eq!(value["db"]["is_memory_db"], false);
     database.close().await.expect("database closes");
 }

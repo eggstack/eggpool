@@ -77,6 +77,8 @@ bugs.md
 /artifacts/qualification/*
 !/artifacts/qualification/deployment-capacity-m009/
 !/artifacts/qualification/public-production-m009/
+!/artifacts/qualification/public-production-m019/
+!/artifacts/qualification/public-production-m020/
 !/artifacts/qualification/m003/
 !/artifacts/qualification/m004/
 !/artifacts/qualification/m007-pi5-2026-10-03/

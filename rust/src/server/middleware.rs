@@ -1,6 +1,8 @@
-use super::inference::{error_body_response, surface_for_path};
+use super::inference::{
+    endpoint_error_response_with_detail, error_body_response, surface_for_path,
+};
 use super::*;
-use crate::coordinator::endpoint_error_body;
+use crate::coordinator::{endpoint_error_body, endpoint_error_body_for};
 
 struct InferenceAdmissionSeed {
     lease: std::sync::Arc<crate::runtime_lifecycle::GenerationLease>,
@@ -1177,11 +1179,12 @@ fn policy_snapshot_error_response(
     surface: crate::wire::ir::ClientSurface,
     error: crate::coordinator::EndpointError,
 ) -> Response {
-    error_body_response(
-        error.status(),
-        surface,
-        endpoint_error_body(surface, "Member policy unavailable"),
-    )
+    let detail = if error.retry_after_seconds().is_some() {
+        endpoint_error_body_for(surface, &error)
+    } else {
+        endpoint_error_body(surface, "Member policy unavailable")
+    };
+    endpoint_error_response_with_detail(surface, &error, detail, None)
 }
 
 pub(super) fn is_inference_path(path: &str) -> bool {
@@ -1699,5 +1702,86 @@ mod tests {
         ] {
             assert!(!is_public_site_path(path), "{path} is not a public path");
         }
+    }
+}
+
+#[cfg(test)]
+mod overload_policy_snapshot_tests {
+    use super::{backpressure_response, fairness_limited_response, policy_snapshot_error_response};
+    use crate::coordinator::EndpointError;
+    use crate::request::resource_budget::RawBodyBudgetRefusal;
+    use crate::wire::ir::ClientSurface;
+    use axum::http::{StatusCode, header::RETRY_AFTER};
+    use serde_json::Value;
+
+    async fn inspect(
+        response: axum::response::Response,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body reads");
+        let value: Value = serde_json::from_slice(&bytes).expect("response body is JSON");
+        (status, headers, value)
+    }
+
+    #[tokio::test]
+    async fn policy_snapshot_busy_returns_overload_with_retry_after_and_code() {
+        let response = policy_snapshot_error_response(
+            ClientSurface::ChatCompletions,
+            EndpointError::BackendBusy,
+        );
+        let (status, headers, value) = inspect(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        assert_eq!(value["error"]["code"], "service_busy");
+        assert_eq!(value["error"]["message"], "Service temporarily busy");
+    }
+
+    #[tokio::test]
+    async fn policy_snapshot_internal_error_keeps_existing_body_and_no_retry_after() {
+        let response =
+            policy_snapshot_error_response(ClientSurface::ChatCompletions, EndpointError::Internal);
+        let (status, headers, value) = inspect(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(headers.get(RETRY_AFTER).is_none());
+        assert_eq!(value["error"]["message"], "Member policy unavailable");
+        assert!(value["error"].get("code").is_none());
+    }
+
+    #[tokio::test]
+    async fn existing_429_backpressure_and_fairness_responses_are_unchanged() {
+        let backpressure =
+            backpressure_response(ClientSurface::ChatCompletions, RawBodyBudgetRefusal::Global);
+        let (status, headers, _value) = inspect(backpressure).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            headers.get("x-eggpool-admission-scope").unwrap(),
+            "body_global"
+        );
+
+        let fairness = fairness_limited_response(ClientSurface::ChatCompletions, 3, "global");
+        let (status, headers, value) = inspect(fairness).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("3")
+        );
+        assert_eq!(headers.get("x-eggpool-admission-scope").unwrap(), "global");
+        assert_eq!(value["error"]["code"], "short_window_rate_limited");
     }
 }

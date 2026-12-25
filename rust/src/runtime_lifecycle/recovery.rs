@@ -13,6 +13,7 @@ pub struct StartupRecoveryReport {
     pub attempts_terminalized: usize,
     pub user_budget_holds_released: usize,
     pub instance_budget_holds_released: usize,
+    pub billing_splits_released: usize,
     pub last_classification: crate::coordinator::ReconciliationClassification,
     pub converged: bool,
 }
@@ -44,6 +45,7 @@ pub(crate) async fn reconcile(
         attempts_terminalized: 0,
         user_budget_holds_released: 0,
         instance_budget_holds_released: 0,
+        billing_splits_released: 0,
         last_classification: Default::default(),
         converged: false,
     };
@@ -65,6 +67,9 @@ pub(crate) async fn reconcile(
         aggregate.instance_budget_holds_released = aggregate
             .instance_budget_holds_released
             .saturating_add(report.instance_budget_holds_released);
+        aggregate.billing_splits_released = aggregate
+            .billing_splits_released
+            .saturating_add(report.billing_splits_released);
         aggregate.last_classification = report.classification;
         if !report.truncated && report.converged {
             aggregate.converged = true;

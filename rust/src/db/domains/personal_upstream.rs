@@ -328,7 +328,7 @@ pub async fn list_bindings(
             let mut statement = connection.prepare(
                 "SELECT provider_id, account_name, user_id, state
                  FROM personal_upstream_bindings
-                 WHERE (?1 IS NULL OR user_id = ?1)
+                 WHERE (CAST(?1 AS TEXT) IS NULL OR user_id = CAST(?1 AS TEXT))
                  ORDER BY provider_id, account_name",
             )?;
             let mapped = statement.query_map([&user_id], |row| {

@@ -55,6 +55,69 @@ fn current_leader_fence() -> Option<LeaderFence> {
     LEADER_FENCE.try_with(Clone::clone).ok()
 }
 
+/// Whether one serialized coordination transaction shares or excludes other
+/// holders of an advisory session lock key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SessionLockMode {
+    Shared,
+    Exclusive,
+}
+
+/// One session advisory lock a serialized coordination transaction pre-locks
+/// before `BEGIN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionLockKey {
+    key: String,
+    mode: SessionLockMode,
+}
+
+impl SessionLockKey {
+    pub(crate) fn exclusive(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            mode: SessionLockMode::Exclusive,
+        }
+    }
+
+    pub(crate) fn shared(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            mode: SessionLockMode::Shared,
+        }
+    }
+
+    #[cfg(any(feature = "postgres", test))]
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    #[cfg(any(feature = "postgres", test))]
+    pub(crate) const fn mode(&self) -> SessionLockMode {
+        self.mode
+    }
+}
+
+/// Sort session locks by key and deduplicate them, with an exclusive entry
+/// dominating a shared entry for the same key. Acquisition uses this order and
+/// release walks it in reverse.
+fn normalize_session_lock_keys(keys: Vec<SessionLockKey>) -> Vec<SessionLockKey> {
+    let mut sorted = keys;
+    sorted.sort_by(|left, right| left.key.cmp(&right.key));
+    let mut normalized: Vec<SessionLockKey> = Vec::with_capacity(sorted.len());
+    for entry in sorted {
+        if let Some(existing) = normalized.last_mut()
+            && existing.key == entry.key
+        {
+            if entry.mode == SessionLockMode::Exclusive {
+                existing.mode = SessionLockMode::Exclusive;
+            }
+            continue;
+        }
+        normalized.push(entry);
+    }
+    normalized
+}
+
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
     pub backend: DatabaseBackend,
@@ -225,6 +288,21 @@ pub enum DatabaseError {
 pub struct DatabaseStats {
     pub calls: u64,
     pub transactions: u64,
+}
+
+/// Bounded, secret-free view of the PostgreSQL connection pool.
+///
+/// SQLite reports no pool projection. The counters are process-local and are
+/// observations only; they never influence acquisition or admission.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PostgresPoolDiagnostics {
+    pub capacity: usize,
+    pub in_use: usize,
+    pub idle: usize,
+    pub acquire_count: u64,
+    pub wait_count: u64,
+    pub wait_total_ms: u64,
+    pub wait_max_ms: u64,
 }
 
 /// The kind of read a gate acquisition carries.
@@ -705,6 +783,19 @@ impl Database {
         DatabaseStats {
             calls: self.inner.calls.load(Ordering::Relaxed),
             transactions: self.inner.transactions.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Bounded PostgreSQL pool diagnostics; `None` for SQLite or when the
+    /// compiled backend feature is absent.
+    pub fn postgres_pool_diagnostics(&self) -> Option<PostgresPoolDiagnostics> {
+        #[cfg(feature = "postgres")]
+        {
+            self.inner.postgres.as_ref().map(|pool| pool.diagnostics())
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            None
         }
     }
 
@@ -1382,7 +1473,8 @@ impl Database {
                         let lease = pool.acquire("query").await?;
                         let handle = tokio::runtime::Handle::current();
                         let outcome = tokio::task::spawn_blocking(move || {
-                            let session = sql::PgSession::new(lease.client(), handle);
+                            let session =
+                                sql::PgSession::new(lease.client(), handle, lease.statements());
                             let trace: sql::SharedExecutionTrace = std::rc::Rc::default();
                             let mut sql_connection = if snapshot.is_some() {
                                 sql::Connection::postgres_with_trace(&session, trace.clone())
@@ -1494,9 +1586,10 @@ impl Database {
     /// after an advisory-lock wait or a concurrent write to a shared row.
     /// Replaying the whole transaction with a fresh snapshot is the
     /// PostgreSQL-documented recovery path for that failure class.
-    pub async fn sql_coordination_transaction_by_name<F, R>(
+    pub(crate) async fn sql_coordination_transaction_by_name<F, R>(
         &self,
         operation_name: &'static str,
+        session_lock_keys: Vec<SessionLockKey>,
         operation: F,
     ) -> Result<R, DatabaseError>
     where
@@ -1526,10 +1619,12 @@ impl Database {
             ));
         }
         let fence = current_leader_fence();
+        let session_lock_keys = normalize_session_lock_keys(session_lock_keys);
         self.sql_with_checked_transaction_retry(
             TransactionKind::Other,
             Some(spec),
             fence,
+            session_lock_keys,
             operation,
             SERIALIZATION_RETRY_ATTEMPTS,
         )
@@ -1569,7 +1664,7 @@ impl Database {
                 .take()
                 .expect("single-attempt transaction operation runs once")(connection)
         };
-        self.sql_with_checked_transaction_retry(kind, spec, fence, once, 1)
+        self.sql_with_checked_transaction_retry(kind, spec, fence, Vec::new(), once, 1)
             .await
     }
 
@@ -1578,6 +1673,7 @@ impl Database {
         kind: TransactionKind,
         spec: Option<OperationSpec>,
         fence: Option<LeaderFence>,
+        session_lock_keys: Vec<SessionLockKey>,
         operation: F,
         max_attempts: usize,
     ) -> Result<R, DatabaseError>
@@ -1587,6 +1683,7 @@ impl Database {
     {
         match self.inner.config.backend {
             DatabaseBackend::Sqlite => {
+                let _ = session_lock_keys;
                 let captured: Arc<std::sync::Mutex<Option<sql::Error>>> =
                     Arc::new(std::sync::Mutex::new(None));
                 let capture = Arc::clone(&captured);
@@ -1648,7 +1745,14 @@ impl Database {
             DatabaseBackend::Postgres => {
                 #[cfg(not(feature = "postgres"))]
                 {
-                    let _ = (kind, spec, fence, operation, max_attempts);
+                    let _ = (
+                        kind,
+                        spec,
+                        fence,
+                        session_lock_keys,
+                        operation,
+                        max_attempts,
+                    );
                     Err(DatabaseError::UnsupportedCapability {
                         capability: "postgres feature",
                     })
@@ -1674,6 +1778,15 @@ impl Database {
                         let mut cancellation = PostgresCancellation::new(Arc::clone(&cancelled));
                         let outcome = tokio::task::spawn_blocking(move || {
                             let mut transaction = PostgresTransactionGuard::new(lease, handle);
+                            if !session_lock_keys.is_empty() {
+                                if cancelled.load(Ordering::Acquire) {
+                                    return Err(sql::Error::Closed);
+                                }
+                                transaction.acquire_session_locks(session_lock_keys)?;
+                                if cancelled.load(Ordering::Acquire) {
+                                    return Err(sql::Error::Closed);
+                                }
+                            }
                             let mut operation = operation;
                             let mut attempt = 0;
                             loop {
@@ -2930,6 +3043,8 @@ struct PostgresTransactionGuard {
     lease: Option<PostgresLease>,
     handle: tokio::runtime::Handle,
     open: bool,
+    session_lock_keys: Vec<SessionLockKey>,
+    session_locks_held: bool,
 }
 
 #[cfg(feature = "postgres")]
@@ -2939,6 +3054,8 @@ impl PostgresTransactionGuard {
             lease: Some(lease),
             handle,
             open: false,
+            session_lock_keys: Vec::new(),
+            session_locks_held: false,
         }
     }
 
@@ -2947,17 +3064,107 @@ impl PostgresTransactionGuard {
             lease: Some(lease),
             handle,
             open: true,
+            session_lock_keys: Vec::new(),
+            session_locks_held: false,
         }
     }
 
     fn session(&self) -> sql::PgSession {
-        sql::PgSession::new(
-            self.lease
-                .as_ref()
-                .expect("transaction guard holds a lease")
-                .client(),
-            self.handle.clone(),
-        )
+        let lease = self
+            .lease
+            .as_ref()
+            .expect("transaction guard holds a lease");
+        sql::PgSession::new(lease.client(), self.handle.clone(), lease.statements())
+    }
+
+    /// Acquire session-level advisory locks before BEGIN so the serializable
+    /// snapshot is taken after every lock wait. PostgreSQL fixes a
+    /// repeatable-read or serializable snapshot at the first query, and an
+    /// advisory-lock wait performed inside that transaction would leave the
+    /// waiter holding a snapshot older than the lock holder's commit.
+    fn acquire_session_locks(&mut self, keys: Vec<SessionLockKey>) -> Result<(), sql::Error> {
+        debug_assert!(!self.session_locks_held);
+        let session = self.session();
+        let mut acquired = 0usize;
+        for entry in &keys {
+            let query = match entry.mode() {
+                SessionLockMode::Shared => {
+                    "SELECT pg_advisory_lock_shared(hashtextextended(?1, 0))"
+                }
+                SessionLockMode::Exclusive => "SELECT pg_advisory_lock(hashtextextended(?1, 0))",
+            };
+            match session.query_sql(query, sql::params![entry.key()], |_| Ok(())) {
+                Ok(_) => acquired += 1,
+                Err(error) => {
+                    if Self::unlock_session_keys(&session, &keys[..acquired]).is_err() {
+                        self.discard_lease();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.session_lock_keys = keys;
+        self.session_locks_held = true;
+        Ok(())
+    }
+
+    fn unlock_session_keys(
+        session: &sql::PgSession,
+        keys: &[SessionLockKey],
+    ) -> Result<(), sql::Error> {
+        let mut first_error = None;
+        for entry in keys.iter().rev() {
+            let query = match entry.mode() {
+                SessionLockMode::Shared => {
+                    "SELECT pg_advisory_unlock_shared(hashtextextended(?1, 0))"
+                }
+                SessionLockMode::Exclusive => "SELECT pg_advisory_unlock(hashtextextended(?1, 0))",
+            };
+            match session.query_sql(query, sql::params![entry.key()], |row| {
+                row.get::<_, bool>(0)
+            }) {
+                Ok(rows) => {
+                    if rows.first().copied() != Some(true) && first_error.is_none() {
+                        first_error = Some(sql::Error::Backend {
+                            detail: "postgres session advisory unlock did not release a held lock"
+                                .to_owned(),
+                        });
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn release_session_locks(&mut self) -> Result<(), sql::Error> {
+        if !self.session_locks_held {
+            return Ok(());
+        }
+        self.session_locks_held = false;
+        if self.lease.is_none() {
+            return Err(sql::Error::Closed);
+        }
+        let session = self.session();
+        let result = Self::unlock_session_keys(&session, &self.session_lock_keys);
+        self.session_lock_keys.clear();
+        if result.is_err() {
+            self.discard_lease();
+        }
+        result
+    }
+
+    fn discard_lease(&mut self) {
+        if let Some(lease) = self.lease.as_mut() {
+            lease.discard();
+        }
     }
 
     fn begin(&mut self) -> Result<(), sql::Error> {
@@ -2993,15 +3200,14 @@ impl PostgresTransactionGuard {
         match session.batch_execute_raw("ROLLBACK") {
             Ok(()) => Ok(()),
             Err(error) => {
-                if let Some(lease) = self.lease.as_mut() {
-                    lease.discard();
-                }
+                self.discard_lease();
                 Err(error)
             }
         }
     }
 
     fn take_lease(mut self) -> PostgresLease {
+        debug_assert!(!self.session_locks_held);
         self.open = false;
         self.lease.take().expect("transaction guard holds a lease")
     }
@@ -3011,6 +3217,7 @@ impl PostgresTransactionGuard {
 impl Drop for PostgresTransactionGuard {
     fn drop(&mut self) {
         let _ = self.rollback();
+        let _ = self.release_session_locks();
     }
 }
 
@@ -3036,6 +3243,13 @@ impl PostgresLeaseReturn {
             .as_ref()
             .expect("lease return holds a lease")
             .client()
+    }
+
+    fn statements(&self) -> Arc<sql::PgStatementCache> {
+        self.lease
+            .as_ref()
+            .expect("lease return holds a lease")
+            .statements()
     }
 }
 
@@ -3065,7 +3279,7 @@ fn schedule_postgres_rollback(
             let handle = tokio::runtime::Handle::current();
             let _ = tokio::task::spawn_blocking(move || {
                 let mut lease = lease;
-                let session = sql::PgSession::new(lease.client(), handle);
+                let session = sql::PgSession::new(lease.client(), handle, lease.statements());
                 let rollback = session.batch_execute_raw("ROLLBACK");
                 drop(session);
                 if rollback.is_err() {
@@ -3207,7 +3421,8 @@ impl DatabaseTransaction {
         let outcome = tokio::task::spawn_blocking(move || {
             let _gate = gate;
             let lease_return = PostgresLeaseReturn::new(shared, lease);
-            let session = sql::PgSession::new(lease_return.client(), handle);
+            let session =
+                sql::PgSession::new(lease_return.client(), handle, lease_return.statements());
             let mut sql_connection = sql::Connection::postgres(&session);
             operation(&mut sql_connection)
         })
@@ -3828,6 +4043,47 @@ fn process_thread_count() -> Option<u64> {
 ))]
 fn process_thread_count() -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod session_lock_tests {
+    use super::{SessionLockKey, SessionLockMode, normalize_session_lock_keys};
+
+    #[test]
+    fn normalization_sorts_deduplicates_and_keeps_exclusive_dominant() {
+        let normalized = normalize_session_lock_keys(vec![
+            SessionLockKey::exclusive("eggpool:throttle:login"),
+            SessionLockKey::shared("eggpool:node:node-a"),
+            SessionLockKey::shared("eggpool:fairness"),
+            SessionLockKey::exclusive("eggpool:node:node-a"),
+            SessionLockKey::exclusive("eggpool:fairness"),
+        ]);
+        let observed: Vec<(&str, SessionLockMode)> = normalized
+            .iter()
+            .map(|entry| (entry.key(), entry.mode()))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("eggpool:fairness", SessionLockMode::Exclusive),
+                ("eggpool:node:node-a", SessionLockMode::Exclusive),
+                ("eggpool:throttle:login", SessionLockMode::Exclusive),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalization_keeps_shared_when_no_exclusive_entry_shares_the_key() {
+        let normalized = normalize_session_lock_keys(vec![
+            SessionLockKey::exclusive("eggpool:capacity:provider:a"),
+            SessionLockKey::shared("eggpool:node:node-a"),
+        ]);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].key(), "eggpool:capacity:provider:a");
+        assert_eq!(normalized[0].mode(), SessionLockMode::Exclusive);
+        assert_eq!(normalized[1].key(), "eggpool:node:node-a");
+        assert_eq!(normalized[1].mode(), SessionLockMode::Shared);
+    }
 }
 
 #[cfg(test)]
@@ -5072,7 +5328,7 @@ mod retention_statement_tests {
         let survivors = database
             .call(|connection| {
                 connection.query_row(
-                    "SELECT COUNT(*), SUM(source_model_id = 'older-than-ttl') FROM model_info_observations",
+                    "SELECT COUNT(*), SUM(CASE WHEN source_model_id = 'older-than-ttl' THEN 1 ELSE 0 END) FROM model_info_observations",
                     [],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
