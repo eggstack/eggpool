@@ -9,6 +9,7 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuntimeDiagnosticsSnapshot {
     pub active_generation: ActiveGenerationDiagnostics,
+    pub finalization_supervisor: FinalizationSupervisorDiagnostics,
     pub publication: PublicationDiagnostics,
     pub retiring_generations: Vec<RetiringGenerationDiagnostics>,
     pub reload: ReloadDiagnostics,
@@ -20,6 +21,21 @@ pub struct RuntimeDiagnosticsSnapshot {
     pub retention: Option<RetentionStatus>,
     pub metrics: crate::operations::metrics::MetricsSnapshot,
     pub capacity: Vec<CapacityDiagnostics>,
+}
+
+/// Bounded scalar projection of the active generation's finalization
+/// supervisor. `last_failure_present` reports whether a bounded failure
+/// classification exists without exposing its raw text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FinalizationSupervisorDiagnostics {
+    pub active_jobs: usize,
+    pub waiting_registrations: usize,
+    pub capacity: usize,
+    pub capacity_waits: u64,
+    pub abandoned_registrations: u64,
+    pub refused_registrations: u64,
+    pub failed_jobs: u64,
+    pub last_failure_present: bool,
 }
 
 /// One capacity key's live counters and bounded wait/overflow metrics.

@@ -28,8 +28,11 @@ adapts the response, and converges durable state.
   ID, shares allowance across credentials, supports per-principal/global
   60-second buckets, and bounds retained principal state. Single mode uses the
   process-local limiter; multi mode uses PostgreSQL shared buckets and fails
-  closed if coordination is unavailable. It never queues or changes provider
-  routing. Throttles are 429 with `Retry-After` and
+  closed if coordination is unavailable. Shared-coordination transactions
+  acquire their session advisory locks before `BEGIN` so the serializable
+  snapshot follows the lock wait (M023); see
+  [database](deep-dive-database.md#multi-instance-coordination-m007). It never
+  queues or changes provider routing. Throttles are 429 with `Retry-After` and
   `short_window_rate_limited`; successful admissions expose bounded remaining
   allowance headers.
 - The effective rates are resolved once, in
@@ -91,7 +94,17 @@ adapts the response, and converges durable state.
   `internal_selector` children linked to the parent proxy request ID, so
   they remain attributable without counting as another logical user request.
 - `EndpointError::status` maps admission errors; `endpoint_error_body` shapes
-  OpenAI vs Messages envelopes truncated to 512 bytes. `new_proxy_request_id`
+  OpenAI vs Messages envelopes truncated to 512 bytes. PostgreSQL
+  publication/finalization `DatabaseError::BackendBusy` maps to
+  `EndpointError::BackendBusy`: `503`, `Retry-After: 5`, and the stable
+  `service_busy` code with a secret-free body. Every other database, SQLite
+  busy, or internal failure keeps its existing status and gains no retry hint.
+  `server/inference.rs` builds endpoint error responses (status, body, content
+  type, request-id headers, optional `Retry-After`) through one helper;
+  pre-response compact/finite finalization failures use the busy mapping when
+  their typed error is `FinalizationError::BackendBusy` and keep the fixed 503
+  body otherwise, while post-header stream completion is log-only and cannot
+  change the status. `new_proxy_request_id`
   mints the opaque proxy identity; `coordinator/attempt.rs::add_forwarded_headers`
   strips `HOP_BY_HOP_HEADERS` + `LOCAL_HEADERS` + `Connection`-listed tokens
   before upstream dispatch.
@@ -193,8 +206,14 @@ adapts the response, and converges durable state.
   `waiting_registrations`, `capacity_waits`, `abandoned_registrations`,
   `refused_registrations`, `failed_jobs`), and a capacity wave emits one
   structured warning with scalar fields only.
-  `DurableFinalizer::finalize_request` vs `finalize_failed_attempt` separate
-  terminal from retry-cleanup convergence. Every admitted finite or streaming
+  The supervisor preserves a cloneable typed busy marker through its watch
+  channel: `run_command` retains the last typed failure and returns
+  `FinalizationError::BackendBusy` when its bounded retries end on
+  `DatabaseError::BackendBusy`; `FinalizationHandle::wait()` returns that
+  variant so a pre-response completion can answer the overload `503`, while
+  every other failure stays `RetryExhausted(detail)` and keeps the existing
+  fixed 503 body. `DurableFinalizer::finalize_request` vs
+  `finalize_failed_attempt` separate terminal from retry-cleanup convergence. Every admitted finite or streaming
   request reaches one terminal state and one settlement/reservation
   disposition across normal completion, disconnect, cancellation, upstream
   error/timeout, backpressure, and cancellation racing finalization. A live
@@ -202,7 +221,8 @@ adapts the response, and converges durable state.
   leaves the durable pending row and active reservation reachable; no accepted
   command is dropped before admission. `CrashReconciler::reconcile_once`
   converges those leftovers and crash state at startup to
-  interrupted/released without replay or double-charge.
+  interrupted/released, including active billing reservation splits on
+  interrupted requests, without replay, ledger posting, or double-charge.
 - A terminal detail is sanitized once, in `coordinator/finalization.rs`, before
   it is bound into a durable statement: control characters other than newline
   and tab are dropped, the value is capped at 512 characters, and
@@ -249,14 +269,16 @@ adapts the response, and converges durable state.
   concurrent users cannot both take the final slot and retries never
   double-count. Global usage folds the same attempt rows at terminal
   settlement; absent global rules, no global hold or row is written.
-- Crash recovery converges budget holds without folding usage. A restart
-  interrupts every `pending` request, and the same reconciliation pass
-  releases each active user/instance hold on those requests (`active →
-  released`, never settled): the logical request can never settle
-  afterwards, so the release is compensation, not credit, and unknown
-  upstream usage stays unknown. Settled holds and folded buckets are
-  untouched, and a stale duplicate terminal command conflicts instead of
-  re-folding. A retry under the same proxy ID after interruption is refused
+- Crash recovery converges budget holds and billing reservation splits
+  without folding usage or moving money. A restart interrupts every
+  `pending` request, and the same bounded reconciliation releases each active
+  user/instance hold and each active billing reservation split on those
+  requests (`active → released`, never settled): the logical request can
+  never settle afterwards, so the release is compensation, not credit, and
+  unknown upstream usage stays unknown. Splits left active on already
+  interrupted requests are released on a later bounded pass without posting.
+  Settled holds, settled/released splits, and folded buckets are untouched,
+  and a stale duplicate terminal command conflicts instead of re-folding. A retry under the same proxy ID after interruption is refused
   at the duplicate gate (non-pending requests never re-enter admission), so
   no hold is resurrected on dead work. Cancel terminalizes through the
   normal terminal path and settles the hold conservatively at the held

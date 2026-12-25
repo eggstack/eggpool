@@ -173,7 +173,36 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   restart-required with no SQLite fallback. `[cluster].mode = "multi"` is a
   separate restart-required selection, valid only with an operator-public
   profile, `[database].backend = "postgres"`, and the compiled `postgres`
-  feature; never silently downgrade it to single mode or SQLite.
+  feature; never silently downgrade it to single mode or SQLite. Shared SQL
+  must stay portable to both backends: boolean aggregates use
+  `SUM(CASE WHEN ... THEN 1 ELSE 0 END)` and nullable filter parameters carry
+  `CAST(?N AS TEXT)`; `tests/tooling/test_postgres_sql_portability.py` guards
+  both classes and `postgres_read_compatibility` executes the affected reads
+  on both backends. PostgreSQL shared-coordination transactions acquire each
+  operation's sorted, deduplicated session advisory locks before `BEGIN` so
+  the `SERIALIZABLE` snapshot is taken after the lock wait; keep the
+  in-transaction advisory locks as reentrant defense, unlock in reverse order on
+  every exit, and discard the pooled lease on any partial-acquire or unlock
+  failure. PostgreSQL coordination hot paths keep the M025/M026 boundaries:
+  lock keys normalize sorted/deduplicated with exclusive dominating shared;
+  non-node keys stay exclusive, only hot operations share the node key, and
+  `renew_node_lease` is the sole node-lease writer under the exclusive node
+  lock (30 s TTL, 10 s renewal due cadence; missing/expired lease fails closed,
+  with `consume_token_rate`'s documented point-in-time exception). Hot
+  operations verify the live lease read-only, active reads filter expiry, and
+  bounded `prune_expired` is the sole reclaimer; do not restore per-request
+  lease writes or broad expiry DELETEs. Each physical connection owns its
+  bounded prepared-statement cache (dropped with the connection), and
+  `last_insert_rowid()` resolves `eggpool_lastval()` lazily and fallibly. Only
+  PostgreSQL `DatabaseError::BackendBusy` on a direct publication/finalization
+  path maps to `EndpointError::BackendBusy` (HTTP `503`, `Retry-After: 5`,
+  stable `service_busy` code, secret-free body); generic database errors, SQLite
+  busy, and `PublicationError::Compensation` stay non-overload. Transport
+  ceilings (1,024 connections and 1,024 in-flight requests), the
+  `current_thread` runtime, PostgreSQL pool range/timeout, finalization
+  supervisor capacity 256, raw-body budgets, and fairness defaults remain
+  operating boundaries; see `docs/deployment.md` ("Scaling and overload
+  guidance") and `architecture/deep-dive-database.md`.
 - `rust/src/config_reload_policy.rs::classify_transition` is the only
   reload-vs-restart authority. Mutation paths classify before atomic replace;
   server `rehash` reclassifies before publication. Mixed changes are wholly

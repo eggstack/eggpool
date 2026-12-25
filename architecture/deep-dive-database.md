@@ -226,9 +226,14 @@ unique constraints, barriers, and bounded timeouts rather than fixed sleeps.
 Deployment-capacity M009's paired, declared-public comparison ran on a
 virtualised Linux guest and closed with a no-go: it supports no runtime or
 transport-ceiling change and is not a representative serving-envelope claim.
-The separate public-deployment M008 physical paced-stream condition remains
-blocked, and no multi-node PostgreSQL load result is inferred from parser-only
-fixture validation. See the [M009 evidence boundary](../artifacts/qualification/public-production-m009/README.md).
+The separate public-production M008 physical paced-stream condition is observed
+through M020 on representative Linux hardware, and representative-host M009 ran
+the 51-cell SQLite, PostgreSQL-single, and PostgreSQL-multi matrix against
+PostgreSQL 16.16. The first matrix exposed the M023 coordination defect (a
+serializable snapshot fixed before an advisory-lock wait); the corrected
+binary's rerun results, raw error rates, and binding limits are recorded in the
+[M009 evidence index](../artifacts/qualification/public-production-m009/README.md);
+no capacity guarantee is inferred from them.
 
 ## PostgreSQL backend (public-production M006)
 
@@ -252,7 +257,14 @@ shared forms such as `COALESCE`, `IS NOT DISTINCT FROM`, and
 `INSERT ... ON CONFLICT`; the generated baseline supplies the SQLite-shaped
 compatibility functions (`public.datetime`, `public.date`, `public.strftime`,
 `public.unixepoch`, `public.julianday`, `public.ifnull`,
-`public.eggpool_lastval`, and the JSON helpers).
+`public.eggpool_lastval`, and the JSON helpers). Shared SQL also avoids
+backend-rejected expression shapes: boolean aggregates use
+`SUM(CASE WHEN ... THEN 1 ELSE 0 END)`, and nullable filter parameters carry
+explicit type context (`CAST(?N AS TEXT)`) so PostgreSQL can infer the bound
+type. `tests/tooling/test_postgres_sql_portability.py` guards both classes
+across `rust/src/db/**/*.rs` with no exception allowlist, and
+`rust/tests/postgres_read_compatibility.rs` executes the affected read paths
+against SQLite and PostgreSQL.
 
 The pool in `rust/src/db/postgres.rs` is fail-closed: `Database::open`
 establishes the first connection before returning, never creates a local
@@ -260,8 +272,36 @@ file, and maps a missing, empty, or unparseable `url_env` variable, a
 saturated pool, or a connect/acquire timeout to typed configuration/busy
 errors that name the operation and environment variable but never the URL or
 user information. `pool_max_connections` bounds the pool to 1-64 (default 8).
-Each lease returns a healthy client to the idle list only after the lease
-drops; a closed client or a pool close discards it.
+One mutex-protected pool state owns the idle list, checked-out reservation
+count, and closed flag; a lease returns a healthy client to the idle list only
+after that state is updated, and a closed client or a pool close discards it.
+The bounded `database_pool` projection on `/api/stats/runtime` reports
+capacity, in-use and idle connections, acquire count, and wait
+count/total/maximum in milliseconds from one coherent state snapshot, so
+`idle + in_use <= capacity` holds at every observation; SQLite and builds
+without the `postgres` feature report `null`. The counters are process-local
+observations and never influence acquisition or admission.
+
+Each idle slot owns a bounded 256-entry prepared-statement cache. `PgSession`
+clones the slot's `Arc` cache, reuses a cached statement only on that physical
+connection, and drops the cache when the slot is discarded, closed, or fails;
+`prepare` still records its trace action on every call, including cache hits.
+Identity lookup is lazy: a successful INSERT sets a pending flag and
+`Connection::last_insert_rowid()` runs `SELECT eggpool_lastval()` through the
+cached path only when a caller reads the id. SQLSTATE `55000` or NULL keeps the
+previous identity (zero on a fresh physical connection); other database errors
+propagate as `DatabaseError::Query`. SQLite keeps its eager behavior.
+
+PostgreSQL pool saturation — `DatabaseError::BackendBusy` from the five-second
+acquire timeout or the driver busy/serialization classification — maps in the
+direct publication and finite/stream finalization paths to
+`EndpointError::BackendBusy`: HTTP `503` with `Retry-After: 5` and the stable
+`service_busy` client code. SQLite `DatabaseError::Busy`, generic database
+errors, injected faults, and `PublicationError::Compensation` stay
+non-overload (500/internal or claim) and never gain a retry hint. Pool sizing,
+the acquire timeout, and every transport/runtime ceiling are unchanged. See
+[deployment.md](../docs/deployment.md) for the operator scaling and overload
+boundaries.
 
 ### Lease, cancellation, and transaction ownership
 
@@ -298,10 +338,11 @@ unlock or rollback discards the lease. SQLite keeps its single atomic
 transaction across all pending migrations.
 
 CI runs these PostgreSQL targets in a dedicated `postgres` job with a
-`postgres:17` service: `persistence_contract`, `postgres_migrations`,
-`postgres_configuration`, `schema_manifest_postgres`, and
-`postgres_concurrency`. Tests run serially; the concurrency parent fails in
-CI when `EGGPOOL_TEST_POSTGRES_URL` is unset and skips locally.
+`postgres:17` service: `persistence_contract`, `postgres_read_compatibility`,
+`postgres_migrations`, `postgres_configuration`, `schema_manifest_postgres`,
+`postgres_concurrency`, and `multi_instance`. Tests run serially; the
+concurrency and read-compatibility parents fail in CI when
+`EGGPOOL_TEST_POSTGRES_URL` is unset and skip locally.
 
 ## Multi-instance coordination (M007)
 
@@ -324,9 +365,39 @@ keep the process-owned `CapacityRegistry` and run no shared capacity SQL.
 
 `rust/src/coordination/mod.rs::SharedCoordination` is the one PostgreSQL
 implementation of the coordination ports. It uses PostgreSQL database time,
-short transactions, and transaction-scoped advisory locks for shared updates.
-Capacity acquire, renewal, release, and cleanup use typed operations in
-`rust/src/db/domains/coordination.rs`; SQL stays behind the `db/` boundary.
+short `SERIALIZABLE` transactions, and advisory locks for shared updates.
+`rust/src/db/domains/coordination.rs` centralizes each operation's lock keys
+and passes them to `Database::sql_coordination_transaction_by_name`;
+`rust/src/db/connection.rs` normalizes the keys (sorted, deduplicated, with
+exclusive dominating shared) and, on PostgreSQL, acquires each entry as a
+session-level `pg_advisory_lock` or `pg_advisory_lock_shared` before `BEGIN`, so
+the transaction takes its snapshot after any lock wait (M023). Every non-node
+key stays exclusive; only the node key is shared for hot operations while
+`renew_node_lease` takes it exclusively. The in-transaction
+`pg_advisory_xact_lock` calls stay as reentrant defense for non-node keys, and
+hot operations take no exclusive in-transaction node lock. The transaction
+guard releases session locks in reverse order after commit or rollback and on
+drop; cancellation before, during, or after acquisition returns without commit;
+a partial-acquire or unlock failure discards the pooled lease so a lock-bearing
+connection cannot reach another caller. Bounded serialization replay keeps
+holding the same session lock set.
+
+The node lease has a 30-second database-time TTL and a ten-second renewal due
+cadence. `renew_node_lease` is the sole writer of the node lease row: under the
+exclusive node lock it extends the lease or, after another node took ownership,
+bumps the fencing epoch and deletes stale capacity and raw-body rows for the old
+epoch. Hot coordination operations take the shared node lock and verify holder,
+epoch, and expiry with a read-only query, so they never update the lease row. A
+node whose renewal has not run within the TTL fails closed with the lease-lost
+classification instead of letting a request extend the lease;
+`consume_token_rate` is the documented point-in-time exception inside the READ
+COMMITTED publication transaction (no session locks, read-only lease check; a
+racing expiry can still allow one soft bucket charge). Active reads filter
+`expires_at > now` and live-lease joins so expired rows never count; per-request
+broad expiry DELETEs are gone, and the 60-second bounded `prune_expired` pass
+(256-row batches per table, capacity removal count preserved) is the sole
+reclaimer. Capacity acquire, renewal, release, and cleanup use typed operations
+in `rust/src/db/domains/coordination.rs`; SQL stays behind the `db/` boundary.
 Active capacity usage joins the v88 permit row to the current unexpired node
 lease with the matching fencing epoch, and a multi-key acquire inserts all
 permits or none. The process selects shared coordination only in
@@ -381,9 +452,12 @@ Commit/rollback ambiguity fails closed: on SQLite body failure maps to
 closes the connection), commit failure to `CommitFailed` (closes only when the
 safety rollback also failed). On PostgreSQL body and command failures map
 through the neutral SQL taxonomy to `Query`/`BackendBusy`/`Unavailable`; a
-failed commit attempts `ROLLBACK`, and a failed rollback (or failed advisory
-unlock) marks the lease discarded so the connection cannot return to the idle
-list. `MigrationChecksumMismatch`, `UnknownMigration`, `MigrationNameMismatch`, and `ReadOnlyMigration` refuse startup before use. `quick_check` (`PRAGMA quick_check = ok`), `vacuum`, `checkpoint` (passive), `checkpoint_maintenance` (opportunistic, below), and `cleanup_retention` (a row target per tick under `RetentionCleanupPolicy`: the tick retires eligible rows until it reaches the target, the eligible set is empty, or the time budget elapses, and it never selects a pending request, a request that still holds an active reservation, or a consumed registration row - that row is the durable address-to-member link recovery follows; the request selection is ordered by `started_at` so it rides `idx_requests_started`, and `oldest_retained_request_at` is an indexed `LIMIT 1` lookup rather than a count; a tick also retires `model_info_observations` older than the configured `[model_info].known_ttl_s` seconds and `web_sessions` rows that can no longer authenticate - revoked, expired, or idle beyond the shared twelve-hour window - with each new deletion selection index-backed by migration 87) complete the SQLite surface. `quick_check`, `vacuum`, `checkpoint`, and `checkpoint_maintenance` return `UnsupportedCapability { capability: "sqlite maintenance" }` under PostgreSQL, and SQLite-only backup/restore maintenance is refused the same way. Repositories never store credentials, prompts, raw bodies, or cache keys, and accept no unbounded diagnostic content. Compatibility fixtures under `tests/fixtures/` are test-only.
+failed commit attempts `ROLLBACK`, and a failed rollback or failed session
+advisory unlock marks the lease discarded so the connection cannot return to the
+idle list. `BackendBusy` is the only PostgreSQL database variant that crosses
+the endpoint boundary as the `503` overload response with `Retry-After: 5`; a
+generic `Query` or `Unavailable` failure remains a 500/internal or
+finalization error. `MigrationChecksumMismatch`, `UnknownMigration`, `MigrationNameMismatch`, and `ReadOnlyMigration` refuse startup before use. `quick_check` (`PRAGMA quick_check = ok`), `vacuum`, `checkpoint` (passive), `checkpoint_maintenance` (opportunistic, below), and `cleanup_retention` (a row target per tick under `RetentionCleanupPolicy`: the tick retires eligible rows until it reaches the target, the eligible set is empty, or the time budget elapses, and it never selects a pending request, a request that still holds an active reservation, or a consumed registration row - that row is the durable address-to-member link recovery follows; the request selection is ordered by `started_at` so it rides `idx_requests_started`, and `oldest_retained_request_at` is an indexed `LIMIT 1` lookup rather than a count; a tick also retires `model_info_observations` older than the configured `[model_info].known_ttl_s` seconds and `web_sessions` rows that can no longer authenticate - revoked, expired, or idle beyond the shared twelve-hour window - with each new deletion selection index-backed by migration 87) complete the SQLite surface. `quick_check`, `vacuum`, `checkpoint`, and `checkpoint_maintenance` return `UnsupportedCapability { capability: "sqlite maintenance" }` under PostgreSQL, and SQLite-only backup/restore maintenance is refused the same way. Repositories never store credentials, prompts, raw bodies, or cache keys, and accept no unbounded diagnostic content. Compatibility fixtures under `tests/fixtures/` are test-only.
 
 ## Migrations
 
@@ -535,16 +609,25 @@ Persistence M004 (`plans/closure/persistence/004-status.md`) collected 14 accept
 - One connection, one serialized gate, one worker; WAL/NORMAL; caller-owned transactions.
 - Migrations immutable and checksum-pinned; unknown or mismatched ledgers fail closed.
 - `backup_to` is a primitive; orchestration, validation, and restore stay in `operations/backup.rs`.
+- PostgreSQL shared-coordination transactions acquire their sorted session
+  advisory locks before `BEGIN` so the `SERIALIZABLE` snapshot follows the
+  lock wait; unlock is reverse-order and an unlock or partial-acquire failure
+  discards the lease.
 - Startup reconciliation repairs only covered states; ambiguity never resolves silently.
-  Covered budget states: active user/instance holds on interrupted requests
-  are released without folding usage; settled holds, usage buckets, and
-  attempt-usage facts are never mutated by reconciliation.
+  Covered budget states: active user/instance holds and active billing
+  reservation splits on interrupted requests are released without folding usage
+  or posting ledger entries; settled holds, settled/released splits, usage
+  buckets, cached balances, and attempt-usage facts are never mutated by
+  reconciliation.
 
 ## Verification
 
 ```bash
 cargo test --manifest-path rust/Cargo.toml --test database_compatibility -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test coordinator_c010 -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test coordinator_publication -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test coordinator_finalization -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test runtime_lifecycle_r008 -- --test-threads=1
+cargo test --manifest-path rust/Cargo.toml --test postgres_read_compatibility -- --test-threads=1
 cargo test --manifest-path rust/Cargo.toml --test operations_o002 -- --test-threads=1
 ```

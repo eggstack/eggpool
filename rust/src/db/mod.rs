@@ -22,7 +22,8 @@ mod types;
 
 pub use connection::{
     Database, DatabaseConfig, DatabaseError, DatabaseReadCounts, DatabaseStats,
-    DatabaseTransaction, ReadKind, RetentionCleanupPolicy, RetentionCleanupReport,
+    DatabaseTransaction, PostgresPoolDiagnostics, ReadKind, RetentionCleanupPolicy,
+    RetentionCleanupReport,
 };
 #[cfg(feature = "qualification-dedicated-checkpointer")]
 pub use qualification::QualificationDedicatedCheckpointer;

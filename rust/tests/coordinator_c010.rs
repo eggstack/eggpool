@@ -28,6 +28,10 @@ use eggpool::health::HealthManager;
 use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
+    billing::{
+        ledger::{self, Bucket},
+        tariff::{self, TariffPrice},
+    },
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
     coordinator::{
         CoordinatorFaultInjector, CrashFaultPoint, CrashReconciler, DurableFinalizer,
@@ -36,6 +40,7 @@ use eggpool::{
         PublicationOutcome, PublicationService, PublicationStage, ReconciliationConfig,
     },
     db::{Account, Database, DatabaseConfig, MigrationRunner},
+    identity::{AuthenticatedPrincipal, PrincipalKind},
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
 };
@@ -194,6 +199,146 @@ async fn nonterminal_counts(database: &Database) -> (i64, i64, i64) {
         })
         .await
         .expect("nonterminal counts")
+}
+
+async fn prepare_crash_billing_fixture(fixture: &Fixture) {
+    fixture
+        .estimator
+        .set_account_model_override("account-a", "model-a", 1.0, 1.0);
+    fixture
+        .database
+        .call(|connection| {
+            for (id, role) in [("crash-admin", "admin"), ("crash-member", "member")] {
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash) \
+                     VALUES (?1, ?1, ?1, ?2, 'hash')",
+                    (id, role),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("crash billing users insert");
+    tariff::set_path(
+        &fixture.database,
+        TariffPrice {
+            provider_id: "provider-a".into(),
+            model_id: "model-a".into(),
+            input_price: 1_000_000,
+            output_price: 1_000_000,
+            cache_read_price: 0,
+            cache_write_price: 0,
+            free: false,
+        },
+        "crash-admin",
+    )
+    .await
+    .expect("crash tariff installs");
+    ledger::apply_adjustment(
+        &fixture.database,
+        "crash-member",
+        Bucket::Prepaid,
+        1_000_000_000,
+        "crash-admin",
+        "crash reconciliation fixture",
+    )
+    .await
+    .expect("crash prepaid balance funds");
+}
+
+fn crash_attribution() -> eggpool::identity::RequestAttribution {
+    AuthenticatedPrincipal {
+        user_id: Some("crash-member".into()),
+        credential_id: None,
+        role: Some("member".into()),
+        scopes: vec!["inference".into()],
+        auth_epoch: Some(1),
+        kind: PrincipalKind::BrowserSession,
+    }
+    .request_attribution()
+}
+
+async fn crash_publish(
+    fixture: &Fixture,
+    service: &PublicationService,
+    proxy_request_id: &str,
+) -> i64 {
+    let outcome = service
+        .publish_attributed(
+            claim(fixture).await,
+            input(proxy_request_id, 1),
+            Some(crash_attribution()),
+        )
+        .await
+        .expect("funded attributed publication succeeds");
+    let PublicationOutcome::Published(published) = outcome else {
+        panic!("expected a new publication");
+    };
+    let request_id = published.identity.db_request_id;
+    drop(published.claim);
+    request_id
+}
+
+async fn crash_billing_snapshot(database: &Database) -> (i64, i64, i64) {
+    database
+        .call(|connection| {
+            Ok((
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_ledger_postings WHERE account_id = 'crash-member'",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT COALESCE(SUM(balance_microdollars), 0) FROM billing_balance_cache \
+                     WHERE account_id = 'crash-member' AND bucket = 'prepaid'",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_reservation_splits \
+                     WHERE account_id = 'crash-member' AND state = 'active'",
+                    [],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .await
+        .expect("crash billing snapshot")
+}
+
+async fn crash_split_states(database: &Database) -> Vec<(i64, String, i64, i64)> {
+    database
+        .call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT request_id, state, released_at IS NOT NULL, \
+                        settled_at IS NOT NULL \
+                 FROM billing_reservation_splits \
+                 WHERE account_id = 'crash-member' ORDER BY request_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            let mut values = Vec::new();
+            for row in rows {
+                values.push(row?);
+            }
+            Ok(values)
+        })
+        .await
+        .expect("crash split states")
+}
+
+async fn request_status(database: &Database, request_id: i64) -> String {
+    database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT status FROM requests WHERE id = ?1",
+                [request_id],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("request status reads")
 }
 
 fn temporary_database_path(label: &str) -> PathBuf {
@@ -601,6 +746,257 @@ async fn converged_terminal_state_is_a_noop() {
     assert!(report.converged);
     assert_eq!(report.fixed_total(), 0);
     assert_eq!(durable_counts(&fixture.database).await, (1, 1, 1));
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn crash_reconciliation_releases_active_billing_splits_without_moving_money() {
+    let fixture = fixture().await;
+    prepare_crash_billing_fixture(&fixture).await;
+    let service = PublicationService::new(fixture.database.clone()).with_accounting(true, None);
+    let first_id = crash_publish(&fixture, &service, "c010-split-first").await;
+    let second_id = crash_publish(&fixture, &service, "c010-split-second").await;
+    let before = crash_billing_snapshot(&fixture.database).await;
+    assert_eq!(before.2, 2, "two admitted requests hold active splits");
+
+    let first = CrashReconciler::new(fixture.database.clone())
+        .reconcile_once()
+        .await
+        .expect("crash split reconciliation succeeds");
+    assert_eq!(
+        first
+            .classification
+            .pending_requests_with_active_billing_split,
+        2
+    );
+    assert_eq!(
+        first
+            .classification
+            .interrupted_requests_with_active_billing_split,
+        0
+    );
+    assert_eq!(first.requests_interrupted, 2);
+    assert_eq!(first.reservations_released, 2);
+    assert_eq!(first.attempts_terminalized, 2);
+    assert_eq!(first.user_budget_holds_released, 2);
+    assert_eq!(first.instance_budget_holds_released, 0);
+    assert_eq!(first.billing_splits_released, 2);
+    assert_eq!(first.fixed_total(), 10);
+    assert!(!first.converged);
+    assert_eq!(
+        request_status(&fixture.database, first_id).await,
+        "interrupted"
+    );
+    assert_eq!(
+        request_status(&fixture.database, second_id).await,
+        "interrupted"
+    );
+    assert_eq!(crash_billing_snapshot(&fixture.database).await.2, 0);
+
+    let second = CrashReconciler::new(fixture.database.clone())
+        .reconcile_once()
+        .await
+        .expect("repeat reconciliation succeeds");
+    assert_eq!(second.billing_splits_released, 0);
+    assert_eq!(second.fixed_total(), 0);
+    assert!(second.converged);
+
+    let splits = crash_split_states(&fixture.database).await;
+    assert_eq!(splits.len(), 2);
+    for (_, state, released, settled) in splits {
+        assert_eq!(state, "released");
+        assert_eq!(released, 1, "released_at is recorded");
+        assert_eq!(settled, 0, "no settlement timestamp is invented");
+    }
+    let after = crash_billing_snapshot(&fixture.database).await;
+    assert_eq!(after.0, before.0, "reconciliation posts no ledger entries");
+    assert_eq!(after.1, before.1, "reconciliation moves no cached balance");
+    assert_eq!(after.2, 0);
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn crash_reconciliation_bounds_split_release_to_the_batch_limit() {
+    let fixture = fixture().await;
+    prepare_crash_billing_fixture(&fixture).await;
+    let request_ids = fixture
+        .database
+        .call(|connection| {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                connection.execute(
+                    "INSERT INTO requests (account_id, model_id, status) \
+                     VALUES (1, 'model-a', 'pending')",
+                    [],
+                )?;
+                let id = connection.last_insert_rowid();
+                connection.execute(
+                    "INSERT INTO billing_reservation_splits \
+                     (request_id, account_id, plan_microdollars, prepaid_microdollars, \
+                      overflow_enabled, state, expires_at) \
+                     VALUES (?1, 'crash-member', 0, 250, 1, 'active', \
+                             datetime('now', '+900 seconds'))",
+                    [id],
+                )?;
+                ids.push(id);
+            }
+            Ok(ids)
+        })
+        .await
+        .expect("bounded split crash state seeds");
+    let before = crash_billing_snapshot(&fixture.database).await;
+    assert_eq!(before.2, 2);
+
+    let first = CrashReconciler::new(fixture.database.clone())
+        .with_batch_limit(1)
+        .reconcile_once()
+        .await
+        .expect("first bounded split reconciliation succeeds");
+    assert_eq!(
+        first
+            .classification
+            .pending_requests_with_active_billing_split,
+        1,
+        "classification is capped at the batch bound"
+    );
+    assert_eq!(first.requests_interrupted, 1);
+    assert_eq!(first.billing_splits_released, 1);
+    assert_eq!(first.fixed_total(), 2);
+    assert!(first.truncated);
+    assert!(!first.converged);
+    assert_eq!(
+        request_status(&fixture.database, request_ids[0]).await,
+        "interrupted"
+    );
+    assert_eq!(
+        request_status(&fixture.database, request_ids[1]).await,
+        "pending"
+    );
+    assert_eq!(crash_billing_snapshot(&fixture.database).await.2, 1);
+
+    let second = CrashReconciler::new(fixture.database.clone())
+        .with_batch_limit(1)
+        .reconcile_once()
+        .await
+        .expect("second bounded split reconciliation succeeds");
+    assert_eq!(
+        second
+            .classification
+            .pending_requests_with_active_billing_split,
+        1
+    );
+    assert_eq!(second.requests_interrupted, 1);
+    assert_eq!(second.billing_splits_released, 1);
+    assert_eq!(second.fixed_total(), 2);
+    assert!(second.truncated);
+    assert!(!second.converged);
+    assert_eq!(
+        request_status(&fixture.database, request_ids[1]).await,
+        "interrupted"
+    );
+    assert_eq!(crash_billing_snapshot(&fixture.database).await.2, 0);
+
+    let third = CrashReconciler::new(fixture.database.clone())
+        .with_batch_limit(1)
+        .reconcile_once()
+        .await
+        .expect("converged bounded reconciliation succeeds");
+    assert_eq!(
+        third
+            .classification
+            .pending_requests_with_active_billing_split,
+        0
+    );
+    assert_eq!(third.billing_splits_released, 0);
+    assert_eq!(third.fixed_total(), 0);
+    assert!(!third.truncated);
+    assert!(third.converged);
+    let after = crash_billing_snapshot(&fixture.database).await;
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.1, before.1);
+    assert_eq!(after.2, 0);
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn crash_reconciliation_releases_a_leftover_split_on_an_interrupted_request() {
+    let fixture = fixture().await;
+    prepare_crash_billing_fixture(&fixture).await;
+    let service = PublicationService::new(fixture.database.clone()).with_accounting(true, None);
+    let request_id = crash_publish(&fixture, &service, "c010-split-leftover").await;
+    let before = crash_billing_snapshot(&fixture.database).await;
+    assert_eq!(before.2, 1);
+    fixture
+        .database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE requests SET status = 'interrupted', completed_at = datetime('now') \
+                 WHERE id = ?1",
+                [request_id],
+            )?;
+            connection.execute(
+                "UPDATE reservations SET status = 'released', released_at = datetime('now'), \
+                 release_reason = 'crash_recovery' WHERE request_id = ?1",
+                [request_id],
+            )?;
+            connection.execute(
+                "UPDATE request_attempts SET completed_at = datetime('now'), \
+                 error_class = 'process_interrupted' WHERE request_id = ?1",
+                [request_id],
+            )?;
+            connection.execute(
+                "UPDATE user_budget_reservations SET status = 'released' \
+                 WHERE request_id = ?1 AND status = 'active'",
+                [request_id],
+            )?;
+            connection.execute(
+                "UPDATE instance_budget_reservations SET status = 'released' \
+                 WHERE request_id = ?1 AND status = 'active'",
+                [request_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("older reconciled shape is seeded");
+
+    let report = CrashReconciler::new(fixture.database.clone())
+        .reconcile_once()
+        .await
+        .expect("leftover split reconciliation succeeds");
+    assert_eq!(
+        report
+            .classification
+            .pending_requests_with_active_billing_split,
+        0
+    );
+    assert_eq!(
+        report
+            .classification
+            .interrupted_requests_with_active_billing_split,
+        1
+    );
+    assert_eq!(report.requests_interrupted, 0);
+    assert_eq!(report.reservations_released, 0);
+    assert_eq!(report.attempts_terminalized, 0);
+    assert_eq!(report.billing_splits_released, 1);
+    assert_eq!(report.fixed_total(), 1);
+    assert!(!report.converged);
+    let splits = crash_split_states(&fixture.database).await;
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].1, "released");
+    assert_eq!(splits[0].2, 1);
+    assert_eq!(splits[0].3, 0);
+    let after = crash_billing_snapshot(&fixture.database).await;
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.1, before.1);
+    assert_eq!(after.2, 0);
+
+    let repeat = CrashReconciler::new(fixture.database.clone())
+        .reconcile_once()
+        .await
+        .expect("repeat reconciliation succeeds");
+    assert_eq!(repeat.fixed_total(), 0);
+    assert!(repeat.converged);
     fixture.database.close().await.expect("database closes");
 }
 

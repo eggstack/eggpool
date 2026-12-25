@@ -7,11 +7,11 @@
 //! information, and driver internals never appear in errors or logs.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::JoinHandle;
 use tokio_postgres::Client;
 use tokio_postgres::config::{Host, SslMode};
@@ -116,16 +116,64 @@ pub(crate) fn validate_postgres_url(
 struct IdleClient {
     client: Arc<Client>,
     connection: JoinHandle<()>,
+    /// Prepared statements belong to this physical connection and are dropped
+    /// with the slot.
+    statements: Arc<sql::PgStatementCache>,
+}
+
+/// Process-local pool wait observations. Bounded atomics only; they never
+/// influence acquisition or admission.
+#[derive(Debug, Default)]
+struct PoolWaitCounters {
+    acquire_count: AtomicU64,
+    wait_count: AtomicU64,
+    wait_total_us: AtomicU64,
+    wait_max_us: AtomicU64,
+}
+
+impl PoolWaitCounters {
+    fn record_acquire(&self) {
+        self.acquire_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_wait(&self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.wait_count.fetch_add(1, Ordering::Relaxed);
+        self.wait_total_us.fetch_add(micros, Ordering::Relaxed);
+        self.wait_max_us.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.acquire_count.load(Ordering::Relaxed),
+            self.wait_count.load(Ordering::Relaxed),
+            self.wait_total_us.load(Ordering::Relaxed),
+            self.wait_max_us.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Pool bookkeeping guarded by one mutex so every observable snapshot keeps
+/// `idle + in_use <= capacity`.
+struct PoolState {
+    idle: Vec<IdleClient>,
+    /// Slots currently reserved for a new connection or checked out to a
+    /// lease. Every counted slot is backed by one semaphore permit.
+    in_use: usize,
+    closed: bool,
 }
 
 /// A bounded pool of PostgreSQL connections.
 pub(crate) struct PostgresPool {
     config: tokio_postgres::Config,
     tls: MakeRustlsConnect,
+    capacity: usize,
     permits: Arc<Semaphore>,
-    idle: Mutex<Vec<IdleClient>>,
+    state: Mutex<PoolState>,
     acquire_timeout: Duration,
-    closed: AtomicBool,
+    counters: PoolWaitCounters,
+    #[cfg(test)]
+    connect_count: AtomicU64,
 }
 
 /// One checked-out connection. Dropping the lease returns a healthy client
@@ -142,6 +190,11 @@ impl PostgresLease {
         Arc::clone(&self.slot.as_ref().expect("lease holds a client").client)
     }
 
+    /// The prepared-statement cache owned by this lease's physical connection.
+    pub(crate) fn statements(&self) -> Arc<sql::PgStatementCache> {
+        Arc::clone(&self.slot.as_ref().expect("lease holds a client").statements)
+    }
+
     /// Mark the connection unusable so dropping the lease does not return it
     /// to the idle list. Used when a transaction cleanup fails and the next
     /// pooled caller must not inherit the connection.
@@ -152,28 +205,58 @@ impl PostgresLease {
 
 impl Drop for PostgresLease {
     fn drop(&mut self) {
-        self.permit.take();
+        // Keep the permit alive until the coherent state update is complete:
+        // a waiting acquire must never observe the released permit before the
+        // returned slot is visible in the idle list.
+        let permit = self.permit.take();
         let Some(slot) = self.slot.take() else {
             return;
         };
-        let returned = if self.discard
-            || self.pool.closed.load(Ordering::Acquire)
-            || slot.client.is_closed()
-        {
-            false
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        debug_assert!(state.in_use > 0, "lease drop requires a counted slot");
+        state.in_use = state.in_use.saturating_sub(1);
+        let returnable = !self.discard && !state.closed && !slot.client.is_closed();
+        if returnable {
+            state.idle.push(slot);
+            drop(state);
         } else {
-            let mut idle = self
+            drop(state);
+            // A discarded, closed, or dead client never returns to the idle
+            // list; aborting the connection task and dropping the client
+            // closes the socket.
+            slot.connection.abort();
+        }
+        drop(permit);
+    }
+}
+
+/// Rolls back a reserved `in_use` count when an acquire fails or its future
+/// is cancelled before a lease takes ownership of the reservation.
+struct ReservationGuard<'a> {
+    pool: &'a PostgresPool,
+    active: bool,
+}
+
+impl ReservationGuard<'_> {
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self
                 .pool
-                .idle
+                .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            idle.push(slot);
-            true
-        };
-        if !returned {
-            // The client was not moved into the idle list; its connection is
-            // already closed or the pool is closed. Dropping the client
-            // closes the socket; the task handle needs no abort.
+            debug_assert!(state.in_use > 0, "reservation rollback requires in_use");
+            state.in_use = state.in_use.saturating_sub(1);
         }
     }
 }
@@ -215,25 +298,34 @@ impl PostgresPool {
             detail: format!("database.url_env: environment variable {env_name} {error}"),
         })?;
         let tls = build_tls()?;
+        let capacity = usize::try_from(config.pool_max_connections).unwrap_or(usize::MAX);
         let pool = Arc::new(Self {
             config: parsed,
             tls,
-            permits: Arc::new(Semaphore::new(
-                usize::try_from(config.pool_max_connections).unwrap_or(usize::MAX),
-            )),
-            idle: Mutex::new(Vec::new()),
+            capacity,
+            permits: Arc::new(Semaphore::new(capacity)),
+            state: Mutex::new(PoolState {
+                idle: Vec::new(),
+                in_use: 0,
+                closed: false,
+            }),
             acquire_timeout: ACQUIRE_TIMEOUT,
-            closed: AtomicBool::new(false),
+            counters: PoolWaitCounters::default(),
+            #[cfg(test)]
+            connect_count: AtomicU64::new(0),
         });
         let first = pool.connect_one("open").await?;
-        pool.idle
+        pool.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .idle
             .push(first);
         Ok(pool)
     }
 
     async fn connect_one(&self, operation: &str) -> Result<IdleClient, DatabaseError> {
+        #[cfg(test)]
+        self.connect_count.fetch_add(1, Ordering::Relaxed);
         let connect = self.config.connect(self.tls.clone());
         let (client, connection) = match tokio::time::timeout(self.acquire_timeout, connect).await {
             Ok(Ok(pair)) => pair,
@@ -258,6 +350,7 @@ impl PostgresPool {
         Ok(IdleClient {
             client: Arc::new(client),
             connection,
+            statements: Arc::new(sql::PgStatementCache::new(sql::PG_STATEMENT_CACHE_CAPACITY)),
         })
     }
 
@@ -266,55 +359,83 @@ impl PostgresPool {
         self: &Arc<Self>,
         operation: &str,
     ) -> Result<PostgresLease, DatabaseError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(DatabaseError::Closed);
-        }
-        let permit = match tokio::time::timeout(
-            self.acquire_timeout,
-            Arc::clone(&self.permits).acquire_owned(),
-        )
-        .await
         {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => return Err(DatabaseError::Closed),
-            Err(_) => {
-                return Err(DatabaseError::BackendBusy {
-                    operation: operation.to_owned(),
-                    busy_timeout_ms: duration_ms(self.acquire_timeout),
-                    detail: "PostgreSQL connection pool is saturated".to_owned(),
-                });
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.closed {
+                return Err(DatabaseError::Closed);
+            }
+        }
+        self.counters.record_acquire();
+        let permit = match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(DatabaseError::Closed),
+            Err(TryAcquireError::NoPermits) => {
+                let started = Instant::now();
+                let result = tokio::time::timeout(
+                    self.acquire_timeout,
+                    Arc::clone(&self.permits).acquire_owned(),
+                )
+                .await;
+                self.counters.record_wait(started.elapsed());
+                match result {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(DatabaseError::Closed),
+                    Err(_) => {
+                        return Err(DatabaseError::BackendBusy {
+                            operation: operation.to_owned(),
+                            busy_timeout_ms: duration_ms(self.acquire_timeout),
+                            detail: "PostgreSQL connection pool is saturated".to_owned(),
+                        });
+                    }
+                }
             }
         };
-        if self.closed.load(Ordering::Acquire) {
-            drop(permit);
-            return Err(DatabaseError::Closed);
-        }
-        loop {
-            let candidate = self
-                .idle
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .pop();
-            match candidate {
-                Some(slot) if slot.client.is_closed() => {
-                    slot.connection.abort();
-                }
-                Some(slot) => {
-                    return Ok(PostgresLease {
-                        pool: Arc::clone(self),
-                        permit: Some(permit),
-                        slot: Some(slot),
-                        discard: false,
-                    });
-                }
-                None => break,
+        let (candidate, dead, reservation) = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.closed {
+                // Dropping the state guard, reservation, and permit returns
+                // Closed without counting a slot.
+                return Err(DatabaseError::Closed);
             }
+            let mut dead = Vec::new();
+            let candidate = loop {
+                match state.idle.pop() {
+                    Some(slot) if slot.client.is_closed() => dead.push(slot),
+                    other => break other,
+                }
+            };
+            // One count per held permit: either the popped idle slot or a
+            // reservation made before dialing a replacement connection.
+            state.in_use += 1;
+            let reservation = ReservationGuard {
+                pool: self,
+                active: true,
+            };
+            (candidate, dead, reservation)
+        };
+        for slot in dead {
+            slot.connection.abort();
+        }
+        if let Some(slot) = candidate {
+            reservation.disarm();
+            return Ok(PostgresLease {
+                pool: Arc::clone(self),
+                permit: Some(permit),
+                slot: Some(slot),
+                discard: false,
+            });
         }
         let slot = self.connect_one(operation).await?;
-        if self.closed.load(Ordering::Acquire) {
-            drop(permit);
+        let closed = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closed;
+        if closed {
+            slot.connection.abort();
             return Err(DatabaseError::Closed);
         }
+        reservation.disarm();
         Ok(PostgresLease {
             pool: Arc::clone(self),
             permit: Some(permit),
@@ -323,11 +444,32 @@ impl PostgresPool {
         })
     }
 
+    /// Return one bounded diagnostics snapshot of pool capacity and wait.
+    pub(crate) fn diagnostics(&self) -> crate::db::PostgresPoolDiagnostics {
+        let (acquire_count, wait_count, wait_total_us, wait_max_us) = self.counters.snapshot();
+        let (in_use, idle) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            (state.in_use, state.idle.len())
+        };
+        crate::db::PostgresPoolDiagnostics {
+            capacity: self.capacity,
+            in_use,
+            idle,
+            acquire_count,
+            wait_count,
+            wait_total_ms: wait_total_us / 1_000,
+            wait_max_ms: wait_max_us / 1_000,
+        }
+    }
+
     /// Close the pool: refuse new leases and discard idle connections.
     pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        let slots =
-            std::mem::take(&mut *self.idle.lock().unwrap_or_else(|error| error.into_inner()));
+        let slots = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.closed = true;
+            std::mem::take(&mut state.idle)
+        };
+        self.permits.close();
         for slot in slots {
             slot.connection.abort();
         }
@@ -361,6 +503,30 @@ fn map_connect_error(operation: &str, error: &tokio_postgres::Error) -> Database
     }
 }
 
+#[cfg(test)]
+impl PostgresPool {
+    fn test_pool(capacity: usize, config: tokio_postgres::Config) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            tls: build_tls().expect("test TLS connector builds"),
+            capacity,
+            permits: Arc::new(Semaphore::new(capacity)),
+            state: Mutex::new(PoolState {
+                idle: Vec::new(),
+                in_use: 0,
+                closed: false,
+            }),
+            acquire_timeout: ACQUIRE_TIMEOUT,
+            counters: PoolWaitCounters::default(),
+            connect_count: AtomicU64::new(0),
+        })
+    }
+
+    fn connect_count(&self) -> u64 {
+        self.connect_count.load(Ordering::Relaxed)
+    }
+}
+
 fn build_tls() -> Result<MakeRustlsConnect, DatabaseError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -378,11 +544,14 @@ fn build_tls() -> Result<MakeRustlsConnect, DatabaseError> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use crate::config::DatabaseBackend;
     use crate::db::{DatabaseConfig, DatabaseError, validate_postgres_url};
 
-    use super::{PostgresPool, PostgresUrlError, SslMode};
+    use super::{PoolWaitCounters, PostgresPool, PostgresUrlError, SslMode};
 
     const POOL_OPEN_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL_VALIDATION_POOL_OPEN";
     const UNSAFE_TCP_URL: &str =
@@ -503,6 +672,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pool_wait_counters_record_bounded_totals_and_maximum() {
+        let counters = PoolWaitCounters::default();
+        counters.record_acquire();
+        counters.record_acquire();
+        counters.record_wait(Duration::from_micros(1_500));
+        counters.record_wait(Duration::from_micros(2_250));
+        let (acquire_count, wait_count, wait_total_us, wait_max_us) = counters.snapshot();
+        assert_eq!(acquire_count, 2);
+        assert_eq!(wait_count, 2);
+        assert_eq!(wait_total_us, 3_750);
+        assert_eq!(wait_max_us, 2_250);
+    }
+
     #[tokio::test]
     #[ignore = "subprocess-only helper for the pre-connect PostgreSQL URL policy test"]
     async fn pool_open_child_rejects_unsafe_tcp_url() {
@@ -526,5 +709,316 @@ mod tests {
             }
             _ => panic!("pool open did not refuse the unsafe URL as a configuration error"),
         }
+    }
+
+    fn missing_unix_socket_config() -> tokio_postgres::Config {
+        let path = format!("eggpool-missing-pg-socket-{}", std::process::id());
+        let url = format!("postgresql://user-marker@%2Ftmp%2F{path}/eggpool?sslmode=disable");
+        validate_postgres_url(&url).expect("missing-socket URL is structurally valid")
+    }
+
+    #[tokio::test]
+    async fn closed_pool_refuses_acquire_without_counting_a_slot() {
+        let pool = PostgresPool::test_pool(2, missing_unix_socket_config());
+        pool.close();
+        let error = pool
+            .acquire("test")
+            .await
+            .err()
+            .expect("closed pool refuses acquisition");
+        assert!(matches!(error, DatabaseError::Closed));
+        let diagnostics = pool.diagnostics();
+        assert_eq!(diagnostics.capacity, 2);
+        assert_eq!(diagnostics.in_use, 0);
+        assert_eq!(diagnostics.idle, 0);
+    }
+
+    #[tokio::test]
+    async fn connect_failure_rolls_back_reservation_and_reports_coherent_diagnostics() {
+        let pool = PostgresPool::test_pool(1, missing_unix_socket_config());
+        let result = tokio::time::timeout(Duration::from_secs(2), pool.acquire("test-connect"))
+            .await
+            .expect("missing socket fails without waiting for the acquire timeout");
+        assert!(result.is_err(), "connecting to a missing socket must fail");
+        let diagnostics = pool.diagnostics();
+        assert_eq!(diagnostics.capacity, 1);
+        assert_eq!(diagnostics.in_use, 0);
+        assert_eq!(diagnostics.idle, 0);
+        assert!(diagnostics.in_use + diagnostics.idle <= diagnostics.capacity);
+        assert_eq!(pool.connect_count(), 1);
+    }
+
+    #[test]
+    fn diagnostics_reflect_one_locked_state_snapshot() {
+        let pool = PostgresPool::test_pool(3, missing_unix_socket_config());
+        {
+            let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.in_use = 2;
+        }
+        let diagnostics = pool.diagnostics();
+        assert_eq!(
+            (diagnostics.capacity, diagnostics.in_use, diagnostics.idle),
+            (3, 2, 0)
+        );
+        pool.close();
+        let diagnostics = pool.diagnostics();
+        assert_eq!(
+            (diagnostics.capacity, diagnostics.in_use, diagnostics.idle),
+            (3, 2, 0)
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL and a disposable database"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_pool_capacity_invariant_holds_under_churn() {
+        const ENV: &str = "EGGPOOL_TEST_POSTGRES_URL";
+        let config = DatabaseConfig {
+            backend: DatabaseBackend::Postgres,
+            url_env: Some(ENV.to_owned()),
+            pool_max_connections: 4,
+            ..DatabaseConfig::default()
+        };
+        let pool = PostgresPool::open(&config)
+            .await
+            .expect("pool opens with EGGPOOL_TEST_POSTGRES_URL pointing at a disposable database");
+        assert_eq!(pool.diagnostics().capacity, 4);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let observer_pool = Arc::clone(&pool);
+        let observer_done = Arc::clone(&done);
+        let observer = tokio::spawn(async move {
+            let mut samples = 0usize;
+            while !observer_done.load(Ordering::Acquire) {
+                let diagnostics = observer_pool.diagnostics();
+                assert!(
+                    diagnostics.in_use <= diagnostics.capacity
+                        && diagnostics.idle <= diagnostics.capacity
+                        && diagnostics.in_use + diagnostics.idle <= diagnostics.capacity,
+                    "incoherent pool snapshot: capacity={} in_use={} idle={}",
+                    diagnostics.capacity,
+                    diagnostics.in_use,
+                    diagnostics.idle
+                );
+                samples += 1;
+                tokio::task::yield_now().await;
+            }
+            samples
+        });
+
+        let mut tasks = Vec::new();
+        for _ in 0..32u64 {
+            let pool = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..20u64 {
+                    let lease = pool
+                        .acquire("churn")
+                        .await
+                        .expect("pool acquires under churn");
+                    lease
+                        .client()
+                        .simple_query("SELECT 1")
+                        .await
+                        .expect("pooled connection answers a query");
+                    drop(lease);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("churn task completes");
+        }
+        done.store(true, Ordering::Release);
+        let samples = observer.await.expect("observer completes");
+        assert!(samples > 0, "observer must sample the pool at least once");
+
+        let diagnostics = pool.diagnostics();
+        assert_eq!(diagnostics.in_use, 0);
+        assert!(diagnostics.in_use + diagnostics.idle <= diagnostics.capacity);
+        assert!(
+            pool.connect_count() <= 4,
+            "healthy connection churn must reuse slots instead of opening more than capacity (opened {})",
+            pool.connect_count()
+        );
+
+        let mut discarded = pool.acquire("discard").await.expect("acquire for discard");
+        discarded.discard();
+        drop(discarded);
+        let healthy = pool
+            .acquire("after-discard")
+            .await
+            .expect("acquire after discard");
+        healthy
+            .client()
+            .simple_query("SELECT 1")
+            .await
+            .expect("replacement connection answers a query");
+        let diagnostics = pool.diagnostics();
+        assert!(diagnostics.in_use + diagnostics.idle <= diagnostics.capacity);
+        drop(healthy);
+
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(pool.acquire("hold").await.expect("acquire capacity slot"));
+        }
+        let waiter_pool = Arc::clone(&pool);
+        let waiter = tokio::spawn(async move { waiter_pool.acquire("waiting").await });
+        pool.close();
+        drop(held);
+        let waiter_result = waiter.await.expect("waiter task completes");
+        assert!(matches!(waiter_result, Err(DatabaseError::Closed)));
+        assert!(matches!(
+            pool.acquire("closed").await,
+            Err(DatabaseError::Closed)
+        ));
+        let diagnostics = pool.diagnostics();
+        assert_eq!(diagnostics.in_use, 0);
+        assert_eq!(diagnostics.idle, 0);
+    }
+
+    async fn prepared_statement_count(client: &tokio_postgres::Client, statement: &str) -> i64 {
+        let rows = client
+            .query(
+                "SELECT COUNT(*) FROM pg_prepared_statements WHERE statement = $1",
+                &[&statement],
+            )
+            .await
+            .expect("prepared statement inventory query succeeds");
+        rows[0].get(0)
+    }
+
+    #[cfg(feature = "postgres")]
+    #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL and a disposable database"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn postgres_statement_cache_follows_slot_lifecycle() {
+        const ENV: &str = "EGGPOOL_TEST_POSTGRES_URL";
+        const SQL: &str = "SELECT 41 + 1";
+        let config = DatabaseConfig {
+            backend: DatabaseBackend::Postgres,
+            url_env: Some(ENV.to_owned()),
+            pool_max_connections: 1,
+            ..DatabaseConfig::default()
+        };
+        let pool = PostgresPool::open(&config)
+            .await
+            .expect("single-slot pool opens with EGGPOOL_TEST_POSTGRES_URL pointing at a disposable database");
+        let handle = tokio::runtime::Handle::current();
+        let lease = pool.acquire("cache-warm").await.expect("first lease");
+        let warm_cache = lease.statements();
+        {
+            let session =
+                crate::db::sql::PgSession::new(lease.client(), handle.clone(), lease.statements());
+            let connection = crate::db::sql::Connection::postgres(&session);
+            for expected in [42_i64, 42_i64] {
+                let mut statement = connection.prepare(SQL).expect("warm prepare");
+                let value: i64 = statement
+                    .query_row(
+                        crate::db::sql::params![],
+                        |row| -> crate::db::sql::Result<i64> { row.get(0) },
+                    )
+                    .expect("warm query");
+                assert_eq!(value, expected);
+            }
+            let trace = connection.execution_trace();
+            assert_eq!(
+                trace
+                    .statements()
+                    .iter()
+                    .filter(|event| event.action == crate::db::sql::StatementAction::Prepared)
+                    .count(),
+                2,
+                "every prepare call records a Prepared trace event on the warm slot"
+            );
+            assert_eq!(
+                trace
+                    .statements()
+                    .iter()
+                    .filter(|event| event.action == crate::db::sql::StatementAction::Queried)
+                    .count(),
+                2
+            );
+        }
+        assert_eq!(
+            prepared_statement_count(&lease.client(), SQL).await,
+            1,
+            "repeated execution on one slot prepares one server-side statement"
+        );
+        drop(lease);
+
+        let lease = pool.acquire("cache-reuse").await.expect("reuse lease");
+        assert!(
+            Arc::ptr_eq(&warm_cache, &lease.statements()),
+            "a healthy slot return preserves the statement cache"
+        );
+        {
+            let session =
+                crate::db::sql::PgSession::new(lease.client(), handle.clone(), lease.statements());
+            let connection = crate::db::sql::Connection::postgres(&session);
+            let mut statement = connection.prepare(SQL).expect("reuse prepare");
+            let value: i64 = statement
+                .query_row(
+                    crate::db::sql::params![],
+                    |row| -> crate::db::sql::Result<i64> { row.get(0) },
+                )
+                .expect("reuse query");
+            assert_eq!(value, 42);
+            let trace = connection.execution_trace();
+            assert_eq!(
+                trace
+                    .statements()
+                    .iter()
+                    .filter(|event| event.action == crate::db::sql::StatementAction::Prepared)
+                    .count(),
+                1,
+                "a cache hit still records a Prepared trace event"
+            );
+        }
+        assert_eq!(
+            prepared_statement_count(&lease.client(), SQL).await,
+            1,
+            "slot reuse does not prepare a second server-side statement"
+        );
+        assert_eq!(pool.connect_count(), 1);
+
+        let mut lease = lease;
+        lease.discard();
+        drop(lease);
+        let lease = pool
+            .acquire("cache-fresh")
+            .await
+            .expect("fresh lease after discard");
+        assert_eq!(pool.connect_count(), 2);
+        assert!(
+            !Arc::ptr_eq(&warm_cache, &lease.statements()),
+            "discarding the slot drops its statement cache with the connection"
+        );
+        assert_eq!(
+            prepared_statement_count(&lease.client(), SQL).await,
+            0,
+            "a fresh connection inherits no prepared statement"
+        );
+        {
+            let session =
+                crate::db::sql::PgSession::new(lease.client(), handle.clone(), lease.statements());
+            let connection = crate::db::sql::Connection::postgres(&session);
+            let mut statement = connection.prepare(SQL).expect("fresh prepare");
+            let value: i64 = statement
+                .query_row(
+                    crate::db::sql::params![],
+                    |row| -> crate::db::sql::Result<i64> { row.get(0) },
+                )
+                .expect("fresh query");
+            assert_eq!(value, 42);
+        }
+        assert_eq!(
+            prepared_statement_count(&lease.client(), SQL).await,
+            1,
+            "the fresh slot prepares its own statement"
+        );
+        drop(lease);
+        pool.close();
+        assert!(matches!(
+            pool.acquire("cache-closed").await,
+            Err(DatabaseError::Closed)
+        ));
     }
 }

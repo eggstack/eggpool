@@ -47,7 +47,7 @@ impl ModelRepository {
                 let mut statement = connection.prepare(
                     "SELECT model_id, display_name, protocol, provider_id, resolution_status\n\
                  FROM models\n\
-                 WHERE (?1 IS NULL OR provider_id = ?1)\n\
+                 WHERE (CAST(?1 AS TEXT) IS NULL OR provider_id = CAST(?1 AS TEXT))\n\
                  ORDER BY model_id, provider_id",
                 )?;
                 statement

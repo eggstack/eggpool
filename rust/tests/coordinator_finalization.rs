@@ -1693,6 +1693,24 @@ async fn above_capacity_burst_completes_without_leaking_job_entries() {
     while !entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }
+    // The held job is parked inside `pause_at` on a worker thread. Release
+    // the barrier on unwinding too, so a failed assertion below reports
+    // instead of leaving the runtime drop waiting for a parked worker.
+    struct BarrierGuard {
+        barrier: Arc<Barrier>,
+        armed: bool,
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.barrier.wait();
+            }
+        }
+    }
+    let mut barrier_guard = BarrierGuard {
+        barrier: Arc::clone(&barrier),
+        armed: true,
+    };
 
     let mut waiting_tasks = Vec::new();
     for index in 0..4 {
@@ -1706,7 +1724,11 @@ async fn above_capacity_burst_completes_without_leaking_job_entries() {
         }));
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations < 4 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations >= 4 && snapshot.capacity_waits >= 4 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1717,6 +1739,7 @@ async fn above_capacity_burst_completes_without_leaking_job_entries() {
     assert_eq!(pressure.waiting_registrations, 4);
     assert_eq!(pressure.capacity_waits, 4);
 
+    barrier_guard.armed = false;
     barrier.wait();
     held_handle.wait().await.expect("held completion finalizes");
     for task in waiting_tasks {

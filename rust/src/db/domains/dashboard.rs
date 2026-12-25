@@ -518,8 +518,8 @@ impl DashboardRepository {
                     COALESCE(AVG(CASE WHEN r.streamed=1 THEN r.first_byte_ms END),0)\
                     FROM requests r JOIN accounts a ON a.id=r.account_id\
                     WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch')\
-                    AND (?3 IS NULL OR a.name=?3)\
-                    AND (?4 IS NULL OR r.model_id=?4 OR r.original_model_id=?4)\
+                    AND (CAST(?3 AS TEXT) IS NULL OR a.name=CAST(?3 AS TEXT))\
+                    AND (CAST(?4 AS TEXT) IS NULL OR r.model_id=CAST(?4 AS TEXT) OR r.original_model_id=CAST(?4 AS TEXT))\
                     GROUP BY 1 ORDER BY 1 LIMIT 2048"
                 ));
                 let mut statement = connection.prepare(&sql)?;
@@ -596,8 +596,8 @@ impl DashboardRepository {
                     COUNT(CASE WHEN r.streamed=1 THEN r.first_byte_ms END)\
                     FROM requests r JOIN accounts a ON a.id=r.account_id\
                     WHERE r.started_at >= datetime(?1, 'unixepoch') AND r.started_at < datetime(?2, 'unixepoch')\
-                    AND (?3 IS NULL OR a.name=?3)\
-                    AND (?4 IS NULL OR r.model_id=?4 OR r.original_model_id=?4)\
+                    AND (CAST(?3 AS TEXT) IS NULL OR a.name=CAST(?3 AS TEXT))\
+                    AND (CAST(?4 AS TEXT) IS NULL OR r.model_id=CAST(?4 AS TEXT) OR r.original_model_id=CAST(?4 AS TEXT))\
                     GROUP BY 1,2,3,4,5,6 ORDER BY 1,2 LIMIT 5000"
                 ));
                 let mut statement = connection.prepare(&sql)?;
@@ -638,7 +638,7 @@ impl DashboardRepository {
         let period = period.to_owned();
         self.database.sql_call(move |connection| {
                 let (start_seconds, end_seconds) = database_period_bounds(connection, &period)?;
-            let sql = format!("SELECT COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_read_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_write_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN COALESCE(cached_input_tokens,0) ELSE 0 END),0), COALESCE(SUM(cache_counter_status='reported'),0), COALESCE(SUM(cache_counter_status='not_reported' OR cache_counter_status IS NULL),0), COALESCE(SUM(CASE WHEN cache_counter_status='unknown_format' OR (cache_counter_status IS NOT NULL AND cache_counter_status NOT IN ('reported','not_reported','unknown_format')) THEN 1 ELSE 0 END),0), COALESCE(SUM(segmentation_status='segmented'),0), COALESCE(SUM(segmentation_status='not_collected'),0), COALESCE(SUM(segmentation_status='parse_failure'),0), COALESCE(SUM(segmentation_status='empty_request'),0), COALESCE(SUM(CASE WHEN stable_prefix_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(COALESCE(stable_prefix_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(semi_stable_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(volatile_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(stable_prefix_bytes,0)),0), COALESCE(SUM(COALESCE(semi_stable_bytes,0)),0), COALESCE(SUM(COALESCE(volatile_bytes,0)),0), COALESCE(SUM(compression_status='observed'),0), COALESCE(SUM(compression_candidate_count),0), COALESCE(SUM(compression_eligible_candidate_count),0), COALESCE(SUM(compression_suppressed_candidate_count),0), COALESCE(SUM(CASE WHEN volatile_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' AND {NATIVE_PREDICATE} THEN 1 ELSE 0 END),0), COALESCE(SUM(cache_read_tokens>0),0) FROM requests WHERE {TRANSCODING_PERIOD_FILTER}");
+            let sql = format!("SELECT COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_read_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN cache_write_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN COALESCE(cached_input_tokens,0) ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='not_reported' OR cache_counter_status IS NULL THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_counter_status='unknown_format' OR (cache_counter_status IS NOT NULL AND cache_counter_status NOT IN ('reported','not_reported','unknown_format')) THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN segmentation_status='segmented' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN segmentation_status='not_collected' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN segmentation_status='parse_failure' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN segmentation_status='empty_request' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN stable_prefix_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(COALESCE(stable_prefix_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(semi_stable_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(volatile_estimated_tokens,0)),0), COALESCE(SUM(COALESCE(stable_prefix_bytes,0)),0), COALESCE(SUM(COALESCE(semi_stable_bytes,0)),0), COALESCE(SUM(COALESCE(volatile_bytes,0)),0), COALESCE(SUM(CASE WHEN compression_status='observed' THEN 1 ELSE 0 END),0), COALESCE(SUM(compression_candidate_count),0), COALESCE(SUM(compression_eligible_candidate_count),0), COALESCE(SUM(compression_suppressed_candidate_count),0), COALESCE(SUM(CASE WHEN volatile_bytes>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(CASE WHEN cache_counter_status='reported' AND {NATIVE_PREDICATE} THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN cache_read_tokens>0 THEN 1 ELSE 0 END),0) FROM requests WHERE {TRANSCODING_PERIOD_FILTER}");
             let values = connection.query_row(&sql, params![start_seconds, end_seconds], |row| (0..26).map(|index| row.get::<_, i64>(index)).collect::<Result<Vec<_>, _>>())?;
             debug_assert_eq!(values.len(), 26);
             let cell = |index: usize| values.get(index).copied().unwrap_or(0);

@@ -123,17 +123,11 @@ pub(super) async fn embeddings(
             )
             .await
         }
-        Err(error) => {
-            let status = error.status();
-            let detail =
-                crate::coordinator::endpoint_error_body_for(ClientSurface::ChatCompletions, &error);
-            error_body_response_with_proxy_request_id(
-                status,
-                ClientSurface::ChatCompletions,
-                detail,
-                &response_request_id,
-            )
-        }
+        Err(error) => endpoint_error_response(
+            ClientSurface::ChatCompletions,
+            &error,
+            Some(&response_request_id),
+        ),
     }
 }
 
@@ -238,25 +232,16 @@ pub(super) async fn handle_finite_compact(
                     // The accepted terminal completion did not converge on
                     // the live instance; the explicit failure surface stays
                     // and the durable request remains reconcilable.
-                    tracing::error!(
-                        class = error.class(),
-                        "compact finalization did not converge on the live instance"
-                    );
-                    let detail = endpoint_error_body(surface, "Finalization failed");
-                    error_body_response_with_proxy_request_id(
-                        StatusCode::SERVICE_UNAVAILABLE,
+                    finalization_failure_response(
                         surface,
-                        detail,
+                        &error,
                         &response_request_id,
+                        "compact finalization did not converge on the live instance",
                     )
                 }
             }
         }
-        Err(error) => {
-            let status = error.status();
-            let detail = crate::coordinator::endpoint_error_body_for(surface, &error);
-            error_body_response_with_proxy_request_id(status, surface, detail, &response_request_id)
-        }
+        Err(error) => endpoint_error_response(surface, &error, Some(&response_request_id)),
     }
 }
 
@@ -303,11 +288,7 @@ pub(super) async fn handle_inference(
         Ok(crate::coordinator::EndpointExecution::Stream(execution, _)) => {
             finish_stream_execution(state, *execution, lease, &response_request_id).await
         }
-        Err(error) => {
-            let status = error.status();
-            let detail = crate::coordinator::endpoint_error_body_for(surface, &error);
-            error_body_response_with_proxy_request_id(status, surface, detail, &response_request_id)
-        }
+        Err(error) => endpoint_error_response(surface, &error, Some(&response_request_id)),
     }
 }
 
@@ -344,16 +325,11 @@ async fn finish_finite_execution(
             // The accepted terminal completion did not converge on the live
             // instance; the explicit failure surface stays and the durable
             // request remains reconcilable.
-            tracing::error!(
-                class = error.class(),
-                "finite finalization did not converge on the live instance"
-            );
-            let detail = endpoint_error_body(surface, "Finalization failed");
-            error_body_response_with_proxy_request_id(
-                StatusCode::SERVICE_UNAVAILABLE,
+            finalization_failure_response(
                 surface,
-                detail,
+                &error,
                 proxy_request_id,
+                "finite finalization did not converge on the live instance",
             )
         }
     }
@@ -511,12 +487,65 @@ fn insert_proxy_request_id_header(headers: &mut HeaderMap, proxy_request_id: &st
     }
 }
 
+/// Build an endpoint error response from one owner: status, protocol-shaped
+/// body, content type, request-id headers, and the optional retry hint.
+pub(super) fn endpoint_error_response(
+    surface: ClientSurface,
+    error: &crate::coordinator::EndpointError,
+    proxy_request_id: Option<&str>,
+) -> Response {
+    let detail = crate::coordinator::endpoint_error_body_for(surface, error);
+    endpoint_error_response_with_detail(surface, error, detail, proxy_request_id)
+}
+
+/// Build an endpoint error response when the caller owns a fixed detail body.
+pub(super) fn endpoint_error_response_with_detail(
+    surface: ClientSurface,
+    error: &crate::coordinator::EndpointError,
+    detail: Vec<u8>,
+    proxy_request_id: Option<&str>,
+) -> Response {
+    endpoint_response_inner(
+        error.status(),
+        surface,
+        detail,
+        proxy_request_id,
+        error.retry_after_seconds(),
+    )
+}
+
+/// Map a pre-response finalization failure. A PostgreSQL pool-saturation
+/// failure keeps its typed overload mapping; every other failure keeps the
+/// existing fixed 503 body and gains no retry hint.
+pub(super) fn finalization_failure_response(
+    surface: ClientSurface,
+    error: &crate::coordinator::FinalizationError,
+    proxy_request_id: &str,
+    log_message: &'static str,
+) -> Response {
+    tracing::error!(class = error.class(), "{log_message}");
+    if matches!(error, crate::coordinator::FinalizationError::BackendBusy) {
+        return endpoint_error_response(
+            surface,
+            &crate::coordinator::EndpointError::BackendBusy,
+            Some(proxy_request_id),
+        );
+    }
+    let detail = endpoint_error_body(surface, "Finalization failed");
+    error_body_response_with_proxy_request_id(
+        StatusCode::SERVICE_UNAVAILABLE,
+        surface,
+        detail,
+        proxy_request_id,
+    )
+}
+
 pub(super) fn error_body_response(
     status: StatusCode,
     surface: ClientSurface,
     detail: Vec<u8>,
 ) -> Response {
-    error_body_response_inner(status, surface, detail, None)
+    endpoint_response_inner(status, surface, detail, None, None)
 }
 
 pub(super) fn error_body_response_with_proxy_request_id(
@@ -525,14 +554,15 @@ pub(super) fn error_body_response_with_proxy_request_id(
     detail: Vec<u8>,
     proxy_request_id: &str,
 ) -> Response {
-    error_body_response_inner(status, surface, detail, Some(proxy_request_id))
+    endpoint_response_inner(status, surface, detail, Some(proxy_request_id), None)
 }
 
-fn error_body_response_inner(
+fn endpoint_response_inner(
     status: StatusCode,
     _surface: ClientSurface,
     detail: Vec<u8>,
     proxy_request_id: Option<&str>,
+    retry_after_seconds: Option<u64>,
 ) -> Response {
     // `detail` is already shaped by `endpoint_error_body` for `_surface`
     // (Messages uses `{"type":"error",...}`, others use OpenAI shape).
@@ -543,6 +573,11 @@ fn error_body_response_inner(
     );
     if let Some(proxy_request_id) = proxy_request_id {
         insert_proxy_request_id_header(&mut headers, proxy_request_id);
+    }
+    if let Some(seconds) = retry_after_seconds
+        && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+    {
+        headers.insert(header::RETRY_AFTER, value);
     }
     (status, headers, Bytes::from(detail)).into_response()
 }
@@ -562,11 +597,7 @@ fn content_encoding_refusal(
 ) -> Option<Response> {
     let admission_error = crate::request::admission::validate_content_encoding(headers).err()?;
     let error = crate::coordinator::EndpointError::from(admission_error);
-    let status = error.status();
-    let detail = crate::coordinator::endpoint_error_body_for(surface, &error);
-    Some(error_body_response_with_proxy_request_id(
-        status, surface, detail, request_id,
-    ))
+    Some(endpoint_error_response(surface, &error, Some(request_id)))
 }
 /// Incoming headers forwarded toward provider selection, minus credentials,
 /// coding declarations, and hop-by-hop framing. The session header is hashed, never forwarded.
@@ -869,5 +900,186 @@ mod tests {
         assert!(outgoing.get("x-eggpool-request-id").is_none());
         assert!(outgoing.get("x-proxy-request-id").is_none());
         assert_eq!(outgoing.get("x-request-id").unwrap(), "client-request-id");
+    }
+}
+
+#[cfg(test)]
+mod overload_response_tests {
+    use super::{
+        PROXY_REQUEST_ID_ALIAS_HEADER, PROXY_REQUEST_ID_HEADER, endpoint_error_response,
+        finalization_failure_response,
+    };
+    use crate::coordinator::{
+        DurableFinalizer, EndpointError, FinalizationCommand, FinalizationData, FinalizationError,
+        FinalizationIdentity, FinalizationSupervisor, TestForcedFailure,
+    };
+    use crate::db::{Database, DatabaseConfig};
+    use crate::identity::{AttributedRequestKind, PrincipalKind};
+    use crate::wire::ir::ClientSurface;
+    use axum::http::{HeaderMap, StatusCode, header::RETRY_AFTER};
+    use serde_json::Value;
+    use std::time::Duration;
+
+    async fn inspect(response: axum::response::Response) -> (StatusCode, HeaderMap, String, Value) {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body reads");
+        let text = String::from_utf8(bytes.to_vec()).expect("response body is UTF-8");
+        let value: Value = serde_json::from_slice(&bytes).expect("response body is JSON");
+        (status, headers, text, value)
+    }
+
+    fn command(proxy_request_id: &str) -> FinalizationCommand {
+        FinalizationCommand::Request {
+            identity: FinalizationIdentity {
+                proxy_request_id: proxy_request_id.to_owned(),
+                db_request_id: 26,
+                attempt_id: 26,
+                reservation_id: 26,
+                account_id: 26,
+                account_name: "m026-account".to_owned(),
+                provider_id: "m026-provider".to_owned(),
+                model_id: "m026-model".to_owned(),
+                upstream_model_id: "m026-model".to_owned(),
+                client_protocol: "openai".to_owned(),
+                upstream_protocol: "openai".to_owned(),
+                attempt_number: 1,
+                user_id: None,
+                credential_id: None,
+                auth_epoch: None,
+                principal_kind: PrincipalKind::LegacySharedKey,
+                request_kind: AttributedRequestKind::Logical,
+                parent_proxy_request_id: None,
+            },
+            data: FinalizationData::default(),
+            claim: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_endpoint_error_is_503_with_retry_after_and_stable_code() {
+        for surface in [ClientSurface::ChatCompletions, ClientSurface::Messages] {
+            let response =
+                endpoint_error_response(surface, &EndpointError::BackendBusy, Some("req-busy"));
+            let (status, headers, text, value) = inspect(response).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                headers
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                Some("5")
+            );
+            assert_eq!(headers.get(PROXY_REQUEST_ID_HEADER).unwrap(), "req-busy");
+            assert_eq!(
+                headers.get(PROXY_REQUEST_ID_ALIAS_HEADER).unwrap(),
+                "req-busy"
+            );
+            assert_eq!(value["error"]["code"], "service_busy");
+            assert_eq!(value["error"]["message"], "Service temporarily busy");
+            for forbidden in [
+                "PostgreSQL",
+                "connection pool",
+                "saturated",
+                "busy_timeout",
+                "publication",
+                "finalization",
+                "operation",
+                "detail",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "client body leaked {forbidden:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_endpoint_error_has_no_retry_after_and_keeps_request_id() {
+        let response = endpoint_error_response(
+            ClientSurface::ChatCompletions,
+            &EndpointError::Internal,
+            Some("req-internal"),
+        );
+        let (status, headers, text, value) = inspect(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(headers.get(RETRY_AFTER).is_none());
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            "req-internal"
+        );
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_ALIAS_HEADER).unwrap(),
+            "req-internal"
+        );
+        assert!(value["error"].get("code").is_none());
+        assert!(!text.contains("service_busy"));
+    }
+
+    #[tokio::test]
+    async fn pre_response_finalization_busy_returns_overload_with_retry_after() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("test database opens");
+        let supervisor = FinalizationSupervisor::with_capacity(
+            DurableFinalizer::new(database.clone())
+                .with_forced_failure(TestForcedFailure::BackendBusy),
+            1,
+        )
+        .with_retry_delay(Duration::ZERO);
+        let handle = supervisor
+            .register(command("req-finalization-busy"))
+            .await
+            .expect("busy finalization registers");
+        let error = handle.wait().await.expect_err("busy finalization fails");
+        let response = finalization_failure_response(
+            ClientSurface::ChatCompletions,
+            &error,
+            "req-finalization-busy",
+            "finite finalization did not converge on the live instance",
+        );
+        let (status, headers, text, value) = inspect(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        assert_eq!(value["error"]["code"], "service_busy");
+        assert_eq!(value["error"]["message"], "Service temporarily busy");
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            "req-finalization-busy"
+        );
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_ALIAS_HEADER).unwrap(),
+            "req-finalization-busy"
+        );
+        assert!(!text.contains("PostgreSQL"));
+        assert!(!text.contains("saturated"));
+        database.close().await.expect("test database closes");
+    }
+
+    #[tokio::test]
+    async fn pre_response_finalization_non_busy_keeps_fixed_503_and_no_retry_after() {
+        let error = FinalizationError::RetryExhausted("sanitized failure".to_owned());
+        let response = finalization_failure_response(
+            ClientSurface::ChatCompletions,
+            &error,
+            "req-finalization-failed",
+            "finite finalization did not converge on the live instance",
+        );
+        let (status, headers, _text, value) = inspect(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(headers.get(RETRY_AFTER).is_none());
+        assert_eq!(value["error"]["message"], "Finalization failed");
+        assert!(value["error"].get("code").is_none());
+        assert_eq!(
+            headers.get(PROXY_REQUEST_ID_HEADER).unwrap(),
+            "req-finalization-failed"
+        );
     }
 }

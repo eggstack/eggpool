@@ -18,9 +18,9 @@ mod recovery;
 mod retention;
 
 pub use diagnostics::{
-    ActiveGenerationDiagnostics, CapacityDiagnostics, PublicationDiagnostics,
-    ReloadDiagnosticRecord, ReloadDiagnostics, RetentionStatus, RuntimeDiagnosticCounters,
-    RuntimeDiagnosticsSnapshot, ShutdownDiagnostics, TaskDiagnostics,
+    ActiveGenerationDiagnostics, CapacityDiagnostics, FinalizationSupervisorDiagnostics,
+    PublicationDiagnostics, ReloadDiagnosticRecord, ReloadDiagnostics, RetentionStatus,
+    RuntimeDiagnosticCounters, RuntimeDiagnosticsSnapshot, ShutdownDiagnostics, TaskDiagnostics,
 };
 pub use generation::{
     CandidateAbortReport, CandidateOwnership, CandidateTransferError, GenerationBuildError,

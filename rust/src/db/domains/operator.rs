@@ -275,7 +275,7 @@ pub(crate) async fn list_model_info(
 ) -> Result<Vec<Value>, DatabaseError> {
     database.sql_call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE (?1 IS NULL OR status = ?1) ORDER BY status, model_id LIMIT ?2",
+                "SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE (CAST(?1 AS TEXT) IS NULL OR status = CAST(?1 AS TEXT)) ORDER BY status, model_id LIMIT ?2",
             )?;
             statement
                 .query_map(params![status, limit], model_info_value)?
@@ -424,7 +424,7 @@ pub(crate) async fn list_aliases(
 ) -> Result<Vec<Value>, DatabaseError> {
     database.sql_call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT source,alias,provider_id,confidence,active,last_seen_at FROM model_info_aliases WHERE lower(model_id)=lower(?1) AND (?2 IS NULL OR source=?2) ORDER BY source,last_seen_at DESC LIMIT ?3",
+                "SELECT source,alias,provider_id,confidence,active,last_seen_at FROM model_info_aliases WHERE lower(model_id)=lower(?1) AND (CAST(?2 AS TEXT) IS NULL OR source=CAST(?2 AS TEXT)) ORDER BY source,last_seen_at DESC LIMIT ?3",
             )?;
             statement
                 .query_map(params![model_id, source, limit], |row| {
@@ -654,7 +654,7 @@ pub(crate) async fn repair_cost_rows(
 ) -> Result<Vec<CostRow>, DatabaseError> {
     database.sql_call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.input_tokens_reported,r.upstream_protocol,r.local_cost_microdollars,r.local_cost_exactness,a.name FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (?1 IS NULL OR LOWER(COALESCE(r.provider_id,'')) LIKE LOWER('%'||?1||'%') OR LOWER(COALESCE(a.name,'')) LIKE LOWER('%'||?1||'%')) AND (?2 IS NULL OR r.started_at >= ?2) ORDER BY r.cost_microdollars DESC NULLS LAST,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,9223372036854775807)",
+                "SELECT r.id,r.model_id,r.provider_id,r.exactness,r.input_tokens,r.output_tokens,r.cache_read_tokens,r.cache_write_tokens,r.reasoning_tokens,r.cost_microdollars,r.provider_cost_microdollars,r.reserved_microdollars,r.input_tokens_reported,r.upstream_protocol,r.local_cost_microdollars,r.local_cost_exactness,a.name FROM requests r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.status!='pending' AND (CAST(?1 AS TEXT) IS NULL OR LOWER(COALESCE(r.provider_id,'')) LIKE LOWER('%'||CAST(?1 AS TEXT)||'%') OR LOWER(COALESCE(a.name,'')) LIKE LOWER('%'||CAST(?1 AS TEXT)||'%')) AND (CAST(?2 AS TEXT) IS NULL OR r.started_at >= CAST(?2 AS TEXT)) ORDER BY r.cost_microdollars DESC NULLS LAST,r.started_at DESC,r.id DESC LIMIT COALESCE(?3,9223372036854775807)",
             )?;
             statement
                 .query_map(params![provider, since, limit], CostRow::from_repair_row)?

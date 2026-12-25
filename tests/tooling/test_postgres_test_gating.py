@@ -14,6 +14,9 @@ WORKFLOW_PATH = ROOT / ".github/workflows/ci.yml"
 
 POSTGRES_GATE_TESTS = {
     "rust/tests/persistence_contract.rs": ("postgres_contract_suite_runs_every_case",),
+    "rust/tests/postgres_read_compatibility.rs": (
+        "postgres_read_paths_match_sqlite_semantics",
+    ),
     "rust/tests/postgres_concurrency.rs": (
         "postgres_concurrency_budget_hold_release",
         "postgres_concurrency_admission_split",
@@ -21,6 +24,7 @@ POSTGRES_GATE_TESTS = {
         "postgres_concurrency_credit_replay_conflict",
         "postgres_concurrency_plan_period_uniqueness",
         "postgres_concurrency_settlement_finalization",
+        "postgres_concurrency_crash_split_release",
         "postgres_concurrency_reservation_state_guard",
         "postgres_concurrency_generated_ids",
         "postgres_concurrency_transaction_cancellation",
@@ -42,6 +46,7 @@ POSTGRES_GATE_TESTS = {
     ),
     "rust/src/coordination/postgres_tests.rs": (
         "postgres_coordination_fixture_uses_a_disposable_schema",
+        "postgres_coordination_concurrent_admission_remains_available",
     ),
     "rust/tests/schema_manifest_postgres.rs": (
         "postgres_schema_manifest_matches_migrated_baseline",
@@ -49,6 +54,10 @@ POSTGRES_GATE_TESTS = {
     ),
     "rust/src/task_supervisor.rs": (
         "postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env",
+    ),
+    "rust/src/db/postgres.rs": (
+        "postgres_pool_capacity_invariant_holds_under_churn",
+        "postgres_statement_cache_follows_slot_lifecycle",
     ),
 }
 
@@ -64,8 +73,12 @@ POSTGRES_MIGRATION_GATE_TESTS = (
 
 POSTGRES_HELPERS_BY_FILE = {
     "rust/tests/persistence_contract.rs": ("postgres_contract_case_worker",),
+    "rust/tests/postgres_read_compatibility.rs": ("postgres_read_compat_case_worker",),
     "rust/tests/postgres_concurrency.rs": ("postgres_concurrency_case_worker",),
-    "rust/src/coordination/postgres_tests.rs": ("postgres_coordination_child_checks",),
+    "rust/src/coordination/postgres_tests.rs": (
+        "postgres_coordination_child_checks",
+        "postgres_coordination_concurrent_admission_child",
+    ),
     "rust/src/task_supervisor.rs": ("postgres_maintenance_child_checks",),
     "rust/tests/postgres_migrations.rs": (
         "postgres_migrations_case_worker",
@@ -227,6 +240,7 @@ def test_postgres_gates_and_ci_helpers_are_explicit() -> None:
     commands = _run_commands(job)
     for target in (
         "persistence_contract",
+        "postgres_read_compatibility",
         "postgres_migrations",
         "schema_manifest_postgres",
         "postgres_concurrency",
@@ -239,7 +253,19 @@ def test_postgres_gates_and_ci_helpers_are_explicit() -> None:
     )
     _assert_ignored_invocation(
         commands,
+        "coordination::postgres_tests::postgres_coordination_concurrent_admission_remains_available",
+    )
+    _assert_ignored_invocation(
+        commands,
         "task_supervisor::postgres_maintenance_tests::postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env",
+    )
+    _assert_ignored_invocation(
+        commands,
+        "db::postgres::tests::postgres_pool_capacity_invariant_holds_under_churn",
+    )
+    _assert_ignored_invocation(
+        commands,
+        "db::postgres::tests::postgres_statement_cache_follows_slot_lifecycle",
     )
     _assert_helper_exclusions(commands, POSTGRES_HELPER_TESTS)
 

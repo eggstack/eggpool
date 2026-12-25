@@ -9,7 +9,7 @@
 mode = "single"
 
 [deployment]
-profile = "public-invited"
+profile = "public-paid"
 capacity = "public"
 
 [registration]
@@ -34,8 +34,19 @@ url_env = "EGGPOOL_QUALIFICATION_DATABASE_URL"
 pool_max_connections = 16
 
 
+[billing]
+endpoint = "__PUBLIC_SCALE_BILLING_URL__"
+token_env = "EGGPOOL_QUALIFICATION_BILLING_TOKEN"
+timeout_s = 10
+batch_size = 32
+allowance_accounting = true
+
+[dashboard]
+enabled = true
+public = false
+
 [models]
-startup_refresh = false
+startup_refresh = true
 refresh_interval_s = 300
 
 [model_info]
@@ -58,6 +69,17 @@ mode = "bearer"
 [[providers.fixture.static_models]]
 id = "qscale-responses"
 protocol = "openai"
+
+[providers.fixture.wire_surfaces.openai_responses]
+path_template = "/responses"
+priority = 100
+
+[providers.fixture.wire_surfaces.openai_responses.auth]
+mode = "bearer"
+
+[providers.fixture.model_wire."qscale-responses"]
+preferred_surface = "openai_responses"
+fixed = true
 
 [[providers.fixture.accounts]]
 name = "qscale-account-a"

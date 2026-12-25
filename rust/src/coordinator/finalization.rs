@@ -153,6 +153,8 @@ pub struct FinalizationProgress {
 pub enum FinalizationError {
     #[error("durable finalization database operation failed: {0}")]
     Database(#[from] DatabaseError),
+    #[error("durable finalization paused by database pool saturation")]
+    BackendBusy,
     #[error("request terminal outcome conflicts with durable status {status:?}")]
     TerminalConflict { status: String },
     #[error("runtime ownership release failed: {0}")]
@@ -205,6 +207,7 @@ impl FinalizationError {
     pub fn class(&self) -> &'static str {
         match self {
             Self::Database(_) => "database",
+            Self::BackendBusy => "backend_busy",
             Self::TerminalConflict { .. } => "terminal_conflict",
             Self::Claim(_) => "claim",
             Self::Capacity => "capacity",
@@ -217,10 +220,36 @@ impl FinalizationError {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TestForcedFailure {
+    BackendBusy,
+    DatabaseUnavailable,
+}
+
+#[cfg(test)]
+impl TestForcedFailure {
+    fn error(self) -> FinalizationError {
+        FinalizationError::Database(match self {
+            Self::BackendBusy => DatabaseError::BackendBusy {
+                operation: "finalization".to_owned(),
+                busy_timeout_ms: 5_000,
+                detail: "PostgreSQL connection pool is saturated".to_owned(),
+            },
+            Self::DatabaseUnavailable => DatabaseError::Unavailable {
+                operation: "finalization".to_owned(),
+                detail: "test database backend unavailable".to_owned(),
+            },
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DurableFinalizer {
     database: Database,
     fault_injector: Option<CoordinatorFaultInjector>,
+    #[cfg(test)]
+    test_failure: Option<TestForcedFailure>,
     /// Whether a completed billable request writes a settlement record. This is
     /// the paid profile, and it stays exactly as closed in ADR-0014.
     settlement_enabled: bool,
@@ -240,6 +269,8 @@ impl DurableFinalizer {
             settlement_enabled: false,
             accounting_enabled: false,
             topup_defaults: None,
+            #[cfg(test)]
+            test_failure: None,
         }
     }
 
@@ -259,6 +290,17 @@ impl DurableFinalizer {
     pub fn with_fault_injector(mut self, injector: CoordinatorFaultInjector) -> Self {
         self.fault_injector = Some(injector);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forced_failure(mut self, failure: TestForcedFailure) -> Self {
+        self.test_failure = Some(failure);
+        self
+    }
+
+    #[cfg(test)]
+    fn forced_failure(&self) -> Option<FinalizationError> {
+        self.test_failure.map(TestForcedFailure::error)
     }
 
     fn fail_at(&self, point: CrashFaultPoint) -> Option<FinalizationError> {
@@ -285,6 +327,10 @@ impl DurableFinalizer {
         data: FinalizationData,
         claim: Option<SelectionClaim>,
     ) -> Result<FinalizationResult, FinalizationError> {
+        #[cfg(test)]
+        if let Some(error) = self.forced_failure() {
+            return Err(error);
+        }
         self.pause_at(CrashFaultPoint::DurableFinalizerWriteBefore);
         if let Some(error) = self.fail_at(CrashFaultPoint::DurableFinalizerWriteBefore) {
             return Err(error);
@@ -328,6 +374,10 @@ impl DurableFinalizer {
         data: FinalizationData,
         claim: Option<SelectionClaim>,
     ) -> Result<FinalizationResult, FinalizationError> {
+        #[cfg(test)]
+        if let Some(error) = self.forced_failure() {
+            return Err(error);
+        }
         self.pause_at(CrashFaultPoint::FailedAttemptTerminalizationBefore);
         if let Some(error) = self.fail_at(CrashFaultPoint::FailedAttemptTerminalizationBefore) {
             return Err(error);
@@ -998,8 +1048,16 @@ pub enum FinalizationDrainError {
 }
 
 #[derive(Debug, Clone)]
+struct JobFailure {
+    backend_busy: bool,
+    detail: String,
+}
+
+type JobOutcome = Result<FinalizationResult, JobFailure>;
+
+#[derive(Debug, Clone)]
 pub struct FinalizationHandle {
-    receiver: watch::Receiver<Option<Result<FinalizationResult, String>>>,
+    receiver: watch::Receiver<Option<JobOutcome>>,
 }
 
 pub trait TerminalReference: std::fmt::Debug + Send + Sync {}
@@ -1012,7 +1070,13 @@ impl FinalizationHandle {
     pub async fn wait(mut self) -> Result<FinalizationResult, FinalizationError> {
         loop {
             if let Some(result) = self.receiver.borrow().clone() {
-                return result.map_err(FinalizationError::RetryExhausted);
+                return result.map_err(|failure| {
+                    if failure.backend_busy {
+                        FinalizationError::BackendBusy
+                    } else {
+                        FinalizationError::RetryExhausted(failure.detail)
+                    }
+                });
             }
             self.receiver
                 .changed()
@@ -1024,7 +1088,7 @@ impl FinalizationHandle {
 
 #[derive(Debug)]
 struct JobEntry {
-    receiver: watch::Receiver<Option<Result<FinalizationResult, String>>>,
+    receiver: watch::Receiver<Option<JobOutcome>>,
     compatibility: CommandCompatibility,
     terminal_reference: Option<Box<dyn TerminalReference>>,
 }
@@ -1148,7 +1212,7 @@ impl Drop for RetainedRegistration {
 enum Admission {
     Admitted {
         handle: FinalizationHandle,
-        sender: watch::Sender<Option<Result<FinalizationResult, String>>>,
+        sender: watch::Sender<Option<JobOutcome>>,
     },
     Duplicate(FinalizationHandle),
     Incompatible,
@@ -1713,7 +1777,7 @@ async fn run_job(
     inner: Arc<SupervisorInner>,
     key: (i64, i64),
     command: FinalizationCommand,
-    sender: watch::Sender<Option<Result<FinalizationResult, String>>>,
+    sender: watch::Sender<Option<JobOutcome>>,
 ) {
     if let Some(injector) = inner.fault_injector.as_ref() {
         injector.pause_at(CrashFaultPoint::TerminalJobCompletionBefore);
@@ -1723,7 +1787,10 @@ async fn run_job(
                 CrashFaultPoint::TerminalJobCompletionBefore
             );
             record_failure(&inner, &detail);
-            let _ = sender.send(Some(Err(detail)));
+            let _ = sender.send(Some(Err(JobFailure {
+                backend_busy: false,
+                detail,
+            })));
             remove_job(&inner, key);
             return;
         }
@@ -1737,7 +1804,10 @@ async fn run_job(
                 CrashFaultPoint::TerminalJobCompletionAfter
             );
             record_failure(&inner, &detail);
-            let _ = sender.send(Some(Err(detail)));
+            let _ = sender.send(Some(Err(JobFailure {
+                backend_busy: false,
+                detail,
+            })));
             remove_job(&inner, key);
             return;
         }
@@ -1747,7 +1817,10 @@ async fn run_job(
         Err(error) => {
             let detail = sanitize_detail(&error.to_string());
             record_failure(&inner, &detail);
-            Err(detail)
+            Err(JobFailure {
+                backend_busy: matches!(&error, FinalizationError::BackendBusy),
+                detail,
+            })
         }
     };
     let _ = sender.send(Some(output));
@@ -1759,7 +1832,7 @@ async fn run_command(
     command: FinalizationCommand,
     retry_delay: Duration,
 ) -> Result<FinalizationResult, FinalizationError> {
-    let mut last = None;
+    let mut last: Option<FinalizationError> = None;
     for _ in 0..3 {
         let result = match command.clone() {
             FinalizationCommand::Request {
@@ -1786,12 +1859,127 @@ async fn run_command(
                 if error.is_permanent() {
                     return Err(error);
                 }
-                last = Some(error.to_string());
+                last = Some(error);
                 tokio::time::sleep(retry_delay).await;
             }
         }
     }
-    Err(FinalizationError::RetryExhausted(
-        last.unwrap_or_else(|| "unknown finalization failure".into()),
-    ))
+    Err(match last {
+        Some(FinalizationError::BackendBusy)
+        | Some(FinalizationError::Database(DatabaseError::BackendBusy { .. })) => {
+            FinalizationError::BackendBusy
+        }
+        Some(error) => FinalizationError::RetryExhausted(error.to_string()),
+        None => FinalizationError::RetryExhausted("unknown finalization failure".into()),
+    })
+}
+
+#[cfg(test)]
+mod supervisor_busy_tests {
+    use super::{
+        DurableFinalizer, FinalizationCommand, FinalizationData, FinalizationError,
+        FinalizationSupervisor, TestForcedFailure,
+    };
+    use crate::coordinator::endpoints::map_finite_error;
+    use crate::coordinator::{EndpointError, FinalizationIdentity, FiniteCoordinatorError};
+    use crate::db::{Database, DatabaseConfig};
+    use crate::identity::{AttributedRequestKind, PrincipalKind};
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    fn command(proxy_request_id: &str) -> FinalizationCommand {
+        FinalizationCommand::Request {
+            identity: FinalizationIdentity {
+                proxy_request_id: proxy_request_id.to_owned(),
+                db_request_id: 26,
+                attempt_id: 26,
+                reservation_id: 26,
+                account_id: 26,
+                account_name: "m026-account".to_owned(),
+                provider_id: "m026-provider".to_owned(),
+                model_id: "m026-model".to_owned(),
+                upstream_model_id: "m026-model".to_owned(),
+                client_protocol: "openai".to_owned(),
+                upstream_protocol: "openai".to_owned(),
+                attempt_number: 1,
+                user_id: None,
+                credential_id: None,
+                auth_epoch: None,
+                principal_kind: PrincipalKind::LegacySharedKey,
+                request_kind: AttributedRequestKind::Logical,
+                parent_proxy_request_id: None,
+            },
+            data: FinalizationData::default(),
+            claim: None,
+        }
+    }
+
+    fn supervisor_with(failure: TestForcedFailure, database: Database) -> FinalizationSupervisor {
+        FinalizationSupervisor::with_capacity(
+            DurableFinalizer::new(database).with_forced_failure(failure),
+            1,
+        )
+        .with_retry_delay(Duration::ZERO)
+    }
+
+    #[tokio::test]
+    async fn backend_busy_survives_register_and_wait_and_maps_to_overload() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("test database opens");
+        let supervisor = supervisor_with(TestForcedFailure::BackendBusy, database.clone());
+        let handle = supervisor
+            .register(command("m026-busy"))
+            .await
+            .expect("busy completion registers");
+        let error = handle.wait().await.expect_err("busy finalization fails");
+        assert!(matches!(error, FinalizationError::BackendBusy));
+        assert_eq!(error.class(), "backend_busy");
+        assert!(!error.is_permanent());
+
+        let endpoint = map_finite_error(FiniteCoordinatorError::Finalization(error));
+        assert!(matches!(endpoint, EndpointError::BackendBusy));
+        assert_eq!(endpoint.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(endpoint.retry_after_seconds(), Some(5));
+        assert_eq!(endpoint.to_string(), "Service temporarily busy");
+
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.failed_jobs, 1);
+        assert!(
+            snapshot
+                .last_failure
+                .as_deref()
+                .is_some_and(|detail| detail.contains("database pool saturation")),
+            "the bounded failure detail is retained for diagnostics"
+        );
+        database.close().await.expect("test database closes");
+    }
+
+    #[tokio::test]
+    async fn non_busy_database_failure_stays_retry_exhausted() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("test database opens");
+        let supervisor = supervisor_with(TestForcedFailure::DatabaseUnavailable, database.clone());
+        let handle = supervisor
+            .register(command("m026-unavailable"))
+            .await
+            .expect("non-busy completion registers");
+        let error = handle
+            .wait()
+            .await
+            .expect_err("non-busy finalization fails");
+        let detail = match &error {
+            FinalizationError::RetryExhausted(detail) => detail.clone(),
+            other => panic!("expected retry exhaustion, got {other:?}"),
+        };
+        assert!(detail.contains("database backend unavailable"), "{detail}");
+        assert_eq!(error.class(), "retry_exhausted");
+
+        let endpoint = map_finite_error(FiniteCoordinatorError::Finalization(error));
+        assert!(matches!(endpoint, EndpointError::Finalization));
+        assert_eq!(endpoint.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(endpoint.retry_after_seconds(), None);
+        database.close().await.expect("test database closes");
+    }
 }

@@ -41,6 +41,20 @@ async fn startup_recovery_converges_multiple_bounded_passes_without_provider_wor
                     [],
                 )?;
             }
+            let request_id = connection.last_insert_rowid();
+            connection.execute(
+                "INSERT INTO users(id, username, normalized_username, role, password_hash) \
+                 VALUES ('recovery-member', 'Recovery Member', 'recovery member', 'member', 'hash')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO billing_reservation_splits \
+                 (request_id, account_id, plan_microdollars, prepaid_microdollars, \
+                  overflow_enabled, state, expires_at) \
+                 VALUES (?1, 'recovery-member', 0, 250, 1, 'active', \
+                         datetime('now', '+900 seconds'))",
+                [request_id],
+            )?;
             Ok(())
         })
         .await
@@ -50,6 +64,7 @@ async fn startup_recovery_converges_multiple_bounded_passes_without_provider_wor
     let report = process.reconcile_startup().await.expect("startup recovery");
     assert!(report.passes >= 2);
     assert_eq!(report.requests_interrupted, 501);
+    assert_eq!(report.billing_splits_released, 1);
     assert!(report.converged);
     assert_eq!(process.startup_recovery_report(), Some(report.clone()));
     let recovery_events = database
@@ -67,6 +82,17 @@ async fn startup_recovery_converges_multiple_bounded_passes_without_provider_wor
         recovery_events.1,
         r#"{"interrupted_requests":501,"released_reservations":0,"affected_accounts":1}"#
     );
+    let active_splits: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM billing_reservation_splits WHERE state = 'active'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("active split count reads");
+    assert_eq!(active_splits, 0);
 
     let second = eggpool::coordinator::CrashReconciler::new(database.clone())
         .reconcile_once()

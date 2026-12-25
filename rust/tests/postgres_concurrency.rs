@@ -60,6 +60,7 @@ enum ConcurrencyCase {
     CreditReplayConflict,
     PlanPeriodUniqueness,
     SettlementFinalization,
+    CrashSplitRelease,
     ReservationStateGuard,
     GeneratedIds,
     TransactionCancellation,
@@ -75,6 +76,7 @@ impl ConcurrencyCase {
         Self::CreditReplayConflict,
         Self::PlanPeriodUniqueness,
         Self::SettlementFinalization,
+        Self::CrashSplitRelease,
         Self::ReservationStateGuard,
         Self::GeneratedIds,
         Self::TransactionCancellation,
@@ -90,6 +92,7 @@ impl ConcurrencyCase {
             Self::CreditReplayConflict => "credit replay/conflict",
             Self::PlanPeriodUniqueness => "plan period uniqueness",
             Self::SettlementFinalization => "settlement/finalization/reconciliation",
+            Self::CrashSplitRelease => "crash reconciliation split release",
             Self::ReservationStateGuard => "reservation state guards",
             Self::GeneratedIds => "generated ids",
             Self::TransactionCancellation => "transaction cancellation lease ownership",
@@ -231,6 +234,12 @@ async fn postgres_concurrency_settlement_finalization() {
 
 #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrency_crash_split_release() {
+    run_postgres_case(ConcurrencyCase::CrashSplitRelease).await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
 async fn postgres_concurrency_reservation_state_guard() {
     run_postgres_case(ConcurrencyCase::ReservationStateGuard).await;
 }
@@ -282,6 +291,7 @@ async fn postgres_concurrency_case_worker() {
         ConcurrencyCase::CreditReplayConflict => credit_replay_conflict(&fixture).await,
         ConcurrencyCase::PlanPeriodUniqueness => plan_period_uniqueness(&fixture).await,
         ConcurrencyCase::SettlementFinalization => settlement_finalization(&fixture).await,
+        ConcurrencyCase::CrashSplitRelease => crash_split_release(&fixture).await,
         ConcurrencyCase::ReservationStateGuard => reservation_state_guard(&fixture).await,
         ConcurrencyCase::GeneratedIds => generated_ids(&fixture).await,
         ConcurrencyCase::TransactionCancellation => transaction_cancellation(&fixture).await,
@@ -1420,6 +1430,104 @@ async fn settlement_finalization(fixture: &Fixture) {
     assert_eq!(report.attempts_terminalized, 0);
     assert_eq!(report.user_budget_holds_released, 0);
     assert_reconciled(database).await;
+}
+
+async fn crash_split_release(fixture: &Fixture) {
+    let database = &fixture.database;
+    install_tariff(database).await;
+    ledger::apply_adjustment(
+        database,
+        "concurrency-member",
+        Bucket::Prepaid,
+        10_000_000_000,
+        "concurrency-admin",
+        "crash split fixture credit",
+    )
+    .await
+    .expect("prepaid balance funds crash splits");
+    let service = PublicationService::new(database.clone()).with_accounting(true, None);
+    for proxy_request_id in ["concurrency-crash-split-a", "concurrency-crash-split-b"] {
+        let outcome = service
+            .publish_attributed(
+                claim(fixture).await,
+                PublicationInput::new(proxy_request_id, "openai", "openai", false, 1),
+                Some(attribution("concurrency-member")),
+            )
+            .await
+            .expect("billed request publishes");
+        let PublicationOutcome::Published(published) = outcome else {
+            panic!("billed request should publish");
+        };
+        drop(published.claim);
+    }
+    assert_eq!(
+        count_where(database, "billing_reservation_splits", "state = 'active'").await,
+        2
+    );
+    let postings_before = count_rows(database, "billing_ledger_postings").await;
+    let balance_before = balance_prepaid(database, "concurrency-member").await;
+
+    let report = CrashReconciler::new(database.clone())
+        .reconcile_once()
+        .await
+        .expect("crash split reconciliation runs");
+    assert_eq!(
+        report
+            .classification
+            .pending_requests_with_active_billing_split,
+        2
+    );
+    assert_eq!(
+        report
+            .classification
+            .interrupted_requests_with_active_billing_split,
+        0
+    );
+    assert_eq!(report.requests_interrupted, 2);
+    assert_eq!(report.reservations_released, 2);
+    assert_eq!(report.attempts_terminalized, 2);
+    assert_eq!(report.billing_splits_released, 2);
+    assert!(!report.converged);
+    assert_eq!(
+        count_where(database, "billing_reservation_splits", "state = 'active'").await,
+        0
+    );
+    assert_eq!(
+        count_where(
+            database,
+            "billing_reservation_splits",
+            "state = 'released' AND released_at IS NOT NULL AND settled_at IS NULL"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count_where(database, "billing_reservation_splits", "state = 'settled'").await,
+        0
+    );
+    assert_eq!(
+        count_where(database, "requests", "status = 'interrupted'").await,
+        2
+    );
+    assert_eq!(
+        count_rows(database, "billing_ledger_postings").await,
+        postings_before,
+        "split release posts no ledger entry"
+    );
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member").await,
+        balance_before,
+        "split release moves no cached balance"
+    );
+    assert_reconciled(database).await;
+
+    let repeat = CrashReconciler::new(database.clone())
+        .reconcile_once()
+        .await
+        .expect("repeat crash split reconciliation runs");
+    assert_eq!(repeat.billing_splits_released, 0);
+    assert_eq!(repeat.fixed_total(), 0);
+    assert!(repeat.converged);
 }
 
 async fn reservation_state_guard(fixture: &Fixture) {

@@ -40,6 +40,10 @@
 //!   `released` without folding usage (the logical request can never
 //!   settle afterwards, so the reservation release is compensation, not
 //!   credit);
+//! - pending or already-interrupted request with an active billing
+//!   reservation split → the split moves to `released` in the same pass
+//!   (or a later bounded pass) without posting a ledger entry or moving a
+//!   cached balance;
 //! - terminal request with already released/expired reservation → no-op;
 //! - stale duplicate terminal command evidence → no durable write; the
 //!   retained supervisor already converges duplicates (C006/C014).
@@ -51,7 +55,9 @@
 //! - No cost/token/byte mutation: usage buckets and attempt-usage facts stay
 //!   exactly as persisted, so reconciliation can never double-charge. Moving
 //!   a budget hold `active → released` frees a reservation for a request the
-//!   same pass terminalizes; it folds no usage and grants no credit.
+//!   same pass terminalizes; releasing a billing reservation split leaves
+//!   ledger postings and cached balances untouched. Neither folds usage or
+//!   grants credit.
 //! - No M5 hydration: active counts, quota mirrors, and probes are owned
 //!   by the live process. A fresh process starts at zero and stays there;
 //!   reconciliation only repairs durable truth.
@@ -268,6 +274,10 @@ pub struct ReconciliationClassification {
     pub pending_requests_with_active_user_hold: usize,
     /// Pending requests holding an active instance budget hold.
     pub pending_requests_with_active_instance_hold: usize,
+    /// Pending requests holding at least one active billing reservation split.
+    pub pending_requests_with_active_billing_split: usize,
+    /// Already-interrupted requests still holding an active billing split.
+    pub interrupted_requests_with_active_billing_split: usize,
     /// Terminal requests whose reservations already converged (no-op).
     pub converged_terminal_requests: usize,
 }
@@ -285,6 +295,8 @@ pub struct ReconciliationReport {
     pub user_budget_holds_released: usize,
     /// Instance budget holds moved `active → released` by this pass.
     pub instance_budget_holds_released: usize,
+    /// Billing reservation splits moved `active → released` by this pass.
+    pub billing_splits_released: usize,
     /// Attempts completed with `process_interrupted` by this pass.
     pub attempts_terminalized: usize,
     /// True when every fix ran under the batch bound.
@@ -303,6 +315,7 @@ impl ReconciliationReport {
             + self.reservations_released
             + self.user_budget_holds_released
             + self.instance_budget_holds_released
+            + self.billing_splits_released
             + self.attempts_terminalized
     }
 }
@@ -357,7 +370,7 @@ impl CrashReconciler {
     /// Classification reads only ids and status labels through
     /// indexed/bounded queries (`requests(status, started_at)`,
     /// `reservations(status, …)`, ordered `id` scans with `LIMIT`); fixing
-    /// applies five conditional bounded updates that never insert rows
+    /// applies six conditional bounded updates that never insert rows
     /// and never touch cost/token/byte accounting. Concurrent passes are
     /// safe: every update re-guards on its nonterminal predicate, so a
     /// racing pass simply fixes zero rows.
@@ -389,7 +402,8 @@ impl CrashReconciler {
             || fixed.1 >= self.batch_limit
             || fixed.2 >= self.batch_limit
             || fixed.3 >= self.batch_limit
-            || fixed.4 >= self.batch_limit;
+            || fixed.4 >= self.batch_limit
+            || fixed.5 >= self.batch_limit;
         let report = ReconciliationReport {
             classification,
             requests_interrupted: fixed.0,
@@ -397,9 +411,15 @@ impl CrashReconciler {
             attempts_terminalized: fixed.2,
             user_budget_holds_released: fixed.3,
             instance_budget_holds_released: fixed.4,
+            billing_splits_released: fixed.5,
             bounded: true,
             truncated,
-            converged: fixed.0 == 0 && fixed.1 == 0 && fixed.2 == 0 && fixed.3 == 0 && fixed.4 == 0,
+            converged: fixed.0 == 0
+                && fixed.1 == 0
+                && fixed.2 == 0
+                && fixed.3 == 0
+                && fixed.4 == 0
+                && fixed.5 == 0,
         };
         Ok(report)
     }

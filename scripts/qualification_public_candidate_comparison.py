@@ -1,6 +1,7 @@
 """Non-shipping comparison tooling; authorizes no production change.
 
-M009 remains blocked on representative hardware.
+This comparison tooling is independent of the closed public-production M009
+qualification evidence and makes no production change.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts/qualification_sbc.py"
 RUNNER_WALL_TIMEOUT_SECONDS = 3600.0
 MAX_STRING_BYTES = 512
-MAX_JSON_DEPTH = 6
+MAX_JSON_DEPTH = 8
 MAX_JSON_ITEMS = 128
 PUBLIC_CAPACITY_VALUES = frozenset({"public", "inherit", "local"})
 RUNNER_STATUSES = frozenset({"pass", "fail", "blocked"})

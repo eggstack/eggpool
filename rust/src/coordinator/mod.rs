@@ -29,6 +29,8 @@ pub use failure::{
     FailureObservation, FailureSource, NextAction, ProviderModelPresence, RetryPolicy, RetryScope,
     classify, is_wire_rejection_signal, parse_retry_after, retry_after_from_headers,
 };
+#[cfg(test)]
+pub(crate) use finalization::TestForcedFailure;
 pub use finalization::{
     DurableFinalizer, FinalizationCommand, FinalizationData, FinalizationDrainError,
     FinalizationError, FinalizationHandle, FinalizationOutcome, FinalizationProgress,

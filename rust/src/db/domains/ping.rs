@@ -67,7 +67,7 @@ impl PingRepository {
         self.database.sql_call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT provider_id, account_name, probed_at, latency_ms, status_code, error, model_count\n\
-                 FROM provider_pings WHERE (?1 IS NULL OR provider_id = ?1)\n\
+                 FROM provider_pings WHERE (CAST(?1 AS TEXT) IS NULL OR provider_id = CAST(?1 AS TEXT))\n\
                  ORDER BY probed_at DESC, id DESC LIMIT ?2",
             )?;
             statement.query_map(params![provider_id, limit], ping_from_row)?.collect()
@@ -119,7 +119,7 @@ impl PingRepository {
                         model_count
                     ],
                 )?;
-                Ok(connection.last_insert_rowid())
+                connection.last_insert_rowid()
             })
             .await
     }

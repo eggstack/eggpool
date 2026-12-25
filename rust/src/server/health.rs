@@ -267,6 +267,15 @@ pub(super) async fn runtime_status_value(state: &AppState) -> Value {
     let runtime_manager = diagnostics
         .as_ref()
         .and_then(|snapshot| serde_json::to_value(snapshot).ok());
+    let finalization_supervisor = diagnostics
+        .as_ref()
+        .map(|snapshot| {
+            serde_json::to_value(&snapshot.finalization_supervisor)
+                .unwrap_or(serde_json::Value::Null)
+        })
+        .unwrap_or(serde_json::Value::Null);
+    let database_pool = serde_json::to_value(state.database.postgres_pool_diagnostics())
+        .unwrap_or(serde_json::Value::Null);
     let degraded = state.process.is_none();
     let body = json!({
         "status": if degraded { "degraded" } else { "ok" },
@@ -318,6 +327,8 @@ pub(super) async fn runtime_status_value(state: &AppState) -> Value {
             "providers": {},
         },
         "runtime_manager": runtime_manager,
+        "finalization_supervisor": finalization_supervisor,
+        "database_pool": database_pool,
         "probe_errors": [],
     });
     #[cfg(feature = "qualification-db-diagnostics")]

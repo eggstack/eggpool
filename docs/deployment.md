@@ -164,17 +164,41 @@ separate milestone that needs representative hardware.
 
 #### Public-scale qualification boundary
 
-The non-shipping `scripts/qualification_public_scale.py` tool records a planned
+The non-shipping `scripts/qualification_public_scale.py` tool owns two separate
+qualification surfaces. `public-production` M009 executed its 51-cell
 SQLite-single, PostgreSQL-single, and PostgreSQL-multi matrix for finite and
-paced-stream workloads, including explicit failure scenarios. A generated
-matrix is not a load run: unmeasured cells remain `blocked` or `not_run`, with
-metrics and correctness audits left unset. Its `--functional-only` mode
-renders the fixture to private temporary paths and loopback ports, runs the
-shipped config parser, and for SQLite performs only an HTTP health smoke. The
-PostgreSQL modes stop after parser validation and do not connect to a database.
-Neither mode is capacity evidence or changes the separate physical-SBC
-refusal. The retained host result and exact dispositions are in the
-[public-production M009 artifact](../artifacts/qualification/public-production-m009/README.md).
+paced-stream workloads, including explicit failure scenarios, on the
+representative Linux host with a real PostgreSQL 16.16 service and the final
+corrected release binary; it is closed. Every cell passed disposition and every
+applicable correctness audit passed, but the raw load cells record measured
+PostgreSQL degradation and binding limits — including `500`/`503`/transport
+outcomes and pool waits near the configured acquire boundary at higher
+concurrency — so the matrix is not a zero-error capacity guarantee or a
+service-level agreement. A generated matrix alone is not a load run, and
+unmeasured cells remain `blocked` or `not_run` with metrics and correctness
+audits unset. The final raw results, binding limits, exact commands, and
+corrective references (M020 diagnostics/reproduction, M021 shared-SQL
+portability, M022 crash-reconciliation split release, and M023 shared
+coordination lock ordering) are in the
+[public-production M009 artifact](../artifacts/qualification/public-production-m009/README.md)
+and its closure record.
+
+`public-production` M019 owns the locally closable functional-only
+qualification and is closed. Its `--functional-only` mode renders every node's
+fixture to private temporary paths with unique loopback ports, runs the shipped
+config parser on each node, and for SQLite performs an HTTP health smoke. For a
+PostgreSQL topology it stops after parser validation unless the parent
+environment supplies a disposable local database through
+`EGGPOOL_QUALIFICATION_DATABASE_URL`; with that URL it starts a single node or
+two-node multi-mode deployment, waits for bounded HTTP health, and reaps every
+child. The database URL is never written into a report or log; without it the
+PostgreSQL smoke remains parser-only and blocked. Functional-only reports are
+labelled `evidence_class: functional_only` with `qualification_evidence: false`
+and keep all 51 matrix cells `not_run`. Functional-only mode is not capacity,
+latency, throughput, failover, reconciliation, or serving-envelope evidence, and
+neither mode changes the separate physical-SBC refusal. The retained M019
+functional evidence and commands are in the
+[public-production M019 artifact](../artifacts/qualification/public-production-m019/README.md).
 
 #### The declared-public scenario diagnostic
 
@@ -402,7 +426,13 @@ itself never belongs in `config.toml`, and `eggpool check-config` prints only
 the variable name and pool size. Put the URL in the service environment or its
 protected environment file. The pool is bounded to 1–64 connections (default
 8); a saturated pool or unreachable server fails closed with a typed error
-after five seconds. PostgreSQL never falls back to SQLite and never creates a
+after five seconds. A PostgreSQL pool-saturation refusal
+(`DatabaseError::BackendBusy`) on direct publication or finalization answers
+HTTP `503` with `Retry-After: 5` and the stable client code `service_busy`;
+`/api/stats/runtime` reports one coherent `database_pool` snapshot with
+`idle + in_use <= capacity`. SQLite busy and generic database errors are not
+this overload path and keep their existing status with no retry hint.
+PostgreSQL never falls back to SQLite and never creates a
 SQLite file. Migrations run at startup or with `eggpool migrate` under a
 PostgreSQL advisory lock. The frozen v87 baseline remains the PostgreSQL
 foundation; PostgreSQL-only v88 coordination tables, paired v89 security-event
@@ -414,7 +444,13 @@ logical schema v91. The migrator validates embedded
 checksums and refuses unknown/newer applied versions or migration-name
 mismatches, so a node does not serve against an unsupported schema. There is no
 automatic SQLite import or dual write, so switching backends starts from an
-empty PostgreSQL database and moves no data.
+empty PostgreSQL database and moves no data. The shared read SQL is portable
+to both backends: boolean aggregates use `SUM(CASE WHEN ... THEN 1 ELSE 0 END)`
+and nullable filter parameters carry `CAST(?N AS TEXT)`. The PostgreSQL CI job
+runs `postgres_read_compatibility` alongside the persistence-contract and
+concurrency suites, and `tests/tooling/test_postgres_sql_portability.py` guards
+both expression classes; this is a compatibility boundary, not a capacity
+claim.
 
 Every serving path uses the shared database startup preparation. The CLI
 `eggpool serve` opens and validates the configured database, applies and
@@ -492,6 +528,38 @@ transport-ceiling change. The coordination layer carries no strict monetary or
 authorization state; those continue through their existing transactional
 persistence paths.
 
+Coordination transactions remain PostgreSQL `SERIALIZABLE` and serialize
+through advisory locks. For each shared operation the connection normalizes its
+lock keys (sorted and deduplicated with exclusive dominating shared) and
+acquires them as session-level `pg_advisory_lock` or
+`pg_advisory_lock_shared` calls before `BEGIN` (public-production M023), so the
+serializable snapshot is taken after any lock wait instead of before it. Every
+non-node key stays exclusive; the node key is shared for hot operations and
+exclusive for renewal. Hot operations verify the node lease holder, epoch, and
+expiry read-only and never write the lease row. `renew_node_lease` is the sole
+writer of the node lease under the exclusive node lock: it extends the
+30-second database-time TTL on the ten-second due cadence, and bumps the
+fencing epoch with stale capacity/raw-body cleanup on restart. If renewal does
+not run within the TTL, shared coordination fails closed with the lease-lost
+classification rather than a request extending the lease; `consume_token_rate`
+is the documented point-in-time exception inside the READ COMMITTED publication
+transaction. In-transaction advisory locks remain reentrant defense for
+non-node keys; hot operations take no exclusive in-transaction node lock.
+Session locks are released in reverse order with matching shared/exclusive
+unlock functions after commit or rollback and on drop; cancellation while
+waiting returns without committing, and a failed partial acquisition or unlock
+discards the pooled connection rather than returning a lock-bearing connection
+to another caller. Bounded serialization replay still applies to ordinary write
+conflicts. Each PostgreSQL physical connection owns a bounded 256-entry
+prepared-statement cache that is dropped with the connection, and identity
+lookup is lazy until `last_insert_rowid()` is read. Active coordination reads
+filter expired rows, and the 60-second bounded `prune_expired` pass (256-row
+batches per table; capacity removal count preserved) replaces per-request lease
+writes and broad expiry DELETEs. The shared coordination path is still a
+serialized database bottleneck under load; measured latency, error, and
+pool-wait limits are recorded in the qualification evidence and are not a
+capacity guarantee.
+
 PostgreSQL is a shared availability dependency. Use a highly available database
 and operator-managed backups/PITR. Apply the binary's schema before routing
 traffic to it (or allow its startup migration to do so under the advisory lock);
@@ -560,6 +628,71 @@ Multi-mode permits enforce the same configured cap set across nodes, subject
 to the bounded overlap when a node lease is lost; an expired or mismatched
 lease stops its permits from counting. The process-local registry metrics and
 queue stay unchanged, and no adaptive cap learning exists in this release.
+
+### Scaling and overload guidance
+
+These are operating boundaries, not a capacity SLA and not a zero-error
+guarantee.
+
+- **Runtime and transport ceilings are unchanged.** One `eggpool serve`
+  process runs on Tokio's `current_thread` runtime; EggServe admits at most
+  1,024 downstream connections and 1,024 in-flight requests. Those are
+  ADR-0039/ADR-0040-gated capacity facts: changing them requires comparable
+  evidence and an accepted ADR. This release adds no shared capacity queue,
+  client retry loop, or new scheduler.
+- **Scale out with multi-instance topology, not one larger process.** Run
+  equivalent nodes behind operator-owned ingress against one shared PostgreSQL
+  database with HA and operator-managed backups/PITR. PostgreSQL is a shared
+  availability dependency. Single-node PostgreSQL and SQLite serve one process;
+  SQLite's single gate is local-scope only and is not a public multi-instance
+  backend.
+- **PostgreSQL pool and overload.** `[database].pool_max_connections` is 1–64
+  (default 8) with a five-second acquire timeout; `/api/stats/runtime` reports
+  one coherent `database_pool` snapshot (`idle + in_use <= capacity`,
+  acquire/wait counters). A saturated pool or driver busy/serialization
+  classification surfaces `DatabaseError::BackendBusy`; on direct publication
+  or finite/stream finalization paths it answers HTTP `503` with
+  `Retry-After: 5` and the stable client code `service_busy`, with no
+  database operation, DSN, SQLSTATE, or raw error detail in the body. Generic
+  database failures, injected faults, SQLite busy, and
+  `PublicationError::Compensation` stay on their existing non-overload status
+  with no retry hint. `Retry-After` is advisory; a retry is not guaranteed and
+  the server performs no internal retry. Authentication, authorization, budget,
+  quota, routing, and settlement boundaries are unchanged; a lost coordination
+  lease or database outage keeps the existing coordination-unavailable `503`.
+- **Provider fan-in is a prerequisite, not node multiplication.** A declared
+  `public` posture requires at least 64 live physical upstream connections
+  reachable through one enabled provider: enabled accounts without a proxy
+  share that provider's direct client, and each proxied account gets its own
+  pool of `providers.<id>.max_connections`. Adding nodes does not multiply a
+  provider's physical upstream capacity; raise the provider pool size or give
+  accounts proxied pools instead. This is configuration validation arithmetic,
+  not an available-pool measurement or throughput figure.
+- **Finalization supervisor.** The retained finalization supervisor admits 256
+  jobs; above capacity, accepted completions wait losslessly for a released
+  slot rather than being dropped or refused. A busy finalization that surfaces
+  before response handoff (compact or finite completion) returns the same
+  overload `503` with `Retry-After: 5`; a stream completion after response
+  headers are sent is already fixed and only logs its typed failure, leaving
+  the durable row for reconciliation.
+- **Raw-body and admission posture.** A declared `public` posture bounds
+  retained request bytes to 512 MiB aggregate and 64 MiB per principal
+  (`local`/`inherit` keep `min(max(64 MiB, server.max_request_body_bytes),
+  256 MiB)` aggregate with no per-user share). The raw-body aggregate guard is
+  process-local; per-principal accounting is shared in multi mode. A declared
+  `public` posture also requires at least one declared short-window admission
+  rate and fills the unset half with code-owned defaults (120 requests/minute
+  per principal, 180000 requests/minute global). These are code-owned design
+  boundaries, not measured RSS or concurrency guarantees.
+- **Measured M009 facts and this release's claim.** M009 executed all 51 cells
+  and every applicable correctness audit passed, but the raw load cells record
+  PostgreSQL single-instance `500` responses (460/450 in the 1,024-client
+  cells) with pool waits up to 5,002 ms, and multi-instance residual
+  `500`/`503` and transport outcomes with pool waits at lower concurrency.
+  That is measured degradation, not a zero-error envelope. M025 removes
+  avoidable per-request database work inside the same ADR-gated ceilings, and
+  M026 makes PostgreSQL pool saturation distinguishable and retryable; neither
+  changes the ceilings, pool range, timeout, or a capacity threshold.
 
 ## Public site
 
@@ -2229,6 +2362,11 @@ The output covers:
   counters, and configured capacity/retry-age limits. `null` means the server
   has no active production generation supervisor (for example during partial
   startup).
+- **PostgreSQL pool**: the bounded `database_pool` snapshot reports capacity,
+  in-use and idle connections, acquire count, and wait count/total/maximum
+  milliseconds. `null` means the backend is SQLite or the build has no
+  `postgres` feature; the counters are process-local observations and never
+  influence pool acquisition or admission.
 - **Generation retirement ownership**: `runtime_manager.finalization_ownership`
   reports the active generation, retiring-generation count, total terminal
   references, oldest retiring age, and bounded blocked/failure facts. A live
@@ -2432,9 +2570,13 @@ explicit terminal owner completes.
 
 A process restart is a definitive boundary: any request that was still
 `pending` in the previous process is repaired by startup crash reconciliation,
-and its active reservations are released, regardless of how recently it was
-created. Check the startup log for the crash-recovery summary after a crash or
-forced restart.
+and its active reservations, active user/instance budget holds, and active
+billing reservation splits are released, regardless of how recently it was
+created. Split release posts no ledger entry and moves no cached balance, and a
+leftover active split on an already-interrupted request is released on a later
+bounded pass. Check the startup log for the crash-recovery summary after a
+crash or forced restart; the runtime diagnostics `startup_recovery` object
+reports the scalar `billing_splits_released` count.
 
 The shipped systemd unit uses `Restart=on-failure`, so a worker that exits
 after an indeterminate SQLite state is restarted automatically. The restart

@@ -127,7 +127,7 @@ impl RequestRepository {
                  VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6)",
                 params![account_id, model_id, protocol, streamed as i64, proxy_request_id, provider_id],
             )?;
-            Ok(connection.last_insert_rowid())
+            connection.last_insert_rowid()
         }).await
     }
 

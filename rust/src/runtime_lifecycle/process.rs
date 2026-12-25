@@ -19,10 +19,11 @@ use crate::{
 };
 
 use super::{
-    ActiveGenerationDiagnostics, GenerationBuildError, PublicationDiagnostics,
-    ReloadDiagnosticRecord, ReloadDiagnostics, RetentionStatusStore, RuntimeDiagnosticsSnapshot,
-    RuntimeManager, RuntimeTaskCapability, RuntimeTaskSupervisor, ShutdownDiagnostics,
-    StartupRecoveryError, StartupRecoveryReport, TaskSpecError, TaskTransition,
+    ActiveGenerationDiagnostics, FinalizationSupervisorDiagnostics, GenerationBuildError,
+    PublicationDiagnostics, ReloadDiagnosticRecord, ReloadDiagnostics, RetentionStatusStore,
+    RuntimeDiagnosticsSnapshot, RuntimeManager, RuntimeTaskCapability, RuntimeTaskSupervisor,
+    ShutdownDiagnostics, StartupRecoveryError, StartupRecoveryReport, TaskSpecError,
+    TaskTransition,
 };
 use super::{
     RuntimeDiagnosticState, bounded_strings, bounded_text, digest_prefix, format_reload_category,
@@ -460,6 +461,16 @@ impl ProcessRuntime {
                     .catalog_model_count(),
                 finalization_active_jobs: finalization.active_jobs,
                 finalization_capacity: finalization.capacity,
+            },
+            finalization_supervisor: FinalizationSupervisorDiagnostics {
+                active_jobs: finalization.active_jobs,
+                waiting_registrations: finalization.waiting_registrations,
+                capacity: finalization.capacity,
+                capacity_waits: finalization.capacity_waits,
+                abandoned_registrations: finalization.abandoned_registrations,
+                refused_registrations: finalization.refused_registrations,
+                failed_jobs: finalization.failed_jobs,
+                last_failure_present: finalization.last_failure.is_some(),
             },
             publication: PublicationDiagnostics {
                 publication_epoch: manager_snapshot.publication_epoch,

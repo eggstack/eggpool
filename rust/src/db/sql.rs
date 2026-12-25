@@ -17,7 +17,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 #[cfg(feature = "postgres")]
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 #[cfg(feature = "postgres")]
 use std::{
     pin::Pin,
@@ -789,7 +789,7 @@ pub(crate) type SharedExecutionTrace = std::rc::Rc<std::cell::RefCell<ExecutionT
 pub struct Statement<'conn> {
     sqlite: Option<rusqlite::CachedStatement<'conn>>,
     #[cfg(feature = "postgres")]
-    pg: Option<(&'conn PgSession, tokio_postgres::Statement)>,
+    pg: Option<(&'conn PgSession, Arc<tokio_postgres::Statement>)>,
     #[cfg(feature = "postgres")]
     is_insert: bool,
     statement: String,
@@ -809,7 +809,7 @@ impl Statement<'_> {
         } else {
             #[cfg(feature = "postgres")]
             if let Some((session, statement)) = self.pg.as_ref() {
-                session.execute_prepared(statement, &values, self.is_insert)?
+                session.execute_prepared(statement.as_ref(), &values, self.is_insert)?
             } else {
                 return Err(Error::Closed);
             }
@@ -842,7 +842,7 @@ impl Statement<'_> {
         } else {
             #[cfg(feature = "postgres")]
             if let Some((session, statement)) = self.pg.as_ref() {
-                session.query_prepared(statement, values)?
+                session.query_prepared(statement.as_ref(), values)?
             } else {
                 return Err(Error::Closed);
             }
@@ -1026,11 +1026,17 @@ impl<'a> Connection<'a> {
         }
     }
 
-    pub fn last_insert_rowid(&self) -> i64 {
+    /// The identity value of the last successful insert on this session.
+    ///
+    /// SQLite reads its connection-scoped value immediately. PostgreSQL
+    /// resolves `eggpool_lastval()` lazily only after an insert that may have
+    /// generated an identity and only when a caller asks for the value; a
+    /// failure is returned rather than reported as a stale identity.
+    pub fn last_insert_rowid(&self) -> Result<i64> {
         match &self.backend {
-            ConnectionBackend::Sqlite(connection) => connection.last_insert_rowid(),
+            ConnectionBackend::Sqlite(connection) => Ok(connection.last_insert_rowid()),
             #[cfg(feature = "postgres")]
-            ConnectionBackend::Postgres(session) => session.last_insert_id.load(Ordering::Relaxed),
+            ConnectionBackend::Postgres(session) => session.resolve_last_insert_id(),
         }
     }
 }
@@ -1057,24 +1063,90 @@ impl std::fmt::Debug for Connection<'_> {
 #[cfg(feature = "postgres")]
 mod pg {
     use super::*;
+    use std::collections::{HashMap, VecDeque};
     use tokio_postgres::types::{FromSql as PgFromSql, ToSql as PgToSql, Type as PgType};
+
+    /// Maximum number of prepared statements retained on one physical
+    /// PostgreSQL connection.
+    pub(crate) const PG_STATEMENT_CACHE_CAPACITY: usize = 256;
+
+    /// A bounded, deterministic first-in/first-out cache of prepared
+    /// statements owned by one physical connection. Statements belong to the
+    /// connection that prepared them and are dropped with it.
+    #[derive(Debug)]
+    pub(crate) struct StatementCache<T> {
+        capacity: usize,
+        state: std::sync::Mutex<StatementCacheState<T>>,
+    }
+
+    #[derive(Debug)]
+    struct StatementCacheState<T> {
+        entries: HashMap<String, Arc<T>>,
+        order: VecDeque<String>,
+    }
+
+    impl<T> StatementCache<T> {
+        #[must_use]
+        pub(crate) fn new(capacity: usize) -> Self {
+            Self {
+                capacity: capacity.max(1),
+                state: std::sync::Mutex::new(StatementCacheState {
+                    entries: HashMap::new(),
+                    order: VecDeque::new(),
+                }),
+            }
+        }
+
+        pub(crate) fn get(&self, key: &str) -> Option<Arc<T>> {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.entries.get(key).cloned()
+        }
+
+        pub(crate) fn insert(&self, key: String, value: Arc<T>) -> Arc<T> {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = state.entries.get_mut(&key) {
+                *entry = Arc::clone(&value);
+                return value;
+            }
+            while state.entries.len() >= self.capacity {
+                let Some(oldest) = state.order.pop_front() else {
+                    break;
+                };
+                state.entries.remove(&oldest);
+            }
+            state.order.push_back(key.clone());
+            state.entries.insert(key, Arc::clone(&value));
+            value
+        }
+    }
+
+    /// Prepared-statement cache for one physical PostgreSQL pool slot.
+    pub(crate) type PgStatementCache = StatementCache<tokio_postgres::Statement>;
 
     /// A leased PostgreSQL session pinned to one blocking thread.
     pub struct PgSession {
         client: Arc<tokio_postgres::Client>,
         handle: tokio::runtime::Handle,
+        statements: Arc<PgStatementCache>,
         pub(super) last_changes: AtomicUsize,
         pub(super) last_insert_id: AtomicI64,
+        pending_lastval: AtomicBool,
     }
 
     impl PgSession {
         #[must_use]
-        pub fn new(client: Arc<tokio_postgres::Client>, handle: tokio::runtime::Handle) -> Self {
+        pub(crate) fn new(
+            client: Arc<tokio_postgres::Client>,
+            handle: tokio::runtime::Handle,
+            statements: Arc<PgStatementCache>,
+        ) -> Self {
             Self {
                 client,
                 handle,
+                statements,
                 last_changes: AtomicUsize::new(0),
                 last_insert_id: AtomicI64::new(0),
+                pending_lastval: AtomicBool::new(false),
             }
         }
 
@@ -1091,10 +1163,16 @@ mod pg {
             block_on(future)
         }
 
-        pub(crate) fn prepare(&self, sql: &str) -> Result<tokio_postgres::Statement> {
+        pub(crate) fn prepare(&self, sql: &str) -> Result<Arc<tokio_postgres::Statement>> {
             let adapted = postgres_sql(sql);
-            self.block_on(self.client.prepare(&adapted))
-                .map_err(|error| classify_pg_error("prepare", &error))
+            if let Some(statement) = self.statements.get(&adapted) {
+                return Ok(statement);
+            }
+            let statement = Arc::new(
+                self.block_on(self.client.prepare(&adapted))
+                    .map_err(|error| classify_pg_error("prepare", &error))?,
+            );
+            Ok(self.statements.insert(adapted, statement))
         }
 
         pub(super) fn execute_prepared(
@@ -1113,17 +1191,51 @@ mod pg {
             if is_insert && changed > 0 {
                 // SQLite's `last_insert_rowid` returns the identity value of
                 // the row an INSERT just produced. PostgreSQL's session-scoped
-                // `lastval()` exposes the same fact for identity columns; a
-                // table without an identity column leaves the previous value
-                // untouched instead of failing the command.
-                if let Ok(Some(row)) =
-                    self.block_on(self.client.query_opt("SELECT eggpool_lastval()", &[]))
-                    && let Ok(Some(id)) = row.try_get::<_, Option<i64>>(0)
-                {
-                    self.last_insert_id.store(id, Ordering::Relaxed);
-                }
+                // `lastval()` exposes the same fact for identity columns; the
+                // lookup is deferred until a caller reads the id so an insert
+                // that never needs the value pays no extra round trip.
+                self.pending_lastval.store(true, Ordering::Relaxed);
             }
             Ok(changed)
+        }
+
+        /// Resolve a pending PostgreSQL identity read. `eggpool_lastval()`
+        /// returns NULL (and SQLSTATE 55000 means the same thing when raised
+        /// directly) for an insert into a table without an identity column:
+        /// keep the previous identity, matching SQLite's table-preserving
+        /// behavior. Any other database failure propagates to the caller.
+        pub(super) fn resolve_last_insert_id(&self) -> Result<i64> {
+            if !self.pending_lastval.load(Ordering::Relaxed) {
+                return Ok(self.last_insert_id.load(Ordering::Relaxed));
+            }
+            let statement = self.prepare("SELECT eggpool_lastval()")?;
+            match self.block_on(self.client.query_opt(statement.as_ref(), &[])) {
+                Ok(Some(row)) => {
+                    let id = row
+                        .try_get::<_, Option<i64>>(0)
+                        .map_err(|error| classify_pg_error("lastval", &error))?;
+                    if let Some(id) = id {
+                        self.last_insert_id.store(id, Ordering::Relaxed);
+                    }
+                    self.pending_lastval.store(false, Ordering::Relaxed);
+                    Ok(self.last_insert_id.load(Ordering::Relaxed))
+                }
+                Ok(None) => {
+                    self.pending_lastval.store(false, Ordering::Relaxed);
+                    Ok(self.last_insert_id.load(Ordering::Relaxed))
+                }
+                Err(error) => {
+                    if error
+                        .as_db_error()
+                        .is_some_and(|db_error| db_error.code().code() == "55000")
+                    {
+                        self.pending_lastval.store(false, Ordering::Relaxed);
+                        Ok(self.last_insert_id.load(Ordering::Relaxed))
+                    } else {
+                        Err(classify_pg_error("lastval", &error))
+                    }
+                }
+            }
         }
 
         pub(super) fn query_prepared(
@@ -1708,7 +1820,84 @@ mod pg {
             }
         }
     }
+
+    #[cfg(test)]
+    mod cache_tests {
+        use super::{PG_STATEMENT_CACHE_CAPACITY, StatementCache};
+        use std::sync::Arc;
+
+        #[test]
+        fn cached_statement_is_reused_until_evicted() {
+            let cache = StatementCache::<u32>::new(2);
+            let first = cache.insert("first".to_owned(), Arc::new(1));
+            let second = cache.insert("second".to_owned(), Arc::new(2));
+            assert!(Arc::ptr_eq(
+                &first,
+                &cache.get("first").expect("first entry is cached")
+            ));
+            assert!(Arc::ptr_eq(
+                &second,
+                &cache.get("second").expect("second entry is cached")
+            ));
+            let third = cache.insert("third".to_owned(), Arc::new(3));
+            assert!(
+                cache.get("first").is_none(),
+                "the oldest entry is evicted at the bound"
+            );
+            assert!(cache.get("second").is_some());
+            assert!(Arc::ptr_eq(
+                &third,
+                &cache.get("third").expect("newest entry is cached")
+            ));
+            assert_eq!(cache.state.lock().expect("cache lock").entries.len(), 2);
+        }
+
+        #[test]
+        fn replacing_an_existing_key_does_not_grow_or_evict() {
+            let cache = StatementCache::<u32>::new(2);
+            cache.insert("first".to_owned(), Arc::new(1));
+            cache.insert("second".to_owned(), Arc::new(2));
+            let replacement = cache.insert("first".to_owned(), Arc::new(11));
+            assert!(Arc::ptr_eq(
+                &replacement,
+                &cache.get("first").expect("replaced entry is cached")
+            ));
+            assert_eq!(cache.state.lock().expect("cache lock").entries.len(), 2);
+            assert!(cache.get("second").is_some(), "no peer entry is evicted");
+        }
+
+        #[test]
+        fn default_cache_capacity_is_bounded() {
+            assert_eq!(PG_STATEMENT_CACHE_CAPACITY, 256);
+            let cache = StatementCache::<u32>::new(PG_STATEMENT_CACHE_CAPACITY);
+            for index in 0..(PG_STATEMENT_CACHE_CAPACITY + 32) {
+                cache.insert(format!("statement-{index}"), Arc::new(index as u32));
+            }
+            assert_eq!(
+                cache.state.lock().expect("cache lock").entries.len(),
+                PG_STATEMENT_CACHE_CAPACITY,
+                "the cache never exceeds its bound"
+            );
+            assert!(cache.get("statement-0").is_none());
+            assert!(cache.get("statement-31").is_none());
+            assert!(cache.get("statement-32").is_some());
+        }
+
+        #[test]
+        fn caches_are_independent_per_slot() {
+            let first = StatementCache::<u32>::new(2);
+            let second = StatementCache::<u32>::new(2);
+            first.insert("SELECT 1".to_owned(), Arc::new(1));
+            assert!(first.get("SELECT 1").is_some());
+            assert!(
+                second.get("SELECT 1").is_none(),
+                "a statement prepared on one slot is never visible to another"
+            );
+        }
+    }
 }
 
+#[cfg(feature = "postgres")]
+pub(crate) use pg::{PG_STATEMENT_CACHE_CAPACITY, PgStatementCache};
 #[cfg(feature = "postgres")]
 pub use pg::{PgSession, classify_pg_error, postgres_sql};
