@@ -278,7 +278,7 @@ pub struct ReconciliationClassification {
     pub pending_requests_with_active_billing_split: usize,
     /// Already-interrupted requests still holding an active billing split.
     pub interrupted_requests_with_active_billing_split: usize,
-    /// Terminal requests whose reservations already converged (no-op).
+    /// Terminal requests whose reservations and billing splits already converged (no-op).
     pub converged_terminal_requests: usize,
 }
 

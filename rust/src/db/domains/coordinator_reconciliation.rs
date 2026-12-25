@@ -95,6 +95,8 @@ pub(crate) async fn classify_bounded(
                                         WHERE a.request_id = r.id AND a.completed_at IS NULL)
                         AND NOT EXISTS (SELECT 1 FROM reservations res
                                         WHERE res.request_id = r.id AND res.status = 'active')
+                        AND NOT EXISTS (SELECT 1 FROM billing_reservation_splits split
+                                        WHERE split.request_id = r.id AND split.state = 'active')
                       ORDER BY r.id LIMIT ?1)",
                 [batch],
                 |row| row.get(0),

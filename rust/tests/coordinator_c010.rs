@@ -750,6 +750,58 @@ async fn converged_terminal_state_is_a_noop() {
 }
 
 #[tokio::test]
+async fn terminal_request_with_active_billing_split_is_not_converged() {
+    let fixture = fixture().await;
+    prepare_crash_billing_fixture(&fixture).await;
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO requests (account_id, model_id, status) \
+                 VALUES (1, 'model-a', 'completed')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO requests (account_id, model_id, status) \
+                 VALUES (1, 'model-a', 'completed')",
+                [],
+            )?;
+            let split_request = connection.last_insert_rowid();
+            connection.execute(
+                "INSERT INTO billing_reservation_splits \
+                 (request_id, account_id, plan_microdollars, prepaid_microdollars, \
+                  overflow_enabled, state, expires_at) \
+                 VALUES (?1, 'crash-member', 0, 250, 1, 'active', \
+                         datetime('now', '+900 seconds'))",
+                [split_request],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("terminal split fixture seeds");
+
+    let report = CrashReconciler::new(fixture.database.clone())
+        .reconcile_once()
+        .await
+        .expect("reconciliation succeeds");
+    assert_eq!(
+        report.classification.converged_terminal_requests, 1,
+        "only the completed request without an active split is converged"
+    );
+    assert_eq!(
+        crash_billing_snapshot(&fixture.database).await.2,
+        1,
+        "the terminal active split was already resident before reconciliation"
+    );
+    assert_eq!(
+        report.fixed_total(),
+        0,
+        "terminal reconciliation moves no money"
+    );
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
 async fn crash_reconciliation_releases_active_billing_splits_without_moving_money() {
     let fixture = fixture().await;
     prepare_crash_billing_fixture(&fixture).await;

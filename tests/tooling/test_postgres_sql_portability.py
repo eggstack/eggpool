@@ -16,24 +16,114 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 DB = ROOT / "rust/src/db"
-BASELINE = ROOT / "rust/assets/db/postgres/087_postgres_baseline.sql"
+POSTGRES_SCHEMA = ROOT / "rust/assets/db/postgres"
 
 SUM_CALL = re.compile(r"\bSUM\s*\(", re.IGNORECASE)
-CASE_KEYWORD = re.compile(r"\bCASE\b", re.IGNORECASE)
+CASE_TOKEN = re.compile(r"\b(CASE|END|WHEN|THEN|ELSE)\b", re.IGNORECASE)
 BOOLEAN_PREDICATE = re.compile(
     r"(?:=|<>|!=|>=|<=|>|<|\b(?:OR|AND|NOT|IS|LIKE|IN)\b)", re.IGNORECASE
 )
+BOOLEAN_LITERAL = re.compile(r"\b(?:TRUE|FALSE)\b", re.IGNORECASE)
+STRING_LITERAL = re.compile(r"'(?:''|[^'])*'")
+IDENTIFIER = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\b")
 NULLABLE_PARAMETER = re.compile(r"\?\d+\s+IS\s+(?:NOT\s+)?NULL", re.IGNORECASE)
+CREATE_TABLE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[A-Za-z0-9_]+\s*\((.*?)\n\);",
+    re.IGNORECASE | re.DOTALL,
+)
+BOOLEAN_COLUMN = re.compile(
+    r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+BOOLEAN\b", re.IGNORECASE
+)
+ALTER_BOOLEAN_COLUMN = re.compile(
+    r"ALTER\s+TABLE\s+[A-Za-z0-9_]+\s+ADD\s+(?:COLUMN\s+)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s+BOOLEAN\b",
+    re.IGNORECASE,
+)
 
 
-def _postgres_boolean_columns() -> frozenset[str]:
-    baseline = BASELINE.read_text(encoding="utf-8")
+def _postgres_boolean_columns(directory: Path = POSTGRES_SCHEMA) -> frozenset[str]:
     columns: set[str] = set()
-    for table in re.findall(r"CREATE TABLE [A-Za-z0-9_]+ \((.*?)\n\);", baseline, re.S):
-        columns.update(
-            re.findall(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+BOOLEAN\b", table)
-        )
+    for path in sorted(directory.glob("*.sql")):
+        text = path.read_text(encoding="utf-8")
+        for table in CREATE_TABLE.findall(text):
+            columns.update(BOOLEAN_COLUMN.findall(table))
+        columns.update(ALTER_BOOLEAN_COLUMN.findall(text))
     return frozenset(columns)
+
+
+def _strip_sql_strings(text: str) -> str:
+    return STRING_LITERAL.sub("''", text)
+
+
+def _without_case_blocks(text: str) -> str:
+    output: list[str] = []
+    depth = 0
+    cursor = 0
+    for match in CASE_TOKEN.finditer(text):
+        keyword = match.group(1).upper()
+        if keyword == "CASE":
+            if depth == 0:
+                output.append(text[cursor : match.start()])
+            depth += 1
+        elif keyword == "END" and depth > 0:
+            depth -= 1
+            if depth == 0:
+                output.append(" 1 ")
+                cursor = match.end()
+    if depth == 0:
+        output.append(text[cursor:])
+    return "".join(output)
+
+
+def _case_block_contents(text: str) -> list[str]:
+    contents: list[str] = []
+    depth = 0
+    start = 0
+    for match in CASE_TOKEN.finditer(text):
+        keyword = match.group(1).upper()
+        if keyword == "CASE":
+            if depth == 0:
+                start = match.end()
+            depth += 1
+        elif keyword == "END" and depth > 0:
+            depth -= 1
+            if depth == 0:
+                contents.append(text[start : match.start()])
+    return contents
+
+
+def _case_result_expressions(inner: str) -> list[str]:
+    results: list[str] = []
+    for content in _case_block_contents(inner):
+        depth = 0
+        collecting = False
+        branch_start = 0
+        for match in CASE_TOKEN.finditer(content):
+            keyword = match.group(1).upper()
+            if keyword == "CASE":
+                depth += 1
+            elif keyword == "END" and depth > 0:
+                depth -= 1
+            elif depth == 0 and keyword in {"WHEN", "THEN", "ELSE"}:
+                if collecting:
+                    results.append(content[branch_start : match.start()])
+                    collecting = False
+                if keyword in {"THEN", "ELSE"}:
+                    branch_start = match.end()
+                    collecting = True
+        if collecting:
+            results.append(content[branch_start:])
+    return results
+
+
+def _boolean_column_reference(
+    expression: str, boolean_columns: frozenset[str]
+) -> str | None:
+    for match in IDENTIFIER.finditer(expression):
+        candidate = (match.group(2) or match.group(1)).lower()
+        if candidate in boolean_columns:
+            return candidate
+    return None
 
 
 def _boolean_sum_violations(text: str, boolean_columns: frozenset[str]) -> list[str]:
@@ -51,16 +141,29 @@ def _boolean_sum_violations(text: str, boolean_columns: frozenset[str]) -> list[
         if depth:
             continue
         inner = text[match.end() : index - 1].strip()
-        if CASE_KEYWORD.search(inner):
-            continue
         line = text.count("\n", 0, match.start()) + 1
-        if BOOLEAN_PREDICATE.search(inner):
-            violations.append(f"line {line}: bare boolean SUM({inner})")
-        elif (
-            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", inner)
-            and inner.lower() in boolean_columns
-        ):
-            violations.append(f"line {line}: SUM over boolean column {inner}")
+        outside_case = _strip_sql_strings(_without_case_blocks(inner))
+        reason: str | None = None
+        if BOOLEAN_PREDICATE.search(outside_case):
+            reason = f"bare boolean SUM({inner})"
+        else:
+            column = _boolean_column_reference(outside_case, boolean_columns)
+            if column is not None:
+                reason = f"SUM over boolean column {column}"
+        if reason is None:
+            for result in _case_result_expressions(inner):
+                result_text = _strip_sql_strings(_without_case_blocks(result))
+                if BOOLEAN_PREDICATE.search(result_text) or BOOLEAN_LITERAL.search(
+                    result_text
+                ):
+                    reason = f"boolean CASE result in SUM({inner})"
+                    break
+                column = _boolean_column_reference(result_text, boolean_columns)
+                if column is not None:
+                    reason = f"boolean CASE result {column} in SUM({inner})"
+                    break
+        if reason is not None:
+            violations.append(f"line {line}: {reason}")
     return violations
 
 
@@ -106,6 +209,47 @@ def test_guard_rejects_bare_boolean_aggregates() -> None:
         "SELECT SUM(active) FROM model_info_aliases",
     ):
         assert _boolean_sum_violations(expression, frozenset({"active"})), expression
+
+
+def test_guard_rejects_qualified_boolean_and_mixed_case_aggregates() -> None:
+    columns = frozenset({"active", "free"})
+    for expression in (
+        "SELECT SUM(t.free) FROM t",
+        "SELECT SUM(CASE WHEN id = 1 THEN 1 ELSE 0 END + active) FROM t",
+        "SELECT SUM(active + CASE WHEN id = 1 THEN 1 ELSE 0 END) FROM t",
+        "SELECT SUM(CASE WHEN id = 1 THEN active ELSE 0 END) FROM t",
+        "SELECT SUM(CASE WHEN id = 1 THEN TRUE ELSE FALSE END) FROM t",
+    ):
+        assert _boolean_sum_violations(expression, columns), expression
+
+
+def test_guard_accepts_portable_case_and_literal_expressions() -> None:
+    for expression in (
+        "SELECT SUM(CASE WHEN active THEN 1 ELSE 0 END) FROM t",
+        "SELECT SUM(CASE WHEN state = 'pending' AND active THEN 1 ELSE 0 END) FROM t",
+        "SELECT SUM(CASE WHEN note = 'AND' THEN 1 ELSE 0 END) FROM t",
+        "SELECT SUM(COALESCE(cost_microdollars, 0)) FROM t",
+    ):
+        assert not _boolean_sum_violations(expression, frozenset({"active"})), (
+            expression
+        )
+
+
+def test_guard_collects_boolean_columns_from_all_schema_files(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "001_baseline.sql").write_text(
+        "CREATE TABLE sample (\n    active BOOLEAN NOT NULL\n);\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "002_later.sql").write_text(
+        "ALTER TABLE sample ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT TRUE;\n",
+        encoding="utf-8",
+    )
+
+    columns = _postgres_boolean_columns(tmp_path)
+
+    assert {"active", "enabled"} <= columns
 
 
 def test_guard_accepts_portable_aggregates() -> None:

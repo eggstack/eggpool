@@ -346,3 +346,121 @@ def test_runner_arguments_are_identical_except_for_binary(
         candidate_path.resolve()
     )
     assert baseline_command == candidate_command
+
+
+def test_sanitizer_preserves_token_metrics_and_drops_secret_keys() -> None:
+    raw: dict[str, object] = {
+        "usage": {
+            "input_tokens": 12,
+            "output_tokens": 7,
+            "total_tokens": 19,
+            "prompt_tokens": 12,
+            "completion_tokens": 7,
+            "prompt_token_count": 12,
+            "token_count": 19,
+            "cache_read_input_tokens": 3,
+            "max_output_tokens": 64,
+        },
+        "api_token": "credential-one",
+        "access_token": "credential-two",
+        "refresh_token": "credential-three",
+        "token": "credential-four",
+        "prompt": "private prompt body",
+        "system_prompt": "private system prompt",
+    }
+
+    safe = comparison.sanitize_json(raw)
+
+    assert isinstance(safe, dict)
+    usage = safe["usage"]
+    assert isinstance(usage, dict)
+    assert usage == {
+        "input_tokens": 12,
+        "output_tokens": 7,
+        "total_tokens": 19,
+        "prompt_tokens": 12,
+        "completion_tokens": 7,
+        "prompt_token_count": 12,
+        "token_count": 19,
+        "cache_read_input_tokens": 3,
+        "max_output_tokens": 64,
+    }
+    for key in (
+        "api_token",
+        "access_token",
+        "refresh_token",
+        "token",
+        "prompt",
+        "system_prompt",
+    ):
+        assert key not in safe
+
+
+def test_benchmark_figures_retain_nested_token_metrics() -> None:
+    report = _runner_report()
+    benchmark = report["benchmark"]
+    assert isinstance(benchmark, dict)
+    runs = benchmark["runs"]
+    assert isinstance(runs, dict)
+    streaming = runs["concurrent_native_responses_streaming"]
+    assert isinstance(streaming, dict)
+    streaming["usage"] = {
+        "input_tokens": 42,
+        "output_tokens": 17,
+        "total_tokens": 59,
+    }
+
+    figures = comparison._benchmark_figures(_execution(report))
+
+    assert isinstance(figures, dict)
+    safe_runs = figures["runs"]
+    assert isinstance(safe_runs, dict)
+    safe_streaming = safe_runs["concurrent_native_responses_streaming"]
+    assert isinstance(safe_streaming, dict)
+    assert safe_streaming["usage"] == {
+        "input_tokens": 42,
+        "output_tokens": 17,
+        "total_tokens": 59,
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("the password is hunter2", "hunter2"),
+        ("the api key was abc123secret", "abc123secret"),
+        ("the access token equals tokenvalue99", "tokenvalue99"),
+        ("the secret was set to huntersetvalue", "huntersetvalue"),
+        ("the password is set to hunter2", "hunter2"),
+        ('password = "two word secret"', "two word secret"),
+        ("token was 'quoted secret'", "quoted secret"),
+        ("bare credential ghp_abcdefgh12345678", "ghp_abcdefgh12345678"),
+        ("bearer AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
+    ],
+)
+def test_bounded_text_redacts_prose_and_token_like_secrets(
+    text: str, secret: str
+) -> None:
+    redacted = comparison._bounded_text(text)
+
+    assert secret not in redacted
+
+
+def test_bounded_keys_preserve_prefix_colliding_and_normalized_keys() -> None:
+    prefix = "k" * (comparison.MAX_STRING_BYTES + 40)
+    raw: dict[str, object] = {
+        f"{prefix}-one": 1,
+        f"{prefix}-two": 2,
+        "normalized  key": 3,
+        "normalized key": 4,
+    }
+
+    safe = comparison.sanitize_json(raw)
+
+    assert isinstance(safe, dict)
+    assert sorted(safe.values()) == [1, 2, 3, 4]
+    keys = list(safe)
+    assert len(keys) == 4
+    assert len(set(keys)) == 4
+    assert all(len(key.encode("utf-8")) <= comparison.MAX_STRING_BYTES for key in keys)
+    assert comparison.sanitize_json(raw) == safe

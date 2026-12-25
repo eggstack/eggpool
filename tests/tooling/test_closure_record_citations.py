@@ -43,6 +43,7 @@ CLOSURE_RECORDS = tuple(
     ROOT / "plans/closure/public-production" / "024-status.md",
     ROOT / "plans/closure/public-production" / "025-status.md",
     ROOT / "plans/closure/public-production" / "026-status.md",
+    ROOT / "plans/closure/public-production" / "027-status.md",
     ROOT / "plans/closure/dashboard" / "015-status.md",
     ROOT / "plans/closure/operations-cli" / "004-status.md",
     ROOT / "plans/closure/planning-governance" / "003-status.md",

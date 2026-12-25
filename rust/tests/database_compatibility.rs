@@ -572,6 +572,67 @@ async fn second_connection_reports_bounded_busy_contention() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn sql_call_reports_sqlite_busy_as_busy_not_backend_busy() {
+    let path = temporary_database_path("sql-call-busy");
+    let first = open_database(&path).await;
+    MigrationRunner::new(&first)
+        .run()
+        .await
+        .expect("migrations apply");
+    let second = Database::open(DatabaseConfig {
+        path: path.to_string_lossy().into_owned(),
+        busy_timeout_ms: 20,
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("second connection opens");
+
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = first.clone();
+    let task = tokio::spawn(async move {
+        holder
+            .with_transaction(move |connection| {
+                connection.execute(
+                    "INSERT INTO accounts (name, api_key_env) VALUES (?1, ?2)",
+                    ("sql-call-busy-holder", "TEST"),
+                )?;
+                locked_tx
+                    .send(())
+                    .expect("holder signals the acquired write lock");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("holder receives the release signal");
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), locked_rx)
+        .await
+        .expect("holder signals within the bound")
+        .expect("holder acquired the SQLite write lock");
+    let error = second
+        .sql_call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (name, api_key_env) \
+                 VALUES ('sql-call-busy-contender', 'TEST')",
+                (),
+            )
+        })
+        .await
+        .expect_err("locked sql_call is rejected after the configured bound");
+    assert!(
+        matches!(error, eggpool::db::DatabaseError::Busy { .. }),
+        "expected SQLite Busy, got {error:?}"
+    );
+    release_tx.send(()).expect("release the holder");
+    task.await.expect("holder joins").expect("holder commits");
+    first.close().await.expect("first database closes");
+    second.close().await.expect("second database closes");
+    fs::remove_file(&path).expect("temporary database removed");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn current_database_can_be_opened_read_only_without_writes() {
     let path = temporary_database_path("readonly");
     let database = open_database(&path).await;

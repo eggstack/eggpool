@@ -1311,6 +1311,9 @@ def test_sqlite_correctness_audits_detect_injected_violations(
         if cast("dict[str, object]", entry)["status"] == "fail"
     }
     assert failed == set(expected_failures)
+    if fault == "active_reservation":
+        entry = cast("dict[str, object]", audits["active_reservations"])
+        assert entry["violation_count"] == 1
 
 
 def test_access_control_audit_fails_when_probe_or_csrf_facts_are_missing(
@@ -1567,3 +1570,149 @@ def test_scenario_waves_use_administrator_personal_credential(
     assert observations["cancelled_count"] == 1
     assert expected is True
     assert sum(len(group) for group in wave.outcomes_by_node) == 1
+
+
+def _valid_report() -> dict[str, scale.JsonValue]:
+    return cast(
+        "dict[str, scale.JsonValue]",
+        scale.build_report(binary=None, stabilization_seconds=1.0),
+    )
+
+
+def test_report_validation_rejects_oversized_raw_matrix_before_sanitization(
+    tmp_path: Path,
+) -> None:
+    report = _valid_report()
+    cells = cast("list[dict[str, scale.JsonValue]]", report["matrix"])
+    template = dict(cells[0])
+    oversized: list[scale.JsonValue] = []
+    for index in range(comparison.MAX_JSON_ITEMS + 1):
+        clone = dict(template)
+        clone["cell_id"] = f"oversized-cell-{index}"
+        oversized.append(cast("scale.JsonValue", clone))
+    report["matrix"] = cast("scale.JsonValue", oversized)
+    target = tmp_path / "oversized.json"
+
+    with pytest.raises(
+        scale.SanitizationFailureError, match="report_matrix_exceeds_bound"
+    ):
+        scale.write_report(target, report)
+    assert not target.exists()
+
+
+def test_report_validation_rejects_duplicate_cell_ids_before_publication(
+    tmp_path: Path,
+) -> None:
+    report = _valid_report()
+    cells = cast("list[dict[str, scale.JsonValue]]", report["matrix"])
+    cells[1]["cell_id"] = cells[0]["cell_id"]
+    target = tmp_path / "duplicate.json"
+
+    with pytest.raises(
+        scale.SanitizationFailureError, match="report_cell_id_duplicate"
+    ):
+        scale.write_report(target, report)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("bad_id", [None, "", "   ", 17])
+def test_report_validation_rejects_malformed_cell_id(
+    tmp_path: Path, bad_id: object
+) -> None:
+    report = _valid_report()
+    cells = cast("list[dict[str, scale.JsonValue]]", report["matrix"])
+    cells[0]["cell_id"] = cast("scale.JsonValue", bad_id)
+    target = tmp_path / "malformed.json"
+
+    with pytest.raises(scale.SanitizationFailureError, match="report_cell_id_invalid"):
+        scale.write_report(target, report)
+    assert not target.exists()
+
+
+def test_matrix_execution_validates_duplicate_cell_ids_before_indexing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = _valid_report()
+    cells = cast("list[dict[str, scale.JsonValue]]", report["matrix"])
+    cells[1]["cell_id"] = cells[0]["cell_id"]
+    executed: list[str] = []
+
+    def fake_execute(
+        cell: dict[str, scale.JsonValue],
+        topology: scale.TopologySpec,
+        fixture: scale.FixtureInfo,
+        *,
+        binary: Path,
+        endpoint: object,
+        stabilization_seconds: float,
+    ) -> tuple[dict[str, scale.JsonValue], bool]:
+        del topology, fixture, binary, endpoint, stabilization_seconds
+        executed.append(cast("str", cell.get("cell_id")))
+        return cell, False
+
+    monkeypatch.setattr(scale, "build_report", lambda **kwargs: report)
+    monkeypatch.setattr(scale, "_execute_cell", fake_execute)
+    with pytest.raises(
+        scale.SanitizationFailureError, match="report_cell_id_duplicate"
+    ):
+        scale._run_matrix_execution(
+            binary=tmp_path / "binary",
+            topology_filter="all",
+            cell_filter=[],
+            stabilization_seconds=1.0,
+            output=tmp_path / "matrix.json",
+        )
+    assert executed == []
+
+
+def test_psql_timeout_converts_to_provisioning_failure_and_recorded_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    endpoint = scale._parse_postgres_url(
+        "postgresql://qscale@127.0.0.1:1/eggpool?sslmode=require"
+    )
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del args, kwargs
+        raise subprocess.TimeoutExpired(["psql"], 30.0)
+
+    monkeypatch.setattr(scale.shutil, "which", lambda name: "/usr/bin/psql")
+    monkeypatch.setattr(scale.subprocess, "run", fake_run)
+
+    with pytest.raises(scale.ProvisioningError) as excinfo:
+        scale._psql_exec(endpoint, "eggpool", "SELECT 1")
+    assert excinfo.value.category == "postgresql_client_timeout"
+
+    database = scale._CellDatabase(
+        backend="postgres", endpoint=endpoint, database_name="eggpool"
+    )
+    audits = scale._run_audits(database, _sqlite_audit_context())
+    assert set(audits) == set(scale.AUDIT_NAMES)
+    assert any(
+        cast("dict[str, object]", entry).get("category") == "audit_query_failed"
+        for entry in audits.values()
+    )
+
+
+@pytest.mark.parametrize(("waited", "raises"), [(True, False), (False, True)])
+def test_require_live_node_leases_raises_on_lease_wait_timeout(
+    monkeypatch: pytest.MonkeyPatch, waited: bool, raises: bool
+) -> None:
+    database = scale._CellDatabase(backend="sqlite", sqlite_path=None)
+    calls: list[tuple[int, float]] = []
+
+    def fake_wait(
+        cell_database: scale._CellDatabase, expected: int, timeout: float
+    ) -> bool:
+        del cell_database
+        calls.append((expected, timeout))
+        return waited
+
+    monkeypatch.setattr(scale, "_wait_live_node_leases", fake_wait)
+    if raises:
+        with pytest.raises(scale.ProvisioningError) as excinfo:
+            scale._require_live_node_leases(database, 3, 10.0)
+        assert excinfo.value.category == "live_node_leases_unavailable"
+    else:
+        scale._require_live_node_leases(database, 3, 10.0)
+    assert calls == [(3, 10.0)]

@@ -1708,10 +1708,20 @@ impl FinalizationSupervisor {
         let result = tokio::time::timeout(timeout_duration, async {
             loop {
                 let snapshot = self.snapshot();
-                if let Some(detail) = snapshot.last_failure.clone() {
-                    return Err(FinalizationDrainError::WorkerFailure { detail });
-                }
                 if snapshot.active_jobs == 0 && snapshot.waiting_registrations == 0 {
+                    // A failure recorded for any job this supervisor owned is
+                    // reported once retained work reaches quiescence, so a
+                    // drain never returns while a completion is still running.
+                    // The record stays part of the supervisor's lifetime state:
+                    // retirement close keeps a failed generation resident
+                    // (R004) and only process exit force-closes its transports.
+                    if snapshot.failed_jobs > 0 {
+                        let detail = snapshot
+                            .last_failure
+                            .clone()
+                            .unwrap_or_else(|| "finalization worker failed".to_owned());
+                        return Err(FinalizationDrainError::WorkerFailure { detail });
+                    }
                     return Ok(snapshot);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1877,23 +1887,34 @@ async fn run_command(
 #[cfg(test)]
 mod supervisor_busy_tests {
     use super::{
-        DurableFinalizer, FinalizationCommand, FinalizationData, FinalizationError,
-        FinalizationSupervisor, TestForcedFailure,
+        DurableFinalizer, FinalizationCommand, FinalizationData, FinalizationDrainError,
+        FinalizationError, FinalizationSupervisor, TestForcedFailure,
     };
     use crate::coordinator::endpoints::map_finite_error;
-    use crate::coordinator::{EndpointError, FinalizationIdentity, FiniteCoordinatorError};
+    use crate::coordinator::{
+        CoordinatorFaultInjector, CrashFaultPoint, EndpointError, FinalizationIdentity,
+        FiniteCoordinatorError,
+    };
     use crate::db::{Database, DatabaseConfig};
     use crate::identity::{AttributedRequestKind, PrincipalKind};
     use axum::http::StatusCode;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
     use std::time::Duration;
 
     fn command(proxy_request_id: &str) -> FinalizationCommand {
+        command_with_ids(proxy_request_id, 26)
+    }
+
+    fn command_with_ids(proxy_request_id: &str, request_id: i64) -> FinalizationCommand {
         FinalizationCommand::Request {
             identity: FinalizationIdentity {
                 proxy_request_id: proxy_request_id.to_owned(),
-                db_request_id: 26,
-                attempt_id: 26,
-                reservation_id: 26,
+                db_request_id: request_id,
+                attempt_id: request_id,
+                reservation_id: request_id,
                 account_id: 26,
                 account_name: "m026-account".to_owned(),
                 provider_id: "m026-provider".to_owned(),
@@ -1980,6 +2001,165 @@ mod supervisor_busy_tests {
         assert!(matches!(endpoint, EndpointError::Finalization));
         assert_eq!(endpoint.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(endpoint.retry_after_seconds(), None);
+        database.close().await.expect("test database closes");
+    }
+
+    #[tokio::test]
+    async fn recorded_failure_surfaces_from_an_idle_drain() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("test database opens");
+        let supervisor = supervisor_with(TestForcedFailure::BackendBusy, database.clone());
+        let handle = supervisor
+            .register(command("m027-recorded-failure"))
+            .await
+            .expect("failing completion registers");
+        let failure = handle.wait().await.expect_err("the completion fails");
+        assert!(matches!(failure, FinalizationError::BackendBusy));
+
+        let error = supervisor
+            .drain_with_timeout(Duration::from_secs(5))
+            .await
+            .expect_err("a generation with a recorded failure reports it on close");
+        match error {
+            FinalizationDrainError::WorkerFailure { detail } => {
+                assert!(
+                    detail.contains("database pool saturation"),
+                    "the bounded failure detail is retained: {detail}"
+                );
+            }
+            other => panic!("unexpected drain result: {other:?}"),
+        }
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.active_jobs, 0);
+        assert_eq!(snapshot.waiting_registrations, 0);
+        assert_eq!(snapshot.failed_jobs, 1);
+        assert!(snapshot.last_failure.is_some());
+        database.close().await.expect("test database closes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn recorded_failure_waits_for_retained_work_to_reach_quiescence() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("test database opens");
+        let barrier = Arc::new(Barrier::new(2));
+        let entered = Arc::new(AtomicBool::new(false));
+        let supervisor = FinalizationSupervisor::with_capacity(
+            DurableFinalizer::new(database.clone())
+                .with_forced_failure(TestForcedFailure::BackendBusy),
+            2,
+        )
+        .with_retry_delay(Duration::ZERO)
+        .with_fault_injector(CoordinatorFaultInjector::block_once_at(
+            CrashFaultPoint::TerminalJobCompletionBefore,
+            Arc::clone(&barrier),
+            Arc::clone(&entered),
+        ));
+        let paused = supervisor
+            .register(command_with_ids("m027-paused-completion", 27))
+            .await
+            .expect("paused completion registers");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first terminal job paused before completion bookkeeping");
+
+        // The second job does not hit the one-shot pause; it fails and records
+        // a prior failure while the first job is still active.
+        let failed = supervisor
+            .register(command_with_ids("m027-recorded-failure", 28))
+            .await
+            .expect("failing completion registers");
+        let failure = failed.wait().await.expect_err("the completion fails");
+        assert!(matches!(failure, FinalizationError::BackendBusy));
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.failed_jobs, 1);
+        assert_eq!(snapshot.active_jobs, 1);
+
+        let mut drain = Box::pin(supervisor.drain_with_timeout(Duration::from_secs(5)));
+        tokio::select! {
+            biased;
+            result = drain.as_mut() => {
+                panic!("drain returned while retained work was still active: {result:?}")
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+        barrier.wait();
+        let error = drain
+            .as_mut()
+            .await
+            .expect_err("the recorded failure surfaces after quiescence");
+        assert!(
+            matches!(error, FinalizationDrainError::WorkerFailure { .. }),
+            "unexpected drain result: {error:?}"
+        );
+        let failure = paused
+            .wait()
+            .await
+            .expect_err("the paused completion fails as well");
+        assert!(matches!(failure, FinalizationError::BackendBusy));
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.active_jobs, 0);
+        assert_eq!(snapshot.failed_jobs, 2);
+        database.close().await.expect("test database closes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failure_during_active_drain_surfaces_worker_failure() {
+        let database = Database::open(DatabaseConfig::default())
+            .await
+            .expect("test database opens");
+        let barrier = Arc::new(Barrier::new(2));
+        let entered = Arc::new(AtomicBool::new(false));
+        let supervisor = FinalizationSupervisor::with_capacity(
+            DurableFinalizer::new(database.clone())
+                .with_forced_failure(TestForcedFailure::BackendBusy),
+            1,
+        )
+        .with_retry_delay(Duration::ZERO)
+        .with_fault_injector(CoordinatorFaultInjector::block_once_at(
+            CrashFaultPoint::TerminalJobCompletionBefore,
+            Arc::clone(&barrier),
+            Arc::clone(&entered),
+        ));
+        let handle = supervisor
+            .register(command("m027-in-flight-failure"))
+            .await
+            .expect("paused completion registers");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal job paused before completion bookkeeping");
+
+        let mut drain = Box::pin(supervisor.drain_with_timeout(Duration::from_secs(5)));
+        tokio::select! {
+            biased;
+            result = drain.as_mut() => {
+                panic!("drain completed while the terminal job was paused: {result:?}")
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+        barrier.wait();
+        let error = drain
+            .as_mut()
+            .await
+            .expect_err("in-drain finalization failure surfaces as WorkerFailure");
+        assert!(
+            matches!(error, FinalizationDrainError::WorkerFailure { .. }),
+            "unexpected drain result: {error:?}"
+        );
+        let failure = handle
+            .wait()
+            .await
+            .expect_err("the completion itself fails");
+        assert!(matches!(failure, FinalizationError::BackendBusy));
         database.close().await.expect("test database closes");
     }
 }
