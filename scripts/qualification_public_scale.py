@@ -901,6 +901,7 @@ def validate_report(report: Mapping[str, JsonValue]) -> None:
         raise SanitizationFailureError("report_matrix_missing")
     if len(cells_value) > MAX_JSON_ITEMS:
         raise SanitizationFailureError("report_matrix_exceeds_bound")
+    cell_ids: set[str] = set()
     for cell_value in cells_value:
         cell = _mapping(cell_value)
         if cell is None:
@@ -923,9 +924,16 @@ def validate_report(report: Mapping[str, JsonValue]) -> None:
         }
         if not required.issubset(cell):
             raise SanitizationFailureError("report_cell_schema_incomplete")
+        cell_id = cell.get("cell_id")
+        if not isinstance(cell_id, str) or not cell_id.strip():
+            raise SanitizationFailureError("report_cell_id_invalid")
+        if cell_id in cell_ids:
+            raise SanitizationFailureError("report_cell_id_duplicate")
+        cell_ids.add(cell_id)
 
 
 def _sanitize_report(report: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    validate_report(report)
     safe_value = sanitize_json(dict(report))
     safe = _mapping(safe_value)
     if safe is None:
@@ -2169,26 +2177,31 @@ def _psql_exec(
     psql = shutil.which("psql")
     if psql is None:
         raise ProvisioningError("postgresql_client_unavailable")
-    completed = subprocess.run(
-        [
-            psql,
-            "-X",
-            "-q",
-            "-A",
-            "-t",
-            "-F",
-            "|",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-c",
-            sql,
-        ],
-        env=_psql_environment(endpoint, database),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            [
+                psql,
+                "-X",
+                "-q",
+                "-A",
+                "-t",
+                "-F",
+                "|",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                sql,
+            ],
+            env=_psql_environment(endpoint, database),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ProvisioningError("postgresql_client_timeout") from error
+    except OSError as error:
+        raise ProvisioningError("postgresql_client_unavailable") from error
     return completed.returncode, completed.stdout
 
 
@@ -3295,6 +3308,13 @@ def _wait_live_node_leases(
         time.sleep(NODE_LEASE_POLL_SECONDS)
 
 
+def _require_live_node_leases(
+    cell_database: _CellDatabase, expected: int, timeout: float
+) -> None:
+    if not _wait_live_node_leases(cell_database, expected, timeout):
+        raise ProvisioningError("live_node_leases_unavailable")
+
+
 def _reset_node_runtime_directory(node: _RunningNode) -> None:
     runtime_dir = Path(node.environment["EGGPOOL_RUNTIME_DIR"])
     shutil.rmtree(runtime_dir, ignore_errors=True)
@@ -3478,19 +3498,11 @@ def _audit_active_reservations(cell_database: _CellDatabase) -> dict[str, JsonVa
         "SELECT COUNT(*) FROM reservations "
         "WHERE status = 'active' OR released_at IS NULL",
     )
-    terminal_active = _query_count(
-        cell_database,
-        "SELECT COUNT(*) FROM reservations res JOIN requests r "
-        "ON r.id = res.request_id WHERE "
-        "(res.status = 'active' OR res.released_at IS NULL) AND r.status IN "
-        "('completed', 'client_error', 'cancelled', 'error', 'interrupted', "
-        "'failed', 'client_disconnected')",
-    )
     active_splits = _query_count(
         cell_database,
         "SELECT COUNT(*) FROM billing_reservation_splits WHERE state = 'active'",
     )
-    violations = active_rows + terminal_active + active_splits
+    violations = active_rows + active_splits
     return _audit_result(
         status="fail" if violations else "pass",
         observed=active_rows,
@@ -3844,7 +3856,7 @@ def _execute_scenario(
             _wait_ready(port, SERVER_READY_TIMEOUT_SECONDS) for port in ports
         )
         if multi:
-            _wait_live_node_leases(cell_database, topology.node_count, 10.0)
+            _require_live_node_leases(cell_database, topology.node_count, 10.0)
         observations.update(
             {
                 "survivor_total": survivor_total,
@@ -3959,7 +3971,7 @@ def _execute_scenario(
             _wait_ready(port, SERVER_READY_TIMEOUT_SECONDS) for port in ports
         )
         if multi:
-            _wait_live_node_leases(cell_database, topology.node_count, 10.0)
+            _require_live_node_leases(cell_database, topology.node_count, 10.0)
         observations["restarted_healthy"] = restarted_healthy
         observations["ready_after_restart"] = ready_after_restart
         expected = (
@@ -4004,7 +4016,7 @@ def _execute_scenario(
             _wait_ready(port, RECOVERY_READY_TIMEOUT_SECONDS) for port in ports
         )
         if ready_after_restore and multi:
-            _wait_live_node_leases(cell_database, topology.node_count, 20.0)
+            _require_live_node_leases(cell_database, topology.node_count, 20.0)
         requests_after_outage = _query_count(
             cell_database, "SELECT COUNT(*) FROM requests"
         )
@@ -4477,7 +4489,7 @@ def _execute_cell(
                 if cell_database is None:
                     raise ProvisioningError("cell_database_target_missing")
                 if is_multi:
-                    _wait_live_node_leases(cell_database, len(plans), 10.0)
+                    _require_live_node_leases(cell_database, len(plans), 10.0)
                 session, browser_facts = _configure_billing_flows(
                     ports[0], credentials, cell_database
                 )
@@ -4818,6 +4830,7 @@ def _run_matrix_execution(
         else "qualification_matrix"
     )
     report["qualification_evidence"] = representative
+    validate_report(report)
     cells_value = report.get("matrix")
     if not isinstance(cells_value, list):
         raise SanitizationFailureError("report_matrix_missing")
@@ -4920,6 +4933,7 @@ def _run_matrix_execution(
             file=sys.stderr,
             flush=True,
         )
+    validate_report(report)
     final_by_id = {cast("str", cell.get("cell_id")): cell for cell in cells}
     filtered_out = sum(
         1 for cell in cells if cell.get("status_category") == "cell_filtered_out"

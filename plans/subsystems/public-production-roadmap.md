@@ -1451,6 +1451,49 @@ closures, evidence JSON, and `scripts/qualification_sbc.py` remain unchanged.
 Deferred work: any transport-ceiling, runtime-flavour, provider-fan-in, SQLite
 gate, or shared capacity queue change; any new qualification matrix run.
 
+### Milestone 27 — Persistence, qualification, and guard corrective (cycle 1)
+
+Class: infrastructure
+
+Objective: close the eleven evidence-backed defects found in the first
+post-M026 bug-hunt cycle: restore backend-accurate SQLite busy classification,
+make the finalization drain wait for retained work to reach quiescence before reporting a recorded failure while preserving the R004 failed-generation-resident close contract, make qualification sanitization and
+report validation lossless and publication-safe, make PostgreSQL qualification
+and guard tooling fail closed and honest, and close the reconciliation
+active-split convergence gap.
+
+Dependencies: hard on M026; corrective over the M020–M026 persistence,
+finalization, qualification, and guard surfaces. No new dependency.
+
+Deliverable boundary: backend-aware SQL row error mapping with a real SQLite
+busy regression; quiescence-before-failure-report finalization drain preserving the failed-generation-resident close;
+metric-aware, prose-redacting, collision-safe qualification sanitization; raw
+report validation and unique cell-ID enforcement; `psql` timeout conversion;
+single-count active-reservation auditing; required live-lease waits at every
+scenario call site; complete PostgreSQL portability and gating guards; and the
+reconciliation active-split exclusion, with focused regressions and planning
+records. No schema, migration, configuration leaf, route, protocol, runtime,
+transport ceiling, provider, capacity claim, historical closure/evidence, or
+`scripts/qualification_sbc.py` change.
+
+User or operator value: SQLite lock contention stays a local busy class rather
+than an overload signal, a finalization drain waits for retained work to settle before reporting a recorded failure while the failed generation stays resident for isolation,
+qualification artifacts retain token metrics without leaking secrets or
+colliding keys, invalid or timed-out qualification runs are recorded honestly,
+and static guards fail closed on newly missed PostgreSQL forms and gated tests.
+
+Exit conditions: all eleven findings F01–F11 have passing path-level
+regressions; backend busy classification, finalization drain quiescence and failure reporting with the R004 close contract preserved,
+qualification sanitization/validation/failure accounting, PostgreSQL guard
+coverage, and reconciliation selection are verified; full default and
+no-default gates, serial Rust tests, Ruff, Pyright, tooling pytest,
+release-doc validation, and `git diff --check` pass; planning records and
+citation guard are registered.
+
+Deferred work: any schema/index migration, runtime/transport-ceiling change,
+provider fan-in, shared capacity queue, capacity qualification rerun, or new
+HTTP status/route/protocol.
+
 ## 8. Cross-cutting requirements
 
 - **Storage and migration:** SQLite v1-v87 migrations remain immutable and
@@ -1654,6 +1697,7 @@ This roadmap closes only when:
 | public-production M024 — PostgreSQL pool coherence and qualification-evidence corrective | closed | [024](implementation/public-production/024-postgresql-pool-coherence-and-qualification-evidence-corrective.md) | [024](closure/public-production/024-status.md) | — (M009 evidence erratum; no full matrix rerun) |
 | public-production M025 — PostgreSQL coordination hot-path scaling improvement | closed | [025](implementation/public-production/025-postgresql-coordination-hot-path-scaling-improvement.md) | [025](closure/public-production/025-status.md) | hard M024; improvement only, no capacity claim |
 | public-production M026 — overload BackendBusy mapping and operator scaling guidance | closed | [026](implementation/public-production/026-overload-backend-busy-mapping-and-scaling-guidance.md) | [026](closure/public-production/026-status.md) | hard M024; interface M025 |
+| public-production M027 — persistence, qualification, and guard corrective (cycle 1) | closed | [027](implementation/public-production/027-persistence-qualification-and-guard-corrective.md) | [027](closure/public-production/027-status.md) | hard M026; corrective over M020–M026 persistence, qualification, and guard surfaces |
 
 Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked after `routing-policy-capacity` M003 closed through `plans/closure/routing-policy-capacity/003-status.md`: the closed M003 cap interface is process-owned and differs from M017's planned shared PostgreSQL permit, node-lease fence, expiry, and cleanup contract, so M017's stop condition applies pending a revised plan or a separate shared-capacity decision.
 
@@ -1666,3 +1710,5 @@ Milestone 009 scope split and Milestone 019 closure note (2026-12-17, baseline `
 Milestone 020, 021, 022, 023, and 009 closure note (2026-12-24, baseline `d61f67ae`): `public-production` M020 is implemented and closed through `plans/closure/public-production/020-status.md`: the additive bounded `finalization_supervisor` and process-local PostgreSQL `database_pool` diagnostics and the non-shipping paced-stream reproduction are in place, and the final release binary rerun on the representative Linux host passed both 1,024 and 1,025 runs with zero pending requests, zero active reservations, and zero active splits (1,024 HTTP 200 at 1,024; 1,024 HTTP 200 plus one transport error at 1,025, recorded truthfully). `public-production` M021 is implemented and closed through `plans/closure/public-production/021-status.md`: shared read SQL uses portable conditional aggregates and typed nullable filters, with executable SQLite/PostgreSQL read-compatibility coverage and a static portability guard. `public-production` M022 is implemented and closed through `plans/closure/public-production/022-status.md`: bounded startup crash reconciliation releases active billing splits on interrupted requests without posting ledger entries or moving balances, and the matrix node-kill cells converge with zero active splits. `public-production` M023 is implemented and closed through `plans/closure/public-production/023-status.md`: PostgreSQL shared-coordination transactions acquire sorted session advisory locks before `BEGIN` so the serializable snapshot follows the lock wait, eliminating the multi-instance 503 retry storm exposed by M009 while preserving serializable isolation, lease/fencing semantics, and fail-closed behavior. `public-production` M009 is implemented and closed through `plans/closure/public-production/009-status.md`: all 51 cells executed on the representative Linux host and PostgreSQL 16.16 on the final binary, correctness audits pass, and raw load-cell latencies, error counts, pool waits, and residual PostgreSQL degradation across single-instance and multi-instance cells are recorded as measured binding limits rather than a capacity guarantee. Milestone 8's roadmap row closes through M020 while its closure record stays conditionally closed and immutable. The roadmap is closed; no runtime, transport-ceiling, schema, migration, configuration-leaf, route, or dependency change was authorized by this closure.
 
 Milestone 024, 025, and 026 implementation and closure note (2026-12-25, baseline `d61f67ae`): `public-production` M024 is implemented and closed through `plans/closure/public-production/024-status.md`: the PostgreSQL pool state is one mutex-protected invariant with coherent diagnostics, capacity permit acquisition pre-locks the node advisory key, qualification sanitization depth is 8 so per-node status and category counts survive, runtime diagnostics validation rejects malformed or incoherent pool snapshots, the M009 evidence index carries an appended erratum with exact recounted figures while every retained report and historical closure remains unchanged, and the token-rate publication metadata plus concurrent PostgreSQL regression match multi-mode shared coordination. `public-production` M025 is implemented and closed through `plans/closure/public-production/025-status.md`: per-slot bounded prepared-statement caches, lazy fallible identity retrieval, typed shared/exclusive session locks with read-only live-lease verification and renewal as sole node-lease writer, and expiry-filtered coordination reads with bounded pruning reduce avoidable hot-path work without changing exact limits, fail-closed fencing, schema, configuration, runtime, or ceilings. `public-production` M026 is implemented and closed through `plans/closure/public-production/026-status.md`: direct PostgreSQL `BackendBusy` publication/finalization failures map to HTTP 503, `Retry-After: 5`, and stable `service_busy` code through one response helper and a typed supervisor channel, while operator guidance states the ADR-0039/ADR-0040 ceilings, pool behavior, measured M009 limits, and overload boundaries without claiming a capacity SLA. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, disposable PostgreSQL tests, tooling checks, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, dependency, runtime flavour, transport ceiling, or capacity qualification rerun landed; M006/M007/M009/M018/M020/M023 closures stay immutable, and the roadmap is closed.
+
+Milestone 027 implementation and closure note (2026-12-25, baseline `856d6b48`): `public-production` M027 is implemented and closed through `plans/closure/public-production/027-status.md`: backend-aware SQL row error mapping keeps SQLite busy as `DatabaseError::Busy` while PostgreSQL serialization stays `BackendBusy`, the finalization drain waits for retained work to reach quiescence before reporting a recorded failure while the R004 lifetime failure record still keeps a failed old generation resident in `FailedClose`, qualification sanitization preserves token metrics and redacts prose secrets while bounded keys never collide, raw report validation enforces bounds and unique cell IDs before sanitization, `psql` timeouts convert to a recorded provisioning failure, the active-reservation audit counts each violation once, live-lease waits are required at all four scenario call sites, the PostgreSQL portability guard scans every schema file and mixed boolean aggregates while the gating guard inventories every ignored URL-gated test, and reconciliation excludes terminal requests with active billing splits from converged selection. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, Ruff, Pyright, tooling pytest, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, protocol, dependency, runtime, transport ceiling, provider, capacity-claim, historical closure/evidence, or `scripts/qualification_sbc.py` change landed; M009/M020–M026 closures remain immutable, and the roadmap remains closed.

@@ -19,6 +19,7 @@ POSTGRES_GATE_TESTS = {
     ),
     "rust/tests/postgres_concurrency.rs": (
         "postgres_concurrency_budget_hold_release",
+        "postgres_concurrency_expired_budget_holds",
         "postgres_concurrency_admission_split",
         "postgres_concurrency_ledger_postings",
         "postgres_concurrency_credit_replay_conflict",
@@ -28,6 +29,7 @@ POSTGRES_GATE_TESTS = {
         "postgres_concurrency_reservation_state_guard",
         "postgres_concurrency_generated_ids",
         "postgres_concurrency_transaction_cancellation",
+        "postgres_concurrency_checked_locking_primitives",
     ),
     "rust/tests/multi_instance.rs": (
         "two_nodes_serve_inference_and_sse_over_one_postgres_schema",
@@ -35,6 +37,12 @@ POSTGRES_GATE_TESTS = {
         "shared_global_admission_fairness_is_enforced_across_nodes",
         "shared_public_raw_body_budget_is_enforced_across_nodes",
         "shared_hard_quota_reservation_refuses_other_node_and_reclaims",
+        "shared_capacity_permit_limits_upstream_submissions_across_nodes",
+        "queued_capacity_request_holds_no_shared_permit_and_expires_without_submission",
+        "cancelled_stream_releases_its_shared_capacity_permit",
+        "held_request_renews_its_shared_capacity_permit",
+        "killed_node_stops_counting_after_lease_expiry_and_survivor_admits",
+        "shared_capacity_fails_closed_during_database_outage",
         "shared_member_token_rate_is_enforced_across_nodes",
         "shared_login_failure_throttle_refuses_other_node",
         "cross_node_browser_session_and_admin_csrf",
@@ -43,6 +51,7 @@ POSTGRES_GATE_TESTS = {
         "node_kill_expires_node_lease_reclaims_quota_and_fails_over_leader",
         "leader_lease_loss_during_callback_fences_the_stale_effect",
         "member_personal_upstream_self_service_refuses_in_multi_mode",
+        "multi_mode_operator_upstream_http_and_cli_mutations_remain_available",
     ),
     "rust/src/coordination/postgres_tests.rs": (
         "postgres_coordination_fixture_uses_a_disposable_schema",
@@ -111,6 +120,10 @@ URL_ABSENT_RETURN_PATTERNS = (
         r"(?:EGGPOOL_TEST_POSTGRES_URL|POSTGRES_URL_ENV)[^)]*\)\s*\{"
         r".{0,900}?\breturn(?:\s+None)?\s*;"
     ),
+    re.compile(
+        r"(?is)\bif\s+(?:std::)?env::var\(\s*[\"']EGGPOOL_TEST_POSTGRES_URL[\"']"
+        r"\s*\)\s*\.is_err\(\)\s*\{[^}]*\breturn(?:\s+None)?\s*;"
+    ),
 )
 
 
@@ -135,6 +148,39 @@ def _assert_ignored_test(source: str, test_name: str) -> None:
     ), f"{test_name} must be ignored with an EGGPOOL_TEST_POSTGRES_URL reason"
 
 
+def _ignored_url_test_names(source: str) -> set[str]:
+    names: set[str] = set()
+    for match in re.finditer(
+        r'#\[ignore\s*=\s*"[^"\n]*EGGPOOL_TEST_POSTGRES_URL[^"\n]*"\]', source
+    ):
+        tail = source[match.end() : match.end() + 500]
+        function = re.search(r"\b(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", tail)
+        if function is not None:
+            names.add(function.group(1))
+    return names
+
+
+def _inventory_names(relative_path: str) -> set[str]:
+    return set(POSTGRES_GATE_TESTS.get(relative_path, ())) | set(
+        POSTGRES_HELPERS_BY_FILE.get(relative_path, ())
+    )
+
+
+def _assert_gate_inventory_complete(sources: dict[str, str]) -> None:
+    paths = sorted(set(POSTGRES_GATE_TESTS) | set(POSTGRES_HELPERS_BY_FILE))
+    for relative_path in paths:
+        source = sources.get(relative_path)
+        if source is None:
+            source = _source(relative_path)
+        discovered = _ignored_url_test_names(source)
+        expected = _inventory_names(relative_path)
+        assert discovered == expected, (
+            f"{relative_path} ignored URL-gated test inventory is incomplete: "
+            f"missing={sorted(expected - discovered)} "
+            f"unlisted={sorted(discovered - expected)}"
+        )
+
+
 def _assert_migration_tests_ignored(source: str) -> None:
     macro = re.search(
         r"(?s)macro_rules!\s+postgres_migration_test\s*\{(.*?)\n\s*\}",
@@ -150,6 +196,18 @@ def _assert_migration_tests_ignored(source: str) -> None:
             rf"postgres_migration_test!\s*\(\s*{re.escape(name)}\s*,",
             source,
         ), f"missing PostgreSQL migration parent {name}"
+    invoked = set(
+        re.findall(
+            r"postgres_migration_test!\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,",
+            source,
+        )
+    )
+    expected = set(POSTGRES_MIGRATION_GATE_TESTS)
+    assert invoked == expected, (
+        "PostgreSQL migration test inventory is incomplete: "
+        f"missing={sorted(expected - invoked)} "
+        f"unlisted={sorted(invoked - expected)}"
+    )
 
 
 def _run_commands(postgres_job: str) -> list[str]:
@@ -219,6 +277,7 @@ def test_postgres_gates_and_ci_helpers_are_explicit() -> None:
     sources.update({path: _source(path) for path in POSTGRES_HELPERS_BY_FILE})
     for relative_path, source in sources.items():
         _assert_no_silent_url_return(source, relative_path)
+    _assert_gate_inventory_complete(sources)
 
     for relative_path, test_names in POSTGRES_GATE_TESTS.items():
         for test_name in test_names:
@@ -309,6 +368,55 @@ def test_guard_rejects_unexcluded_worker_fixture() -> None:
 def test_guard_accepts_correct_fixture() -> None:
     source = _sample_parent_fixture()
     _validate_fixture(source, _correct_fixture_workflow())
+
+
+def test_guard_rejects_env_var_is_err_silent_return_fixture() -> None:
+    source = (
+        '#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
+        "#[test]\n"
+        "fn sample_parent() {\n"
+        '    if env::var("EGGPOOL_TEST_POSTGRES_URL").is_err() {\n'
+        "        return;\n"
+        "    }\n"
+        "}\n"
+    )
+    with pytest.raises(AssertionError, match="can return successfully"):
+        _assert_no_silent_url_return(source, "fixture")
+
+
+def test_guard_rejects_unlisted_ignored_url_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relative_path = "rust/tests/sample.rs"
+    source = (
+        '#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
+        "#[test]\n"
+        "fn listed_parent() {}\n"
+        '#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
+        "#[test]\n"
+        "fn unlisted_parent() {}\n"
+    )
+    assert _ignored_url_test_names(source) == {"listed_parent", "unlisted_parent"}
+    monkeypatch.setitem(POSTGRES_GATE_TESTS, relative_path, ("listed_parent",))
+    with pytest.raises(AssertionError, match="unlisted_parent"):
+        _assert_gate_inventory_complete({relative_path: source})
+
+
+def test_guard_rejects_unlisted_migration_macro_test() -> None:
+    source = (
+        "macro_rules! postgres_migration_test {\n"
+        "    ($name:ident, $case:ident) => {\n"
+        '        #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]\n'
+        '        #[tokio::test(flavor = "current_thread")]\n'
+        "        async fn $name() {}\n"
+        "    };\n"
+        "}\n"
+        "postgres_migration_test!("
+        "postgres_empty_to_head_migrates_once_then_noops, EmptyToHead);\n"
+        "postgres_migration_test!(postgres_unlisted_macro_case, Unlisted);\n"
+    )
+    with pytest.raises(AssertionError, match="postgres_unlisted_macro_case"):
+        _assert_migration_tests_ignored(source)
 
 
 def _correct_fixture_workflow() -> str:

@@ -1446,7 +1446,12 @@ impl Database {
                             .unwrap_or_else(|error| error.into_inner())
                             .take()
                         {
-                            Err(map_sql_error(timeout, "query", error))
+                            Err(map_sql_error(
+                                DatabaseBackend::Sqlite,
+                                timeout,
+                                "query",
+                                error,
+                            ))
                         } else {
                             Err(map_sqlite("query", timeout, source))
                         }
@@ -1490,7 +1495,9 @@ impl Database {
                         })
                         .await
                         .map_err(|_| DatabaseError::WorkerClosed)?;
-                        outcome.map_err(|error| map_sql_error(0, "query", error))
+                        outcome.map_err(|error| {
+                            map_sql_error(DatabaseBackend::Postgres, 0, "query", error)
+                        })
                     })
                     .await
                 }
@@ -1735,7 +1742,12 @@ impl Database {
                             .unwrap_or_else(|error| error.into_inner())
                             .take()
                         {
-                            Err(map_sql_error(timeout, "transaction", sql_error))
+                            Err(map_sql_error(
+                                DatabaseBackend::Sqlite,
+                                timeout,
+                                "transaction",
+                                sql_error,
+                            ))
                         } else {
                             Err(error)
                         }
@@ -1888,7 +1900,7 @@ impl Database {
                         if lease_lost.load(Ordering::Acquire) {
                             return Err(DatabaseError::LeaseLost);
                         }
-                        outcome.map_err(|error| map_sql_error(0, "transaction", error))
+                        outcome.map_err(|error| map_sql_error(DatabaseBackend::Postgres, 0, "transaction", error))
                     })
                     .await
                 }
@@ -1997,7 +2009,9 @@ impl Database {
                         .await
                         .map_err(|_| DatabaseError::WorkerClosed)?;
                         cancellation.disarm();
-                        outcome.map_err(|error| map_sql_error(0, "begin transaction", error))
+                        outcome.map_err(|error| {
+                            map_sql_error(DatabaseBackend::Postgres, 0, "begin transaction", error)
+                        })
                     })
                     .await
                 }
@@ -3378,7 +3392,12 @@ impl DatabaseTransaction {
                             .unwrap_or_else(|error| error.into_inner())
                             .take()
                         {
-                            Err(map_sql_error(timeout, "transaction operation", error))
+                            Err(map_sql_error(
+                                DatabaseBackend::Sqlite,
+                                timeout,
+                                "transaction operation",
+                                error,
+                            ))
                         } else {
                             Err(map_sqlite("transaction operation", timeout, source))
                         }
@@ -3428,7 +3447,9 @@ impl DatabaseTransaction {
         })
         .await
         .map_err(|_| DatabaseError::WorkerClosed)?;
-        outcome.map_err(|error| map_sql_error(0, "transaction operation", error))
+        outcome.map_err(|error| {
+            map_sql_error(DatabaseBackend::Postgres, 0, "transaction operation", error)
+        })
     }
 
     #[cfg(feature = "postgres")]
@@ -3487,7 +3508,7 @@ impl DatabaseTransaction {
                     PostgresTransactionPhase::RolledBack.as_u8(),
                     Ordering::Release,
                 );
-                Err(map_sql_error(0, "commit", error))
+                Err(map_sql_error(DatabaseBackend::Postgres, 0, "commit", error))
             }
         }
     }
@@ -3533,7 +3554,7 @@ impl DatabaseTransaction {
             PostgresTransactionPhase::RolledBack.as_u8(),
             Ordering::Release,
         );
-        outcome.map_err(|error| map_sql_error(0, "rollback", error))
+        outcome.map_err(|error| map_sql_error(DatabaseBackend::Postgres, 0, "rollback", error))
     }
 
     pub async fn commit(mut self) -> Result<(), DatabaseError> {
@@ -3973,13 +3994,32 @@ fn check_leader_fence(
     }
 }
 
-fn map_sql_error(busy_timeout_ms: u32, operation: &str, error: sql::Error) -> DatabaseError {
+fn map_sql_error(
+    backend: DatabaseBackend,
+    busy_timeout_ms: u32,
+    operation: &str,
+    error: sql::Error,
+) -> DatabaseError {
     match error {
         sql::Error::OperationContract { operation, reason } => {
             DatabaseError::OperationContract { operation, reason }
         }
         sql::Error::Closed => DatabaseError::Closed,
         sql::Error::ReadOnly => DatabaseError::ReadOnly,
+        sql::Error::Busy { detail, .. } if matches!(backend, DatabaseBackend::Sqlite) => {
+            let source = SqliteError::SqliteFailure(
+                tokio_rusqlite::rusqlite::ffi::Error {
+                    code: tokio_rusqlite::rusqlite::ffi::ErrorCode::DatabaseBusy,
+                    extended_code: tokio_rusqlite::rusqlite::ffi::SQLITE_BUSY,
+                },
+                Some(detail),
+            );
+            DatabaseError::Busy {
+                operation: operation.to_owned(),
+                busy_timeout_ms,
+                source: Box::new(source),
+            }
+        }
         sql::Error::Busy { detail, .. } | sql::Error::Serialization { detail, .. } => {
             DatabaseError::BackendBusy {
                 operation: operation.to_owned(),
