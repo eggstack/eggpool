@@ -44,52 +44,54 @@ pub(crate) async fn classify_bounded(
     batch: i64,
 ) -> Result<crate::coordinator::ReconciliationClassification, DatabaseError> {
     database
-        .sql_call(move |connection| {
-            let pending_without_attempt: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+        .sql_snapshot_by_name(
+            "coordinator_reconciliation.classify_bounded",
+            move |connection| {
+                let pending_without_attempt: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status = 'pending'
                         AND NOT EXISTS (SELECT 1 FROM request_attempts a WHERE a.request_id = r.id)
                       ORDER BY r.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let pending_with_open: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let pending_with_open: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status = 'pending'
                         AND EXISTS (SELECT 1 FROM request_attempts a
                                     WHERE a.request_id = r.id AND a.completed_at IS NULL)
                       ORDER BY r.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let open_with_reservation: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT a.id FROM request_attempts a
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let open_with_reservation: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT a.id FROM request_attempts a
                       JOIN reservations res ON res.request_id = a.request_id
                         AND res.account_id = a.account_id AND res.model_id = a.model_id
                       WHERE a.completed_at IS NULL AND res.status = 'active'
                       ORDER BY a.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let open_with_terminal_parent: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT a.id FROM request_attempts a
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let open_with_terminal_parent: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT a.id FROM request_attempts a
                       JOIN requests r ON r.id = a.request_id
                       WHERE a.completed_at IS NULL AND r.status != 'pending'
                       ORDER BY a.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let terminal_with_reservation: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT a.id FROM request_attempts a
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let terminal_with_reservation: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT a.id FROM request_attempts a
                       JOIN reservations res ON res.request_id = a.request_id
                         AND res.account_id = a.account_id AND res.model_id = a.model_id
                       WHERE a.completed_at IS NOT NULL AND res.status = 'active'
                       ORDER BY a.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let converged_terminal: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let converged_terminal: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status != 'pending'
                         AND NOT EXISTS (SELECT 1 FROM request_attempts a
                                         WHERE a.request_id = r.id AND a.completed_at IS NULL)
@@ -98,63 +100,64 @@ pub(crate) async fn classify_bounded(
                         AND NOT EXISTS (SELECT 1 FROM billing_reservation_splits split
                                         WHERE split.request_id = r.id AND split.state = 'active')
                       ORDER BY r.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let pending_with_user_hold: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let pending_with_user_hold: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status = 'pending'
                         AND EXISTS (SELECT 1 FROM user_budget_reservations h
                                     WHERE h.request_id = r.id AND h.status = 'active')
                       ORDER BY r.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let pending_with_instance_hold: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let pending_with_instance_hold: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status = 'pending'
                         AND EXISTS (SELECT 1 FROM instance_budget_reservations h
                                     WHERE h.request_id = r.id AND h.status = 'active')
                       ORDER BY r.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let pending_with_billing_split: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let pending_with_billing_split: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status = 'pending'
                         AND EXISTS (SELECT 1 FROM billing_reservation_splits s
                                     WHERE s.request_id = r.id AND s.state = 'active')
                       ORDER BY r.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            let interrupted_with_billing_split: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                let interrupted_with_billing_split: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM (SELECT r.id FROM requests r
                       WHERE r.status = 'interrupted'
                         AND EXISTS (SELECT 1 FROM billing_reservation_splits s
                                     WHERE s.request_id = r.id AND s.state = 'active')
                       ORDER BY r.id LIMIT ?1)",
-                [batch],
-                |row| row.get(0),
-            )?;
-            Ok(ReconciliationClassification {
-                pending_requests_without_attempt: pending_without_attempt.max(0) as usize,
-                pending_requests_with_open_attempt: pending_with_open.max(0) as usize,
-                open_attempts_with_active_reservation: open_with_reservation.max(0) as usize,
-                open_attempts_with_terminal_parent: open_with_terminal_parent.max(0) as usize,
-                terminal_attempts_with_active_reservation: terminal_with_reservation.max(0)
-                    as usize,
-                pending_requests_with_active_user_hold: pending_with_user_hold.max(0) as usize,
-                pending_requests_with_active_instance_hold: pending_with_instance_hold.max(0)
-                    as usize,
-                pending_requests_with_active_billing_split: pending_with_billing_split.max(0)
-                    as usize,
-                interrupted_requests_with_active_billing_split: interrupted_with_billing_split
-                    .max(0)
-                    as usize,
-                converged_terminal_requests: converged_terminal.max(0) as usize,
-            })
-        })
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                Ok(ReconciliationClassification {
+                    pending_requests_without_attempt: pending_without_attempt.max(0) as usize,
+                    pending_requests_with_open_attempt: pending_with_open.max(0) as usize,
+                    open_attempts_with_active_reservation: open_with_reservation.max(0) as usize,
+                    open_attempts_with_terminal_parent: open_with_terminal_parent.max(0) as usize,
+                    terminal_attempts_with_active_reservation: terminal_with_reservation.max(0)
+                        as usize,
+                    pending_requests_with_active_user_hold: pending_with_user_hold.max(0) as usize,
+                    pending_requests_with_active_instance_hold: pending_with_instance_hold.max(0)
+                        as usize,
+                    pending_requests_with_active_billing_split: pending_with_billing_split.max(0)
+                        as usize,
+                    interrupted_requests_with_active_billing_split: interrupted_with_billing_split
+                        .max(0)
+                        as usize,
+                    converged_terminal_requests: converged_terminal.max(0) as usize,
+                })
+            },
+        )
         .await
 }
 
@@ -224,4 +227,52 @@ pub(crate) async fn fix_bounded(
             ))
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_bounded;
+    use crate::coordinator::ReconciliationClassification;
+    use crate::db::{Database, DatabaseConfig, MigrationRunner};
+
+    async fn migrated_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("reconciliation-snapshot.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        (directory, database)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn classify_bounded_executes_one_snapshot_transaction() {
+        let (_directory, database) = migrated_database().await;
+        let before = database.stats();
+        let classification = classify_bounded(&database, 16)
+            .await
+            .expect("classification read succeeds");
+        let after = database.stats();
+        assert_eq!(classification, ReconciliationClassification::default());
+        assert_eq!(
+            after.calls - before.calls,
+            1,
+            "classification is one declared database call"
+        );
+        assert_eq!(
+            after.transactions - before.transactions,
+            1,
+            "classification executes as one snapshot-read transaction"
+        );
+        database.close().await.expect("database closes");
+    }
 }

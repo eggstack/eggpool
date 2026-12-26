@@ -306,12 +306,30 @@ pub(crate) async fn publish(
     let billing_enabled = billing_is_enabled || accounting_enabled_flag;
     let accounting_enabled = accounting_enabled_flag;
     let default_topup_microdollars = default_topup;
-    let result = database.sql_with_named_transaction(
-        crate::db::TransactionKind::Publication,
+    let publication_spec =
         crate::db::domains::coordinator_publication::coordinator_publication_operation_spec(
             crate::db::domains::coordinator_publication::CoordinatorPublicationOperation::Publish,
-        ),
-        move |connection| {
+        );
+    // A concurrent duplicate publication can pass the absent-row probe on both
+    // sides and collide on the request unique key; one bounded replay re-reads
+    // the winning row and returns the idempotent outcome instead of a 500.
+    const MAX_PUBLICATION_ATTEMPTS: u8 = 2;
+    let mut publication_attempt = 0_u8;
+    let result = loop {
+        publication_attempt += 1;
+        let input = input.clone();
+        let attribution = attribution.clone();
+        let account_name = account_name.clone();
+        let provider_id = provider_id.clone();
+        let model_id = model_id.clone();
+        let upstream_protocol = upstream_protocol.clone();
+        let prepared = prepared.clone();
+        let transaction_injector = transaction_injector.clone();
+        let outcome = database
+            .sql_with_named_transaction(
+                crate::db::TransactionKind::Publication,
+                publication_spec,
+                move |connection| {
                 let lock = connection.row_lock_clause();
                 if let Some(user_id) = attribution.user_id.as_deref() {
                     let current_query = format!(
@@ -854,8 +872,19 @@ pub(crate) async fn publish(
                         projected_cost,
                     },
                 )
-            })
+                },
+            )
             .await;
+        match outcome {
+            Ok(outcome) => break Ok(outcome),
+            Err(error)
+                if publication_attempt < MAX_PUBLICATION_ATTEMPTS && error.is_unique_conflict() =>
+            {
+                continue;
+            }
+            Err(error) => break Err(error),
+        }
+    };
     match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {

@@ -428,6 +428,46 @@ pub enum CandidateOwnership {
 
 type WirePreferenceRollback = Option<(WireResolver, Vec<(String, String, WireSurface, bool)>)>;
 
+/// Owns the pre-candidate wire preferences while a candidate is being built.
+///
+/// Installing replaces the process-wide configured preferences and keeps the
+/// previous set; dropping the guard restores them unless ownership was handed
+/// to a [`PreparedGeneration`] through [`WirePreferenceGuard::into_rollback`].
+struct WirePreferenceGuard {
+    resolver: WireResolver,
+    previous: Vec<(String, String, WireSurface, bool)>,
+    armed: bool,
+}
+
+impl WirePreferenceGuard {
+    fn install(
+        resolver: WireResolver,
+        preferences: impl IntoIterator<Item = (String, String, WireSurface, bool)>,
+    ) -> Self {
+        let previous = resolver.get_configured_preferences();
+        resolver.set_configured_preferences(preferences);
+        Self {
+            resolver,
+            previous,
+            armed: true,
+        }
+    }
+
+    fn into_rollback(mut self) -> WirePreferenceRollback {
+        self.armed = false;
+        Some((self.resolver.clone(), std::mem::take(&mut self.previous)))
+    }
+}
+
+impl Drop for WirePreferenceGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.resolver
+                .set_configured_preferences(std::mem::take(&mut self.previous));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CandidateInner {
     state: CandidateOwnership,
@@ -737,13 +777,11 @@ impl RuntimeGenerationFactory {
                         })
                 })
         });
-        // Snapshot live preferences before mutating so an aborted candidate
-        // prepare restores them instead of leaking candidate prefs into live
-        // traffic.
-        let previous_preferences = process.wire_profile_resolver().get_configured_preferences();
-        process
-            .wire_profile_resolver()
-            .set_configured_preferences(configured_preferences);
+        // The guard owns the rollback snapshot so an error, panic, or
+        // cancelled build restores live preferences instead of leaking
+        // candidate preferences into active traffic.
+        let wire_preferences =
+            WirePreferenceGuard::install(process.wire_profile_resolver(), configured_preferences);
 
         // The process-owned handles are cloned only after structural
         // compilation succeeds.  They remain untouched by candidate abort.
@@ -751,12 +789,7 @@ impl RuntimeGenerationFactory {
         let wire_resolver = process.wire_profile_resolver();
         let provider_clients = match ProviderClientPool::from_config(&config) {
             Ok(pool) => pool,
-            Err(error) => {
-                process
-                    .wire_profile_resolver()
-                    .set_configured_preferences(previous_preferences);
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         };
         let inference = match match durable_accounts {
             Some(accounts) => {
@@ -793,9 +826,6 @@ impl RuntimeGenerationFactory {
         } {
             Ok(inference) => inference,
             Err(detail) => {
-                process
-                    .wire_profile_resolver()
-                    .set_configured_preferences(previous_preferences);
                 return Err(GenerationBuildError::Graph {
                     detail,
                     provider_clients: provider_clients.close(),
@@ -816,7 +846,72 @@ impl RuntimeGenerationFactory {
         ));
         Ok(PreparedGeneration::new(
             generation,
-            Some((process.wire_profile_resolver(), previous_preferences)),
+            wire_preferences.into_rollback(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WirePreferenceGuard;
+    use crate::coordinator::{WireResolver, WireResolverConfig};
+    use crate::wire::WireSurface;
+
+    fn preference(provider: &str, model: &str, fixed: bool) -> (String, String, WireSurface, bool) {
+        (
+            provider.to_owned(),
+            model.to_owned(),
+            WireSurface::OpenaiResponses,
+            fixed,
+        )
+    }
+
+    #[test]
+    fn dropping_the_guard_restores_the_previous_preferences() {
+        let resolver = WireResolver::new(WireResolverConfig::default());
+        let previous = preference("provider-a", "model-a", false);
+        resolver.set_configured_preferences([previous.clone()]);
+        let candidate = preference("provider-b", "model-b", true);
+        let guard = WirePreferenceGuard::install(resolver.clone(), [candidate.clone()]);
+        assert_eq!(resolver.get_configured_preferences(), vec![candidate]);
+        drop(guard);
+        assert_eq!(resolver.get_configured_preferences(), vec![previous]);
+    }
+
+    #[test]
+    fn panic_unwind_restores_the_previous_preferences() {
+        let resolver = WireResolver::new(WireResolverConfig::default());
+        let previous = preference("provider-a", "model-a", false);
+        resolver.set_configured_preferences([previous.clone()]);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = WirePreferenceGuard::install(
+                resolver.clone(),
+                [preference("provider-b", "model-b", true)],
+            );
+            panic!("candidate construction panicked");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(resolver.get_configured_preferences(), vec![previous]);
+    }
+
+    #[test]
+    fn rollback_ownership_transfer_keeps_candidate_preferences_live() {
+        let resolver = WireResolver::new(WireResolverConfig::default());
+        let previous = preference("provider-a", "model-a", false);
+        resolver.set_configured_preferences([previous.clone()]);
+        let candidate = preference("provider-b", "model-b", true);
+        let guard = WirePreferenceGuard::install(resolver.clone(), [candidate.clone()]);
+        let rollback = guard
+            .into_rollback()
+            .expect("rollback tuple is handed over");
+        assert_eq!(
+            resolver.get_configured_preferences(),
+            vec![candidate],
+            "transfer keeps the candidate preferences live for publication"
+        );
+        let (rollback_resolver, previous_preferences) = rollback;
+        assert_eq!(previous_preferences, vec![previous.clone()]);
+        rollback_resolver.set_configured_preferences(previous_preferences);
+        assert_eq!(resolver.get_configured_preferences(), vec![previous]);
     }
 }

@@ -193,6 +193,16 @@ impl SharedCoordination {
         .map_err(coordination_error)
     }
 
+    /// Certify a possible global fairness refusal without consuming tokens.
+    pub(crate) async fn certify_fairness_global_refusal(
+        &self,
+        policy: AdmissionFairnessPolicy,
+    ) -> Result<Option<AdmissionFairnessDecision>, CoordinationError> {
+        coordination_db::certify_fairness_global_refusal(&self.database, &self.node_id, policy)
+            .await
+            .map_err(coordination_error)
+    }
+
     pub(crate) async fn reserve_raw_body(
         self: &Arc<Self>,
         context: &RawBodyBudgetContext,
@@ -229,6 +239,7 @@ impl SharedCoordination {
                 ceiling,
                 coordination: Arc::clone(self),
                 released: AtomicBool::new(false),
+                runtime: tokio::runtime::Handle::try_current().ok(),
             })),
             Ok(Ok(None)) => Ok(None),
             Ok(Err(refusal)) => Err(SharedRawBodyReserveError::Refused(refusal)),
@@ -282,6 +293,7 @@ impl SharedCoordination {
             permit_ids,
             coordination: Arc::clone(self),
             released: AtomicBool::new(false),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }))
     }
 
@@ -364,6 +376,7 @@ impl SharedCoordination {
                 task_kind,
                 epoch,
                 released: AtomicBool::new(false),
+                runtime: tokio::runtime::Handle::try_current().ok(),
             }),
         }))
     }
@@ -524,6 +537,7 @@ struct LeaderLeaseInner {
     task_kind: String,
     epoch: i64,
     released: AtomicBool,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 #[derive(Clone)]
@@ -603,7 +617,7 @@ impl Drop for LeaderLeaseInner {
         if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(handle) = self.runtime.clone() {
             let coordination = Arc::clone(&self.coordination);
             let task_kind = self.task_kind.clone();
             let epoch = self.epoch;
@@ -627,6 +641,7 @@ pub(crate) struct SharedRawBodyReservation {
     ceiling: usize,
     coordination: Arc<SharedCoordination>,
     released: AtomicBool,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl std::fmt::Debug for SharedRawBodyReservation {
@@ -688,7 +703,7 @@ impl Drop for SharedRawBodyReservation {
         if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(handle) = self.runtime.clone() {
             let coordination = Arc::clone(&self.coordination);
             let reservation_id = self.reservation_id;
             handle.spawn(async move {
@@ -709,6 +724,7 @@ pub(crate) struct SharedQuotaReservation {
     permit_ids: Vec<i64>,
     coordination: Arc<SharedCoordination>,
     released: AtomicBool,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl SharedQuotaReservation {
@@ -730,7 +746,7 @@ impl SharedQuotaReservation {
         if self.permit_ids.is_empty() {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(handle) = self.runtime.clone() {
             let coordination = Arc::clone(&self.coordination);
             let permit_ids = self.permit_ids.clone();
             handle.spawn(async move {
