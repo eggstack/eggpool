@@ -28,9 +28,10 @@ use eggpool::{
     },
     coordinator::{
         AttemptBuilder, DownstreamResult, DurableFinalizer, FinalizationSupervisor,
-        FiniteCoordinator, InferenceState, PublicationService, RetryPolicy, StreamingCoordinator,
-        WireResolver, WireResolverConfig, endpoint_error_body, execute_finite, execute_stream,
-        new_proxy_request_id, parse_provider_qualified_model, validate_responses_stateless,
+        FiniteCoordinator, InferenceState, PublicationFaultInjector, PublicationService,
+        PublicationStage, RetryPolicy, StreamingCoordinator, WireResolver, WireResolverConfig,
+        endpoint_error_body, execute_finite, execute_stream, new_proxy_request_id,
+        parse_provider_qualified_model, validate_responses_stateless,
     },
     db::{Account, Database, DatabaseConfig, MigrationRunner},
     model_router::{ModelRouterAffinity, ModelRouterRegistry},
@@ -489,6 +490,16 @@ async fn build_fixture(
     models: &[&str],
     routers: BTreeMap<String, ModelRouterConfig>,
 ) -> Fixture {
+    build_fixture_with_publication_fault(client_protocol, specs, models, routers, None).await
+}
+
+async fn build_fixture_with_publication_fault(
+    client_protocol: &str,
+    specs: &[ProviderSpec],
+    models: &[&str],
+    routers: BTreeMap<String, ModelRouterConfig>,
+    publication_fault: Option<PublicationFaultInjector>,
+) -> Fixture {
     let database = Database::open(DatabaseConfig::default())
         .await
         .expect("database opens");
@@ -628,7 +639,10 @@ async fn build_fixture(
     let clients = ProviderClientPool::from_config(&config).expect("client pool");
     let wire = WireRuntime::embedded().expect("wire runtime");
     let attempts = AttemptBuilder::new(clients, wire.clone());
-    let publication = PublicationService::new(database.clone());
+    let publication = match publication_fault {
+        Some(injector) => PublicationService::new(database.clone()).with_fault_injector(injector),
+        None => PublicationService::new(database.clone()),
+    };
     let finalizer = DurableFinalizer::new(database.clone());
     let supervisor = FinalizationSupervisor::new(finalizer);
     let retry_policy = RetryPolicy::default();
@@ -982,6 +996,72 @@ async fn thin_stream_path_covers_three_surfaces_without_buffering() {
         server.join().await;
         fixture.database.close().await.expect("database closes");
     }
+}
+
+#[tokio::test]
+async fn stream_publication_after_commit_interruption_resumes_without_stranding_claim() {
+    let server = LocalProvider::start(vec![(
+        200,
+        vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        upstream_chat_stream(),
+    )]);
+    let fixture = build_fixture_with_publication_fault(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        &[MODEL],
+        BTreeMap::new(),
+        Some(PublicationFaultInjector::fail_once_at(
+            PublicationStage::AfterCommit,
+        )),
+    )
+    .await;
+    let proxy_id = new_proxy_request_id();
+    let (mut execution, _) = execute_stream(
+        &fixture.state,
+        ClientSurface::ChatCompletions,
+        client_stream_body(ClientSurface::ChatCompletions, MODEL),
+        HeaderMap::new(),
+        None,
+        proxy_id.clone(),
+    )
+    .await
+    .expect("post-commit interruption resumes the streaming publication");
+    assert_eq!(server.count(), 1, "the resumed publication dispatches once");
+    execution.mark_started();
+    let (chunks, clean) = drain_stream(&mut execution).await;
+    assert!(clean, "the resumed stream drains cleanly");
+    assert!(!chunks.is_empty(), "the provider response is forwarded");
+    let completion = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("stream completion finalizes");
+    assert!(completion.progress.completed);
+    let (status, _, _, _) = db_request_usage_row(&fixture.database, &proxy_id).await;
+    assert_eq!(status, "completed");
+    let active_reservations: i64 = fixture
+        .database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM reservations WHERE status = 'active'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("active reservations read");
+    assert_eq!(
+        active_reservations, 0,
+        "the resumed claim releases its reservation"
+    );
+    assert_eq!(fixture.state.active_request_count("account-a"), 0);
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
 }
 
 #[tokio::test]

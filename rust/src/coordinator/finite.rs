@@ -23,8 +23,8 @@ use crate::{
         AdmissionError, AdmittedRequest, CompactAdmittedRequest, StaticRoutingFacts, admit_request,
     },
     routing::{
-        CapacityWaitResolution, ClaimTransition, RoutingRequestFacts, RoutingRouter,
-        SelectionClaim, SelectionOutcome,
+        CapacityWaitResolution, RoutingRequestFacts, RoutingRouter, SelectionClaim,
+        SelectionOutcome,
     },
     wire::{
         ConfiguredWireProfile, FiniteResponseOutcome, WireRuntime, WireRuntimeContext, WireSurface,
@@ -36,9 +36,9 @@ use super::{
     AttemptBuilder, AttemptError, AttemptPreparation, FailureCategory, FailureDecisionEngine,
     FailureEffects, FailureObservation, FailureSource, FinalizationCommand, FinalizationData,
     FinalizationError, FinalizationIdentity, FinalizationOutcome, FinalizationResult,
-    FinalizationSupervisor, PostCommitInterruption, PublicationError, PublicationInput,
-    PublicationOutcome, PublicationService, PublishedAttempt, PublishedAttemptGuard, RetryPolicy,
-    RuntimePublicationReceipt, WireResolver, budget_proof_for_claim, retry_after_from_headers,
+    FinalizationSupervisor, PublicationError, PublicationInput, PublicationOutcome,
+    PublicationService, PublishedAttemptGuard, RetryPolicy, WireResolver, budget_proof_for_claim,
+    retry_after_from_headers,
 };
 
 const MAX_CLIENT_ERROR_BYTES: usize = 512;
@@ -1105,48 +1105,11 @@ impl FiniteCoordinator {
                     // local claim conversion. Discarding the receipt would
                     // strand a committed `pending` row with an active
                     // reservation for the reconciler to sweep later.
-                    let PostCommitInterruption {
-                        identity,
-                        receipt,
-                        claim: interrupted_claim,
-                        reason,
-                    } = *interruption;
-                    match interrupted_claim.convert_claim_after_durable_publication() {
-                        Ok(ClaimTransition::Converted | ClaimTransition::AlreadyTransitioned) => {
-                            Box::new(PublishedAttempt {
-                                identity,
-                                receipt: RuntimePublicationReceipt {
-                                    pending_load_converted: true,
-                                    quota_reservation_added: true,
-                                    ..receipt
-                                },
-                                claim: interrupted_claim,
-                            })
-                        }
-                        Err(convert_error) => {
+                    match interruption.resume() {
+                        Ok(attempt) => Box::new(attempt),
+                        Err(interruption) => {
                             return Err(FiniteCoordinatorError::Publication(
-                                PublicationError::PostCommit {
-                                    interruption: Box::new(PostCommitInterruption {
-                                        identity,
-                                        receipt,
-                                        claim: interrupted_claim,
-                                        reason: format!("{reason}; {convert_error}"),
-                                    }),
-                                },
-                            ));
-                        }
-                        Ok(ClaimTransition::Released | ClaimTransition::RolledBack) => {
-                            return Err(FiniteCoordinatorError::Publication(
-                                PublicationError::PostCommit {
-                                    interruption: Box::new(PostCommitInterruption {
-                                        identity,
-                                        receipt,
-                                        claim: interrupted_claim,
-                                        reason: format!(
-                                            "{reason}; claim was not pending at conversion"
-                                        ),
-                                    }),
-                                },
+                                PublicationError::PostCommit { interruption },
                             ));
                         }
                     }

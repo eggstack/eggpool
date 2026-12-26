@@ -773,7 +773,8 @@ impl ModelCatalogCache {
     }
     pub fn account_model_is_fresh(&self, account_name: &str, ttl_seconds: i64, now: i64) -> bool {
         self.freshness.get(account_name).is_some_and(|freshness| {
-            now.saturating_sub(freshness.last_successful_refresh_at) <= ttl_seconds.max(0)
+            now >= freshness.last_successful_refresh_at
+                && now.saturating_sub(freshness.last_successful_refresh_at) <= ttl_seconds.max(0)
         })
     }
 

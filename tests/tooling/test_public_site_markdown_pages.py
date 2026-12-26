@@ -380,7 +380,7 @@ def test_the_markdown_renderer_is_closed() -> None:
     # every other scheme is refused. A javascript: or data: URL is therefore
     # refused by the scheme rule rather than by naming it.
     href = _function_body(markdown, "safe_href", MARKDOWN)
-    assert 'starts_with("//")' in href, (
+    assert "is_protocol_relative(href)" in href, (
         f"{MARKDOWN.relative_to(ROOT)} must refuse a protocol-relative URL"
     )
     for scheme in ('starts_with("http://")', 'starts_with("https://")'):
@@ -397,8 +397,14 @@ def test_the_markdown_renderer_is_closed() -> None:
     # The public policy admits this origin's own images only, so an image
     # keeps a same-origin path and refuses a scheme-bearing source.
     src = _function_body(markdown, "safe_src", MARKDOWN)
-    assert 'starts_with("//")' in src, (
+    assert "is_protocol_relative(src)" in src, (
         f"{MARKDOWN.relative_to(ROOT)} must refuse a protocol-relative image"
+    )
+    predicate = _function_body(markdown, "is_protocol_relative", MARKDOWN)
+    separator_pair = "Some(b'/' | b'\\\\')"
+    assert predicate.count(separator_pair) == 2, (
+        f"{MARKDOWN.relative_to(ROOT)} must refuse slash and backslash "
+        "protocol-relative forms"
     )
     assert "is_scheme(scheme)" in src and "return None" in src, (
         f"{MARKDOWN.relative_to(ROOT)} must refuse a scheme-bearing image source"

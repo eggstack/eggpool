@@ -615,7 +615,7 @@ pub(super) fn web_auth_transport_allowed(
     }
     connection
         .and_then(|connection| connection.remote_addr)
-        .is_some_and(|address| address.ip().is_loopback())
+        .is_some_and(|address| public_geo::canonical_ip(address.ip()).is_loopback())
 }
 
 fn forwarded_https(
@@ -1371,6 +1371,16 @@ mod tests {
             &server
         ));
         assert!(login_html(None).contains("type=\"password\""));
+        let mapped_loopback = make_connection("[::ffff:127.0.0.1]:3000");
+        assert!(
+            web_auth_transport_allowed(Some(&mapped_loopback), &HeaderMap::new(), &server),
+            "an IPv4-mapped loopback peer on a dual-stack listener is loopback"
+        );
+        let remote = make_connection("192.0.2.10:443");
+        assert!(
+            !web_auth_transport_allowed(Some(&remote), &HeaderMap::new(), &server),
+            "a remote plaintext peer stays refused without a trusted proxy"
+        );
 
         let proxy = make_connection("192.0.2.10:443");
         let mut headers = HeaderMap::new();

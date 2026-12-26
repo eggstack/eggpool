@@ -226,6 +226,18 @@ pub fn plain_text(runs: &[Inline]) -> String {
     out
 }
 
+/// Whether a destination begins with two path-separator characters.
+///
+/// Browsers normalize backslashes to slashes for special schemes, so all four
+/// two-character forms (`//`, `\\`, `/\`, and `\/`) resolve to another origin.
+fn is_protocol_relative(destination: &str) -> bool {
+    let mut bytes = destination.bytes();
+    matches!(
+        (bytes.next(), bytes.next()),
+        (Some(b'/' | b'\\'), Some(b'/' | b'\\'))
+    )
+}
+
 /// Whether a link destination is one the surface renders as an anchor.
 ///
 /// An absolute `http` or `https` URL, a `mailto:` URL, a fragment, and
@@ -244,7 +256,7 @@ pub fn safe_href(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if href.starts_with("//") {
+    if is_protocol_relative(href) {
         return None;
     }
     if let Some(fragment) = href.strip_prefix('#') {
@@ -286,7 +298,7 @@ pub fn safe_src(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if src.starts_with("//") {
+    if is_protocol_relative(src) {
         return None;
     }
     if let Some(colon) = src.find(':') {
@@ -1174,6 +1186,31 @@ mod tests {
     fn a_protocol_relative_link_renders_as_text_without_an_anchor() {
         let html = render_markdown("[click](//elsewhere.test/x)");
         assert_eq!(html, "<p>click</p>");
+    }
+
+    #[test]
+    fn backslash_protocol_relative_destinations_are_refused() {
+        for destination in [
+            "//elsewhere.test/x",
+            "\\\\elsewhere.test/x",
+            "/\\elsewhere.test/x",
+            "\\/elsewhere.test/x",
+        ] {
+            assert!(
+                safe_href(destination).is_none(),
+                "href must refuse {destination:?}"
+            );
+            assert!(
+                safe_src(destination).is_none(),
+                "src must refuse {destination:?}"
+            );
+            let link = render_markdown(&format!("[click]({destination})"));
+            assert_eq!(link, "<p>click</p>", "link {destination:?}: {link}");
+            let image = render_markdown(&format!("![chart]({destination})"));
+            assert_eq!(image, "<p>chart</p>", "image {destination:?}: {image}");
+        }
+        assert!(safe_href("/elsewhere.test/x").is_some());
+        assert!(safe_src("/elsewhere.test/x").is_some());
     }
 
     #[test]

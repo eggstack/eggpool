@@ -122,6 +122,20 @@ impl std::fmt::Debug for StreamingExecution {
     }
 }
 
+/// The provider terminal already forwarded in the last chunk whose ownership
+/// has not been stored yet. A stream that skipped a malformed chunk is
+/// excluded so EOF classification still reports the malformed read.
+fn pending_forwarded_terminal(parts: &PendingStreamFinalizationParts) -> Option<ForwardedTerminal> {
+    if parts.terminal_stored {
+        return None;
+    }
+    parts
+        .stream
+        .as_ref()
+        .filter(|stream| stream.malformed_chunks == 0)
+        .and_then(|stream| stream.forwarded_terminal)
+}
+
 impl StreamingExecution {
     /// Whether this execution carries a live upstream stream (`false` means a
     /// pre-handoff terminal error envelope in [`Self::error_body`]).
@@ -256,12 +270,7 @@ impl StreamingExecution {
             // A stream that already skipped a malformed chunk is excluded: EOF
             // classification is what reports it, and a forwarded terminal must
             // never upgrade a poisoned stream into a success.
-            if let Some(terminal) = parts
-                .stream
-                .as_ref()
-                .filter(|stream| stream.malformed_chunks == 0)
-                .and_then(|stream| stream.forwarded_terminal)
-            {
+            if let Some(terminal) = pending_forwarded_terminal(parts) {
                 return store_forwarded_terminal(parts, facts, router, wire_resolver, terminal)
                     .await;
             }
@@ -487,10 +496,28 @@ impl StreamingExecution {
     /// failure or cancellation after handoff finalizes as cancelled without
     /// ever re-entering the upstream retry loop.
     pub async fn complete(
-        mut self,
+        self,
         downstream: DownstreamResult,
     ) -> Result<FinalizationResult, FinalizationError> {
-        self.completion.complete(downstream).await
+        let StreamingExecution {
+            mut completion,
+            facts,
+            router,
+            wire_resolver,
+            ..
+        } = self;
+        // The provider's terminal was forwarded in the last chunk, but its
+        // ownership is normally stored on the next poll. The downstream may
+        // close immediately after receiving that chunk, so capture a pending
+        // terminal before a cancellation can rewrite the provider outcome.
+        if downstream != DownstreamResult::Delivered
+            && let Some(parts) = completion.parts_mut()
+            && let Some(terminal) = pending_forwarded_terminal(parts)
+        {
+            let _ =
+                store_forwarded_terminal(parts, &facts, &router, &wire_resolver, terminal).await;
+        }
+        completion.complete(downstream).await
     }
 }
 

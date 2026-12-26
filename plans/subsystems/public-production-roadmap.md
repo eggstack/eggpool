@@ -1603,6 +1603,57 @@ Deferred work: any schema/index migration, runtime/transport-ceiling change,
 provider fan-in, shared capacity queue, capacity qualification rerun, or new
 HTTP status/route/protocol.
 
+### Milestone 30 — Streaming handoff, public surface, freshness, and embedded serve corrective (cycle 4)
+
+Class: infrastructure
+
+Objective: close the seven evidence-backed defects found in the fourth
+post-M029 bug-hunt cycle: resume a streaming publication interruption after the
+durable commit already landed, preserve a forwarded provider terminal when a
+downstream closes before terminal storage, fold provenance class and hidden
+benchmark state into public page validators, canonicalize an IPv4-mapped
+loopback peer for web-auth transport authorization, fail closed on catalog
+freshness when the clock moves backwards, reject backslash protocol-relative
+Markdown destinations, and validate deployment and capacity prerequisites in
+the explicit-inference serve path.
+
+Dependencies: hard on M029; corrective over the M015/M018–M029 coordinator
+publication/finalization, public model page/comparison validators, web-auth
+ingress, catalog freshness, Markdown, and embedded serve surfaces. No new
+dependency.
+
+Deliverable boundary: one shared post-commit publication resume for finite and
+streaming dispatch; forwarded-terminal capture before cancellation
+finalization; provenance-class and hidden-benchmark validator folding with a
+recomputed presentation revision; IPv4-mapped loopback canonicalization in the
+web-auth transport check; clock-regression-safe catalog freshness; one shared
+two-separator Markdown predicate; embedded serve deployment and capacity
+prerequisite validation; focused regressions; and planning records. No schema,
+migration, configuration leaf, route, protocol, runtime, transport ceiling,
+provider, capacity claim, historical closure/evidence, or
+`scripts/qualification_sbc.py` change.
+
+User or operator value: a streaming request whose durable publication committed
+resumes its local claim instead of stranding active counts or reservations; a
+client that closes after receiving the provider's terminal records the
+completed outcome and settlement; public model and comparison validators change
+when provenance or benchmark visibility changes; mapped IPv4 loopback browser
+auth works on dual-stack listeners; catalog freshness fails closed on a
+regressed clock; Markdown cannot link or embed off-origin through backslashes;
+and embedded serving refuses the same deployment and capacity configurations
+as the production factory.
+
+Exit conditions: all seven findings F29–F35 have passing path-level
+regressions; coordinator publication/terminal ownership, public validators,
+web-auth ingress, catalog freshness, Markdown destination policy, and embedded
+serve validation are verified; full default and no-default gates, serial Rust
+tests, Ruff, Pyright, tooling pytest, release-doc validation, and
+`git diff --check` pass; planning records and citation guard are registered.
+
+Deferred work: any schema/index migration, runtime/transport-ceiling change,
+provider fan-in, shared capacity queue, capacity qualification rerun, or new
+HTTP status/route/protocol.
+
 ## 8. Cross-cutting requirements
 
 - **Storage and migration:** SQLite v1-v87 migrations remain immutable and
@@ -1809,6 +1860,7 @@ This roadmap closes only when:
 | public-production M027 — persistence, qualification, and guard corrective (cycle 1) | closed | [027](implementation/public-production/027-persistence-qualification-and-guard-corrective.md) | [027](closure/public-production/027-status.md) | hard M026; corrective over M020–M026 persistence, qualification, and guard surfaces |
 | public-production M028 — shared fairness, PostgreSQL contention, and lifecycle corrective (cycle 2) | closed | [028](implementation/public-production/028-shared-fairness-postgresql-contention-and-lifecycle-corrective.md) | [028](closure/public-production/028-status.md) | hard M027; corrective over M018–M027 shared-coordination, publication, finalization, generation-factory, and persistence surfaces |
 | public-production M029 — coordinator cancellation, billing ledger, and public-surface corrective (cycle 3) | closed | [029](implementation/public-production/029-coordinator-cancellation-billing-ledger-and-public-surface-corrective.md) | [029](closure/public-production/029-status.md) | hard M028; corrective over M015/M018–M028 coordinator publication/finalization, billing ledger, public statistics/directory, and ingress-auth surfaces |
+| public-production M030 — streaming handoff, public surface, freshness, and embedded serve corrective (cycle 4) | closed | [030](implementation/public-production/030-streaming-handoff-public-surface-freshness-and-embedded-serve-corrective.md) | [030](closure/public-production/030-status.md) | hard M029; corrective over M015/M018–M029 coordinator publication/finalization, public model page/comparison validators, web-auth ingress, catalog freshness, Markdown, and embedded serve surfaces |
 
 Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked after `routing-policy-capacity` M003 closed through `plans/closure/routing-policy-capacity/003-status.md`: the closed M003 cap interface is process-owned and differs from M017's planned shared PostgreSQL permit, node-lease fence, expiry, and cleanup contract, so M017's stop condition applies pending a revised plan or a separate shared-capacity decision.
 
@@ -1827,3 +1879,5 @@ Milestone 027 implementation and closure note (2026-12-25, baseline `856d6b48`):
 Milestone 028 implementation and closure note (2026-12-26, baseline `5d234a37`): `public-production` M028 is implemented and closed through `plans/closure/public-production/028-status.md`: shared multi-mode fairness certification is non-consuming, lease-fenced, snapshot-read, and never touches the legacy principal bucket; concurrent duplicate publication returns one `Published` plus one idempotent outcome through a bounded unique-conflict retry with one row per artifact; PostgreSQL sessions carry a five-second `lock_timeout` with `55P03`/`57014` classified as busy and the migration advisory lock temporarily unbounded with explicit restore and lease discard; both endpoint mappers route wrapped finalization database busy to the overload response; the generation factory's wire-preference swap is RAII-safe on drop, panic, and cancellation; leader, raw-body, and quota guard drops use captured runtime handles; reconciliation classification executes one snapshot read; and zero-capacity PostgreSQL pools are rejected as configuration. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, Ruff, Pyright, tooling pytest, release-document validation, and `git diff --check` pass; focused live PostgreSQL checks ran on a disposable local PostgreSQL 17.12 instance. No schema, migration, checksum, configuration leaf, route, protocol, dependency, runtime, transport ceiling, provider, capacity-claim, historical closure/evidence, or `scripts/qualification_sbc.py` change landed; M009/M020–M027 closures remain immutable, and the roadmap remains closed.
 
 Milestone 029 implementation and closure note (2026-12-26, baseline `bfd61a78`): `public-production` M029 is implemented and closed through `plans/closure/public-production/029-status.md`: a published attempt dropped between durable publication and terminal handoff retains an interrupted request command that releases its selection claim and converges the request, attempt, reservation, and active count; an expired active reservation split settles its usage instead of silently dropping it; rollup-backed public statistics count only completed and success statuses as successes; public directory and shell validators fold every rendered directory fact and operator asset digest, with the asset digest derived from SHA-256 over the full content; in-period plan adjustments expire with their period grant while off-period adjustments remain bucket credit; a rail-reference plan-grant replay is answered from the frozen posting before current plan terms are resolved; plan-period bounds require canonical calendar-valid UTC timestamps; and IPv4-mapped IPv6 addresses canonicalize to IPv4 for geography and trusted-proxy resolution. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, Ruff, Pyright, tooling pytest, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, protocol, dependency, runtime, transport ceiling, provider, capacity-claim, historical closure/evidence, or `scripts/qualification_sbc.py` change landed; M009/M020–M028 closures remain immutable, and the roadmap remains closed.
+
+Milestone 030 implementation and closure note (2026-12-26, baseline `3de741d8`): `public-production` M030 is implemented and closed through `plans/closure/public-production/030-status.md`: finite and streaming publication share one post-commit resume that converts the interrupted claim and restores the receipt flags without compensating a committed publication; `StreamingExecution::complete` stores a pending forwarded provider terminal before a non-delivered outcome so completion and settlement survive a downstream close; public model and comparison validators fold provenance class and benchmark hidden state and the presentation revision is recomputed; IPv4-mapped loopback peers canonicalize before the web-auth transport check; catalog freshness rejects a refresh timestamp later than `now`; Markdown refuses every slash/backslash two-separator protocol-relative destination; and `serve_listener_with_inference` validates deployment and capacity prerequisites before startup effects. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, Ruff, Pyright, tooling pytest, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, protocol, dependency, runtime, transport ceiling, provider, capacity-claim, historical closure/evidence, or `scripts/qualification_sbc.py` change landed; M009/M020–M029 closures remain immutable, and the roadmap remains closed.
