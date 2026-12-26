@@ -2311,6 +2311,68 @@ async fn stream_cancellation_after_start_finalizes_cancelled() {
 }
 
 #[tokio::test]
+async fn stream_cancellation_after_forwarded_terminal_preserves_completed_outcome() {
+    let server = StreamingProvider::start(vec![SseScript::sse(responses_completed_stream())]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiResponses],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-cancel-after-forwarded-terminal";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Responses, proxy_id))
+        .await
+        .expect("stream executes");
+    execution.mark_started();
+    // The terminal event is forwarded in this first chunk, but ownership is
+    // normally stored on the next poll. Close immediately afterward, as a
+    // downstream that saw the provider terminal does.
+    let first = execution
+        .next_chunk()
+        .await
+        .expect("the terminal chunk arrives")
+        .expect("the terminal chunk decodes");
+    assert!(!first.is_empty());
+    assert_eq!(execution.phase(), StreamPhase::TerminalEvidence);
+    let result = execution
+        .complete(DownstreamResult::Cancelled)
+        .await
+        .expect("cancelled completion converges");
+    assert!(result.progress.completed);
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_CLIENT_CANCELLED),
+        0,
+        "the forwarded provider terminal is not rewritten as client cancellation"
+    );
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_COMPLETED_CANONICAL),
+        1
+    );
+    let (status, input, output, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!((input, output), (Some(10), Some(4)));
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
+    assert_eq!(fixture.router.active_request_count("account-a"), 0);
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
 async fn stream_downstream_write_failure_after_handoff_never_retries() {
     let server = StreamingProvider::start(vec![SseScript::sse(upstream_success_stream(
         WireSurface::OpenaiChatCompletions,

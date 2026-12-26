@@ -473,16 +473,25 @@ impl StreamingCoordinator {
             let published_attempt = match self
                 .publication
                 .publish_attributed(claim, publication_input, attribution.clone())
-                .await?
+                .await
             {
-                PublicationOutcome::Published(value) => value,
-                PublicationOutcome::AlreadyPublished(_) => {
+                Ok(PublicationOutcome::Published(value)) => value,
+                Ok(PublicationOutcome::AlreadyPublished(_)) => {
                     return Err(StreamingCoordinatorError::Publication(
                         PublicationError::DuplicateConflict {
                             proxy_request_id: request.proxy_request_id,
                         },
                     ));
                 }
+                Err(PublicationError::PostCommit { interruption }) => match interruption.resume() {
+                    Ok(attempt) => Box::new(attempt),
+                    Err(interruption) => {
+                        return Err(StreamingCoordinatorError::Publication(
+                            PublicationError::PostCommit { interruption },
+                        ));
+                    }
+                },
+                Err(error) => return Err(StreamingCoordinatorError::Publication(error)),
             };
             let mut published =
                 PublishedAttemptGuard::new(self.finalization.clone(), *published_attempt);

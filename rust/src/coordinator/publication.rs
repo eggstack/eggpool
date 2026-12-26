@@ -289,6 +289,46 @@ pub struct PostCommitInterruption {
     pub reason: String,
 }
 
+impl PostCommitInterruption {
+    /// Resume an interrupted local handoff after the durable transaction
+    /// committed. The claim remains owned by the returned attempt; a
+    /// conversion failure returns the same interruption with its diagnostic
+    /// extended so the caller can surface it or compensate explicitly.
+    pub(crate) fn resume(self) -> Result<PublishedAttempt, Box<Self>> {
+        let Self {
+            identity,
+            receipt,
+            claim,
+            reason,
+        } = self;
+        match claim.convert_claim_after_durable_publication() {
+            Ok(ClaimTransition::Converted | ClaimTransition::AlreadyTransitioned) => {
+                Ok(PublishedAttempt {
+                    identity,
+                    receipt: RuntimePublicationReceipt {
+                        pending_load_converted: true,
+                        quota_reservation_added: true,
+                        ..receipt
+                    },
+                    claim,
+                })
+            }
+            Err(convert_error) => Err(Box::new(Self {
+                identity,
+                receipt,
+                claim,
+                reason: format!("{reason}; {convert_error}"),
+            })),
+            Ok(ClaimTransition::Released | ClaimTransition::RolledBack) => Err(Box::new(Self {
+                identity,
+                receipt,
+                claim,
+                reason: format!("{reason}; claim was not pending at conversion"),
+            })),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PublishedAttempt {
     pub identity: FinalizationIdentity,

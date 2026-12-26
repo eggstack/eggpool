@@ -360,8 +360,19 @@ async fn schema54_seed_hydrates_catalog_and_durable_freshness() {
             .source,
         "durable"
     );
-    assert!(cache.account_model_is_fresh("account-a", 1, 1_000_000_000));
+    let last_refresh = cache
+        .freshness("account-a")
+        .expect("durable freshness")
+        .last_successful_refresh_at;
+    assert!(cache.account_model_is_fresh("account-a", 1, last_refresh));
+    assert!(cache.account_model_is_fresh("account-a", 0, last_refresh));
+    assert!(cache.account_model_is_fresh("account-a", 1, last_refresh + 1));
+    assert!(!cache.account_model_is_fresh("account-a", 1, last_refresh + 2));
     assert!(!cache.account_model_is_fresh("account-a", 1, 2_000_000_000));
+    assert!(
+        !cache.account_model_is_fresh("account-a", i64::MAX, last_refresh - 1),
+        "a timestamp before the last refresh is not fresh even with an unbounded TTL"
+    );
     assert!(
         cache
             .get_provider_capabilities("shared-model", "provider-a")

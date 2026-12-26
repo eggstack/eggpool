@@ -95,6 +95,23 @@ def test_the_public_presentation_revision_tracks_its_renderers() -> None:
     )
 
 
+def test_public_page_validators_fold_provenance_and_hidden_benchmark_state() -> None:
+    """Model provenance and benchmark visibility changes invalidate validators."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    model = _function_body(surface, "stamp_model", SURFACE)
+    assert '"fact.class"' in model and "fact.class.label()" in model, (
+        "the model validator must fold the rendered fact class"
+    )
+    comparison = _function_body(surface, "stamp_comparison", SURFACE)
+    assert '"fact.label"' in comparison, (
+        "the comparison validator must fold the rendered fact label"
+    )
+    benchmarks = _function_body(surface, "stamp_benchmarks", SURFACE)
+    assert (
+        '"benchmark.sources_hidden"' in benchmarks and "sources_hidden" in benchmarks
+    ), "the benchmark validator must fold hidden-source state even without rows"
+
+
 def test_public_page_validators_fold_every_rendered_directory_field_and_asset() -> None:
     """Directory facts and operator assets stay folded into their validators."""
     surface = SURFACE.read_text(encoding="utf-8")

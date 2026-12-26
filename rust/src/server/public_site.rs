@@ -440,7 +440,7 @@ pub(in crate::server) async fn site_model(
     stamp_published_figures(stats.as_deref(), &mut validator);
     published.stamp_model(
         &model_id,
-        benchmark_rows(benchmark_group(&benchmarks, &model_id)),
+        benchmark_group(&benchmarks, &model_id),
         &mut validator,
     );
     conditional_public_html_response(
@@ -935,21 +935,22 @@ impl PublishedModels {
         }
     }
 
-    /// Fold one model page's facts and its benchmark rows.
+    /// Fold one model page's facts and its benchmark group.
     fn stamp_model(
         &self,
         model_id: &str,
-        benchmarks: &[crate::public_stats::PublicBenchmark],
+        group: Option<&crate::public_stats::PublicModelBenchmarks>,
         validator: &mut PageValidator,
     ) {
         validator.value("model.model_id", model_id);
-        for fact in &self.model_facts(model_id, benchmarks) {
+        for fact in &self.model_facts(model_id, benchmark_rows(group)) {
             validator.value("fact.key", fact.key);
             validator.value("fact.label", fact.label);
+            validator.value("fact.class", fact.class.label());
             validator.value("fact.value", &fact.value);
             validator.flag("fact.known", fact.known);
         }
-        stamp_benchmarks(benchmarks, validator);
+        stamp_benchmarks(group, validator);
     }
 
     /// Fold the pair a comparison renders, with each side's own rows.
@@ -965,13 +966,14 @@ impl PublishedModels {
             let group = benchmark_group(benchmarks, model_id);
             for fact in &self.model_facts(model_id, benchmark_rows(group)) {
                 validator.value("fact.key", fact.key);
+                validator.value("fact.label", fact.label);
                 validator.value("fact.value", &fact.value);
                 validator.flag("fact.known", fact.known);
             }
         }
         for group in benchmarks {
             validator.value("comparison.group", &group.model_id);
-            stamp_benchmarks(&group.benchmarks, validator);
+            stamp_benchmarks(Some(group), validator);
         }
     }
 }
@@ -1024,9 +1026,19 @@ fn stamp_published_figures(
     }
 }
 
-/// Fold one model's third-party benchmark rows into a validator.
-fn stamp_benchmarks(rows: &[crate::public_stats::PublicBenchmark], validator: &mut PageValidator) {
-    for row in rows {
+/// Fold one model's benchmark visibility state and raw rows into a validator.
+fn stamp_benchmarks(
+    group: Option<&crate::public_stats::PublicModelBenchmarks>,
+    validator: &mut PageValidator,
+) {
+    validator.flag(
+        "benchmark.sources_hidden",
+        group.is_some_and(|group| group.sources_hidden),
+    );
+    let Some(group) = group else {
+        return;
+    };
+    for row in &group.benchmarks {
         validator.value("benchmark.name", &row.name);
         validator.value("benchmark.score", &row.score.to_bits().to_string());
         validator.value("benchmark.source", &row.source);

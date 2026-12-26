@@ -111,7 +111,7 @@ fn public_config() -> Config {
 }
 
 /// An inference state whose catalog holds the two static models.
-fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> {
+fn build_inference_state(database: &Database, config: &Config) -> InferenceState {
     let registry = AccountRegistry::from_config(
         config,
         &[Account {
@@ -168,7 +168,7 @@ fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> 
         supervisor,
         retry_policy,
     );
-    Arc::new(InferenceState::from_parts(
+    InferenceState::from_parts(
         finite,
         streaming,
         config
@@ -178,12 +178,35 @@ fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> 
         BTreeSet::from([PROVIDER.to_owned()]),
         10 * 1024 * 1024,
         router,
+    )
+}
+
+fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> {
+    Arc::new(build_inference_state(database, config))
+}
+
+fn policy_inference_state(database: &Database, config: &Config) -> Arc<InferenceState> {
+    Arc::new(build_inference_state(database, config).with_routing_policy(
+        eggpool::routing_policy::RoutingPolicyService::new(database.clone()),
     ))
 }
 
 /// Build the application state around a generation carrying the branding.
 async fn app_state(config: Config, database: Database) -> AppState {
     let inference = inference_state(&database, &config);
+    app_state_with_inference(config, database, inference).await
+}
+
+async fn app_state_with_routing_policy(config: Config, database: Database) -> AppState {
+    let inference = policy_inference_state(&database, &config);
+    app_state_with_inference(config, database, inference).await
+}
+
+async fn app_state_with_inference(
+    config: Config,
+    database: Database,
+    inference: Arc<InferenceState>,
+) -> AppState {
     let branding = eggpool::public_site::resolve(&config, config.deployment_profile())
         .expect("branding resolves");
     let clients = ProviderClientPool::from_config(&config).expect("client pool");
@@ -322,6 +345,18 @@ fn fact_value<'a>(body: &'a str, label: &str) -> &'a str {
         .split("</td>")
         .next()
         .unwrap_or_else(|| panic!("the {label} fact value ends"))
+}
+
+/// The complete table row of one fact, including its kind cell.
+fn fact_row<'a>(body: &'a str, label: &str) -> &'a str {
+    let marker = format!("<tr><th scope=\"row\">{label}</th>");
+    let start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the {label} fact row is rendered"));
+    body[start..]
+        .split("</tr>")
+        .next()
+        .unwrap_or_else(|| panic!("the {label} fact row ends"))
 }
 
 #[tokio::test]
@@ -1097,6 +1132,121 @@ async fn a_tariff_change_changes_the_model_page_validator() {
         !body.is_empty(),
         "the page still renders its facts after the edit"
     );
+}
+
+#[tokio::test]
+async fn same_value_operator_metadata_override_changes_the_model_validator() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state_with_routing_policy(public_config(), database.clone()).await);
+
+    let (status, headers, body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{body}");
+    let before = validator_of(&headers);
+    let name_before = fact_row(&body, "Name");
+    assert!(name_before.contains("<td>model-a</td>"), "{name_before}");
+    assert!(
+        name_before.contains("The upstream catalog"),
+        "the catalog value starts in the upstream-catalog class: {name_before}"
+    );
+    assert!(
+        !name_before.contains("The operator&#x27;s declaration"),
+        "{name_before}"
+    );
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO model_metadata_override(model_id, provider_id, display_name) \
+                 VALUES (?1, NULL, ?2)",
+                params![MODEL_A, MODEL_A],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the operator metadata override inserts");
+
+    let (status, headers, body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{body}");
+    let after = validator_of(&headers);
+    assert_ne!(
+        before, after,
+        "a provenance-only override changes the model-page validator"
+    );
+    let name_after = fact_row(&body, "Name");
+    assert!(name_after.contains("<td>model-a</td>"), "{name_after}");
+    assert!(
+        name_after.contains("The operator&#x27;s declaration"),
+        "the same value now declares operator provenance: {name_after}"
+    );
+    let (status, _conditional, _not_modified) =
+        send(&app, "/site/models/model-a", Some(&before)).await;
+    assert_eq!(status, 200, "the old validator is not reused");
+}
+
+#[tokio::test]
+async fn hiding_benchmark_sources_without_rows_changes_model_and_comparison_validators() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    for model_id in [MODEL_A, MODEL_B] {
+        public_offering::add_model(&database, "operator", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    let app = build_router(app_state(public_config(), database.clone()).await);
+
+    let (status, model_headers, model_body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{model_body}");
+    let model_before = validator_of(&model_headers);
+    assert!(
+        model_body.contains("No third-party benchmark score is published for this model."),
+        "{model_body}"
+    );
+    let (status, comparison_headers, comparison_body) =
+        send(&app, "/site/models/compare", None).await;
+    assert_eq!(status, 200, "{comparison_body}");
+    let comparison_before = validator_of(&comparison_headers);
+    assert!(
+        comparison_body
+            .contains("No third-party benchmark score is published for the compared models."),
+        "{comparison_body}"
+    );
+
+    hide_benchmark_sources(&database, MODEL_A).await;
+
+    let (status, model_headers, model_body) = send(&app, "/site/models/model-a", None).await;
+    assert_eq!(status, 200, "{model_body}");
+    let model_after = validator_of(&model_headers);
+    assert_ne!(
+        model_before, model_after,
+        "a row-less hidden benchmark group changes the model-page validator"
+    );
+    assert!(
+        model_body.contains("Benchmark sources are hidden by the operator."),
+        "{model_body}"
+    );
+    let (status, _conditional, _not_modified) =
+        send(&app, "/site/models/model-a", Some(&model_before)).await;
+    assert_eq!(status, 200, "the old model validator is not reused");
+
+    let (status, comparison_headers, comparison_body) =
+        send(&app, "/site/models/compare", None).await;
+    assert_eq!(status, 200, "{comparison_body}");
+    let comparison_after = validator_of(&comparison_headers);
+    assert_ne!(
+        comparison_before, comparison_after,
+        "a row-less hidden benchmark group changes the comparison validator"
+    );
+    assert!(
+        comparison_body.contains("Benchmark sources are hidden by the operator for model-a."),
+        "{comparison_body}"
+    );
+    let (status, _conditional, _not_modified) =
+        send(&app, "/site/models/compare", Some(&comparison_before)).await;
+    assert_eq!(status, 200, "the old comparison validator is not reused");
 }
 
 #[tokio::test]

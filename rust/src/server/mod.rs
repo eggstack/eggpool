@@ -1524,16 +1524,21 @@ pub async fn serve_listener_with_inference(
     listener: TcpListener,
 ) -> Result<(), ServerError> {
     validate_server_key(&config)?;
+    // The explicit-inference path is a compatibility serve path, but it must
+    // still refuse the same deployment and capacity configurations the
+    // generation factory refuses before any database or task effect.
+    config
+        .deployment
+        .resolve(&config)
+        .map_err(|error| ServerError::Generation(GenerationBuildError::Config(error)))?;
+    config
+        .capacity()
+        .map_err(|error| ServerError::Generation(GenerationBuildError::Config(error)))?;
     // A paid generation must be able to deliver: every settlement it wrote
     // would otherwise be permanently pending. The factory path already fails
     // closed, so this compatibility path must not publish a degraded
     // generation.
     if config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid {
-        config.deployment.resolve(&config).map_err(|error| {
-            ServerError::Generation(GenerationBuildError::Compilation {
-                detail: error.to_string(),
-            })
-        })?;
         crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
             .map_err(|_| ServerError::Generation(GenerationBuildError::BillingDeliveryClient))?;
     }
@@ -2453,6 +2458,48 @@ mod tests {
             .expect("serve_listener_with_inference leaves no listener bound");
         drop(rebound);
         assert_version_ahead_is_only_persisted_effect(&inference_path).await;
+    }
+
+    #[tokio::test]
+    async fn embedded_serve_refuses_deployment_and_capacity_prerequisites_before_starting() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for (name, profile, capacity) in [
+            (
+                "deployment",
+                crate::deployment::DeploymentProfile::PublicInvited.as_str(),
+                "inherit",
+            ),
+            ("capacity", "local", "public"),
+        ] {
+            let path = directory.path().join(format!("{name}.sqlite3"));
+            let database = startup_test_database(&path).await;
+            let mut config = startup_test_config(&path);
+            config.deployment.profile = profile.to_owned();
+            config.deployment.capacity = capacity.to_owned();
+            let (client_pool, inference) = empty_startup_inference(&database, &config);
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("inference listener binds");
+            let address = listener.local_addr().expect("inference listener address");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                serve_listener_with_inference(config, database, client_pool, inference, listener),
+            )
+            .await
+            .expect("inference startup returns");
+            let error = result.expect_err("invalid deployment or capacity fails closed");
+            assert!(
+                matches!(
+                    error,
+                    ServerError::Generation(GenerationBuildError::Config(_))
+                ),
+                "{name}: {error:?}"
+            );
+            let rebound = TcpListener::bind(address)
+                .await
+                .expect("failed startup leaves the listener unserved");
+            drop(rebound);
+        }
     }
 
     async fn assert_fresh_database_migrated(path: &std::path::Path) {
