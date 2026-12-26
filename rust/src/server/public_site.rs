@@ -927,7 +927,10 @@ impl PublishedModels {
         for model_id in &self.published_model_ids {
             let line = self.fact_line(model_id);
             validator.value("directory.model_id", &line.model_id);
+            validator.value("directory.display_name", &line.display_name);
+            validator.value("directory.author", &line.author);
             validator.value("directory.context", &line.context);
+            validator.value("directory.output", &line.output);
             validator.value("directory.price", &line.price);
         }
     }
@@ -1613,6 +1616,18 @@ impl SiteContent {
     fn stamp_shell(&self, registration_available: bool, validator: &mut PageValidator) {
         validator.optional("origin", self.origin.as_deref());
         validator.flag("registration", registration_available);
+        // The shell renders the snapshot's logo and favicon URLs by digest, so
+        // the digest, media type, and absence of each slot are page inputs too.
+        validator.flag("snapshot.logo.present", self.snapshot.logo.is_some());
+        if let Some(asset) = self.snapshot.logo.as_ref() {
+            validator.value("snapshot.logo.digest", &asset.digest);
+            validator.value("snapshot.logo.media_type", asset.media_type);
+        }
+        validator.flag("snapshot.favicon.present", self.snapshot.favicon.is_some());
+        if let Some(asset) = self.snapshot.favicon.as_ref() {
+            validator.value("snapshot.favicon.digest", &asset.digest);
+            validator.value("snapshot.favicon.media_type", asset.media_type);
+        }
         let branding = &self.branding;
         for (label, value) in [
             ("brand_name", branding.brand_name.as_str()),

@@ -968,6 +968,77 @@ async fn an_offering_change_changes_the_directory_validator() {
 }
 
 #[tokio::test]
+async fn directory_validator_tracks_display_name_author_and_limits_edits() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    let app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, headers, body) = send(&app, "/site/models", None).await;
+    assert_eq!(status, 200, "{body}");
+    let base = validator_of(&headers);
+    let (status, _conditional, not_modified) = send(&app, "/site/models", Some(&base)).await;
+    assert_eq!(status, 304, "{not_modified}");
+    assert_eq!(not_modified, "", "a 304 carries no body");
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE models SET display_name = 'Renamed directory model' WHERE model_id = ?1",
+                [MODEL_A],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the catalog display name updates");
+    let (status, headers, body) = send(&app, "/site/models", None).await;
+    assert_eq!(status, 200, "{body}");
+    let renamed = validator_of(&headers);
+    assert_ne!(
+        base, renamed,
+        "a display-name edit changes the directory validator"
+    );
+    assert!(body.contains("Renamed directory model"), "{body}");
+    let (status, _headers, _body) = send(&app, "/site/models", Some(&base)).await;
+    assert_eq!(status, 200, "the old validator is not reused");
+
+    let mut authored = public_config();
+    authored
+        .public_stats
+        .model_authors
+        .insert(MODEL_A.to_owned(), "Author Studio".to_owned());
+    let authored_app = build_router(app_state(authored, database.clone()).await);
+    let (status, headers, body) = send(&authored_app, "/site/models", None).await;
+    assert_eq!(status, 200, "{body}");
+    let author_validator = validator_of(&headers);
+    assert_ne!(
+        renamed, author_validator,
+        "an author map edit changes the directory validator"
+    );
+    assert!(body.contains("Author Studio"), "{body}");
+
+    let mut relimited = public_config();
+    relimited
+        .providers
+        .get_mut(PROVIDER)
+        .expect("provider exists")
+        .static_models
+        .iter_mut()
+        .find(|model| model.id == MODEL_A)
+        .expect("model exists")
+        .max_context_tokens = Some(2_000_000);
+    let relimited_app = build_router(app_state(relimited, database).await);
+    let (status, headers, _body) = send(&relimited_app, "/site/models", None).await;
+    assert_eq!(status, 200);
+    assert_ne!(
+        renamed,
+        validator_of(&headers),
+        "a limits edit changes the directory validator"
+    );
+}
+
+#[tokio::test]
 async fn a_catalog_change_changes_the_model_page_validator() {
     let (_directory, database) = database().await;
     insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;

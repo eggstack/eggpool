@@ -278,13 +278,15 @@ is unpriced, and a priced row is priced.
 Inside the existing finalization closure, after the terminal transition that
 this attempt owns and before the budget folds, `settle_usage` captures one
 shared database UTC bound and selects exactly one split for the request that is
-active and unexpired, including its stored `spend_order`. It applies that
+still active, including its stored `spend_order`. The admission TTL only
+removes an expired split from active holds; a late settlement or recovery
+still debits usage against the active split. The function applies that
 admission-time order when debiting the buckets; it does not re-read the member
-preference. Split selection, ledger postings, and the guarded `active` plus
-unexpired-to-`settled` update share one transaction. The update must affect
+preference. Split selection, ledger postings, and the guarded
+`active`-to-`settled` update share one transaction. The update must affect
 exactly one row; if its guard conflicts, the transaction rolls back every
-posting. A missing/unknown, released, settled, or expired split returns no
-usage outcome and creates no ledger posting. Plan-first consumes plan allowance
+posting. A missing/unknown, released, or settled split returns no usage outcome
+and creates no ledger posting. Plan-first consumes plan allowance
 before any permitted prepaid draw; prepaid-first consumes prepaid before
 falling back to plan allowance. Each bucket posts at most one `usage` row,
 sourced by the settlement id when a settlement exists and otherwise by the
@@ -308,9 +310,21 @@ to draw from.
 
 `commercial_plans.grant_microdollars` is the absolute dollar quota and
 `grant_multiplier_bps` is only a way to express it, so opening a period resolves
-one integer grant and freezes it. A grant above the plan's stored value or a
-multiplier with no price is refused before any row is written, and one plan
-period grant is bounded to 100,000 dollars.
+one integer grant and freezes it into the period row and its grant posting. A
+grant above the plan's stored value or a multiplier with no price is refused
+before any row is written, and one plan period grant is bounded to 100,000
+dollars. Period bounds are canonical UTC `YYYY-MM-DD HH:MM:SS` calendar
+timestamps, so SQL text comparison against `datetime('now')` always matches the
+real timeline.
+
+A rail-reference replay is answered from the frozen grant posting before the
+current plan row is read, so editing the plan after the sale never turns a
+confirmed payment into a conflict. The payment boundary still compares the rail
+amount with the frozen period price.
+
+A plan-allowance adjustment posted while an open unexpired period exists is
+tagged with that period and counts in expiry accounting; an adjustment outside
+a period remains untagged bucket credit.
 
 The plan-period rail-reference replay key is scoped by account, and the
 ledger source key is account-scoped as well. Within one account, a repeated
@@ -320,9 +334,12 @@ independent, and a plan grant and top-up are separate purposes in one account.
 
 The leased `billing_delivery` loop also expires due periods: for each open
 period whose end has passed it posts `-min(remaining allowance, bucket balance)`
-as an `expiry` posting and marks the period `expired`. Expiry therefore cannot
-go negative and never touches prepaid, and rollover is zero by default - the cap
-column exists for a later milestone, not as a silent carry-over.
+as an `expiry` posting and marks the period `expired`. The remaining allowance
+accounts for usage and in-period plan adjustments tagged with the period, so a
+positive in-period adjustment is forfeited with the period grant instead of
+surviving as unspendable balance. Expiry therefore cannot go negative and never
+touches prepaid, and rollover is zero by default - the cap column exists for a
+later milestone, not as a silent carry-over.
 
 ## The operator payment boundary
 

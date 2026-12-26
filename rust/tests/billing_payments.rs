@@ -371,6 +371,80 @@ async fn a_plan_grant_opens_the_rail_period_and_posts_the_frozen_quota() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_plan_grant_replay_uses_the_frozen_posting_after_plan_terms_change() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let ceiling = config().max_amount_microdollars;
+    let payload = |amount: i64| payments::CreditGrantPayload {
+        reference: "rail-plan-replay".to_owned(),
+        account_id: "user-1".to_owned(),
+        amount_microdollars: amount,
+        purpose: "plan".to_owned(),
+        plan_id: Some("plan-1".to_owned()),
+        period_start: Some("2026-01-01 00:00:00".to_owned()),
+        period_end: Some("2026-02-01 00:00:00".to_owned()),
+    };
+
+    let applied = payments::apply_credit_grant(&database, payload(20_000_000), ceiling)
+        .await
+        .expect("the plan confirmation applies");
+    assert!(matches!(
+        applied,
+        payments::GrantOutcome::Applied {
+            credited_microdollars: 40_000_000,
+            period_id: Some(_),
+        }
+    ));
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE commercial_plans
+                 SET price_microdollars = 30000000, grant_microdollars = 60000000
+                 WHERE id = 'plan-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("plan terms change after the sale");
+
+    let replayed = payments::apply_credit_grant(&database, payload(20_000_000), ceiling)
+        .await
+        .expect("a replay answers from the frozen period");
+    assert_eq!(replayed, payments::GrantOutcome::Replayed);
+    let balance = ledger::member_balance(&database, "user-1")
+        .await
+        .expect("balance reads");
+    assert_eq!(
+        balance.plan_microdollars, 40_000_000,
+        "changed plan terms never reprice a frozen grant"
+    );
+
+    let conflict = payments::apply_credit_grant(&database, payload(30_000_000), ceiling).await;
+    assert!(
+        matches!(conflict, Err(BillingError::GrantConflict)),
+        "a changed rail amount still conflicts with the frozen period price"
+    );
+    let postings: (i64, i64) = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0)
+                 FROM billing_ledger_postings
+                 WHERE account_id = 'user-1' AND source_kind = 'payment'
+                   AND source_id = 'rail-plan-replay'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .expect("grant posting snapshot reads");
+    assert_eq!(postings, (1, 40_000_000));
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn prepaid_first_preference_requires_acknowledgement_and_a_bounded_duration() {
     let directory = tempdir().expect("temporary directory");
     let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;

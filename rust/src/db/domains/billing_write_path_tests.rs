@@ -977,7 +977,7 @@ mod write_path_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn settlement_ignores_missing_released_settled_and_expired_splits() {
+    async fn settlement_ignores_missing_released_and_settled_splits_and_settles_expired_ones() {
         let (_directory, database) = migrated_database().await;
         seed_member_and_plan(&database).await;
         ledger::open_plan_period(
@@ -1079,25 +1079,60 @@ mod write_path_tests {
             "settled, released, and expired splits do not hold funds"
         );
 
-        for request_id in [42_i64, 43, 44] {
-            let outcome = database
-                .sql_transaction_by_name("billing_ledger.settle_usage", move |connection| {
-                    ledger::settle_usage(
-                        connection,
-                        request_id,
-                        "user-1",
-                        1_000_000,
-                        "request",
-                        "m015-non-active",
-                    )
-                })
-                .await
-                .expect("non-active or missing split settlement is a no-op");
-            assert_eq!(
-                outcome, None,
-                "request {request_id} has no settleable split"
-            );
-        }
+        let released = database
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
+                ledger::settle_usage(
+                    connection,
+                    42,
+                    "user-1",
+                    1_000_000,
+                    "request",
+                    "m015-non-active",
+                )
+            })
+            .await
+            .expect("released split settlement is a no-op");
+        assert_eq!(released, None, "a released split has no settleable funds");
+
+        let missing = database
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
+                ledger::settle_usage(
+                    connection,
+                    44,
+                    "user-1",
+                    1_000_000,
+                    "request",
+                    "m015-non-active",
+                )
+            })
+            .await
+            .expect("missing split settlement is a no-op");
+        assert_eq!(missing, None, "request 44 has no settlement row");
+
+        let expired = database
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
+                ledger::settle_usage(
+                    connection,
+                    43,
+                    "user-1",
+                    1_000_000,
+                    "request",
+                    "m015-non-active",
+                )
+            })
+            .await
+            .expect("expired active split settles")
+            .expect("an expired active split still returns a settlement");
+        assert_eq!(
+            (
+                expired.plan_microdollars,
+                expired.prepaid_microdollars,
+                expired.shortfall_microdollars,
+                expired.posted
+            ),
+            (1_000_000, 0, 0, true),
+            "the admission TTL does not forfeit the request's usage"
+        );
 
         let rows = database
             .sql_call(|connection| {
@@ -1129,12 +1164,130 @@ mod write_path_tests {
             .expect("split states and postings read");
         assert_eq!(
             rows,
-            ("settled".into(), "released".into(), "active".into(), 1)
+            ("settled".into(), "released".into(), "settled".into(), 2)
         );
         let balance = ledger::member_balance(&database, "user-1")
             .await
             .expect("balance reads");
-        assert_eq!(balance.plan_microdollars, 39_000_000);
+        assert_eq!(balance.plan_microdollars, 38_000_000);
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn in_period_plan_adjustments_are_forfeited_with_the_period_grant() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        ledger::open_plan_period(
+            &database,
+            ledger::PlanGrantRequest {
+                account_id: "user-1",
+                plan_id: "plan-1",
+                actor: "admin-1",
+                period_start: "2020-01-01 00:00:00",
+                period_end: "2999-01-01 00:00:00",
+                rail_reference: None,
+            },
+        )
+        .await
+        .expect("plan period opens");
+
+        ledger::apply_adjustment(
+            &database,
+            "user-1",
+            ledger::Bucket::PlanAllowance,
+            3_000_000,
+            "admin-1",
+            "in-period credit",
+        )
+        .await
+        .expect("in-period plan adjustment posts");
+        let tagged: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COALESCE(period_id, '') FROM billing_ledger_postings
+                     WHERE account_id = 'user-1' AND source_kind = 'adjustment'
+                       AND bucket = 'plan_allowance' AND kind = 'adjustment'",
+                    params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("in-period posting period reads");
+        assert!(
+            !tagged.is_empty(),
+            "an in-period plan adjustment belongs to the open period"
+        );
+
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "UPDATE billing_plan_periods SET period_end = datetime('now', '-1 minute')",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("period is made due");
+        ledger::apply_adjustment(
+            &database,
+            "user-1",
+            ledger::Bucket::PlanAllowance,
+            2_000_000,
+            "admin-1",
+            "off-period credit",
+        )
+        .await
+        .expect("off-period plan adjustment posts");
+        let untagged: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COALESCE(period_id, '') FROM billing_ledger_postings
+                     WHERE account_id = 'user-1' AND source_kind = 'adjustment'
+                       AND bucket = 'plan_allowance' AND kind = 'adjustment'
+                     ORDER BY posting_id DESC LIMIT 1",
+                    params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("off-period posting period reads");
+        assert!(
+            untagged.is_empty(),
+            "an adjustment outside an open unexpired period stays untagged"
+        );
+
+        assert_eq!(
+            ledger::expire_due_periods(&database, 10)
+                .await
+                .expect("expiry runs"),
+            1,
+        );
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(
+            balance.plan_microdollars, 2_000_000,
+            "the in-period adjustment is forfeited with the grant while off-period credit remains"
+        );
+        let expiry_postings: i64 = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_ledger_postings
+                     WHERE account_id = 'user-1' AND kind = 'expiry'",
+                    params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("expiry posting count reads");
+        assert_eq!(expiry_postings, 1);
+        let rows = ledger::reconciliation(&database)
+            .await
+            .expect("reconciliation reads");
+        assert!(
+            rows.iter().all(|row| row.delta_microdollars == 0),
+            "every cache value equals its posting sum: {rows:?}"
+        );
         let _ = database.close().await;
     }
 }

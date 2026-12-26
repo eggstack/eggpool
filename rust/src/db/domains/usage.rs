@@ -635,7 +635,7 @@ ORDER BY strftime('%Y-%m-%d %H:00:00', r.started_at), COUNT(*) DESC
 /// Public period totals over the aggregate store, with no provider dimension.
 pub(crate) const PUBLIC_PERIOD_ROLLUP_TOTALS_SQL: &str = r#"
 SELECT datetime(?2, 'unixepoch'), COALESCE(SUM(request_count), 0),
-  COALESCE(SUM(request_count), 0) - COALESCE(SUM(error_count), 0),
+  COALESCE(SUM(CASE WHEN status IN ('success', 'completed') THEN request_count ELSE 0 END), 0),
   COALESCE(SUM(error_count), 0), COALESCE(SUM(input_tokens), 0),
   COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
   COALESCE(SUM(cache_write_tokens), 0),

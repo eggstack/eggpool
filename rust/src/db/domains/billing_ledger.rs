@@ -416,16 +416,18 @@ pub(crate) fn settle_usage(
 ) -> Result<Option<UsageOutcome>, sql::Error> {
     let _ = lock_account(connection, account_id)?;
     let now = database_utc_now(connection)?.unix_seconds();
+    // Expiry only removes an active split from admission holds. A split whose
+    // admission TTL passed still belongs to its request, so its usage settles
+    // instead of disappearing when finalization or recovery arrives late.
     let split_query = format!(
         "SELECT account_id, plan_microdollars, prepaid_microdollars, period_id,
                 overflow_enabled, spend_order
          FROM billing_reservation_splits
-         WHERE request_id = ?1 AND state = 'active'
-           AND expires_at > datetime(?2, 'unixepoch'){}",
+         WHERE request_id = ?1 AND state = 'active'{}",
         connection.row_lock_clause()
     );
     let split: Option<(String, i64, i64, Option<String>, i64, String)> = connection
-        .query_row(&split_query, params![request_id, now], |row| {
+        .query_row(&split_query, params![request_id], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -519,8 +521,7 @@ pub(crate) fn settle_usage(
         "UPDATE billing_reservation_splits
          SET state = 'settled', settled_at = datetime(?3, 'unixepoch'),
              shortfall_microdollars = ?4
-         WHERE request_id = ?1 AND account_id = ?2 AND state = 'active'
-           AND expires_at > datetime(?3, 'unixepoch')",
+         WHERE request_id = ?1 AND account_id = ?2 AND state = 'active'",
         params![request_id, account_id, now, remaining],
     )?;
     if changed != 1 {
@@ -1002,11 +1003,58 @@ pub struct PlanGrantRequest<'a> {
 }
 
 fn valid_period(start: &str, end: &str) -> bool {
-    !start.trim().is_empty()
-        && start.len() <= 32
-        && !end.trim().is_empty()
-        && end.len() <= 32
-        && end > start
+    valid_timestamp(start) && valid_timestamp(end) && end > start
+}
+
+/// One canonical UTC timestamp in SQLite's `YYYY-MM-DD HH:MM:SS` form.
+///
+/// Period bounds are compared lexicographically by SQL, so every stored value
+/// must be the same fixed-width calendar shape. A looser check would let a
+/// malformed value sort outside the real timeline.
+fn valid_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<u32> {
+        let mut parsed = 0_u32;
+        for index in range {
+            let byte = bytes[index];
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            parsed = parsed * 10 + u32::from(byte - b'0');
+        }
+        Some(parsed)
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        number(0..4),
+        number(5..7),
+        number(8..10),
+        number(11..13),
+        number(14..16),
+        number(17..19),
+    ) else {
+        return false;
+    };
+    if year == 0 || month == 0 || month > 12 || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
 fn random_id() -> Result<String, BillingError> {
@@ -1018,8 +1066,11 @@ fn random_id() -> Result<String, BillingError> {
 /// Open one plan period and post its grant, or report the period that already
 /// holds the operator's reference.
 ///
-/// The amount is resolved once and frozen into the period row, so editing the
-/// plan afterwards never changes money already granted.
+/// The amount is resolved once and frozen into the period row and its grant
+/// posting, so editing the plan afterwards never changes money already
+/// granted. A rail reference that already posted is answered from that frozen
+/// posting before the current plan is read, so a replay still converges after
+/// the plan is edited or removed.
 pub async fn open_plan_period(
     database: &Database,
     request: PlanGrantRequest<'_>,
@@ -1054,6 +1105,30 @@ pub async fn open_plan_period(
             if !lock_account(connection, &account_id)? {
                 return Ok(Err(BillingError::UnknownAccountOrPlan));
             }
+            // The rail reference is the payment boundary's replay key. Once it
+            // posted, the frozen posting answers the replay even when the plan
+            // was edited or removed after the grant.
+            if let Some(reference) = rail_reference.as_deref() {
+                let existing_query = format!(
+                    "SELECT amount_microdollars, COALESCE(period_id, '')
+                     FROM billing_ledger_postings
+                     WHERE account_id = ?1 AND source_kind = 'payment' AND source_id = ?2
+                       AND bucket = 'plan_allowance' AND kind = 'grant'{}",
+                    connection.row_lock_clause()
+                );
+                let existing: Option<(i64, String)> = connection
+                    .query_row(&existing_query, params![account_id, reference], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()?;
+                if let Some((amount, period_id)) = existing {
+                    return Ok(Ok(PlanGrantOutcome {
+                        period_id,
+                        grant_microdollars: amount,
+                        replayed: true,
+                    }));
+                }
+            }
             let plan: Option<(i64, i64, Option<i64>)> = connection
                 .query_row(
                     "SELECT price_microdollars, grant_microdollars, grant_multiplier_bps
@@ -1069,30 +1144,6 @@ pub async fn open_plan_period(
                 Ok(grant) => grant,
                 Err(error) => return Ok(Err(error)),
             };
-            if let Some(reference) = rail_reference.as_deref() {
-                let existing_query = format!(
-                    "SELECT amount_microdollars, COALESCE(period_id, '')
-                     FROM billing_ledger_postings
-                     WHERE account_id = ?1 AND source_kind = 'payment' AND source_id = ?2
-                       AND bucket = 'plan_allowance' AND kind = 'grant'{}",
-                    connection.row_lock_clause()
-                );
-                let existing: Option<(i64, String)> = connection
-                    .query_row(&existing_query, params![account_id, reference], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .optional()?;
-                if let Some((amount, period_id)) = existing {
-                    if amount == grant {
-                        return Ok(Ok(PlanGrantOutcome {
-                            period_id,
-                            grant_microdollars: grant,
-                            replayed: true,
-                        }));
-                    }
-                    return Ok(Err(BillingError::GrantConflict));
-                }
-            }
             let open: Option<String> = connection
                 .query_row(
                     "SELECT period_id FROM billing_plan_periods
@@ -1140,14 +1191,11 @@ pub async fn open_plan_period(
                         )
                         .optional()?;
                     if let Some((amount, existing_period_id)) = replay {
-                        if amount == grant {
-                            return Ok(Ok(PlanGrantOutcome {
-                                period_id: existing_period_id,
-                                grant_microdollars: grant,
-                                replayed: true,
-                            }));
-                        }
-                        return Ok(Err(BillingError::GrantConflict));
+                        return Ok(Ok(PlanGrantOutcome {
+                            period_id: existing_period_id,
+                            grant_microdollars: amount,
+                            replayed: true,
+                        }));
                     }
                 }
                 return Ok(Err(BillingError::PeriodAlreadyOpen));
@@ -1210,6 +1258,23 @@ pub async fn apply_adjustment(
             if amount_microdollars < 0 && balance.saturating_add(amount_microdollars) < 0 {
                 return Ok(Err(BillingError::BalanceFloor));
             }
+            // An in-period plan adjustment belongs to the open period so the
+            // expiry pass accounts for it with the grant it modified. Outside
+            // an open unexpired period the adjustment stays untagged bucket
+            // credit.
+            let period_id: Option<String> = if matches!(bucket, Bucket::PlanAllowance) {
+                let query = format!(
+                    "SELECT period_id FROM billing_plan_periods
+                     WHERE account_id = ?1 AND state = 'open'
+                       AND period_end > datetime('now'){}",
+                    connection.row_lock_clause()
+                );
+                connection
+                    .query_row(&query, [&account_id], |row| row.get(0))
+                    .optional()?
+            } else {
+                None
+            };
             let source_id = match random_id() {
                 Ok(id) => id,
                 Err(error) => return Ok(Err(error)),
@@ -1223,7 +1288,7 @@ pub async fn apply_adjustment(
                 "adjustment",
                 &source_id,
                 None,
-                None,
+                period_id.as_deref(),
                 Some(&actor),
             )?;
             let note = if reason.is_empty() { source_id } else { reason };
@@ -1497,9 +1562,29 @@ mod tests {
 
     #[test]
     fn a_period_must_end_after_it_starts() {
-        assert!(valid_period("2026-12-01", "2027-01-01"));
-        assert!(!valid_period("2027-01-01", "2026-12-01"));
-        assert!(!valid_period("", "2027-01-01"));
-        assert!(!valid_period("2026-12-01", "2026-12-01"));
+        assert!(valid_period("2026-12-01 00:00:00", "2027-01-01 00:00:00"));
+        assert!(!valid_period("2027-01-01 00:00:00", "2026-12-01 00:00:00"));
+        assert!(!valid_period("", "2027-01-01 00:00:00"));
+        assert!(!valid_period("2026-12-01 00:00:00", "2026-12-01 00:00:00"));
+    }
+
+    #[test]
+    fn a_period_bound_is_a_canonical_calendar_timestamp() {
+        assert!(valid_timestamp("2024-02-29 23:59:59"));
+        assert!(valid_timestamp("2026-01-01 00:00:00"));
+        assert!(valid_timestamp("2999-12-31 23:59:59"));
+        assert!(!valid_timestamp("2026-02-29 00:00:00"));
+        assert!(!valid_timestamp("2026-13-01 00:00:00"));
+        assert!(!valid_timestamp("2026-00-01 00:00:00"));
+        assert!(!valid_timestamp("2026-04-31 00:00:00"));
+        assert!(!valid_timestamp("2026-01-01 24:00:00"));
+        assert!(!valid_timestamp("2026-01-01 00:60:00"));
+        assert!(!valid_timestamp("2026-01-01 00:00:60"));
+        assert!(!valid_timestamp("2026-01-01"));
+        assert!(!valid_timestamp("2026-01-01T00:00:00"));
+        assert!(!valid_timestamp("2026/01/01 00:00:00"));
+        assert!(!valid_timestamp("zzzz-01-01 00:00:00"));
+        assert!(!valid_timestamp("2026-01-01 00:00:00 "));
+        assert!(!valid_timestamp("0000-01-01 00:00:00"));
     }
 }

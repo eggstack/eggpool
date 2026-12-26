@@ -109,7 +109,7 @@ impl CountryIndex {
     }
 
     fn country_for(&self, address: IpAddr) -> Option<&'static str> {
-        let (ranges, value) = match address {
+        let (ranges, value) = match canonical_ip(address) {
             IpAddr::V4(address) => (&self.ipv4, u32::from(address) as u128),
             IpAddr::V6(address) => (&self.ipv6, u128::from(address)),
         };
@@ -126,6 +126,19 @@ impl CountryIndex {
             .ok()
             .and_then(|position| ranges.get(position))?;
         self.countries.get(range.country_index).copied()
+    }
+}
+
+/// Canonicalize an IPv4-mapped IPv6 address to its IPv4 form.
+///
+/// A mapped address names the same peer and belongs in the IPv4 tables, not
+/// the IPv6 table, which carries no `::ffff:` ranges.
+pub(crate) fn canonical_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map_or(IpAddr::V6(address), IpAddr::V4),
+        IpAddr::V4(address) => IpAddr::V4(address),
     }
 }
 
@@ -204,6 +217,22 @@ mod tests {
         assert_eq!(
             super::country_for("2001:4860:4860::8888".parse().unwrap()),
             Some("US")
+        );
+    }
+
+    #[test]
+    fn an_ipv4_mapped_address_uses_the_ipv4_table() {
+        assert_eq!(
+            super::country_for("::ffff:8.8.8.8".parse().unwrap()),
+            Some("US")
+        );
+        assert_eq!(
+            super::canonical_ip("::ffff:8.8.8.8".parse().unwrap()),
+            "8.8.8.8".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            super::canonical_ip("2001:4860:4860::8888".parse().unwrap()),
+            "2001:4860:4860::8888".parse::<std::net::IpAddr>().unwrap()
         );
     }
 
