@@ -961,6 +961,13 @@ impl PublishedModels {
         benchmarks: &[crate::public_stats::PublicModelBenchmarks],
         validator: &mut PageValidator,
     ) {
+        // Both selects render one option per published model in the operator's
+        // order, so membership or order changes must invalidate the page even
+        // when the selected pair is unchanged.
+        for model_id in &self.published_model_ids {
+            validator.value("comparison.option", model_id);
+            validator.value("comparison.option_value", &percent_encode(model_id));
+        }
         for model_id in [first, second] {
             validator.value("comparison.model_id", model_id);
             let group = benchmark_group(benchmarks, model_id);
@@ -5222,7 +5229,7 @@ fn insert_validator(headers: &mut HeaderMap, etag: HeaderValue) {
 /// strong one, and `*` matches whichever representation is current. Anything
 /// that is not one quoted tag is ignored rather than accepted, so a malformed
 /// header cannot force a stale `304`.
-fn if_none_match_matches(request: &HeaderMap, etag: &HeaderValue) -> bool {
+pub(in crate::server) fn if_none_match_matches(request: &HeaderMap, etag: &HeaderValue) -> bool {
     request
         .get_all(header::IF_NONE_MATCH)
         .iter()

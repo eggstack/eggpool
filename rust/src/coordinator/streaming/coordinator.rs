@@ -29,8 +29,8 @@ use super::{
     ActiveStream, AttemptStreamFacts, LastUpstream, OUTCOME_FIRST_BYTE_TIMEOUT,
     OUTCOME_RESPONSE_HEADER_TIMEOUT, PendingStreamFinalization, StreamClientHeaders,
     StreamDiagnostics, StreamDiagnosticsSnapshot, StreamPhase, StreamRequest, StreamTimeoutPolicy,
-    StreamingCoordinatorError, StreamingExecution, bounded_i64, bounded_request_id, bounded_usize,
-    cache_status, category_label, duration_i64, is_event_stream, protocol_for_surface,
+    StreamingCoordinatorError, StreamingExecution, apply_usage_fields, bounded_request_id,
+    bounded_usize, category_label, duration_i64, is_event_stream, protocol_for_surface,
     provider_error_signal,
 };
 use crate::coordinator::{
@@ -1632,43 +1632,12 @@ impl StreamingCoordinator {
         upstream_request_id: Option<String>,
     ) -> FinalizationData {
         let usage = usage.cloned().unwrap_or_default();
-        FinalizationData {
+        let mut data = FinalizationData {
             outcome: FinalizationOutcome::Completed,
             status_code: Some(status.as_u16()),
-            input_tokens: bounded_i64(usage.input_tokens),
-            output_tokens: bounded_i64(usage.output_tokens),
-            cache_read_tokens: bounded_i64(usage.cache_read_input_tokens),
-            cache_write_tokens: bounded_i64(
-                usage
-                    .cache_write_input_tokens
-                    .or(usage.cache_creation_input_tokens),
-            ),
-            reasoning_tokens: bounded_i64(usage.reasoning_tokens),
             // M6 CanonicalUsage carries no cost provenance; leave cost unset
             // rather than fabricating a zero estimate.
             cost_microdollars: 0,
-            cache_counter_status: Some(cache_status(usage.cache_counter_status).into()),
-            cached_input_tokens: usage
-                .cached_input_tokens
-                .map(|value| bounded_i64(Some(value))),
-            cache_read_input_tokens: usage
-                .cache_read_input_tokens
-                .map(|value| bounded_i64(Some(value))),
-            cache_creation_input_tokens: usage
-                .cache_creation_input_tokens
-                .map(|value| bounded_i64(Some(value))),
-            cache_write_input_tokens: usage
-                .cache_write_input_tokens
-                .or(usage.cache_creation_input_tokens)
-                .map(|value| bounded_i64(Some(value))),
-            input_tokens_reported: usage
-                .input_tokens_reported
-                .map(|value| bounded_i64(Some(value))),
-            output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
-            total_tokens_reported: usage
-                .accounting()
-                .total_tokens
-                .map(|value| bounded_i64(Some(value))),
             transcoded: identity.client_protocol != identity.upstream_protocol,
             upstream_protocol: Some(identity.upstream_protocol.clone()),
             latency_ms: duration_i64(total_elapsed),
@@ -1678,7 +1647,9 @@ impl StreamingCoordinator {
             upstream_request_id: bounded_request_id(upstream_request_id),
             release_reason: Some("completed".into()),
             ..FinalizationData::default()
-        }
+        };
+        apply_usage_fields(&mut data, &usage);
+        data
     }
 
     #[allow(clippy::too_many_arguments)]

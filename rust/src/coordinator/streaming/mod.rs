@@ -42,7 +42,7 @@ pub(crate) use execution::{
     PendingStreamFinalizationParts,
 };
 pub(crate) use terminal::{
-    bounded_i64, bounded_request_id, bounded_usize, cache_status, category_label, duration_i64,
+    apply_usage_fields, bounded_request_id, bounded_usize, category_label, duration_i64,
     is_event_stream, protocol_for_surface, provider_error_signal, store_eof,
     store_forwarded_terminal, store_idle_timeout, store_midstream_transport,
     store_translation_error,

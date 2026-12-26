@@ -22,7 +22,7 @@ use crate::coordinator::{
 
 use super::{
     OUTCOME_CLIENT_CANCELLED, StreamChunkError, StreamClientHeaders, StreamDiagnostics,
-    StreamPhase, bounded_i64, bounded_usize, cache_status, duration_i64, store_eof,
+    StreamPhase, apply_usage_fields, bounded_usize, duration_i64, store_eof,
     store_forwarded_terminal, store_idle_timeout, store_midstream_transport,
     store_translation_error,
 };
@@ -707,9 +707,7 @@ impl PendingStreamFinalizationParts {
         if !self.terminal_stored
             && let Some(usage) = self.midstream_usage()
         {
-            self.data.input_tokens = bounded_i64(usage.input_tokens);
-            self.data.output_tokens = bounded_i64(usage.output_tokens);
-            self.data.cache_counter_status = Some(cache_status(usage.cache_counter_status).into());
+            apply_usage_fields(&mut self.data, &usage);
         }
     }
 

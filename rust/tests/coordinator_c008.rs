@@ -210,6 +210,18 @@ fn usage_without_terminal() -> Vec<u8> {
     .into()
 }
 
+/// Payload + a usage chunk carrying cache, reasoning, and reported counters.
+fn usage_without_terminal_full() -> Vec<u8> {
+    concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,",
+        "\"completion_tokens\":40,\"total_tokens\":140,",
+        "\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":5},",
+        "\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n",
+    )
+    .into()
+}
+
 fn responses_completed_stream() -> Vec<u8> {
     concat!(
         "event: response.output_text.delta\n",
@@ -778,6 +790,63 @@ async fn db_request_row(
         })
         .await
         .expect("request row reads")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RequestUsageRow {
+    status: String,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    cache_counter_status: String,
+    cached_input_tokens: Option<i64>,
+    cache_read_input_tokens: Option<i64>,
+    cache_creation_input_tokens: Option<i64>,
+    cache_write_input_tokens: Option<i64>,
+    input_tokens_reported: Option<i64>,
+    output_tokens_reported: Option<i64>,
+    total_tokens_reported: Option<i64>,
+}
+
+async fn db_usage_row(database: &Database, proxy_request_id: &str) -> RequestUsageRow {
+    database
+        .call({
+            let proxy_request_id = proxy_request_id.to_owned();
+            move |connection| {
+                connection.query_row(
+                    "SELECT status, input_tokens, output_tokens, cache_read_tokens,
+                            cache_write_tokens, reasoning_tokens, cache_counter_status,
+                            cached_input_tokens, cache_read_input_tokens,
+                            cache_creation_input_tokens, cache_write_input_tokens,
+                            input_tokens_reported, output_tokens_reported,
+                            total_tokens_reported
+                     FROM requests WHERE proxy_request_id = ?1",
+                    [proxy_request_id],
+                    |row| {
+                        Ok(RequestUsageRow {
+                            status: row.get(0)?,
+                            input_tokens: row.get(1)?,
+                            output_tokens: row.get(2)?,
+                            cache_read_tokens: row.get(3)?,
+                            cache_write_tokens: row.get(4)?,
+                            reasoning_tokens: row.get(5)?,
+                            cache_counter_status: row.get(6)?,
+                            cached_input_tokens: row.get(7)?,
+                            cache_read_input_tokens: row.get(8)?,
+                            cache_creation_input_tokens: row.get(9)?,
+                            cache_write_input_tokens: row.get(10)?,
+                            input_tokens_reported: row.get(11)?,
+                            output_tokens_reported: row.get(12)?,
+                            total_tokens_reported: row.get(13)?,
+                        })
+                    },
+                )
+            }
+        })
+        .await
+        .expect("request usage row reads")
 }
 
 async fn count_rows(database: &Database) -> (i64, i64, i64) {
@@ -1461,6 +1530,76 @@ async fn stream_client_cancellation_after_usage_still_bills_observed_tokens() {
         (input_tokens, output_tokens),
         (Some(10), Some(4)),
         "a cancel after observed usage still records the billed tokens"
+    );
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
+    stalled.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn stream_client_cancellation_after_full_usage_records_every_observed_field() {
+    // The provider reports cache, reasoning, and reported counters, then stalls
+    // without a terminal. The cancel path must keep every observed usage fact,
+    // not only input/output tokens.
+    let stalled = StreamingProvider::start(vec![SseScript {
+        header_delay: Duration::ZERO,
+        extra_headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        framing: Framing::Raw,
+        chunks: vec![(Duration::ZERO, usage_without_terminal_full())],
+        finish: Finish::HoldOpen(Duration::from_secs(30)),
+    }]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: stalled.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-cancel-after-full-usage";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::ChatCompletions, proxy_id))
+        .await
+        .expect("stream executes");
+    execution.mark_started();
+    let forwarded = tokio::time::timeout(Duration::from_secs(5), execution.next_chunk())
+        .await
+        .expect("the first record arrives within the deadline")
+        .expect("the stream stays open until the client leaves")
+        .expect("the first record forwards cleanly");
+    assert!(!forwarded.is_empty(), "the first record reaches the client");
+    let result = execution
+        .complete(DownstreamResult::Cancelled)
+        .await
+        .expect("cancelled completion converges");
+    assert!(result.progress.completed);
+    let row = db_usage_row(&fixture.database, proxy_id).await;
+    assert_eq!(
+        row,
+        RequestUsageRow {
+            status: "cancelled".into(),
+            input_tokens: Some(70),
+            output_tokens: Some(40),
+            cache_read_tokens: Some(30),
+            cache_write_tokens: Some(5),
+            reasoning_tokens: Some(12),
+            cache_counter_status: "reported".into(),
+            cached_input_tokens: Some(35),
+            cache_read_input_tokens: Some(30),
+            cache_creation_input_tokens: None,
+            cache_write_input_tokens: Some(5),
+            input_tokens_reported: Some(100),
+            output_tokens_reported: Some(40),
+            total_tokens_reported: Some(140),
+        }
     );
     let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
     assert_eq!(terminal_attempts, 1);

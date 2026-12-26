@@ -553,7 +553,9 @@ requires current consent. The member billing panel on `/my-account` posts to
 `/account/billing/overflow`, `/account/billing/spend-order`,
 `/account/billing/topup`, `/account/billing/plan`, `/account/billing/consent`,
 and `/account/billing/auto-topup`; every one takes
-the account from the session and never from a form field.
+the account from the session and never from a form field. The panel and all six
+writes require an active member session; an administrator keeps
+`/admin/billing` and sees no member billing panel on `/my-account`.
 
 `POST /payments/credit` is the operator's machine route and is not part of the
 browser surface: it is mounted only when `[payments]` carries a grant
