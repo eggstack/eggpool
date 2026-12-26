@@ -140,6 +140,9 @@ fn postgres_coordination_child_checks() {
         statement_cache_and_lazy_identity_use_the_pool_slot().await;
         node_lease_read_only_verification_and_shared_locks(&database).await;
         coordination_expiry_filters_and_prune_bounds(&database).await;
+        fairness_certification_is_non_consuming(&database).await;
+        advisory_lock_wait_is_bounded_and_recovers(&database).await;
+        off_runtime_guard_drops_release_shared_state(&database).await;
         database.close().await.expect("PostgreSQL fixture closes");
     });
 }
@@ -2828,6 +2831,389 @@ async fn coordination_expiry_filters_and_prune_bounds(database: &Database) {
         node_lease_row(database, node).await.is_some(),
         "prune preserves the live node lease"
     );
+}
+
+async fn coordination_bucket_rows(database: &Database) -> Vec<(String, String, f64, f64, f64)> {
+    database
+        .sql_call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT bucket_kind, bucket_key, tokens, updated_at, expires_at FROM coordination_buckets WHERE bucket_kind IN ('fairness:global', 'fairness:principal') ORDER BY bucket_kind, bucket_key",
+            )?;
+            let rows = statement.query_map(sql::params![], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)?,
+                ))
+            })?;
+            rows.collect::<sql::Result<Vec<_>>>()
+        })
+        .await
+        .expect("coordination bucket rows read")
+}
+
+async fn fairness_certification_is_non_consuming(database: &Database) {
+    fixture_execute(
+        database,
+        "DELETE FROM coordination_buckets WHERE bucket_kind IN ('fairness:global', 'fairness:principal')",
+        vec![],
+    )
+    .await
+    .expect("fairness bucket reset fixture");
+    let coordination = SharedCoordination::start(database.clone())
+        .await
+        .expect("certification node starts");
+    let policy = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(100),
+        global_requests_per_minute: Some(2),
+        max_tracked_principals: 8,
+    };
+
+    // No bucket rows: the conservative decision declines and creates nothing.
+    assert!(
+        coordination
+            .certify_fairness_global_refusal(policy)
+            .await
+            .expect("empty-state certification")
+            .is_none(),
+        "absent buckets must not certify a refusal"
+    );
+    assert!(
+        coordination_bucket_rows(database).await.is_empty(),
+        "certification never creates bucket rows"
+    );
+
+    // Drain the global bucket through real admissions.
+    for index in 0..2 {
+        let decision = coordination
+            .admit_fairness(policy, Some("m028-certify-member"))
+            .await
+            .expect("admission consumes the global bucket");
+        assert!(
+            matches!(decision, AdmissionFairnessDecision::Allowed { .. }),
+            "admission {index} should be allowed: {decision:?}"
+        );
+    }
+    let before = coordination_bucket_rows(database).await;
+    assert_eq!(before.len(), 2, "one global and one principal bucket exist");
+    assert!(
+        before.iter().all(
+            |(kind, key, ..)| (kind == "fairness:global" && key == "global")
+                || (kind == "fairness:principal" && key != "legacy")
+        ),
+        "unattributed admission created a legacy principal bucket: {before:?}"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|(kind, _, tokens, ..)| kind == "fairness:global" && *tokens < 1.0),
+        "the global bucket is exhausted: {before:?}"
+    );
+
+    let certified = coordination
+        .certify_fairness_global_refusal(policy)
+        .await
+        .expect("snapshot certification succeeds")
+        .expect("an exhausted global bucket certifies a global refusal");
+    match certified {
+        AdmissionFairnessDecision::Limited {
+            retry_after_seconds,
+            scope,
+        } => {
+            assert_eq!(scope, "global");
+            assert!(retry_after_seconds >= 1);
+        }
+        other => panic!("expected a global limited certification, got {other:?}"),
+    }
+    let after = coordination_bucket_rows(database).await;
+    assert_eq!(
+        after, before,
+        "certification leaves every bucket token and timestamp unchanged"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|(kind, key, ..)| kind == "fairness:principal" && key == "legacy"),
+        "certification never creates the legacy principal bucket"
+    );
+
+    // Refilling the global bucket above one token makes the certification
+    // decline to answer early; the consuming admission remains authoritative.
+    let refilled = fixture_execute(
+        database,
+        "UPDATE coordination_buckets SET updated_at = updated_at - 120.0 WHERE bucket_kind = 'fairness:global' AND bucket_key = 'global'",
+        vec![],
+    )
+    .await
+    .expect("global bucket refill fixture");
+    assert_eq!(refilled, 1);
+    assert!(
+        coordination
+            .certify_fairness_global_refusal(policy)
+            .await
+            .expect("refilled certification")
+            .is_none(),
+        "a refilled global bucket must not certify a refusal"
+    );
+
+    // A live principal below one token is a first possible refusal, so the
+    // conservative certification declines even when global capacity is empty.
+    fixture_execute(database, "DELETE FROM coordination_buckets", vec![])
+        .await
+        .expect("bucket reset fixture");
+    let low_policy = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(1),
+        global_requests_per_minute: Some(1),
+        max_tracked_principals: 8,
+    };
+    let low = coordination
+        .admit_fairness(low_policy, Some("m028-certify-low"))
+        .await
+        .expect("low-capacity admission");
+    assert!(matches!(low, AdmissionFairnessDecision::Allowed { .. }));
+    assert!(
+        coordination
+            .certify_fairness_global_refusal(low_policy)
+            .await
+            .expect("low-principal certification")
+            .is_none(),
+        "a live principal below one token must keep certification conservative"
+    );
+
+    // With the principal healthy again and principal tracking saturated, the
+    // conservative certification also declines.
+    fixture_execute(
+        database,
+        "UPDATE coordination_buckets SET tokens = 5.0 WHERE bucket_kind = 'fairness:principal'",
+        vec![],
+    )
+    .await
+    .expect("principal tokens fixture");
+    let saturated_policy = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(100),
+        global_requests_per_minute: Some(2),
+        max_tracked_principals: 1,
+    };
+    assert!(
+        coordination
+            .certify_fairness_global_refusal(saturated_policy)
+            .await
+            .expect("saturated certification")
+            .is_none(),
+        "a saturated principal table must keep certification conservative"
+    );
+    let healthy_policy = AdmissionFairnessPolicy {
+        max_tracked_principals: 8,
+        ..saturated_policy
+    };
+    assert!(matches!(
+        coordination
+            .certify_fairness_global_refusal(healthy_policy)
+            .await
+            .expect("healthy certification"),
+        Some(AdmissionFairnessDecision::Limited {
+            scope: "global",
+            ..
+        })
+    ));
+}
+
+async fn advisory_lock_wait_is_bounded_and_recovers(database: &Database) {
+    const NODE_ID: &str = "m028-bounded-lock-node";
+    let lock_timeout = fixture_scalar_string(database, "SHOW lock_timeout")
+        .await
+        .expect("session lock_timeout reads");
+    assert_eq!(
+        lock_timeout, "5s",
+        "runtime PostgreSQL sessions carry the bounded lock timeout"
+    );
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("bounded lock wait node lease creates");
+    let (admin, admin_task) = scoped_admin_client().await;
+    admin
+        .batch_execute("SELECT pg_advisory_lock(hashtextextended('eggpool:fairness', 0))")
+        .await
+        .expect("admin holds the fairness session lock");
+    let policy = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(60),
+        global_requests_per_minute: Some(600),
+        max_tracked_principals: 8,
+    };
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        crate::db::domains::coordination::admit_fairness(
+            database,
+            NODE_ID,
+            policy,
+            Some("m028-bounded-principal"),
+        ),
+    )
+    .await
+    .expect("a stalled advisory-lock holder fails the wait within the bounded timeout");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(outcome, Err(CoordinationStoreError::Database)),
+        "the bounded wait fails closed as a database error: {outcome:?}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(4),
+        "the failed wait is bounded by the five-second session lock_timeout (elapsed: {elapsed:?})"
+    );
+    admin
+        .batch_execute("SELECT pg_advisory_unlock(hashtextextended('eggpool:fairness', 0))")
+        .await
+        .expect("admin releases the fairness session lock");
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "a timed-out coordination wait leaves no residual advisory lock"
+    );
+    let diagnostics = database
+        .postgres_pool_diagnostics()
+        .expect("PostgreSQL pool diagnostics are available");
+    assert_eq!(
+        diagnostics.in_use, 0,
+        "a bounded lock wait returns its pooled connection"
+    );
+    let decision = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::admit_fairness(
+            database,
+            NODE_ID,
+            policy,
+            Some("m028-bounded-principal"),
+        ),
+    )
+    .await
+    .expect("the operation recovers after the holder releases")
+    .expect("the recovered operation succeeds");
+    assert!(matches!(
+        decision,
+        AdmissionFairnessDecision::Allowed { .. }
+    ));
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn off_runtime_guard_drops_release_shared_state(database: &Database) {
+    let coordination = SharedCoordination::start(database.clone())
+        .await
+        .expect("off-runtime guard node starts");
+    let node_id = coordination.node_id().to_owned();
+    let leader = coordination
+        .acquire_leader("m028-offruntime-leader", 300.0)
+        .await
+        .expect("leader acquire")
+        .expect("leader lease is available");
+    let raw_policy =
+        crate::request::resource_budget::RawBodyBudgetPolicy::resolve(true, 1024 * 1024, 8);
+    let context = crate::request::resource_budget::RawBodyBudgetContext::new(
+        raw_policy,
+        Some("m028-offruntime-member"),
+    );
+    let raw_principal_key = context.shared_principal_key();
+    let raw = coordination
+        .reserve_raw_body(&context, 512)
+        .await
+        .expect("raw body reservation")
+        .expect("shared raw body reservation fits");
+    let quota_policy = QuotaPolicy {
+        capacity_5h_tokens: Some(1000),
+        capacity_7d_tokens: Some(1000),
+        capacity_30d_tokens: Some(1000),
+        ..QuotaPolicy::default()
+    };
+    let quota = coordination
+        .try_reserve_quota(1, "acct-a", 10, 0, 1.0, quota_policy)
+        .await
+        .expect("quota reservation")
+        .expect("quota slot fits");
+
+    assert_eq!(
+        fixture_scalar_i64(
+            database,
+            "SELECT COUNT(*) FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = 'm028-offruntime-leader'",
+            vec![],
+        )
+        .await
+        .expect("leader row count"),
+        1
+    );
+    assert_eq!(
+        fixture_scalar_i64(
+            database,
+            "SELECT COUNT(*) FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND node_id = ?2",
+            vec![
+                sql::Value::Text(raw_principal_key.clone()),
+                sql::Value::Text(node_id.clone()),
+            ],
+        )
+        .await
+        .expect("raw body row count"),
+        1
+    );
+    let quota_rows_before = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_capacity_permits WHERE cap_kind = 'quota_reservation' AND node_id = ?1",
+        vec![sql::Value::Text(node_id.clone())],
+    )
+    .await
+    .expect("quota permit row count");
+    assert!(
+        quota_rows_before >= 1,
+        "the quota guard holds at least one permit row before its drop"
+    );
+
+    std::thread::spawn(move || {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "guard drops run without an ambient Tokio runtime"
+        );
+        drop(leader);
+        drop(raw);
+        drop(quota);
+    })
+    .join()
+    .expect("off-runtime guard drop thread joins");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let leader_rows = fixture_scalar_i64(
+                database,
+                "SELECT COUNT(*) FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = 'm028-offruntime-leader'",
+                vec![],
+            )
+            .await
+            .expect("leader row count after drop");
+            let raw_rows = fixture_scalar_i64(
+                database,
+                "SELECT COUNT(*) FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND node_id = ?2",
+                vec![
+                    sql::Value::Text(raw_principal_key.clone()),
+                    sql::Value::Text(node_id.clone()),
+                ],
+            )
+            .await
+            .expect("raw body row count after drop");
+            let quota_rows = fixture_scalar_i64(
+                database,
+                "SELECT COUNT(*) FROM coordination_capacity_permits WHERE cap_kind = 'quota_reservation' AND node_id = ?1",
+                vec![sql::Value::Text(node_id.clone())],
+            )
+            .await
+            .expect("quota permit row count after drop");
+            if leader_rows == 0 && raw_rows == 0 && quota_rows == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("captured runtime releases every shared guard off the runtime thread");
 }
 
 #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]

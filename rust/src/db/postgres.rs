@@ -269,6 +269,11 @@ impl PostgresPool {
     /// a typed configuration error that names the variable and never its
     /// value.
     pub(crate) async fn open(config: &DatabaseConfig) -> Result<Arc<Self>, DatabaseError> {
+        if config.pool_max_connections == 0 {
+            return Err(DatabaseError::Configuration {
+                detail: "database.pool_max_connections must be at least 1".to_owned(),
+            });
+        }
         let env_name = config
             .url_env
             .as_deref()
@@ -347,6 +352,30 @@ impl PostgresPool {
                 tracing::warn!(failure = %failure, "PostgreSQL connection task ended");
             }
         });
+        // Every pooled session carries a bounded advisory/row lock wait so a
+        // stalled lock holder fails closed instead of parking the connection
+        // forever. Migrations temporarily set this to 0 for their own fixed
+        // lock and restore it before the lease returns.
+        match tokio::time::timeout(
+            self.acquire_timeout,
+            client.batch_execute("SET lock_timeout = '5000ms'"),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                connection.abort();
+                return Err(map_connect_error(operation, &error));
+            }
+            Err(_) => {
+                connection.abort();
+                return Err(DatabaseError::BackendBusy {
+                    operation: operation.to_owned(),
+                    busy_timeout_ms: duration_ms(self.acquire_timeout),
+                    detail: "PostgreSQL connection setup timed out".to_owned(),
+                });
+            }
+        }
         Ok(IdleClient {
             client: Arc::new(client),
             connection,
@@ -670,6 +699,30 @@ mod tests {
             output.status.success(),
             "isolated PostgresPool::open URL-policy test failed"
         );
+    }
+
+    #[tokio::test]
+    async fn pool_open_rejects_zero_capacity_before_environment_lookup() {
+        let config = DatabaseConfig {
+            backend: DatabaseBackend::Postgres,
+            url_env: Some("EGGPOOL_TEST_ZERO_CAPACITY_URL_ENV_MISSING".to_owned()),
+            pool_max_connections: 0,
+            ..DatabaseConfig::default()
+        };
+        match PostgresPool::open(&config).await {
+            Err(DatabaseError::Configuration { detail }) => {
+                assert!(
+                    detail.contains("pool_max_connections"),
+                    "zero capacity must name the configuration field: {detail}"
+                );
+                assert!(
+                    detail.contains("at least 1"),
+                    "zero capacity must state the valid bound: {detail}"
+                );
+            }
+            Err(other) => panic!("zero-capacity pool must be rejected as configuration: {other}"),
+            Ok(_) => panic!("zero-capacity pool must be rejected as configuration"),
+        }
     }
 
     #[test]

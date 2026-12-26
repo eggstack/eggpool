@@ -425,9 +425,11 @@ pool_max_connections = 16
 itself never belongs in `config.toml`, and `eggpool check-config` prints only
 the variable name and pool size. Put the URL in the service environment or its
 protected environment file. The pool is bounded to 1–64 connections (default
-8); a saturated pool or unreachable server fails closed with a typed error
-after five seconds. A PostgreSQL pool-saturation refusal
-(`DatabaseError::BackendBusy`) on direct publication or finalization answers
+8); a saturated pool, unreachable server, or five-second session lock wait fails
+closed with a typed error after at most five seconds. A PostgreSQL busy
+refusal (`DatabaseError::BackendBusy` from pool saturation, lock timeout
+`55P03`, query cancellation `57014`, or driver busy/serialization
+classification) on direct publication or finalization answers
 HTTP `503` with `Retry-After: 5` and the stable client code `service_busy`;
 `/api/stats/runtime` reports one coherent `database_pool` snapshot with
 `idle + in_use <= capacity`. SQLite busy and generic database errors are not
@@ -545,12 +547,20 @@ classification rather than a request extending the lease; `consume_token_rate`
 is the documented point-in-time exception inside the READ COMMITTED publication
 transaction. In-transaction advisory locks remain reentrant defense for
 non-node keys; hot operations take no exclusive in-transaction node lock.
-Session locks are released in reverse order with matching shared/exclusive
-unlock functions after commit or rollback and on drop; cancellation while
-waiting returns without committing, and a failed partial acquisition or unlock
-discards the pooled connection rather than returning a lock-bearing connection
-to another caller. Bounded serialization replay still applies to ordinary write
-conflicts. Each PostgreSQL physical connection owns a bounded 256-entry
+Every pooled PostgreSQL session carries `lock_timeout = '5000ms'`, so advisory
+and row lock waits fail closed within five seconds. A lock timeout (`55P03`) or
+query cancellation (`57014`) classifies as the bounded PostgreSQL busy error;
+the blocking closure returns, the transaction rolls back, and the pool slot is
+released instead of staying parked on a stalled holder. The migration runner
+temporarily sets `lock_timeout = 0` for its fixed migration advisory lock and
+restores `'5000ms'` before returning the lease; a failed cleanup discards the
+lease. Session locks are released in reverse order with matching
+shared/exclusive unlock functions after commit or rollback and on drop;
+cancellation while waiting returns without committing and its pool slot is
+bounded by the same five-second wait, while a failed partial acquisition or
+unlock discards the pooled connection rather than returning a lock-bearing
+connection to another caller. Bounded serialization replay still applies to
+ordinary write conflicts. Each PostgreSQL physical connection owns a bounded 256-entry
 prepared-statement cache that is dropped with the connection, and identity
 lookup is lazy until `last_insert_rowid()` is read. Active coordination reads
 filter expired rows, and the 60-second bounded `prune_expired` pass (256-row
@@ -649,7 +659,8 @@ guarantee.
 - **PostgreSQL pool and overload.** `[database].pool_max_connections` is 1–64
   (default 8) with a five-second acquire timeout; `/api/stats/runtime` reports
   one coherent `database_pool` snapshot (`idle + in_use <= capacity`,
-  acquire/wait counters). A saturated pool or driver busy/serialization
+  acquire/wait counters). A saturated pool, five-second session lock timeout
+  (`55P03`), query cancellation (`57014`), or driver busy/serialization
   classification surfaces `DatabaseError::BackendBusy`; on direct publication
   or finite/stream finalization paths it answers HTTP `503` with
   `Retry-After: 5` and the stable client code `service_busy`, with no
@@ -657,7 +668,10 @@ guarantee.
   database failures, injected faults, SQLite busy, and
   `PublicationError::Compensation` stay on their existing non-overload status
   with no retry hint. `Retry-After` is advisory; a retry is not guaranteed and
-  the server performs no internal retry. Authentication, authorization, budget,
+  the server performs no internal retry. The migration runner is the documented
+  exception: it lifts the session lock wait for its fixed advisory lock and
+  restores the five-second setting before returning the lease. Authentication,
+  authorization, budget,
   quota, routing, and settlement boundaries are unchanged; a lost coordination
   lease or database outage keeps the existing coordination-unavailable `503`.
 - **Provider fan-in is a prerequisite, not node multiplication.** A declared

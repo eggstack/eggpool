@@ -812,7 +812,10 @@ pub(crate) fn map_finite_error(error: super::FiniteCoordinatorError) -> Endpoint
         Finite::Publication(error) => map_publication_error(error),
         Finite::Claim(_) => EndpointError::Claim,
         Finite::Attempt(_) => EndpointError::Attempt,
-        Finite::Finalization(FinalizationError::BackendBusy) => EndpointError::BackendBusy,
+        Finite::Finalization(FinalizationError::BackendBusy)
+        | Finite::Finalization(FinalizationError::Database(
+            crate::db::DatabaseError::BackendBusy { .. },
+        )) => EndpointError::BackendBusy,
         Finite::Finalization(_) => EndpointError::Finalization,
         Finite::Effects(_) => EndpointError::Internal,
     }
@@ -830,7 +833,10 @@ pub(crate) fn map_stream_error(error: super::StreamingCoordinatorError) -> Endpo
         Stream::Publication(error) => map_publication_error(error),
         Stream::Claim(_) => EndpointError::Claim,
         Stream::Attempt(_) => EndpointError::Attempt,
-        Stream::Finalization(FinalizationError::BackendBusy) => EndpointError::BackendBusy,
+        Stream::Finalization(FinalizationError::BackendBusy)
+        | Stream::Finalization(FinalizationError::Database(
+            crate::db::DatabaseError::BackendBusy { .. },
+        )) => EndpointError::BackendBusy,
         Stream::Finalization(_) => EndpointError::Finalization,
         Stream::Effects(_) => EndpointError::Internal,
     }
@@ -2413,6 +2419,49 @@ mod backend_busy_mapping_tests {
         assert!(matches!(stream, EndpointError::BackendBusy));
         assert_eq!(stream.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(stream.retry_after_seconds(), Some(5));
+    }
+
+    #[test]
+    fn wrapped_finalization_database_busy_is_the_overload_error() {
+        let finite = map_finite_error(FiniteCoordinatorError::Finalization(
+            FinalizationError::Database(busy_database("finalization")),
+        ));
+        assert!(matches!(finite, EndpointError::BackendBusy));
+        assert_eq!(finite.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(finite.retry_after_seconds(), Some(5));
+        let (finite_text, finite_body) = body(ClientSurface::ChatCompletions, &finite);
+        assert_eq!(finite_body["error"]["code"], "service_busy");
+        assert!(!finite_text.contains("PostgreSQL"));
+
+        let stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::Database(busy_database("finalization")),
+        ));
+        assert!(matches!(stream, EndpointError::BackendBusy));
+        assert_eq!(stream.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stream.retry_after_seconds(), Some(5));
+        let (stream_text, stream_body) = body(ClientSurface::Messages, &stream);
+        assert_eq!(stream_body["error"]["code"], "service_busy");
+        assert!(!stream_text.contains("PostgreSQL"));
+
+        let generic_query = || DatabaseError::Query {
+            operation: "finalization".to_owned(),
+            source: Box::new(crate::db::sql::Error::Backend {
+                detail: "server unreachable".to_owned(),
+            }),
+        };
+        let generic_finite = map_finite_error(FiniteCoordinatorError::Finalization(
+            FinalizationError::Database(generic_query()),
+        ));
+        assert!(matches!(generic_finite, EndpointError::Finalization));
+        assert_eq!(generic_finite.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(generic_finite.retry_after_seconds(), None);
+
+        let generic_stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::Database(generic_query()),
+        ));
+        assert!(matches!(generic_stream, EndpointError::Finalization));
+        assert_eq!(generic_stream.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(generic_stream.retry_after_seconds(), None);
     }
 
     #[test]

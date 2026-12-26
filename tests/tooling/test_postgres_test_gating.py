@@ -30,6 +30,7 @@ POSTGRES_GATE_TESTS = {
         "postgres_concurrency_generated_ids",
         "postgres_concurrency_transaction_cancellation",
         "postgres_concurrency_checked_locking_primitives",
+        "postgres_concurrency_duplicate_publication",
     ),
     "rust/tests/multi_instance.rs": (
         "two_nodes_serve_inference_and_sse_over_one_postgres_schema",

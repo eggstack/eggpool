@@ -21,6 +21,7 @@ pub(crate) enum CoordinationOperation {
     RenewNodeLease,
     PruneExpired,
     AdmitFairness,
+    CertifyFairness,
     ReserveRawBody,
     GrowRawBody,
     ReleaseRawBody,
@@ -48,6 +49,7 @@ impl CoordinationOperation {
         Self::RenewNodeLease,
         Self::PruneExpired,
         Self::AdmitFairness,
+        Self::CertifyFairness,
         Self::ReserveRawBody,
         Self::GrowRawBody,
         Self::ReleaseRawBody,
@@ -76,6 +78,7 @@ pub(crate) const fn coordination_operation_spec(operation: CoordinationOperation
         CoordinationOperation::RenewNodeLease => "coordination.renew_node_lease",
         CoordinationOperation::PruneExpired => "coordination.prune_expired",
         CoordinationOperation::AdmitFairness => "coordination.admit_fairness",
+        CoordinationOperation::CertifyFairness => "coordination.certify_fairness",
         CoordinationOperation::ReserveRawBody => "coordination.reserve_raw_body",
         CoordinationOperation::GrowRawBody => "coordination.grow_raw_body",
         CoordinationOperation::ReleaseRawBody => "coordination.release_raw_body",
@@ -101,6 +104,13 @@ pub(crate) const fn coordination_operation_spec(operation: CoordinationOperation
             "coordination.record_personal_token_failure"
         }
     };
+    if matches!(operation, CoordinationOperation::CertifyFairness) {
+        return OperationSpec {
+            name,
+            kind: OperationKind::Read,
+            concurrency: ConcurrencyRequirement::SnapshotRead,
+        };
+    }
     OperationSpec {
         name,
         kind: OperationKind::Command,
@@ -504,6 +514,50 @@ pub(crate) async fn admit_fairness(
             ],
             move |connection| {
                 admit_fairness_tx(connection, &node_id, policy, principal_key.as_deref())
+            },
+        )
+        .await
+        .map_err(map_database_error)
+}
+
+/// Certify a possible global fairness refusal without consuming tokens or
+/// mutating any bucket row.
+///
+/// This mirrors the process-local `certify_global_refusal` conservative
+/// conditions over one snapshot read: it answers only when the global bucket
+/// is the first possible refusal for every identity and member-rate shape, and
+/// falls back to the consuming admission decision otherwise.
+pub(crate) async fn certify_fairness_global_refusal(
+    database: &Database,
+    node_id: &str,
+    policy: AdmissionFairnessPolicy,
+) -> Result<Option<AdmissionFairnessDecision>, CoordinationStoreError> {
+    if policy.global_requests_per_minute.is_none()
+        || policy.global_requests_per_minute == Some(0)
+        || policy.requests_per_minute_per_principal == Some(0)
+    {
+        return Ok(None);
+    }
+    let node_id = node_id.to_owned();
+    database
+        .sql_snapshot_by_name(
+            "coordination.certify_fairness",
+            move |connection| {
+                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+                let global_bucket = bucket_row(connection, FAIRNESS_GLOBAL_KIND, "global", now)?;
+                let (live_principal_count, min_principal_tokens): (i64, Option<f64>) =
+                    connection.query_row(
+                        "SELECT COUNT(*), MIN(tokens) FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at > ?2",
+                        params![FAIRNESS_PRINCIPAL_KIND, now],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                Ok(certify_global_refusal_decision(
+                    policy,
+                    global_bucket,
+                    live_principal_count,
+                    min_principal_tokens,
+                    now,
+                ))
             },
         )
         .await
@@ -1404,6 +1458,35 @@ fn bucket_row(
     .optional()
 }
 
+/// Pure conservative global-refusal decision shared by the snapshot-read
+/// certification path and its unit tests. It mirrors the local limiter's
+/// `certify_global_refusal` conditions over stored database state.
+fn certify_global_refusal_decision(
+    policy: AdmissionFairnessPolicy,
+    global_bucket: Option<(f64, f64)>,
+    live_principal_count: i64,
+    min_principal_tokens: Option<f64>,
+    now: f64,
+) -> Option<AdmissionFairnessDecision> {
+    let capacity = policy.global_requests_per_minute?;
+    if capacity == 0 || policy.requests_per_minute_per_principal == Some(0) {
+        return None;
+    }
+    let (tokens, updated_at) = global_bucket?;
+    let refilled = refill_tokens(tokens, capacity, FAIRNESS_WINDOW_SECONDS, updated_at, now);
+    if refilled >= 1.0 || min_principal_tokens.is_some_and(|tokens| tokens < 1.0) {
+        return None;
+    }
+    let live_principal_count = usize::try_from(live_principal_count.max(0)).unwrap_or(usize::MAX);
+    if live_principal_count >= policy.max_tracked_principals {
+        return None;
+    }
+    Some(AdmissionFairnessDecision::Limited {
+        retry_after_seconds: retry_after_tokens(refilled, capacity, FAIRNESS_WINDOW_SECONDS),
+        scope: "global",
+    })
+}
+
 fn admit_fairness_tx(
     connection: &mut sql::Connection<'_>,
     node_id: &str,
@@ -1722,6 +1805,93 @@ mod tests {
             slots: 1,
             limit: 4,
         }
+    }
+
+    fn fairness_policy(
+        per_principal: Option<u32>,
+        global: Option<u32>,
+        max: usize,
+    ) -> AdmissionFairnessPolicy {
+        AdmissionFairnessPolicy {
+            requests_per_minute_per_principal: per_principal,
+            global_requests_per_minute: global,
+            max_tracked_principals: max,
+        }
+    }
+
+    #[test]
+    fn certify_global_refusal_mirrors_the_local_conservative_conditions() {
+        let now = 1_000.0;
+        let policy = fairness_policy(Some(10), Some(2), 8);
+        let limited = Some(AdmissionFairnessDecision::Limited {
+            retry_after_seconds: 30,
+            scope: "global",
+        });
+        assert_eq!(
+            certify_global_refusal_decision(policy, Some((0.0, now)), 0, None, now),
+            limited
+        );
+        assert_eq!(
+            certify_global_refusal_decision(policy, Some((0.0, now)), 2, Some(1.0), now),
+            limited
+        );
+        let saturated = fairness_policy(Some(10), Some(2), 2);
+        // Two live principals fill the table and decline; one live plus an
+        // expired stale row stays certifiable under the local stale boundary.
+        assert_eq!(
+            certify_global_refusal_decision(saturated, Some((0.0, now)), 1, Some(1.0), now),
+            limited
+        );
+        assert_eq!(
+            certify_global_refusal_decision(saturated, Some((0.0, now)), 2, Some(1.0), now),
+            None
+        );
+        assert_eq!(
+            certify_global_refusal_decision(
+                fairness_policy(Some(10), None, 8),
+                Some((0.0, now)),
+                0,
+                None,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            certify_global_refusal_decision(
+                fairness_policy(Some(10), Some(0), 8),
+                Some((0.0, now)),
+                0,
+                None,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            certify_global_refusal_decision(
+                fairness_policy(Some(0), Some(2), 8),
+                Some((0.0, now)),
+                0,
+                None,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            certify_global_refusal_decision(policy, None, 0, None, now),
+            None
+        );
+        assert_eq!(
+            certify_global_refusal_decision(policy, Some((0.0, now - 60.0)), 0, None, now),
+            None
+        );
+        assert_eq!(
+            certify_global_refusal_decision(policy, Some((0.0, now)), 0, Some(0.5), now),
+            None
+        );
+        assert_eq!(
+            certify_global_refusal_decision(policy, Some((0.0, now)), 8, None, now),
+            None
+        );
     }
 
     #[test]

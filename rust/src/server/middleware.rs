@@ -883,15 +883,11 @@ pub(super) async fn admit_inference_body(
             );
             let certified = match state.coordination.as_ref() {
                 Some(coordination) => {
-                    match coordination.admit_fairness(global_policy, None).await {
-                        Ok(crate::request::AdmissionFairnessDecision::Limited {
-                            retry_after_seconds,
-                            scope,
-                        }) => Some(crate::request::AdmissionFairnessDecision::Limited {
-                            retry_after_seconds,
-                            scope,
-                        }),
-                        Ok(_) => None,
+                    match coordination
+                        .certify_fairness_global_refusal(global_policy)
+                        .await
+                    {
+                        Ok(certified) => certified,
                         Err(_) => return coordination_unavailable_response(surface),
                     }
                 }
@@ -976,17 +972,15 @@ pub(super) async fn admit_inference_body(
             lease.generation().capacity().is_declared_public(),
         );
         let certified = match state.coordination.as_ref() {
-            Some(coordination) => match coordination.admit_fairness(global_policy, None).await {
-                Ok(crate::request::AdmissionFairnessDecision::Limited {
-                    retry_after_seconds,
-                    scope,
-                }) => Some(crate::request::AdmissionFairnessDecision::Limited {
-                    retry_after_seconds,
-                    scope,
-                }),
-                Ok(_) => None,
-                Err(_) => return coordination_unavailable_response(surface),
-            },
+            Some(coordination) => {
+                match coordination
+                    .certify_fairness_global_refusal(global_policy)
+                    .await
+                {
+                    Ok(certified) => certified,
+                    Err(_) => return coordination_unavailable_response(surface),
+                }
+            }
             None => state
                 .admission_fairness
                 .certify_global_refusal(global_policy, Instant::now()),

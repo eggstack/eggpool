@@ -70,6 +70,43 @@ impl Drop for MigrationAdvisoryLock<'_> {
     }
 }
 
+/// Temporarily unbounds the session lock wait for the fixed migration advisory
+/// lock. Explicit cleanup restores the bounded runtime setting and reports a
+/// failure so the caller can discard the lease; Drop restores best-effort on
+/// early return or panic after the advisory lock guard has unlocked.
+#[cfg(feature = "postgres")]
+struct MigrationLockTimeout<'a> {
+    session: &'a super::sql::PgSession,
+    active: bool,
+}
+
+#[cfg(feature = "postgres")]
+impl<'a> MigrationLockTimeout<'a> {
+    fn unbounded(session: &'a super::sql::PgSession) -> Result<Self, super::sql::Error> {
+        session.batch_execute_raw("SET lock_timeout = 0")?;
+        Ok(Self {
+            session,
+            active: true,
+        })
+    }
+
+    fn restore(&mut self) -> Result<(), super::sql::Error> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        self.session
+            .batch_execute_raw("SET lock_timeout = '5000ms'")
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for MigrationLockTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
 /// One baseline migration's transaction. Dropping an uncommitted guard rolls
 /// back; a failed rollback discards the lease so the connection cannot return
 /// to the pool with a transaction still open.
@@ -213,8 +250,16 @@ impl MigrationRunner {
             let map = |error: sql::Error| DatabaseError::MigrationFailed {
                 detail: error.to_string(),
             };
-            let mut advisory =
-                MigrationAdvisoryLock::acquire(&session, ADVISORY_LOCK_KEY).map_err(&map)?;
+            let mut lock_timeout = MigrationLockTimeout::unbounded(&session).map_err(&map)?;
+            let mut advisory = match MigrationAdvisoryLock::acquire(&session, ADVISORY_LOCK_KEY) {
+                Ok(advisory) => advisory,
+                Err(error) => {
+                    if lock_timeout.restore().is_err() {
+                        lease.discard();
+                    }
+                    return Err(map(error));
+                }
+            };
             let result = (|| -> Result<MigrationState, DatabaseError> {
                 // The generated baseline creates the `_migrations` ledger
                 // table itself, so an empty database has no ledger yet. Read
@@ -303,15 +348,19 @@ impl MigrationRunner {
                     applied_this_run: pending.iter().map(|migration| migration.version).collect(),
                 })
             })();
-            match advisory.release() {
-                Ok(()) => result,
-                Err(error) => {
-                    lease.discard();
-                    match result {
-                        Err(migration_error) => Err(migration_error),
-                        Ok(_) => Err(map(error)),
-                    }
-                }
+            let advisory_release = advisory.release();
+            let timeout_restore = lock_timeout.restore();
+            let cleanup_error = match (advisory_release, timeout_restore) {
+                (Err(error), _) | (Ok(()), Err(error)) => Some(error),
+                (Ok(()), Ok(())) => None,
+            };
+            if cleanup_error.is_some() {
+                lease.discard();
+            }
+            match (result, cleanup_error) {
+                (Err(migration_error), _) => Err(migration_error),
+                (Ok(_), Some(error)) => Err(map(error)),
+                (Ok(state), None) => Ok(state),
             }
         })
         .await

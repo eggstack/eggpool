@@ -292,9 +292,10 @@ cached path only when a caller reads the id. SQLSTATE `55000` or NULL keeps the
 previous identity (zero on a fresh physical connection); other database errors
 propagate as `DatabaseError::Query`. SQLite keeps its eager behavior.
 
-PostgreSQL pool saturation — `DatabaseError::BackendBusy` from the five-second
-acquire timeout or the driver busy/serialization classification — maps in the
-direct publication and finite/stream finalization paths to
+PostgreSQL busy failure — `DatabaseError::BackendBusy` from the five-second
+acquire timeout, the session five-second lock timeout (`55P03`), query
+cancellation (`57014`), or the driver busy/serialization classification —
+maps in the direct publication and finite/stream finalization paths to
 `EndpointError::BackendBusy`: HTTP `503` with `Retry-After: 5` and the stable
 `service_busy` client code. SQLite `DatabaseError::Busy`, generic database
 errors, injected faults, and `PublicationError::Compensation` stay
@@ -331,10 +332,13 @@ SQLite backup/restore) return the typed `sqlite maintenance` refusal.
 The migration runner takes a fixed session-level advisory lock on one leased
 connection, validates the embedded PostgreSQL checksums first, re-reads
 `_migrations` after the lock, and applies each pending PostgreSQL migration
-in its own transaction with its ledger row. It holds the lease and advisory
-lock in the blocking closure, checks cancellation between migrations, and
-rolls back the in-flight migration before releasing the lock; a failed
-unlock or rollback discards the lease. SQLite keeps its single atomic
+in its own transaction with its ledger row. It temporarily sets
+`lock_timeout = 0` for that fixed migration lock so concurrent startup
+migrations keep unbounded cross-process waiting, then restores `'5000ms'`
+before returning the lease; a failed restore discards the lease. It holds the
+lease and advisory lock in the blocking closure, checks cancellation between
+migrations, and rolls back the in-flight migration before releasing the lock;
+a failed unlock or rollback discards the lease. SQLite keeps its single atomic
 transaction across all pending migrations.
 
 CI runs these PostgreSQL targets in a dedicated `postgres` job with a
@@ -371,16 +375,22 @@ and passes them to `Database::sql_coordination_transaction_by_name`;
 `rust/src/db/connection.rs` normalizes the keys (sorted, deduplicated, with
 exclusive dominating shared) and, on PostgreSQL, acquires each entry as a
 session-level `pg_advisory_lock` or `pg_advisory_lock_shared` before `BEGIN`, so
-the transaction takes its snapshot after any lock wait (M023). Every non-node
+the transaction takes its snapshot after any lock wait (M023). Every pooled
+session carries `lock_timeout = '5000ms'`, so an advisory or row lock wait
+fails closed with SQLSTATE `55P03` instead of parking the connection
+indefinitely; query cancellation (`57014`) classifies the same way. Both map
+to `sql::Error::Busy` and `DatabaseError::BackendBusy`, and the blocking
+closure returns its pool slot once the server ends the wait. Every non-node
 key stays exclusive; only the node key is shared for hot operations while
 `renew_node_lease` takes it exclusively. The in-transaction
 `pg_advisory_xact_lock` calls stay as reentrant defense for non-node keys, and
 hot operations take no exclusive in-transaction node lock. The transaction
 guard releases session locks in reverse order after commit or rollback and on
-drop; cancellation before, during, or after acquisition returns without commit;
-a partial-acquire or unlock failure discards the pooled lease so a lock-bearing
-connection cannot reach another caller. Bounded serialization replay keeps
-holding the same session lock set.
+drop; cancellation before, during, or after acquisition returns without commit,
+with a wait already blocked on the server bounded by the same five-second
+timeout; a partial-acquire or unlock failure discards the pooled lease so a
+lock-bearing connection cannot reach another caller. Bounded serialization
+replay keeps holding the same session lock set.
 
 The node lease has a 30-second database-time TTL and a ten-second renewal due
 cadence. `renew_node_lease` is the sole writer of the node lease row: under the
@@ -451,7 +461,9 @@ Commit/rollback ambiguity fails closed: on SQLite body failure maps to
 `Transaction`/`Sqlite`, rollback failure to `RollbackFailed` (marks closed,
 closes the connection), commit failure to `CommitFailed` (closes only when the
 safety rollback also failed). On PostgreSQL body and command failures map
-through the neutral SQL taxonomy to `Query`/`BackendBusy`/`Unavailable`; a
+through the neutral SQL taxonomy to `Query`/`BackendBusy`/`Unavailable`;
+`55P03` lock timeouts and `57014` query cancellations join the busy class while
+the migration advisory-lock wait is the one unbounded exception; a
 failed commit attempts `ROLLBACK`, and a failed rollback or failed session
 advisory unlock marks the lease discarded so the connection cannot return to the
 idle list. `BackendBusy` is the only PostgreSQL database variant that crosses

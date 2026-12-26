@@ -1750,33 +1750,7 @@ mod pg {
     /// Classify a driver failure by SQLSTATE and constraint name only.
     pub fn classify_pg_error(operation: &str, error: &tokio_postgres::Error) -> Error {
         if let Some(db_error) = error.as_db_error() {
-            let code = db_error.code().code();
-            let detail = match db_error.constraint() {
-                Some(name) => format!("sqlstate {code} constraint {name}"),
-                None => format!("sqlstate {code}"),
-            };
-            return match code {
-                "23505" => Error::Constraint {
-                    operation: operation.to_owned(),
-                    detail,
-                    conflict: true,
-                },
-                "23502" | "23503" | "23514" | "23P01" => Error::Constraint {
-                    operation: operation.to_owned(),
-                    detail,
-                    conflict: false,
-                },
-                "40001" | "40P01" => Error::Serialization {
-                    operation: operation.to_owned(),
-                    detail,
-                },
-                "25006" => Error::ReadOnly,
-                "57P01" | "57P02" | "57P03" | "3D000" | "53300" => Error::Unavailable { detail },
-                code if code.starts_with("08") || code.starts_with("28") => {
-                    Error::Unavailable { detail }
-                }
-                _ => Error::Backend { detail },
-            };
+            return classify_pg_sqlstate(operation, db_error.code().code(), db_error.constraint());
         }
         if error.is_closed() {
             return Error::Closed;
@@ -1799,6 +1773,43 @@ mod pg {
         Error::Unavailable { detail }
     }
 
+    /// Pure SQLSTATE classification over the operation, code, and optional
+    /// constraint name. Only the redacted classification crosses this
+    /// boundary; server text, addresses, and connection parameters are never
+    /// included.
+    fn classify_pg_sqlstate(operation: &str, code: &str, constraint: Option<&str>) -> Error {
+        let detail = match constraint {
+            Some(name) => format!("sqlstate {code} constraint {name}"),
+            None => format!("sqlstate {code}"),
+        };
+        match code {
+            "55P03" | "57014" => Error::Busy {
+                operation: operation.to_owned(),
+                detail,
+            },
+            "23505" => Error::Constraint {
+                operation: operation.to_owned(),
+                detail,
+                conflict: true,
+            },
+            "23502" | "23503" | "23514" | "23P01" => Error::Constraint {
+                operation: operation.to_owned(),
+                detail,
+                conflict: false,
+            },
+            "40001" | "40P01" => Error::Serialization {
+                operation: operation.to_owned(),
+                detail,
+            },
+            "25006" => Error::ReadOnly,
+            "57P01" | "57P02" | "57P03" | "3D000" | "53300" => Error::Unavailable { detail },
+            code if code.starts_with("08") || code.starts_with("28") => {
+                Error::Unavailable { detail }
+            }
+            _ => Error::Backend { detail },
+        }
+    }
+
     /// Minimal executor for driving the async client from a blocking thread.
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         struct ThreadWaker(Thread);
@@ -1818,6 +1829,52 @@ mod pg {
                 Poll::Ready(output) => return output,
                 Poll::Pending => thread::park_timeout(Duration::from_millis(50)),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod sqlstate_tests {
+        use super::classify_pg_sqlstate;
+        use crate::db::sql::Error;
+
+        #[test]
+        fn lock_timeout_and_cancellation_classify_as_busy() {
+            for code in ["55P03", "57014"] {
+                let error = classify_pg_sqlstate("query", code, None);
+                assert!(
+                    matches!(error, Error::Busy { detail, .. } if detail == format!("sqlstate {code}")),
+                    "{code} did not classify as busy"
+                );
+            }
+        }
+
+        #[test]
+        fn serialization_and_conflict_codes_keep_their_classes() {
+            for code in ["40001", "40P01"] {
+                assert!(matches!(
+                    classify_pg_sqlstate("query", code, None),
+                    Error::Serialization { .. }
+                ));
+            }
+            assert!(matches!(
+                classify_pg_sqlstate("query", "23505", Some("requests_proxy_request_id_key")),
+                Error::Constraint { conflict: true, .. }
+            ));
+            assert!(matches!(
+                classify_pg_sqlstate("query", "23514", None),
+                Error::Constraint {
+                    conflict: false,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn unclassified_code_stays_a_backend_failure() {
+            assert!(matches!(
+                classify_pg_sqlstate("query", "XX000", None),
+                Error::Backend { detail } if detail == "sqlstate XX000"
+            ));
         }
     }
 

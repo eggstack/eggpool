@@ -284,6 +284,16 @@ pub enum DatabaseError {
     },
 }
 
+impl DatabaseError {
+    /// Whether this error is a backend unique/primary-key conflict.
+    pub fn is_unique_conflict(&self) -> bool {
+        matches!(
+            self,
+            DatabaseError::Query { source, .. } if source.is_conflict()
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DatabaseStats {
     pub calls: u64,
@@ -5765,5 +5775,55 @@ mod leader_fence_tests {
             .expect("node-local effect needs no leader fence");
         assert_eq!(effect_count(&database).await, 1);
         database.close().await.expect("database closes");
+    }
+}
+
+#[cfg(test)]
+mod error_predicate_tests {
+    use super::{DatabaseError, sql};
+
+    fn query_error(source: sql::Error) -> DatabaseError {
+        DatabaseError::Query {
+            operation: "publication".to_owned(),
+            source: Box::new(source),
+        }
+    }
+
+    #[test]
+    fn unique_conflict_recognizes_only_conflicting_query_errors() {
+        assert!(
+            query_error(sql::Error::Constraint {
+                operation: "INSERT".to_owned(),
+                detail: "unique violation".to_owned(),
+                conflict: true,
+            })
+            .is_unique_conflict(),
+            "a unique/primary-key conflict is retryable"
+        );
+        assert!(
+            !query_error(sql::Error::Constraint {
+                operation: "INSERT".to_owned(),
+                detail: "check violation".to_owned(),
+                conflict: false,
+            })
+            .is_unique_conflict(),
+            "a non-conflict constraint violation is not retryable"
+        );
+        assert!(
+            !query_error(sql::Error::Busy {
+                operation: "INSERT".to_owned(),
+                detail: "lock timeout".to_owned(),
+            })
+            .is_unique_conflict(),
+            "a bounded busy failure is not a unique conflict"
+        );
+        assert!(
+            !DatabaseError::Unavailable {
+                operation: "publication".to_owned(),
+                detail: "server unreachable".to_owned(),
+            }
+            .is_unique_conflict(),
+            "transport unavailability is not a unique conflict"
+        );
     }
 }

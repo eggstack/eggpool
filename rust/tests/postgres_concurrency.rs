@@ -65,6 +65,7 @@ enum ConcurrencyCase {
     GeneratedIds,
     TransactionCancellation,
     CheckedLockingPrimitives,
+    ConcurrentDuplicatePublication,
 }
 
 impl ConcurrencyCase {
@@ -81,6 +82,7 @@ impl ConcurrencyCase {
         Self::GeneratedIds,
         Self::TransactionCancellation,
         Self::CheckedLockingPrimitives,
+        Self::ConcurrentDuplicatePublication,
     ];
 
     fn name(self) -> &'static str {
@@ -99,6 +101,7 @@ impl ConcurrencyCase {
             Self::CheckedLockingPrimitives => {
                 "checked row, unique, optimistic, and serializable locking"
             }
+            Self::ConcurrentDuplicatePublication => "concurrent duplicate publication",
         }
     }
 
@@ -262,6 +265,12 @@ async fn postgres_concurrency_checked_locking_primitives() {
     run_postgres_case(ConcurrencyCase::CheckedLockingPrimitives).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrency_duplicate_publication() {
+    run_postgres_case(ConcurrencyCase::ConcurrentDuplicatePublication).await;
+}
+
 #[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_concurrency_case_worker() {
@@ -296,6 +305,9 @@ async fn postgres_concurrency_case_worker() {
         ConcurrencyCase::GeneratedIds => generated_ids(&fixture).await,
         ConcurrencyCase::TransactionCancellation => transaction_cancellation(&fixture).await,
         ConcurrencyCase::CheckedLockingPrimitives => checked_locking_primitives(&fixture).await,
+        ConcurrencyCase::ConcurrentDuplicatePublication => {
+            concurrent_duplicate_publication(&fixture).await
+        }
     }
     fixture
         .database
@@ -1755,6 +1767,142 @@ async fn generated_ids(fixture: &Fixture) {
         .await
         .expect("generated id counts read");
     assert_eq!(counts, (8, 8, 8, 8, 8));
+}
+
+async fn concurrent_duplicate_publication(fixture: &Fixture) {
+    let database = &fixture.database;
+    struct ReleaseBarrier(Option<Arc<Barrier>>);
+    impl Drop for ReleaseBarrier {
+        fn drop(&mut self) {
+            if let Some(barrier) = self.0.take() {
+                barrier.wait();
+            }
+        }
+    }
+    // Publication transactions serialize on the singleton `policy_state` row
+    // lock before RequestInsert. Park the winner at RequestInsert, start the
+    // loser, and release the winner only once the loser is observably waiting
+    // on that lock. The loser has already passed the absent-row probe, so
+    // after the winner commits the loser collides on the request unique key
+    // and exercises the bounded replay path.
+    let barrier = Arc::new(Barrier::new(2));
+    let winner_entered = Arc::new(AtomicBool::new(false));
+    let winner_service = PublicationService::new(database.clone()).with_fault_injector(
+        PublicationFaultInjector::block_once_at(
+            PublicationStage::RequestInsert,
+            Arc::clone(&barrier),
+            Arc::clone(&winner_entered),
+        ),
+    );
+    let loser_service = PublicationService::new(database.clone());
+    let winner_claim = claim(fixture).await;
+    let loser_claim = claim(fixture).await;
+    let winner = tokio::spawn(async move {
+        winner_service
+            .publish(
+                winner_claim,
+                PublicationInput::new("concurrency-duplicate", "openai", "openai", false, 1),
+            )
+            .await
+    });
+    timeout(BOUNDED_WAIT, async {
+        while !winner_entered.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("winning publication reaches the RequestInsert barrier");
+    let mut release_guard = ReleaseBarrier(Some(Arc::clone(&barrier)));
+    let loser = tokio::spawn(async move {
+        loser_service
+            .publish(
+                loser_claim,
+                PublicationInput::new("concurrency-duplicate", "openai", "openai", false, 1),
+            )
+            .await
+    });
+    timeout(BOUNDED_WAIT, async {
+        loop {
+            let blocked: i64 = database
+                .sql_call(|connection| {
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() \
+                           AND pid <> pg_backend_pid() \
+                           AND state = 'active' \
+                           AND wait_event_type = 'Lock' \
+                           AND query ILIKE '%FROM policy_state%'",
+                        sql::params![],
+                        |row| row.get(0),
+                    )
+                })
+                .await
+                .expect("loser publication lock wait is observable");
+            if blocked >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("losing publication passes the absent-row probe and waits on policy_state");
+    let release_barrier = Arc::clone(&barrier);
+    tokio::task::spawn_blocking(move || release_barrier.wait())
+        .await
+        .expect("winner barrier release thread joins");
+    release_guard.0 = None;
+
+    let winner = timeout(BOUNDED_WAIT, winner)
+        .await
+        .expect("winning duplicate publication task finishes")
+        .expect("winning duplicate publication task joins");
+    let loser = timeout(BOUNDED_WAIT, loser)
+        .await
+        .expect("losing duplicate publication task finishes")
+        .expect("losing duplicate publication task joins");
+    let mut published = None;
+    let mut already = None;
+    for result in [winner, loser] {
+        match result {
+            Ok(PublicationOutcome::Published(attempt)) => {
+                assert!(
+                    published.is_none(),
+                    "only one publication creates the request"
+                );
+                published = Some(*attempt);
+            }
+            Ok(PublicationOutcome::AlreadyPublished(identity)) => {
+                assert!(
+                    already.is_none(),
+                    "only one duplicate resolves idempotently"
+                );
+                already = Some(*identity);
+            }
+            other => panic!("unexpected concurrent duplicate publication result: {other:?}"),
+        }
+    }
+    let published = published.expect("one concurrent duplicate publication creates the request");
+    let already = already.expect("the losing concurrent publication resolves idempotently");
+    assert_eq!(
+        already, published.identity,
+        "the idempotent outcome names the winning request identity"
+    );
+    assert_eq!(count_rows(database, "requests").await, 1);
+    assert_eq!(count_rows(database, "request_attempts").await, 1);
+    assert_eq!(count_rows(database, "reservations").await, 1);
+    assert_eq!(count_rows(database, "routing_decisions").await, 1);
+    published
+        .claim
+        .release_active_claim()
+        .expect("published claim active count releases");
+    published
+        .claim
+        .release_quota_reservation()
+        .expect("published claim quota reservation releases");
+    assert_eq!(
+        fixture.router.active_request_count("concurrency-account"),
+        0
+    );
 }
 
 async fn checked_locking_primitives(fixture: &Fixture) {
