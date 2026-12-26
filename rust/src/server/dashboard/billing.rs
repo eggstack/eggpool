@@ -508,6 +508,9 @@ pub(in crate::server) async fn set_member_overflow(
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
+    }
     let enabled = checkbox(form.enabled.as_deref());
     match crate::billing::ledger::set_overflow(
         &state.database,
@@ -605,6 +608,9 @@ pub(in crate::server) async fn member_topup_checkout(
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
+    }
     let Some(amount) = form.amount_dollars.as_deref().and_then(parse_dollars) else {
         return bad_form("The amount must be a whole dollar figure.");
     };
@@ -636,6 +642,9 @@ pub(in crate::server) async fn member_plan_checkout(
 ) -> Response {
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
     }
     let Some(plan_id) = form
         .plan_id
@@ -681,6 +690,9 @@ pub(in crate::server) async fn member_consent_submit(
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
+    }
     if !checkbox(form.accepted.as_deref()) {
         return bad_form("Accept the terms to record consent.");
     }
@@ -711,6 +723,9 @@ pub(in crate::server) async fn member_auto_topup(
 ) -> Response {
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
     }
     let amount = match form
         .amount_dollars

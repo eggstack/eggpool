@@ -1287,6 +1287,55 @@ async fn the_comparison_pair_is_part_of_the_validator_and_answers_304() {
 }
 
 #[tokio::test]
+async fn a_comparison_offering_change_changes_the_validator() {
+    const MODEL_C: &str = "model-c";
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B, MODEL_C]).await;
+    let mut config = public_config();
+    config
+        .providers
+        .get_mut(PROVIDER)
+        .expect("provider exists")
+        .static_models
+        .push(ProviderStaticModelConfig {
+            id: MODEL_C.to_owned(),
+            display_name: Some("Model C".to_owned()),
+            protocol: Some("openai".to_owned()),
+            max_context_tokens: Some(131_072),
+            max_output_tokens: Some(16_000),
+            ..ProviderStaticModelConfig::default()
+        });
+    for model_id in [MODEL_A, MODEL_B] {
+        public_offering::add_model(&database, "operator", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    let app = build_router(app_state(config, database.clone()).await);
+    let (status, headers, body) = send(&app, "/site/models/compare", None).await;
+    assert_eq!(status, 200, "{body}");
+    let before = validator_of(&headers);
+    assert!(!body.contains(MODEL_C), "{body}");
+
+    public_offering::add_model(&database, "operator", MODEL_C)
+        .await
+        .expect("the offering accepts a known model");
+
+    let (status, headers, body) = send(&app, "/site/models/compare", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(
+        before,
+        validator_of(&headers),
+        "an offering membership edit changes the comparison validator"
+    );
+    assert!(
+        body.contains(&format!(r#"value="{MODEL_C}""#)),
+        "the new published model renders as an option: {body}"
+    );
+    let (status, _conditional, _body) = send(&app, "/site/models/compare", Some(&before)).await;
+    assert_eq!(status, 200, "the old comparison validator is not reused");
+}
+
+#[tokio::test]
 async fn the_directory_and_the_comparison_lead_with_a_display_title() {
     let (_directory, database) = database().await;
     insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;

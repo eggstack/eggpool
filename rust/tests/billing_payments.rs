@@ -615,6 +615,7 @@ async fn automatic_top_up_needs_current_consent_and_a_reenable_cannot_bypass_it(
 }
 
 const MEMBER_PASSWORD: &str = "M014 member password for tests";
+const ADMIN_PASSWORD: &str = "M014 admin password for tests";
 
 struct MemberHttpFixture {
     _directory: tempfile::TempDir,
@@ -632,7 +633,7 @@ async fn member_http_fixture() -> MemberHttpFixture {
     identity::mark_fresh_uninitialized(&database)
         .await
         .expect("identity is uninitialized");
-    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M014 admin password for tests")
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", ADMIN_PASSWORD)
         .await
         .expect("bootstrap administrator");
     identity::enable_managed(&database, &admin.id)
@@ -843,6 +844,53 @@ async fn member_login(fixture: &MemberHttpFixture, username: &str) -> (String, S
     .await;
     assert_eq!(response_status(&response), 303);
     session_pair(&response)
+}
+
+async fn admin_login(fixture: &MemberHttpFixture) -> (String, String, String) {
+    let origin = format!("http://{}", fixture.address);
+    let response = browser_form_post(
+        fixture.address,
+        "/login",
+        "username=admin&password=M014+admin+password+for+tests",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert_eq!(response_status(&response), 303, "{response}");
+    session_pair(&response)
+}
+
+/// Row counts for billing state keyed to an administrator account.
+async fn admin_billing_row_counts(database: &Database) -> (i64, i64, i64) {
+    database
+        .call(|connection| {
+            Ok((
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_account_settings
+                     WHERE account_id IN (SELECT id FROM users WHERE role = 'admin')",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_payment_consent
+                     WHERE account_id IN (SELECT id FROM users WHERE role = 'admin')",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit
+                     WHERE target_id IN (SELECT id FROM users WHERE role = 'admin')
+                       AND action IN ('billing_overflow_update',
+                                      'billing_spend_preference_update',
+                                      'billing_auto_topup_update')",
+                    [],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .await
+        .expect("admin billing row counts read")
 }
 
 async fn stop_member_server(fixture: MemberHttpFixture) {
@@ -1157,5 +1205,82 @@ async fn member_money_surfaces_stay_reachable_without_widening_administration() 
         "the member allowlist arm must not widen administrative billing"
     );
 
+    stop_member_server(fixture).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn administrator_account_page_and_member_money_writes_enforce_the_member_role() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = admin_login(&fixture).await;
+    assert_eq!(
+        admin_billing_row_counts(&fixture.database).await,
+        (0, 0, 0),
+        "the administrator starts with no member billing rows"
+    );
+
+    // With accounting enabled an administrator keeps the console and never
+    // queries the member-only spend preference behind the billing panel.
+    let page = http_request(fixture.address, "GET", "/my-account", "", Some(&cookies)).await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(body.contains("Signed in as admin"), "{body}");
+    assert!(
+        !body.contains("/account/billing/"),
+        "an administrator sees no member billing form: {body}"
+    );
+
+    let posts = [
+        (
+            "/account/billing/overflow",
+            format!("enabled=on&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/spend-order",
+            format!("preference=auto&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/topup",
+            format!("amount_dollars=5&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/plan",
+            format!("plan_id=missing-plan&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/consent",
+            format!("accepted=on&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/auto-topup",
+            format!("enabled=on&amount_dollars=5&threshold_dollars=2&csrf={csrf}"),
+        ),
+    ];
+    for (path, form) in posts {
+        let response = browser_form_post(
+            fixture.address,
+            path,
+            &form,
+            Some(&cookies),
+            &origin,
+            &format!("{origin}/my-account"),
+        )
+        .await;
+        assert_eq!(
+            response_status(&response),
+            403,
+            "{path} must refuse a non-member session: {response}"
+        );
+        assert!(
+            response_body(&response).contains("Member access required."),
+            "{path} must name the member boundary: {response}"
+        );
+    }
+
+    assert_eq!(
+        admin_billing_row_counts(&fixture.database).await,
+        (0, 0, 0),
+        "refused member money writes leave no consent, settings, or audit row"
+    );
     stop_member_server(fixture).await;
 }

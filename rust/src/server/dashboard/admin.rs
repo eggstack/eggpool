@@ -1120,15 +1120,19 @@ pub(in crate::server) async fn my_account_page(
         render_member_upstream(allowed, &upstreams, &providers, &csrf)
     };
     // The balance section renders nothing when accounting is off, so an
-    // instance without a ledger shows no control it cannot honour. The
-    // section is scoped to the session's own account by construction.
-    let billing =
+    // instance without a ledger shows no control it cannot honour. It is
+    // member self-service only: the spend-preference read filters the member
+    // role, so an administrator keeps the console and skips the panel.
+    let billing = if session.role == "member" {
         match super::billing::member_billing_panel(&state, &session.user_id, &csrf, vocabulary)
             .await
         {
             Ok(section) => section,
             Err(reason) => return degraded(reason),
-        };
+        }
+    } else {
+        String::new()
+    };
     if public {
         let body = crate::server::member_surface::account_body(
             &session.username,

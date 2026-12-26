@@ -394,9 +394,12 @@ plan purchase and a top-up link, the auto top-up setting, the consent state, and
 the last 20 postings. Its forms post to `/account/billing/*`, every one is
 session-authenticated with a CSRF token, and the account identity always comes
 from the session and never from a form field, so a member cannot address another
-account's ledger or raise a request against it. The panel renders nothing when
-accounting is off, so an instance that does not use the ledger carries no empty
-billing surface.
+account's ledger or raise a request against it. The panel and all six member
+money writes require a member session: an administrator keeps `/admin/billing`,
+sees no member billing panel on `/my-account`, and receives `403`
+(`Member access required.`) from every `/account/billing/*` write after CSRF
+validation. The panel renders nothing when accounting is off, so an instance
+that does not use the ledger carries no empty billing surface.
 
 ## Secret and content rules
 

@@ -112,6 +112,22 @@ def test_public_page_validators_fold_provenance_and_hidden_benchmark_state() -> 
     ), "the benchmark validator must fold hidden-source state even without rows"
 
 
+def test_the_comparison_validator_folds_the_published_option_vocabulary() -> None:
+    """Adding, removing, or reordering a published model invalidates compare."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    comparison = _function_body(surface, "stamp_comparison", SURFACE)
+    assert "self.published_model_ids" in comparison, (
+        "the comparison validator must fold the complete published vocabulary"
+    )
+    assert (
+        '"comparison.option"' in comparison
+        and '"comparison.option_value"' in comparison
+    ), "the comparison validator must fold each rendered option id and value"
+    assert "percent_encode(" in comparison, (
+        "the comparison validator must fold the option value the select renders"
+    )
+
+
 def test_public_page_validators_fold_every_rendered_directory_field_and_asset() -> None:
     """Directory facts and operator assets stay folded into their validators."""
     surface = SURFACE.read_text(encoding="utf-8")

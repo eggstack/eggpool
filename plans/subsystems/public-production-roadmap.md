@@ -1654,6 +1654,49 @@ Deferred work: any schema/index migration, runtime/transport-ceiling change,
 provider fan-in, shared capacity queue, capacity qualification rerun, or new
 HTTP status/route/protocol.
 
+### Milestone 31 — Stream usage, comparison validator, conditional ETag, and member billing role corrective (cycle 5)
+
+Class: infrastructure
+
+Objective: close the four evidence-backed defects found in the fifth and final
+post-M030 bug-hunt cycle: fold every observed usage fact when a cancelled,
+interrupted, or midstream-failed stream records midstream usage; fold the
+complete published-model option vocabulary into the comparison-page validator;
+use the strict shared conditional-validator semantics for the authenticated
+integration-profile ETag; and enforce the member role boundary for the member
+billing panel and all six member money POST handlers.
+
+Dependencies: hard on M030; corrective over the M015/M018–M030 streaming
+usage/finalization, public comparison validator, authenticated integration
+profile, and member billing surfaces. No new dependency.
+
+Deliverable boundary: one shared streaming usage-field application helper for
+terminal, midstream-error, and cancellation/drop folds; published-model
+vocabulary folding in the comparison validator with a recomputed presentation
+revision; strict shared conditional ETag matching for the integration profile;
+member-only billing panel rendering and member-role gates on the five missing
+member money POSTs; focused regressions; and planning records. No schema,
+migration, configuration leaf, route, protocol, runtime, transport ceiling,
+provider, settlement policy, capacity claim, historical closure/evidence, or
+`scripts/qualification_sbc.py` change.
+
+User or operator value: a cancelled stream that reported usage records every
+cache, reasoning, and reported counter the provider delivered; adding, removing,
+or reordering a published model invalidates the comparison page's ETag; the
+integration profile rejects malformed conditional validators and honours `*` and
+weak tags; and an administrator's account page works under accounting while
+member-shaped money writes require a member session.
+
+Exit conditions: all four findings F36–F39 have passing path-level regressions;
+streaming usage folding, comparison and integration-profile validators, and the
+member billing role boundary are verified; full default and no-default gates,
+serial Rust tests, Ruff, Pyright, tooling pytest, release-doc validation, and
+`git diff --check` pass; planning records and citation guard are registered.
+
+Deferred work: any schema/index migration, runtime/transport-ceiling change,
+provider fan-in, shared capacity queue, capacity qualification rerun, or new
+HTTP status/route/protocol.
+
 ## 8. Cross-cutting requirements
 
 - **Storage and migration:** SQLite v1-v87 migrations remain immutable and
@@ -1861,6 +1904,7 @@ This roadmap closes only when:
 | public-production M028 — shared fairness, PostgreSQL contention, and lifecycle corrective (cycle 2) | closed | [028](implementation/public-production/028-shared-fairness-postgresql-contention-and-lifecycle-corrective.md) | [028](closure/public-production/028-status.md) | hard M027; corrective over M018–M027 shared-coordination, publication, finalization, generation-factory, and persistence surfaces |
 | public-production M029 — coordinator cancellation, billing ledger, and public-surface corrective (cycle 3) | closed | [029](implementation/public-production/029-coordinator-cancellation-billing-ledger-and-public-surface-corrective.md) | [029](closure/public-production/029-status.md) | hard M028; corrective over M015/M018–M028 coordinator publication/finalization, billing ledger, public statistics/directory, and ingress-auth surfaces |
 | public-production M030 — streaming handoff, public surface, freshness, and embedded serve corrective (cycle 4) | closed | [030](implementation/public-production/030-streaming-handoff-public-surface-freshness-and-embedded-serve-corrective.md) | [030](closure/public-production/030-status.md) | hard M029; corrective over M015/M018–M029 coordinator publication/finalization, public model page/comparison validators, web-auth ingress, catalog freshness, Markdown, and embedded serve surfaces |
+| public-production M031 — stream usage, comparison validator, conditional ETag, and member billing role corrective (cycle 5) | closed | [031](implementation/public-production/031-stream-usage-comparison-validator-conditional-etag-and-member-billing-role-corrective.md) | [031](closure/public-production/031-status.md) | hard M030; corrective over M015/M018–M030 streaming usage/finalization, public comparison validator, authenticated integration profile, and member billing surfaces |
 
 Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked after `routing-policy-capacity` M003 closed through `plans/closure/routing-policy-capacity/003-status.md`: the closed M003 cap interface is process-owned and differs from M017's planned shared PostgreSQL permit, node-lease fence, expiry, and cleanup contract, so M017's stop condition applies pending a revised plan or a separate shared-capacity decision.
 
@@ -1881,3 +1925,5 @@ Milestone 028 implementation and closure note (2026-12-26, baseline `5d234a37`):
 Milestone 029 implementation and closure note (2026-12-26, baseline `bfd61a78`): `public-production` M029 is implemented and closed through `plans/closure/public-production/029-status.md`: a published attempt dropped between durable publication and terminal handoff retains an interrupted request command that releases its selection claim and converges the request, attempt, reservation, and active count; an expired active reservation split settles its usage instead of silently dropping it; rollup-backed public statistics count only completed and success statuses as successes; public directory and shell validators fold every rendered directory fact and operator asset digest, with the asset digest derived from SHA-256 over the full content; in-period plan adjustments expire with their period grant while off-period adjustments remain bucket credit; a rail-reference plan-grant replay is answered from the frozen posting before current plan terms are resolved; plan-period bounds require canonical calendar-valid UTC timestamps; and IPv4-mapped IPv6 addresses canonicalize to IPv4 for geography and trusted-proxy resolution. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, Ruff, Pyright, tooling pytest, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, protocol, dependency, runtime, transport ceiling, provider, capacity-claim, historical closure/evidence, or `scripts/qualification_sbc.py` change landed; M009/M020–M028 closures remain immutable, and the roadmap remains closed.
 
 Milestone 030 implementation and closure note (2026-12-26, baseline `3de741d8`): `public-production` M030 is implemented and closed through `plans/closure/public-production/030-status.md`: finite and streaming publication share one post-commit resume that converts the interrupted claim and restores the receipt flags without compensating a committed publication; `StreamingExecution::complete` stores a pending forwarded provider terminal before a non-delivered outcome so completion and settlement survive a downstream close; public model and comparison validators fold provenance class and benchmark hidden state and the presentation revision is recomputed; IPv4-mapped loopback peers canonicalize before the web-auth transport check; catalog freshness rejects a refresh timestamp later than `now`; Markdown refuses every slash/backslash two-separator protocol-relative destination; and `serve_listener_with_inference` validates deployment and capacity prerequisites before startup effects. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, Ruff, Pyright, tooling pytest, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, protocol, dependency, runtime, transport ceiling, provider, capacity-claim, historical closure/evidence, or `scripts/qualification_sbc.py` change landed; M009/M020–M029 closures remain immutable, and the roadmap remains closed.
+
+Milestone 031 implementation and closure note (2026-12-26, baseline `dafc4c53`): `public-production` M031 is implemented and closed through `plans/closure/public-production/031-status.md`: terminal, midstream-error, and cancellation/drop streaming folds share one bounded usage-field helper so a cancelled stream records every observed cache, reasoning, and reported counter; the comparison validator folds the complete published-model option vocabulary and the presentation revision is recomputed; the authenticated integration profile uses the strict shared conditional ETag matcher with weak-tag, list, multi-line, wildcard, and malformed-validator coverage; and the member billing panel and all six member money POSTs require a member session while an administrator keeps the console and `/admin/billing`. Focused and full serial workspace suites, strict Clippy default and no-default, no-default check, Ruff, Pyright, tooling pytest, release-document validation, and `git diff --check` pass. No schema, migration, checksum, configuration leaf, route, protocol, dependency, runtime, transport ceiling, provider, settlement policy, capacity-claim, historical closure/evidence, or `scripts/qualification_sbc.py` change landed; M009/M020–M030 closures remain immutable, and the roadmap remains closed.

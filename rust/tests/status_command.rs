@@ -634,20 +634,74 @@ async fn integration_profile_is_authenticated_deterministic_and_secret_free() {
     assert!(!rendered.contains("source_metadata"));
     assert!(!rendered.contains("usage.sqlite3"));
 
-    // Conditional GET with the revision returns 304.
-    let not_modified = app
+    // Conditional GET follows strict shared semantics: a well-formed quoted
+    // tag (optional W/), a comma-separated list, every header line, and `*`
+    // match; malformed validators serve the whole profile instead of a stale
+    // 304.
+    let conditional_status = |validator: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/integrations/v1/profile")
+                        .header("authorization", "Bearer integration-endpoint-key")
+                        .header("if-none-match", validator)
+                        .body(Body::empty())
+                        .expect("request builds"),
+                )
+                .await
+                .expect("request completes");
+            response.status().as_u16()
+        }
+    };
+    assert_eq!(conditional_status(first_etag.clone()).await, 304);
+    assert_eq!(
+        conditional_status(format!("W/{first_etag}")).await,
+        304,
+        "a weak tag matches the current strong validator"
+    );
+    assert_eq!(
+        conditional_status("*".to_owned()).await,
+        304,
+        "the wildcard matches the current representation"
+    );
+    assert_eq!(
+        conditional_status(format!("\"other\", {first_etag}")).await,
+        304,
+        "a comma-separated list matches any listed tag"
+    );
+    assert_eq!(
+        conditional_status(format!("\"{first_etag}\"")).await,
+        200,
+        "a double-quoted malformed tag is ignored"
+    );
+    assert_eq!(
+        conditional_status(first_etag.trim_matches('"').to_owned()).await,
+        200,
+        "an unquoted malformed tag is ignored"
+    );
+    let mut multiple_lines_request = Request::builder()
+        .uri("/api/integrations/v1/profile")
+        .header("authorization", "Bearer integration-endpoint-key")
+        .body(Body::empty())
+        .expect("request builds");
+    multiple_lines_request
+        .headers_mut()
+        .append("if-none-match", "\"other\"".parse().expect("header value"));
+    multiple_lines_request
+        .headers_mut()
+        .append("if-none-match", first_etag.parse().expect("header value"));
+    let multiple_lines = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/integrations/v1/profile")
-                .header("authorization", "Bearer integration-endpoint-key")
-                .header("if-none-match", first_etag)
-                .body(Body::empty())
-                .expect("request builds"),
-        )
+        .oneshot(multiple_lines_request)
         .await
         .expect("request completes");
-    assert_eq!(not_modified.status(), 304);
+    assert_eq!(
+        multiple_lines.status(),
+        304,
+        "every If-None-Match header line is examined"
+    );
 
     // Standard /v1/models keeps its OpenAI-compatible shape.
     let models = app

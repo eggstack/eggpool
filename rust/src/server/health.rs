@@ -179,27 +179,27 @@ pub(super) async fn integration_profile(
         .map(|revision| format!("{}-p{revision}", profile.revision))
         .unwrap_or_else(|| profile.revision.clone());
     let etag = format!("\"{etag_revision}\"");
-    if let Some(if_none) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-    {
-        let matched = if_none.split(',').any(|candidate| {
-            let candidate = candidate.trim().trim_start_matches("W/").trim_matches('"');
-            candidate == etag_revision
-        });
-        if matched {
-            return (
-                StatusCode::NOT_MODIFIED,
-                [
-                    (header::ETAG, etag.clone()),
-                    (
-                        header::CACHE_CONTROL,
-                        "private, max-age=0, must-revalidate".to_owned(),
-                    ),
-                ],
-            )
-                .into_response();
-        }
+    let Ok(etag_header) = HeaderValue::from_str(&etag) else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail": "integration profile unavailable"}),
+        );
+    };
+    // Reuse the public conditional semantics: one quoted tag (optional W/) or
+    // `*`, every comma-separated item and header line examined, and malformed
+    // input ignored rather than producing a stale 304.
+    if super::public_site::if_none_match_matches(&headers, &etag_header) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag.clone()),
+                (
+                    header::CACHE_CONTROL,
+                    "private, max-age=0, must-revalidate".to_owned(),
+                ),
+            ],
+        )
+            .into_response();
     }
     (
         StatusCode::OK,
