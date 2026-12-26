@@ -13,6 +13,9 @@ tokio::task_local! {
     static REQUEST_COUNTRY: Option<&'static str>;
 }
 
+use super::finalization::{
+    FinalizationCommand, FinalizationData, FinalizationOutcome, FinalizationSupervisor,
+};
 use crate::{
     db::domains::coordinator_publication::{PreparedRoutingDecisionRow, TransactionOutcome},
     db::{Database, DatabaseError},
@@ -301,6 +304,109 @@ pub enum PublicationOutcome {
     /// A duplicate invocation observed the already-published attempt. The
     /// incoming claim has been rolled back and must not be released again.
     AlreadyPublished(Box<FinalizationIdentity>),
+}
+
+/// An owning guard over a published attempt between durable publication and
+/// terminal handoff.
+///
+/// `PublishedAttempt` deliberately has no `Drop` side effects. Between
+/// publication and the terminal finalization handoff, though, the attempt
+/// owns the account's active request slot, the converted reservation, and the
+/// sole claim handle. Dropping the coordinator future in that window used to
+/// drop all three on the floor: the active count stayed consumed and the
+/// durable rows stayed non-terminal until reconciliation. This guard retains
+/// an interrupted terminal command from `Drop` unless an explicit terminal
+/// handoff or cleanup disarmed it.
+#[derive(Debug)]
+pub(crate) struct PublishedAttemptGuard {
+    attempt: Option<PublishedAttempt>,
+    supervisor: FinalizationSupervisor,
+    armed: bool,
+}
+
+impl PublishedAttemptGuard {
+    pub(crate) fn new(supervisor: FinalizationSupervisor, attempt: PublishedAttempt) -> Self {
+        Self {
+            attempt: Some(attempt),
+            supervisor,
+            armed: true,
+        }
+    }
+
+    /// Stop retaining an interrupted command because another owner already
+    /// holds a terminal command carrying the claim.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Consume the guard for a terminal handoff that only needs the claim.
+    pub(crate) fn into_claim(mut self) -> SelectionClaim {
+        self.armed = false;
+        self.attempt
+            .take()
+            .expect("published attempt guard owns its attempt")
+            .claim
+    }
+
+    /// Consume the guard for a terminal handoff that needs the durable
+    /// identity and the claim.
+    pub(crate) fn into_parts(mut self) -> (FinalizationIdentity, SelectionClaim) {
+        self.armed = false;
+        let attempt = self
+            .attempt
+            .take()
+            .expect("published attempt guard owns its attempt");
+        (attempt.identity, attempt.claim)
+    }
+
+    /// Disarm the guard and return a claim clone for a terminal command built
+    /// by a helper that only borrows the guard.
+    pub(crate) fn hand_off(&mut self) -> SelectionClaim {
+        self.armed = false;
+        self.attempt
+            .as_ref()
+            .expect("published attempt guard owns its attempt")
+            .claim
+            .clone()
+    }
+}
+
+impl std::ops::Deref for PublishedAttemptGuard {
+    type Target = PublishedAttempt;
+
+    fn deref(&self) -> &Self::Target {
+        self.attempt
+            .as_ref()
+            .expect("published attempt guard owns its attempt")
+    }
+}
+
+impl Drop for PublishedAttemptGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(attempt) = self.attempt.take() else {
+            return;
+        };
+        let data = FinalizationData {
+            outcome: FinalizationOutcome::Interrupted,
+            error_class: Some("CoordinatorInterrupted".into()),
+            release_reason: Some("pending_response_dropped".into()),
+            ..FinalizationData::default()
+        };
+        let command = FinalizationCommand::Request {
+            identity: attempt.identity,
+            data,
+            claim: Some(attempt.claim),
+        };
+        if let Err(error) = self.supervisor.retain(command) {
+            tracing::error!(
+                class = error.class(),
+                "dropped published attempt was refused; its durable attempt remains for reconciliation"
+            );
+        }
+    }
 }
 
 /// Secret-free, process-local count of admissions where the rate buckets'

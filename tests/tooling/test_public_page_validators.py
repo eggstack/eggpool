@@ -95,6 +95,22 @@ def test_the_public_presentation_revision_tracks_its_renderers() -> None:
     )
 
 
+def test_public_page_validators_fold_every_rendered_directory_field_and_asset() -> None:
+    """Directory facts and operator assets stay folded into their validators."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    directory = _function_body(surface, "stamp_directory", SURFACE)
+    for field in ("model_id", "display_name", "author", "context", "output", "price"):
+        assert f'"directory.{field}"' in directory and f"&line.{field}" in directory, (
+            f"the directory validator must fold the rendered field {field}"
+        )
+    shell = _function_body(surface, "stamp_shell", SURFACE)
+    for slot in ("logo", "favicon"):
+        for field in ("present", "digest", "media_type"):
+            assert f'"snapshot.{slot}.{field}"' in shell, (
+                f"the shell validator must fold snapshot {slot} {field}"
+            )
+
+
 def _matching_brace(source: str, opening: int) -> int | None:
     depth = 0
     in_string = False

@@ -657,9 +657,11 @@ pub(super) fn trusted_client_ip(
     headers: &HeaderMap,
     server: &ServerState,
 ) -> Option<IpAddr> {
-    let peer = connection
-        .and_then(|connection| connection.remote_addr)
-        .map(|address| address.ip())?;
+    let peer = public_geo::canonical_ip(
+        connection
+            .and_then(|connection| connection.remote_addr)
+            .map(|address| address.ip())?,
+    );
     if !trusted_proxy(peer, server) {
         return Some(peer);
     }
@@ -670,7 +672,13 @@ pub(super) fn trusted_client_ip(
     if values.next().is_some() {
         return Some(peer);
     }
-    Some(value.trim().parse().unwrap_or(peer))
+    Some(
+        value
+            .trim()
+            .parse::<IpAddr>()
+            .map(public_geo::canonical_ip)
+            .unwrap_or(peer),
+    )
 }
 
 pub(super) fn request_country(
@@ -682,10 +690,13 @@ pub(super) fn request_country(
 }
 
 fn trusted_proxy(peer: IpAddr, server: &ServerState) -> bool {
-    server
-        .trusted_proxy_ips
-        .iter()
-        .any(|proxy| proxy.parse::<IpAddr>().ok() == Some(peer))
+    let peer = public_geo::canonical_ip(peer);
+    server.trusted_proxy_ips.iter().any(|proxy| {
+        proxy
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(|proxy| public_geo::canonical_ip(proxy) == peer)
+    })
 }
 
 pub(super) fn same_origin(headers: &HeaderMap, secure: bool) -> bool {
@@ -1566,6 +1577,75 @@ mod tests {
             throttle_peer_ip(Some(&untrusted_peer), &headers, &server),
             Some("198.51.100.30".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_and_clients_resolve_as_ipv4() {
+        let mut server = ServerState {
+            api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
+            dashboard_enabled: true,
+            dashboard_public: false,
+            dashboard_theme: "default".to_owned(),
+            dashboard_refresh_interval_s: 60,
+            configured_server_threads: 1,
+            database_path: ":memory:".to_owned(),
+            trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
+            allow_insecure_web_auth: false,
+            started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
+        };
+        let connection = |remote_addr| {
+            eggserve_primitives::connection_info::ConnectionInfo::new(
+                None,
+                Some(remote_addr),
+                eggserve_primitives::connection_info::Scheme::Http,
+                None,
+            )
+        };
+        let mapped_peer = connection("[::ffff:192.0.2.10]:443".parse().unwrap());
+        let mut proto = HeaderMap::new();
+        proto.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(
+            forwarded_https(Some(&mapped_peer), &proto, &server),
+            "a mapped proxy peer matches its configured IPv4 literal"
+        );
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:198.51.100.24"),
+        );
+        assert_eq!(
+            throttle_peer_ip(Some(&mapped_peer), &forwarded, &server),
+            Some("198.51.100.24".parse().unwrap()),
+            "a mapped forwarded client is stored as IPv4"
+        );
+        let mut country = HeaderMap::new();
+        country.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:8.8.8.8"),
+        );
+        assert_eq!(
+            request_country(Some(&mapped_peer), &country, &server),
+            Some("US"),
+            "a mapped forwarded client reaches the IPv4 geography table"
+        );
+
+        server.trusted_proxy_ips = vec!["::ffff:192.0.2.10".to_owned()];
+        let ipv4_peer = connection("192.0.2.10:443".parse().unwrap());
+        assert!(forwarded_https(Some(&ipv4_peer), &proto, &server));
+        assert_eq!(
+            throttle_peer_ip(Some(&ipv4_peer), &forwarded, &server),
+            Some("198.51.100.24".parse().unwrap()),
+            "a configured mapped literal matches its IPv4 peer"
+        );
+        assert!(forwarded_https(Some(&mapped_peer), &proto, &server));
     }
 
     #[test]

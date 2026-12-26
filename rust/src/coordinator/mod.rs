@@ -43,6 +43,7 @@ pub use finite::{
     filter_response_headers, remote_compaction_capable,
 };
 
+pub(crate) use publication::PublishedAttemptGuard;
 pub use publication::{
     FinalizationIdentity, PostCommitInterruption, PublicationError, PublicationFaultInjector,
     PublicationInput, PublicationOutcome, PublicationService, PublicationStage, PublishedAttempt,

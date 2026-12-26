@@ -60,7 +60,7 @@ const DEFAULT_PRICING_COPY: &str = "This deployment does not publish plan prices
 ///
 /// It is a Rust constant rather than a file under the runtime asset tree so
 /// the public surface introduces no second asset-manifest scheme.
-pub(crate) const PUBLIC_PRESENTATION_REVISION: &str = "eb1cd051f1060756";
+pub(crate) const PUBLIC_PRESENTATION_REVISION: &str = "e083266d3be26e10";
 
 pub const SITE_CSS: &str = r#":root{
 --site-page:#101213;
@@ -942,8 +942,13 @@ fn bounded_value(value: &str) -> String {
 
 /// The first eight hexadecimal characters of the sha256 of the bytes.
 fn short_digest(bytes: &[u8]) -> String {
+    short_digest_of(&Sha256::digest(bytes))
+}
+
+/// The first eight hexadecimal characters of an already-computed digest.
+fn short_digest_of(digest: &[u8]) -> String {
     let mut encoded = String::with_capacity(8);
-    for byte in bytes.iter().take(4) {
+    for byte in digest.iter().take(4) {
         encoded.push_str(&format!("{byte:02x}"));
     }
     encoded
@@ -977,5 +982,45 @@ fn snapshot_digest(branding: &PublicSiteBranding) -> String {
         }
         hasher.update([0u8]);
     }
-    short_digest(&hasher.finalize())
+    short_digest_of(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PublicSiteBranding, short_digest, snapshot_digest};
+
+    #[test]
+    fn a_short_digest_covers_the_whole_content() {
+        assert_ne!(
+            short_digest(b"<svg xmlns=\"/\"><rect/></svg>"),
+            short_digest(b"<svg xmlns=\"/\"><circle/></svg>"),
+        );
+        assert_eq!(short_digest(b"same bytes"), short_digest(b"same bytes"));
+        assert_eq!(short_digest(b"same bytes").len(), 8);
+    }
+
+    fn branding(tagline: &str) -> PublicSiteBranding {
+        PublicSiteBranding {
+            brand_name: "EggPool".to_owned(),
+            tagline: tagline.to_owned(),
+            intro: String::new(),
+            pricing_copy: String::new(),
+            primary_color: String::new(),
+            accent_color: String::new(),
+            terms_url: String::new(),
+            privacy_url: String::new(),
+            logo: None,
+            favicon: None,
+            digest: String::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_digest_covers_the_whole_snapshot() {
+        assert_ne!(
+            snapshot_digest(&branding("same tagline")),
+            snapshot_digest(&branding("renamed tagline")),
+        );
+    }
 }

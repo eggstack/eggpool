@@ -66,9 +66,11 @@ snapshotted with the request's funding split. See the
 [Billing settlement deep dive](../architecture/deep-dive-billing.md) for ledger
 allocation and settlement mechanics.
 
-A request's reservation split can settle only while it is active and unexpired.
-A missing/unknown, released, or expired split is not settled and writes no
-ledger usage posting; expired and released reservations are not folded as usage.
+A request's reservation split can settle while it is still active. A
+missing/unknown, released, or settled split is not settled and writes no ledger
+usage posting. The admission TTL only stops an expired active split from holding
+funds at admission; settlement or recovery arriving after that still debits the
+request's usage and marks the split settled.
 
 ## Configuration
 

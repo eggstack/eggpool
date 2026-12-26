@@ -37,7 +37,7 @@ use super::{
     FailureEffects, FailureObservation, FailureSource, FinalizationCommand, FinalizationData,
     FinalizationError, FinalizationIdentity, FinalizationOutcome, FinalizationResult,
     FinalizationSupervisor, PostCommitInterruption, PublicationError, PublicationInput,
-    PublicationOutcome, PublicationService, PublishedAttempt, RetryPolicy,
+    PublicationOutcome, PublicationService, PublishedAttempt, PublishedAttemptGuard, RetryPolicy,
     RuntimePublicationReceipt, WireResolver, budget_proof_for_claim, retry_after_from_headers,
 };
 
@@ -1086,7 +1086,7 @@ impl FiniteCoordinator {
             publication_input.prepaid_rate_tier = request.admission_budget.prepaid_rate_tier;
             publication_input.predicted_source = request.admission_budget.predicted_source;
             publication_input.token_rate = request.admission_budget.token_rate.clone();
-            let published = match self
+            let published_attempt = match self
                 .publication
                 .publish_attributed(claim, publication_input, request.attribution.clone())
                 .await
@@ -1153,6 +1153,8 @@ impl FiniteCoordinator {
                 }
                 Err(error) => return Err(FiniteCoordinatorError::Publication(error)),
             };
+            let mut published =
+                PublishedAttemptGuard::new(self.finalization.clone(), *published_attempt);
             last_identity = Some(published.identity.clone());
             let identity = published.identity.clone();
             let borrowed_input = AttemptPreparation {
@@ -1192,12 +1194,8 @@ impl FiniteCoordinator {
                         "InvalidFacts",
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 };
                 match self
                     .attempts
@@ -1220,12 +1218,8 @@ impl FiniteCoordinator {
                             error_class,
                             request_bytes,
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 }
             } else if is_embedding {
@@ -1244,12 +1238,8 @@ impl FiniteCoordinator {
                         "InvalidFacts",
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 };
                 match self
                     .attempts
@@ -1272,12 +1262,8 @@ impl FiniteCoordinator {
                             error_class,
                             request_bytes,
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 }
             } else {
@@ -1298,12 +1284,8 @@ impl FiniteCoordinator {
                         "InvalidFacts",
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 };
                 match self.attempts.prepare_borrowed(borrowed_input, admitted) {
                     Ok(value) => value,
@@ -1323,12 +1305,8 @@ impl FiniteCoordinator {
                             error_class,
                             request_bytes,
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 }
             };
@@ -1379,7 +1357,7 @@ impl FiniteCoordinator {
                     if self.should_retry(&effects) {
                         last_failure = Some((effects.clone(), None, upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -1431,7 +1409,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -1457,7 +1435,7 @@ impl FiniteCoordinator {
                 if self.should_retry(&effects) {
                     last_failure = Some((effects.clone(), Some(failure_status), upstream_protocol));
                     self.cleanup_failed_attempt(
-                        &published,
+                        &mut published,
                         self.retry_cleanup_data(
                             &identity,
                             upstream_protocol,
@@ -1496,7 +1474,12 @@ impl FiniteCoordinator {
                     request_bytes,
                     0,
                 );
-                return Ok(self.pending_terminal(identity, Some(published.claim), response, data));
+                return Ok(self.pending_terminal(
+                    identity,
+                    Some(published.into_claim()),
+                    response,
+                    data,
+                ));
             }
             let body = match upstream
                 .body
@@ -1531,7 +1514,7 @@ impl FiniteCoordinator {
                     if self.should_retry(&effects) {
                         last_failure = Some((effects.clone(), None, upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -1579,7 +1562,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -1631,7 +1614,7 @@ impl FiniteCoordinator {
                                 upstream_protocol,
                             ));
                             self.cleanup_failed_attempt(
-                                &published,
+                                &mut published,
                                 self.retry_cleanup_data(
                                     &identity,
                                     upstream_protocol,
@@ -1670,12 +1653,8 @@ impl FiniteCoordinator {
                             request_bytes,
                             body.len(),
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 };
                 match decoded.outcome {
@@ -1722,7 +1701,7 @@ impl FiniteCoordinator {
                         );
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             client_response,
                             data,
                         ));
@@ -1772,7 +1751,7 @@ impl FiniteCoordinator {
                             last_failure =
                                 Some((effects.clone(), Some(upstream.status), upstream_protocol));
                             self.cleanup_failed_attempt(
-                                &published,
+                                &mut published,
                                 self.retry_cleanup_data(
                                     &identity,
                                     upstream_protocol,
@@ -1831,7 +1810,7 @@ impl FiniteCoordinator {
                         }
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             response,
                             data,
                         ));
@@ -1872,7 +1851,7 @@ impl FiniteCoordinator {
                         );
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             response,
                             data,
                         ));
@@ -1908,7 +1887,7 @@ impl FiniteCoordinator {
                         last_failure =
                             Some((effects.clone(), Some(upstream.status), upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -1950,7 +1929,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -1997,7 +1976,7 @@ impl FiniteCoordinator {
                         );
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             response,
                             data,
                         ));
@@ -2040,7 +2019,12 @@ impl FiniteCoordinator {
                     decoded.body.len(),
                     upstream.upstream_request_id,
                 );
-                return Ok(self.pending_terminal(identity, Some(published.claim), response, data));
+                return Ok(self.pending_terminal(
+                    identity,
+                    Some(published.into_claim()),
+                    response,
+                    data,
+                ));
             }
             let Some(canonical) = request.canonical() else {
                 return Err(FiniteCoordinatorError::InvalidFacts);
@@ -2091,12 +2075,8 @@ impl FiniteCoordinator {
                         error_class,
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 }
             };
 
@@ -2144,7 +2124,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         client_response,
                         data,
                     ));
@@ -2201,7 +2181,7 @@ impl FiniteCoordinator {
                         last_failure =
                             Some((effects.clone(), Some(upstream.status), upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -2269,7 +2249,7 @@ impl FiniteCoordinator {
                     }
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -2309,7 +2289,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -2445,17 +2425,16 @@ impl FiniteCoordinator {
 
     async fn cleanup_failed_attempt(
         &self,
-        published: &super::PublishedAttempt,
+        published: &mut super::PublishedAttemptGuard,
         data: FinalizationData,
     ) -> Result<FinalizationResult, FiniteCoordinatorError> {
-        let handle = self
-            .finalization
-            .register(FinalizationCommand::FailedAttempt {
-                identity: published.identity.clone(),
-                data,
-                claim: Some(published.claim.clone()),
-            })
-            .await?;
+        let command = FinalizationCommand::FailedAttempt {
+            identity: published.identity.clone(),
+            data,
+            claim: Some(published.claim.clone()),
+        };
+        published.disarm();
+        let handle = self.finalization.register(command).await?;
         Ok(handle.wait().await?)
     }
 
