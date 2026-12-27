@@ -16,10 +16,12 @@ pub enum PersonalUpstreamOperation {
     InstanceGrant,
     EffectiveGrant,
     StoredUserGrant,
+    AdminStoredUserGrants,
     SetInstanceGrant,
     SetUserGrant,
     AuthorizationFacts,
     ListBindings,
+    AdminUserBindings,
     LoadSnapshot,
     NameIsBound,
     BindingIsActive,
@@ -34,10 +36,12 @@ impl PersonalUpstreamOperation {
         Self::InstanceGrant,
         Self::EffectiveGrant,
         Self::StoredUserGrant,
+        Self::AdminStoredUserGrants,
         Self::SetInstanceGrant,
         Self::SetUserGrant,
         Self::AuthorizationFacts,
         Self::ListBindings,
+        Self::AdminUserBindings,
         Self::LoadSnapshot,
         Self::NameIsBound,
         Self::BindingIsActive,
@@ -54,14 +58,24 @@ pub const fn personal_upstream_operation_spec(
 ) -> OperationSpec {
     use PersonalUpstreamOperation::*;
     match operation {
-        InstanceGrant | EffectiveGrant | StoredUserGrant | AuthorizationFacts | ListBindings
-        | LoadSnapshot | NameIsBound | BindingIsActive => OperationSpec {
+        InstanceGrant
+        | EffectiveGrant
+        | StoredUserGrant
+        | AdminStoredUserGrants
+        | AuthorizationFacts
+        | ListBindings
+        | AdminUserBindings
+        | LoadSnapshot
+        | NameIsBound
+        | BindingIsActive => OperationSpec {
             name: match operation {
                 InstanceGrant => "personal_upstream.instance_grant",
                 EffectiveGrant => "personal_upstream.effective_grant",
                 StoredUserGrant => "personal_upstream.stored_user_grant",
+                AdminStoredUserGrants => "personal_upstream.admin_stored_user_grants",
                 AuthorizationFacts => "personal_upstream.authorization_facts",
                 ListBindings => "personal_upstream.list_bindings",
+                AdminUserBindings => "personal_upstream.admin_user_bindings",
                 LoadSnapshot => "personal_upstream.load_snapshot",
                 NameIsBound => "personal_upstream.name_is_bound",
                 BindingIsActive => "personal_upstream.binding_is_active",
@@ -340,6 +354,64 @@ pub async fn list_bindings(
                 })
             })?;
             mapped.collect::<Result<Vec<_>, _>>()
+        })
+        .await
+}
+
+pub async fn admin_stored_user_grants(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, String>, DatabaseError> {
+    database
+        .sql_snapshot_by_name("personal_upstream.admin_stored_user_grants", |connection| {
+            let mut statement = connection.prepare(
+                "SELECT user_id, effect FROM personal_upstream_grants
+                 WHERE scope = 'user'
+                   AND user_id IN (
+                       SELECT id FROM users ORDER BY LOWER(username), id LIMIT 500
+                   )
+                 ORDER BY user_id",
+            )?;
+            statement
+                .query_map(sql::params![], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
+        })
+        .await
+}
+
+pub async fn admin_list_bindings(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, Vec<PersonalBindingRecord>>, DatabaseError> {
+    database
+        .sql_snapshot_by_name("personal_upstream.admin_user_bindings", |connection| {
+            let mut statement = connection.prepare(
+                "SELECT user_id, provider_id, account_name, state
+                 FROM personal_upstream_bindings
+                 WHERE user_id IN (
+                     SELECT id FROM users ORDER BY LOWER(username), id LIMIT 500
+                 )
+                 ORDER BY user_id, provider_id, account_name",
+            )?;
+            let rows = statement
+                .query_map(sql::params![], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        PersonalBindingRecord {
+                            provider_id: row.get(1)?,
+                            account_name: row.get(2)?,
+                            user_id: row.get(0)?,
+                            state: row.get(3)?,
+                        },
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut grouped: std::collections::BTreeMap<String, Vec<PersonalBindingRecord>> =
+                std::collections::BTreeMap::new();
+            for (user_id, binding) in rows {
+                grouped.entry(user_id).or_default().push(binding);
+            }
+            Ok(grouped)
         })
         .await
 }

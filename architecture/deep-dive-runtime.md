@@ -40,7 +40,8 @@ identity lookup, expiry-filtered reads, and the bounded prune are owned by
 the old lease expires. Startup diagnostics report only cluster mode, node ID,
 backend, schema version, and coordination status; they do not include the
 database URL or credentials. Global task leadership is a separate fenced
-lease described in [Background](deep-dive-background.md).
+lease with a code-owned 60-second database-time TTL and derived 20-second
+renewal cadence, described in [Background](deep-dive-background.md).
 
 ## Server transport boundary
 

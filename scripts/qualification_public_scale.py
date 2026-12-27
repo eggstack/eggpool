@@ -54,7 +54,7 @@ except ModuleNotFoundError:
     )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_ROOT = ROOT / "tests/tooling/fixtures/qualification"
@@ -95,6 +95,51 @@ BILLING_TOKEN_ENV = "EGGPOOL_QUALIFICATION_BILLING_TOKEN"
 DATABASE_PATH_PLACEHOLDER = "__PUBLIC_SCALE_DATABASE_PATH__"
 FUNCTIONAL_DATABASE_URL_ENV = "EGGPOOL_QUALIFICATION_DATABASE_URL"
 PUBLIC_ORIGIN_TEMPLATE = "http://127.0.0.1:11300"
+CAPACITY_AUDIT_SCHEMA = "qualification-public-production-capacity.v1"
+CAPACITY_AUDIT_OUTPUT_ROOT = ROOT / "artifacts/qualification/public-production-m038"
+DEFAULT_CAPACITY_AUDIT_OUTPUT = CAPACITY_AUDIT_OUTPUT_ROOT / "capacity-audit.json"
+CAPACITY_FIXTURE_NAMES: dict[str, str] = {
+    "sqlite_single": "public-scale-m038-sqlite.toml",
+    "postgres_multi": "public-scale-m038-postgres-multi.toml",
+}
+CAPACITY_AUDIT_SCENARIO_IDS: tuple[str, ...] = (
+    "admission_coordination",
+    "settlement_topup_drain",
+    "operator_billing_reads",
+    "public_surface_load",
+    "auth_throttle_hash",
+    "financial_concurrency",
+)
+CAPACITY_AUDIT_EVIDENCE_CLASSES = frozenset(
+    {"qualification_evidence", "qualification_failed", "functional_only"}
+)
+CAPACITY_AUDIT_STATUSES = frozenset(
+    {"pass", "fail", "blocked", "not_run", "unmeasured"}
+)
+CAPACITY_AUDIT_AUDIT_STATUSES = frozenset({"pass", "fail", "not_run"})
+CAPACITY_AUDIT_RUN_STATUSES = frozenset({"pass", "fail", "blocked", "functional_only"})
+CAPACITY_AUDIT_METRIC_KEYS = (
+    "completed_requests",
+    "requests_per_second",
+    "p50_latency_ms",
+    "p95_latency_ms",
+    "p99_latency_ms",
+    "ttft_p95_ms",
+    "error_count",
+    "refusal_count",
+    "cancelled_count",
+    "database_pool_wait_ms",
+    "database_lock_wait_ms",
+    "failover_seconds",
+    "query_count",
+    "stabilization_seconds",
+)
+CAPACITY_UNMEASURED_NAME = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)+$")
+CAPACITY_FAILOVER_TIMEOUT_SECONDS = 75.0
+CAPACITY_PAYMENTS_SIGNING_KEY_ENV = "EGGPOOL_QUALIFICATION_PAYMENTS_SIGNING_KEY"
+CAPACITY_PAYMENTS_GRANT_TOKEN_ENV = "EGGPOOL_QUALIFICATION_PAYMENTS_GRANT_TOKEN"
+CAPACITY_PAYMENTS_SIGNING_KEY_VALUE = "qcap-payments-signing-key"
+CAPACITY_PAYMENTS_GRANT_TOKEN_VALUE = "qcap-payments-grant-token"
 
 
 @dataclass(frozen=True)
@@ -130,6 +175,55 @@ TOPOLOGIES: tuple[TopologySpec, ...] = (
     ),
 )
 TOPOLOGY_BY_KEY = {topology.key: topology for topology in TOPOLOGIES}
+
+
+@dataclass(frozen=True)
+class _CapacityScenarioSpec:
+    scenario_id: str
+    surface: str
+    representative_topology: str
+    functional_topology: str
+
+
+CAPACITY_SCENARIO_SPECS: tuple[_CapacityScenarioSpec, ...] = (
+    _CapacityScenarioSpec(
+        "admission_coordination",
+        "admission_coordination",
+        "postgres_multi",
+        "sqlite_single",
+    ),
+    _CapacityScenarioSpec(
+        "settlement_topup_drain",
+        "settlement_and_top_up_delivery",
+        "postgres_multi",
+        "sqlite_single",
+    ),
+    _CapacityScenarioSpec(
+        "operator_billing_reads",
+        "operator_and_billing_reads",
+        "postgres_multi",
+        "sqlite_single",
+    ),
+    _CapacityScenarioSpec(
+        "public_surface_load",
+        "public_site",
+        "postgres_multi",
+        "sqlite_single",
+    ),
+    _CapacityScenarioSpec(
+        "auth_throttle_hash",
+        "authentication",
+        "postgres_multi",
+        "sqlite_single",
+    ),
+    _CapacityScenarioSpec(
+        "financial_concurrency",
+        "financial_write_path",
+        "postgres_multi",
+        "sqlite_single",
+    ),
+)
+CAPACITY_SCENARIO_BY_ID = {spec.scenario_id: spec for spec in CAPACITY_SCENARIO_SPECS}
 
 SCENARIOS: dict[str, tuple[str, ...]] = {
     "sqlite_single": (
@@ -893,16 +987,14 @@ def build_report(
     return report
 
 
-def validate_report(report: Mapping[str, JsonValue]) -> None:
-    if report.get("schema_version") != "qualification-public-scale.v1":
-        raise SanitizationFailureError("report_schema_invalid")
-    cells_value = report.get("matrix")
+def _validate_matrix_cells(cells_value: object) -> None:
     if not isinstance(cells_value, list):
         raise SanitizationFailureError("report_matrix_missing")
-    if len(cells_value) > MAX_JSON_ITEMS:
+    cells_items = cast("list[object]", cells_value)
+    if len(cells_items) > MAX_JSON_ITEMS:
         raise SanitizationFailureError("report_matrix_exceeds_bound")
     cell_ids: set[str] = set()
-    for cell_value in cells_value:
+    for cell_value in cells_items:
         cell = _mapping(cell_value)
         if cell is None:
             raise SanitizationFailureError("report_cell_invalid")
@@ -932,6 +1024,12 @@ def validate_report(report: Mapping[str, JsonValue]) -> None:
         cell_ids.add(cell_id)
 
 
+def validate_report(report: Mapping[str, JsonValue]) -> None:
+    if report.get("schema_version") != "qualification-public-scale.v1":
+        raise SanitizationFailureError("report_schema_invalid")
+    _validate_matrix_cells(report.get("matrix"))
+
+
 def _sanitize_report(report: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     validate_report(report)
     safe_value = sanitize_json(dict(report))
@@ -943,9 +1041,882 @@ def _sanitize_report(report: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     return typed_safe
 
 
+def _capacity_classification(
+    *,
+    host: Mapping[str, object],
+    postgresql: Mapping[str, object],
+    inputs: Mapping[str, object],
+    repository: Mapping[str, object],
+    binary: Mapping[str, object],
+) -> dict[str, JsonValue]:
+    operating_system = host.get("operating_system")
+    virtualization = host.get("virtualization")
+    containerized = host.get("containerized")
+    host_system = (
+        operating_system.casefold() if isinstance(operating_system, str) else ""
+    )
+    host_representative = (
+        host_system == "linux" and virtualization == "none" and containerized is False
+    )
+    service_version = postgresql.get("service_version")
+    postgresql_observed = (
+        postgresql.get("service_probe_status") == "pass"
+        and isinstance(service_version, str)
+        and service_version.strip() not in {"", "not_measured", "unavailable"}
+    )
+    database_environment = _mapping(inputs.get("database_environment"))
+    environment_present = (
+        database_environment is not None
+        and database_environment.get("name") == FUNCTIONAL_DATABASE_URL_ENV
+        and database_environment.get("present") is True
+    )
+    commit = repository.get("commit")
+    clean_commit = (
+        isinstance(commit, str)
+        and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
+        and repository.get("working_tree_dirty") is False
+    )
+    digest = binary.get("sha256")
+    byte_size = binary.get("byte_size")
+    binary_recorded = (
+        isinstance(digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        and type(byte_size) is int
+        and byte_size > 0
+    )
+    reasons: list[str] = []
+    if not host_representative:
+        reasons.append("representative_linux_hardware_unavailable")
+    if not postgresql_observed:
+        reasons.append("postgresql_service_not_observed")
+    if not environment_present:
+        reasons.append("database_environment_missing")
+    if not clean_commit:
+        reasons.append("clean_commit_identity_unavailable")
+    if not binary_recorded:
+        reasons.append("binary_identity_unavailable")
+    return {
+        "representative_linux_hardware": host_representative,
+        "postgresql_service_observed": postgresql_observed,
+        "database_environment_present": environment_present,
+        "clean_commit_identity": clean_commit,
+        "binary_identity_recorded": binary_recorded,
+        "representative_environment": (
+            host_representative
+            and postgresql_observed
+            and environment_present
+            and clean_commit
+            and binary_recorded
+        ),
+        "classification_codes": cast("JsonValue", reasons),
+    }
+
+
+def _capacity_evidence_for(
+    classification: Mapping[str, object], run_status: str
+) -> tuple[str, bool]:
+    if (
+        classification.get("representative_environment") is True
+        and run_status == "pass"
+    ):
+        return "qualification_evidence", True
+    if classification.get("representative_linux_hardware") is True:
+        return "qualification_failed", False
+    return "functional_only", False
+
+
+def _capacity_derived_run_status(
+    classification: Mapping[str, object],
+    scenarios: Sequence[Mapping[str, object]],
+    matrix_cells: Sequence[Mapping[str, object]],
+) -> str:
+    scenario_statuses = [
+        status
+        for scenario in scenarios
+        if isinstance((status := scenario.get("status")), str)
+    ]
+    dispositions = [
+        disposition
+        for cell in matrix_cells
+        if isinstance((disposition := cell.get("disposition")), str)
+    ]
+    if "fail" in scenario_statuses or "fail" in dispositions:
+        return "fail"
+    all_scenarios_pass = bool(scenarios) and all(
+        status == "pass" for status in scenario_statuses
+    )
+    all_cells_pass = bool(matrix_cells) and all(
+        disposition == "pass" for disposition in dispositions
+    )
+    if classification.get("representative_environment") is True:
+        return "pass" if (all_scenarios_pass and all_cells_pass) else "blocked"
+    if (
+        classification.get("representative_linux_hardware") is False
+        and all_scenarios_pass
+    ):
+        return "functional_only"
+    return "blocked"
+
+
+def _capacity_default_postgres_block(
+    fixtures: Mapping[str, FixtureInfo],
+) -> dict[str, JsonValue]:
+    return {
+        "service_version": "not_measured",
+        "service_probe_status": "not_measured",
+        "service_probe_category": None,
+        "tls_mode": "not_measured",
+        "socket_class": "not_measured",
+        "pool_max_connections_by_topology": {
+            "sqlite_single": None,
+            "postgres_single": fixtures["postgres_single"].pool_max_connections,
+            "postgres_multi": fixtures["postgres_multi"].pool_max_connections,
+        },
+        "connection_limit": None,
+    }
+
+
+def _capacity_summary(
+    scenarios: Sequence[Mapping[str, object]],
+    matrix_cells: Sequence[Mapping[str, object]],
+) -> dict[str, JsonValue]:
+    statuses: list[str] = []
+    for scenario in scenarios:
+        status = scenario.get("status")
+        if isinstance(status, str):
+            statuses.append(status)
+    dispositions: list[str] = []
+    for cell in matrix_cells:
+        disposition = cell.get("disposition")
+        if isinstance(disposition, str):
+            dispositions.append(disposition)
+    disposition_counts: dict[str, int] = {}
+    for disposition in sorted(DISPOSITIONS):
+        count = dispositions.count(disposition)
+        if count:
+            disposition_counts[disposition] = count
+    return {
+        "scenario_count": len(scenarios),
+        "passed_scenarios": statuses.count("pass"),
+        "failed_scenarios": statuses.count("fail"),
+        "blocked_scenarios": sum(
+            1 for status in statuses if status in {"blocked", "not_run", "unmeasured"}
+        ),
+        "matrix_cell_count": len(matrix_cells),
+        "matrix_disposition_counts": cast("JsonValue", disposition_counts),
+    }
+
+
+def _capacity_scenario_entry(
+    spec: _CapacityScenarioSpec,
+    *,
+    topology: str | None,
+    status: str,
+    status_category: str,
+    audits: Mapping[str, Mapping[str, JsonValue]],
+    observations: Mapping[str, JsonValue],
+    workload: Mapping[str, JsonValue],
+    window_seconds: float | None,
+    metrics: Mapping[str, JsonValue],
+    representative_environment: bool,
+    unmeasured_surfaces: Sequence[str] = (),
+) -> tuple[dict[str, JsonValue], list[str]]:
+    if status not in CAPACITY_AUDIT_STATUSES:
+        raise ValueError("capacity_scenario_status_invalid")
+    if not status_category or len(status_category) > 128:
+        raise ValueError("capacity_scenario_category_invalid")
+    typed_audits: dict[str, JsonValue] = {}
+    failed: list[str] = []
+    passed: list[str] = []
+    for name, audit in audits.items():
+        if not name or len(name) > 64:
+            raise ValueError("capacity_audit_name_invalid")
+        audit_mapping = _mapping(audit)
+        if audit_mapping is None:
+            raise ValueError("capacity_audit_invalid")
+        audit_status = audit_mapping.get("status")
+        if audit_status not in CAPACITY_AUDIT_AUDIT_STATUSES:
+            raise ValueError("capacity_audit_status_invalid")
+        if audit_status == "fail":
+            failed.append(name)
+        elif audit_status == "pass":
+            passed.append(name)
+        typed_audits[name] = cast("JsonValue", dict(audit))
+    withheld_extra: list[str] = []
+    capacity_fact: dict[str, JsonValue] | None = None
+    if failed:
+        normalized_status = "fail"
+        normalized_category = f"correctness_audit_failed_{sorted(failed)[0]}"
+        withheld = True
+        withheld_code: str | None = "correctness_audit_failed"
+    elif status == "pass":
+        normalized_status = "pass"
+        normalized_category = status_category
+        if not passed:
+            raise ValueError("passing_capacity_scenario_requires_passing_audit")
+        typed_metrics: dict[str, JsonValue] = {}
+        for key, value in metrics.items():
+            if key not in CAPACITY_AUDIT_METRIC_KEYS:
+                raise ValueError("capacity_metric_key_invalid")
+            if value is None:
+                withheld_extra.append(f"{spec.scenario_id}.{key}")
+                typed_metrics[key] = None
+            elif (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or abs(float(value)) > 1e12
+            ):
+                raise ValueError("capacity_metric_value_invalid")
+            else:
+                typed_metrics[key] = value
+        if window_seconds is None:
+            withheld_extra.append(f"{spec.scenario_id}.window_seconds")
+            normalized_window: float | None = None
+        elif (
+            isinstance(window_seconds, bool)
+            or not math.isfinite(float(window_seconds))
+            or window_seconds < 0
+        ):
+            raise ValueError("capacity_window_invalid")
+        else:
+            normalized_window = float(window_seconds)
+        if representative_environment:
+            if not typed_metrics or not any(
+                value is not None for value in typed_metrics.values()
+            ):
+                raise ValueError("capacity_metrics_missing")
+            if not workload:
+                raise ValueError("capacity_workload_missing")
+            capacity_fact = {
+                "measured": True,
+                "correctness_gate": "pass",
+                "workload": cast("JsonValue", dict(workload)),
+                "window_seconds": normalized_window,
+                "metrics": cast("JsonValue", typed_metrics),
+            }
+            withheld = False
+            withheld_code = None
+        else:
+            withheld = True
+            withheld_code = "functional_only_is_not_qualification"
+    else:
+        normalized_status = status
+        normalized_category = status_category
+        withheld = True
+        withheld_code = status_category
+    unmeasured_list: list[str] = []
+    for item in [*unmeasured_surfaces, *withheld_extra]:
+        if CAPACITY_UNMEASURED_NAME.fullmatch(item) is None:
+            raise ValueError("capacity_unmeasured_name_invalid")
+        if item not in unmeasured_list:
+            unmeasured_list.append(item)
+    if capacity_fact is None:
+        withheld = True
+        marker = f"{spec.scenario_id}.capacity_fact"
+        if marker not in unmeasured_list:
+            unmeasured_list.append(marker)
+    if normalized_status == "unmeasured" and not unmeasured_list:
+        unmeasured_list.append(f"{spec.scenario_id}.capacity_fact")
+    entry: dict[str, JsonValue] = {
+        "scenario_id": spec.scenario_id,
+        "surface": spec.surface,
+        "topology": topology,
+        "status": normalized_status,
+        "status_category": normalized_category,
+        "audits": cast("JsonValue", typed_audits),
+        "observations": cast("JsonValue", dict(observations)),
+        "capacity_fact": cast("JsonValue", capacity_fact),
+        "capacity_fact_withheld": withheld,
+        "withheld_code": withheld_code,
+        "unmeasured_surfaces": cast("JsonValue", unmeasured_list),
+    }
+    return entry, unmeasured_list
+
+
+def _capacity_default_scenarios(
+    classification: Mapping[str, JsonValue],
+) -> list[dict[str, JsonValue]]:
+    representative = classification.get("representative_environment") is True
+    reasons_value = classification.get("classification_codes")
+    first_reason = "representative_environment_unavailable"
+    if isinstance(reasons_value, list):
+        for item in cast("list[object]", reasons_value):
+            if isinstance(item, str):
+                first_reason = item
+                break
+    entries: list[dict[str, JsonValue]] = []
+    for spec in CAPACITY_SCENARIO_SPECS:
+        entry, _ = _capacity_scenario_entry(
+            spec,
+            topology=None,
+            status="not_run" if representative else "blocked",
+            status_category=(
+                "capacity_audit_not_executed" if representative else first_reason
+            ),
+            audits={},
+            observations={},
+            workload={},
+            window_seconds=None,
+            metrics={},
+            representative_environment=False,
+        )
+        entries.append(entry)
+    return entries
+
+
+def _capacity_fixture_report() -> dict[str, JsonValue]:
+    report: dict[str, JsonValue] = {}
+    for key, name in CAPACITY_FIXTURE_NAMES.items():
+        info = inspect_fixture(FIXTURE_ROOT / name, TOPOLOGY_BY_KEY[key])
+        report[key] = cast(
+            "JsonValue",
+            {
+                "fixture_id": info.fixture_id,
+                "sha256": info.sha256,
+                "backend": info.backend,
+                "cluster_mode": info.cluster_mode,
+                "profile": info.profile,
+                "pool_max_connections": info.pool_max_connections,
+                "provider_max_connections": info.provider_max_connections,
+            },
+        )
+    return report
+
+
+def build_capacity_audit_report(
+    *,
+    binary: Path | None,
+    stabilization_seconds: float,
+    database_url_present: bool = False,
+    postgresql: Mapping[str, JsonValue] | None = None,
+    scenarios: Sequence[Mapping[str, JsonValue]] | None = None,
+    matrix_cells: Sequence[Mapping[str, JsonValue]] | None = None,
+    topology: str | None = None,
+) -> dict[str, JsonValue]:
+    fixtures = {
+        topology_key: inspect_fixture(
+            FIXTURE_ROOT / item.fixture_name,
+            item,
+        )
+        for topology_key, item in TOPOLOGY_BY_KEY.items()
+    }
+    capacity_fixtures = _capacity_fixture_report()
+    host = _host_facts()
+    repository = _repository_facts()
+    binary_facts = _binary_facts(binary)
+    postgres_block: Mapping[str, JsonValue]
+    if postgresql is None:
+        postgres_block = _capacity_default_postgres_block(fixtures)
+    else:
+        postgres_block = dict(postgresql)
+    inputs: dict[str, JsonValue] = {
+        "database_environment": {
+            "name": FUNCTIONAL_DATABASE_URL_ENV,
+            "present": bool(database_url_present),
+        }
+    }
+    classification = _capacity_classification(
+        host=host,
+        postgresql=postgres_block,
+        inputs=inputs,
+        repository=repository,
+        binary=binary_facts,
+    )
+    if scenarios is None:
+        scenario_entries = _capacity_default_scenarios(classification)
+    else:
+        scenario_entries = [dict(item) for item in scenarios]
+    if matrix_cells is None:
+        host_representative = (
+            classification.get("representative_linux_hardware") is True
+        )
+        cells = generate_matrix(
+            fixtures,
+            run_id=uuid.uuid4().hex,
+            disposition="not_run" if host_representative else "blocked",
+            status_category=(
+                "matrix_generated_without_load_execution"
+                if host_representative
+                else "representative_linux_hardware_unavailable"
+            ),
+            stabilization_seconds=stabilization_seconds,
+        )
+    else:
+        cells = [dict(item) for item in matrix_cells]
+    scenario_mappings = [
+        cast("Mapping[str, object]", item) for item in scenario_entries
+    ]
+    matrix_mappings = [cast("Mapping[str, object]", item) for item in cells]
+    derived_status = _capacity_derived_run_status(
+        classification, scenario_mappings, matrix_mappings
+    )
+    evidence_class, qualification = _capacity_evidence_for(
+        classification, derived_status
+    )
+    unmeasured: list[str] = []
+    for scenario in scenario_entries:
+        listed = scenario.get("unmeasured_surfaces")
+        if isinstance(listed, list):
+            for item in cast("list[object]", listed):
+                if isinstance(item, str) and item not in unmeasured:
+                    unmeasured.append(item)
+    if topology is None:
+        if classification.get("representative_environment") is True:
+            topology = "postgres_multi"
+        elif classification.get("representative_linux_hardware") is False:
+            topology = "sqlite_single"
+    summary = _capacity_summary(scenario_mappings, matrix_mappings)
+    return {
+        "schema_version": CAPACITY_AUDIT_SCHEMA,
+        "evidence_class": evidence_class,
+        "qualification_evidence": qualification,
+        "generated_at_unix_seconds": int(time.time()),
+        "run_mode": "capacity_audit",
+        "repository": repository,
+        "binary": binary_facts,
+        "fixtures": _fixture_report(fixtures),
+        "capacity_fixtures": capacity_fixtures,
+        "host": host,
+        "postgresql": cast("JsonValue", dict(postgres_block)),
+        "inputs": cast("JsonValue", inputs),
+        "classification": classification,
+        "topology": topology,
+        "matrix": cast("JsonValue", cells),
+        "scenarios": cast("JsonValue", scenario_entries),
+        "unmeasured_surfaces": cast("JsonValue", unmeasured),
+        "run_status": derived_status,
+        "execution_summary": cast("JsonValue", summary),
+    }
+
+
+def _capacity_validate_bounded_value(value: object, depth: int = 0) -> None:
+    if depth > 4:
+        raise SanitizationFailureError("capacity_report_observations_invalid")
+    if value is None or isinstance(value, (bool, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SanitizationFailureError("capacity_report_observations_invalid")
+        return
+    if isinstance(value, str):
+        if len(value.encode("utf-8", "replace")) > MAX_STRING_BYTES:
+            raise SanitizationFailureError("capacity_report_observations_invalid")
+        return
+    if isinstance(value, list):
+        items = cast("list[object]", value)
+        if len(items) > MAX_JSON_ITEMS:
+            raise SanitizationFailureError("capacity_report_observations_invalid")
+        for item in items:
+            _capacity_validate_bounded_value(item, depth + 1)
+        return
+    mapping = _mapping(value)
+    if mapping is None:
+        raise SanitizationFailureError("capacity_report_observations_invalid")
+    if len(mapping) > MAX_JSON_ITEMS:
+        raise SanitizationFailureError("capacity_report_observations_invalid")
+    for key, item in mapping.items():
+        if not key or len(key) > 128:
+            raise SanitizationFailureError("capacity_report_observations_invalid")
+        _capacity_validate_bounded_value(item, depth + 1)
+
+
+def _capacity_validate_small_mapping(value: object) -> None:
+    mapping = _mapping(value)
+    if mapping is None or not mapping or len(mapping) > 32:
+        raise SanitizationFailureError("capacity_report_workload_invalid")
+    for key, item in mapping.items():
+        if not key or len(key) > 64:
+            raise SanitizationFailureError("capacity_report_workload_invalid")
+        if isinstance(item, str):
+            if len(item.encode("utf-8", "replace")) > 128:
+                raise SanitizationFailureError("capacity_report_workload_invalid")
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise SanitizationFailureError("capacity_report_workload_invalid")
+        elif item is not None and not isinstance(item, (bool, int)):
+            raise SanitizationFailureError("capacity_report_workload_invalid")
+
+
+def _capacity_validate_audits(value: object) -> tuple[dict[str, bool], list[str]]:
+    audits = _mapping(value)
+    if audits is None or len(audits) > 32:
+        raise SanitizationFailureError("capacity_report_audits_invalid")
+    statuses: dict[str, bool] = {}
+    failed: list[str] = []
+    for name, entry in audits.items():
+        if not name or len(name) > 64:
+            raise SanitizationFailureError("capacity_report_audits_invalid")
+        mapping = _mapping(entry)
+        if mapping is None:
+            raise SanitizationFailureError("capacity_report_audits_invalid")
+        status = mapping.get("status")
+        if status not in CAPACITY_AUDIT_AUDIT_STATUSES:
+            raise SanitizationFailureError("capacity_report_audits_invalid")
+        observed = mapping.get("observed_count")
+        violations = mapping.get("violation_count")
+        if observed is not None and type(observed) is not int:
+            raise SanitizationFailureError("capacity_report_audits_invalid")
+        if violations is not None and type(violations) is not int:
+            raise SanitizationFailureError("capacity_report_audits_invalid")
+        category = mapping.get("category")
+        if category is not None and (
+            not isinstance(category, str) or len(category) > 128
+        ):
+            raise SanitizationFailureError("capacity_report_audits_invalid")
+        statuses[name] = status == "pass"
+        if status == "fail":
+            failed.append(name)
+    return statuses, failed
+
+
+def _capacity_validate_unmeasured_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        raise SanitizationFailureError("capacity_report_unmeasured_invalid")
+    items = cast("list[object]", value)
+    if len(items) > 128:
+        raise SanitizationFailureError("capacity_report_unmeasured_invalid")
+    result: list[str] = []
+    for item in items:
+        if (
+            not isinstance(item, str)
+            or len(item) > 128
+            or CAPACITY_UNMEASURED_NAME.fullmatch(item) is None
+        ):
+            raise SanitizationFailureError("capacity_report_unmeasured_invalid")
+        if item in result:
+            raise SanitizationFailureError("capacity_report_unmeasured_invalid")
+        result.append(item)
+    return result
+
+
+def validate_capacity_audit_report(report: Mapping[str, JsonValue]) -> None:
+    if report.get("schema_version") != CAPACITY_AUDIT_SCHEMA:
+        raise SanitizationFailureError("capacity_report_schema_invalid")
+    required = {
+        "schema_version",
+        "evidence_class",
+        "qualification_evidence",
+        "generated_at_unix_seconds",
+        "run_mode",
+        "repository",
+        "binary",
+        "fixtures",
+        "capacity_fixtures",
+        "host",
+        "postgresql",
+        "inputs",
+        "classification",
+        "topology",
+        "matrix",
+        "scenarios",
+        "unmeasured_surfaces",
+        "run_status",
+        "execution_summary",
+    }
+    if not required.issubset(report):
+        raise SanitizationFailureError("capacity_report_schema_incomplete")
+    if report.get("run_mode") != "capacity_audit":
+        raise SanitizationFailureError("capacity_report_run_mode_invalid")
+    generated = report.get("generated_at_unix_seconds")
+    if type(generated) is not int or generated < 0:
+        raise SanitizationFailureError("capacity_report_timestamp_invalid")
+    repository = _mapping(report.get("repository"))
+    binary = _mapping(report.get("binary"))
+    host = _mapping(report.get("host"))
+    postgresql = _mapping(report.get("postgresql"))
+    inputs = _mapping(report.get("inputs"))
+    fixtures = _mapping(report.get("fixtures"))
+    capacity_fixtures = _mapping(report.get("capacity_fixtures"))
+    if (
+        repository is None
+        or binary is None
+        or host is None
+        or postgresql is None
+        or inputs is None
+        or fixtures is None
+        or capacity_fixtures is None
+    ):
+        raise SanitizationFailureError("capacity_report_facts_invalid")
+    for key in TOPOLOGY_KEYS:
+        fixture_entry = _mapping(fixtures.get(key))
+        if fixture_entry is None:
+            raise SanitizationFailureError("capacity_report_fixture_invalid")
+        sha = fixture_entry.get("sha256")
+        if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+            raise SanitizationFailureError("capacity_report_fixture_invalid")
+    for key in CAPACITY_FIXTURE_NAMES:
+        fixture_entry = _mapping(capacity_fixtures.get(key))
+        if fixture_entry is None:
+            raise SanitizationFailureError("capacity_report_fixture_invalid")
+        sha = fixture_entry.get("sha256")
+        if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+            raise SanitizationFailureError("capacity_report_fixture_invalid")
+    database_environment = _mapping(inputs.get("database_environment"))
+    if (
+        database_environment is None
+        or database_environment.get("name") != FUNCTIONAL_DATABASE_URL_ENV
+        or type(database_environment.get("present")) is not bool
+    ):
+        raise SanitizationFailureError("capacity_report_inputs_invalid")
+    computed = _capacity_classification(
+        host=host,
+        postgresql=postgresql,
+        inputs=inputs,
+        repository=repository,
+        binary=binary,
+    )
+    declared_host_representative = host.get("representative_linux_hardware_available")
+    if (
+        type(declared_host_representative) is not bool
+        or declared_host_representative is not computed["representative_linux_hardware"]
+    ):
+        raise SanitizationFailureError("capacity_report_host_facts_invalid")
+    declared_classification = _mapping(report.get("classification"))
+    if declared_classification is None or cast(
+        "JsonValue", dict(declared_classification)
+    ) != cast("JsonValue", computed):
+        raise SanitizationFailureError("capacity_report_classification_invalid")
+    matrix_value = report.get("matrix")
+    _validate_matrix_cells(matrix_value)
+    matrix_cells = cast("list[object]", matrix_value)
+    matrix_mappings: list[Mapping[str, object]] = []
+    for cell in matrix_cells:
+        cell_mapping = _mapping(cell)
+        if cell_mapping is None:
+            raise SanitizationFailureError("capacity_report_matrix_invalid")
+        matrix_mappings.append(cell_mapping)
+    unmeasured = _capacity_validate_unmeasured_list(report.get("unmeasured_surfaces"))
+    scenarios_value = report.get("scenarios")
+    if not isinstance(scenarios_value, list) or len(scenarios_value) > 64:
+        raise SanitizationFailureError("capacity_report_scenarios_invalid")
+    if not scenarios_value:
+        raise SanitizationFailureError("capacity_report_scenarios_invalid")
+    representative_environment = computed.get("representative_environment") is True
+    required_scenario = {
+        "scenario_id",
+        "surface",
+        "topology",
+        "status",
+        "status_category",
+        "audits",
+        "observations",
+        "capacity_fact",
+        "capacity_fact_withheld",
+        "withheld_code",
+        "unmeasured_surfaces",
+    }
+    scenario_mappings: list[Mapping[str, object]] = []
+    seen_ids: set[str] = set()
+    for scenario_value in cast("list[object]", scenarios_value):
+        scenario = _mapping(scenario_value)
+        if scenario is None or not required_scenario.issubset(scenario):
+            raise SanitizationFailureError("capacity_report_scenarios_invalid")
+        scenario_id = scenario.get("scenario_id")
+        if (
+            not isinstance(scenario_id, str)
+            or scenario_id not in CAPACITY_SCENARIO_BY_ID
+        ):
+            raise SanitizationFailureError("capacity_report_scenario_invalid")
+        if scenario_id in seen_ids:
+            raise SanitizationFailureError("capacity_report_scenario_invalid")
+        seen_ids.add(scenario_id)
+        spec = CAPACITY_SCENARIO_BY_ID[scenario_id]
+        if scenario.get("surface") != spec.surface:
+            raise SanitizationFailureError("capacity_report_scenario_invalid")
+        topology_value = scenario.get("topology")
+        if topology_value is not None and (
+            not isinstance(topology_value, str) or topology_value not in TOPOLOGY_KEYS
+        ):
+            raise SanitizationFailureError("capacity_report_scenario_invalid")
+        status = scenario.get("status")
+        if status not in CAPACITY_AUDIT_STATUSES:
+            raise SanitizationFailureError("capacity_report_scenario_invalid")
+        category = scenario.get("status_category")
+        if not isinstance(category, str) or not category or len(category) > 128:
+            raise SanitizationFailureError("capacity_report_scenario_invalid")
+        observations = scenario.get("observations")
+        if _mapping(observations) is None:
+            raise SanitizationFailureError("capacity_report_scenario_invalid")
+        _capacity_validate_bounded_value(observations)
+        entry_unmeasured = _capacity_validate_unmeasured_list(
+            scenario.get("unmeasured_surfaces")
+        )
+        if len(entry_unmeasured) > 32:
+            raise SanitizationFailureError("capacity_report_unmeasured_invalid")
+        audit_statuses, failed = _capacity_validate_audits(scenario.get("audits"))
+        withheld = scenario.get("capacity_fact_withheld")
+        if type(withheld) is not bool:
+            raise SanitizationFailureError("capacity_report_capacity_fact_invalid")
+        withheld_code = scenario.get("withheld_code")
+        if withheld_code is not None and (
+            not isinstance(withheld_code, str)
+            or not withheld_code
+            or len(withheld_code) > 128
+        ):
+            raise SanitizationFailureError("capacity_report_capacity_fact_invalid")
+        capacity_fact = scenario.get("capacity_fact")
+        if failed:
+            if (
+                status != "fail"
+                or withheld is not True
+                or withheld_code != "correctness_audit_failed"
+                or capacity_fact is not None
+            ):
+                raise SanitizationFailureError(
+                    "capacity_report_correctness_gate_invalid"
+                )
+        elif status == "pass":
+            if not any(audit_statuses.values()):
+                raise SanitizationFailureError("capacity_report_audits_invalid")
+            if representative_environment:
+                if withheld is not False or withheld_code is not None:
+                    raise SanitizationFailureError(
+                        "capacity_report_capacity_fact_invalid"
+                    )
+                fact = _mapping(capacity_fact)
+                if (
+                    fact is None
+                    or fact.get("measured") is not True
+                    or fact.get("correctness_gate") != "pass"
+                ):
+                    raise SanitizationFailureError(
+                        "capacity_report_capacity_fact_invalid"
+                    )
+                _capacity_validate_small_mapping(fact.get("workload"))
+                window = fact.get("window_seconds")
+                if window is None:
+                    window_marker = f"{scenario_id}.window_seconds"
+                    if (
+                        window_marker not in unmeasured
+                        or window_marker not in entry_unmeasured
+                    ):
+                        raise SanitizationFailureError(
+                            "capacity_report_unmeasured_surface_missing"
+                        )
+                elif (
+                    isinstance(window, bool)
+                    or not isinstance(window, (int, float))
+                    or not math.isfinite(float(window))
+                    or window < 0
+                ):
+                    raise SanitizationFailureError(
+                        "capacity_report_capacity_fact_invalid"
+                    )
+                metrics = _mapping(fact.get("metrics"))
+                if metrics is None or not metrics:
+                    raise SanitizationFailureError(
+                        "capacity_report_capacity_fact_invalid"
+                    )
+                measured_values = 0
+                for key, value in metrics.items():
+                    if key not in CAPACITY_AUDIT_METRIC_KEYS:
+                        raise SanitizationFailureError(
+                            "capacity_report_capacity_fact_invalid"
+                        )
+                    if value is None:
+                        marker = f"{scenario_id}.{key}"
+                        if marker not in unmeasured or marker not in entry_unmeasured:
+                            raise SanitizationFailureError(
+                                "capacity_report_unmeasured_surface_missing"
+                            )
+                    elif (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))
+                        or abs(float(value)) > 1e12
+                    ):
+                        raise SanitizationFailureError(
+                            "capacity_report_capacity_fact_invalid"
+                        )
+                    else:
+                        measured_values += 1
+                if measured_values == 0:
+                    raise SanitizationFailureError(
+                        "capacity_report_capacity_fact_invalid"
+                    )
+            else:
+                if (
+                    capacity_fact is not None
+                    or withheld is not True
+                    or withheld_code != "functional_only_is_not_qualification"
+                ):
+                    raise SanitizationFailureError(
+                        "capacity_report_capacity_fact_invalid"
+                    )
+        else:
+            if (
+                capacity_fact is not None
+                or withheld is not True
+                or not isinstance(withheld_code, str)
+                or not withheld_code
+            ):
+                raise SanitizationFailureError("capacity_report_capacity_fact_invalid")
+            if status == "unmeasured" and not any(
+                item.startswith(f"{scenario_id}.") for item in entry_unmeasured
+            ):
+                raise SanitizationFailureError("capacity_report_unmeasured_invalid")
+        if capacity_fact is None:
+            marker = f"{scenario_id}.capacity_fact"
+            if marker not in unmeasured or marker not in entry_unmeasured:
+                raise SanitizationFailureError(
+                    "capacity_report_unmeasured_surface_missing"
+                )
+        scenario_mappings.append(scenario)
+    if seen_ids != set(CAPACITY_AUDIT_SCENARIO_IDS):
+        raise SanitizationFailureError("capacity_report_scenario_set_incomplete")
+    run_status = report.get("run_status")
+    if not isinstance(run_status, str) or run_status not in CAPACITY_AUDIT_RUN_STATUSES:
+        raise SanitizationFailureError("capacity_report_run_status_invalid")
+    derived_run_status = _capacity_derived_run_status(
+        computed, scenario_mappings, matrix_mappings
+    )
+    if run_status != derived_run_status:
+        raise SanitizationFailureError("capacity_report_run_status_invalid")
+    evidence_class = report.get("evidence_class")
+    if (
+        not isinstance(evidence_class, str)
+        or evidence_class not in CAPACITY_AUDIT_EVIDENCE_CLASSES
+    ):
+        raise SanitizationFailureError("capacity_report_evidence_class_invalid")
+    expected_class, expected_evidence = _capacity_evidence_for(computed, run_status)
+    if evidence_class != expected_class:
+        raise SanitizationFailureError("capacity_report_evidence_class_invalid")
+    qualification = report.get("qualification_evidence")
+    if type(qualification) is not bool or qualification is not expected_evidence:
+        raise SanitizationFailureError("capacity_report_qualification_invalid")
+    topology_value = report.get("topology")
+    if topology_value is not None and (
+        not isinstance(topology_value, str) or topology_value not in TOPOLOGY_KEYS
+    ):
+        raise SanitizationFailureError("capacity_report_topology_invalid")
+    summary = _mapping(report.get("execution_summary"))
+    expected_summary = _capacity_summary(scenario_mappings, matrix_mappings)
+    if summary is None or cast("JsonValue", dict(summary)) != cast(
+        "JsonValue", expected_summary
+    ):
+        raise SanitizationFailureError("capacity_report_summary_invalid")
+
+
+def _sanitize_capacity_audit_report(
+    report: Mapping[str, JsonValue],
+) -> dict[str, JsonValue]:
+    validate_capacity_audit_report(report)
+    safe_value = sanitize_json(dict(report))
+    safe = _mapping(safe_value)
+    if safe is None:
+        raise SanitizationFailureError("report_sanitizer_rejected")
+    typed_safe = cast("dict[str, JsonValue]", dict(safe))
+    validate_capacity_audit_report(typed_safe)
+    return typed_safe
+
+
 def write_report(path: Path, report: Mapping[str, JsonValue]) -> None:
     """Sanitize and validate before atomically publishing an artifact."""
-    safe = _sanitize_report(report)
+    if report.get("schema_version") == CAPACITY_AUDIT_SCHEMA:
+        safe = _sanitize_capacity_audit_report(report)
+    else:
+        safe = _sanitize_report(report)
     serialized = json.dumps(safe, indent=2, sort_keys=True, allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -1289,6 +2260,7 @@ MODEL_NAME = "qscale-responses"
 FIXTURE_PROVIDER = "fixture"
 ADMIN_PASSWORD = "Qscale-Admin-2026!"
 MEMBER_PASSWORD = "Qscale-Member-2026!"
+MEMBER_CHANGED_PASSWORD = "Qscale-Member-2026-Changed!"
 BILLING_TOKEN_VALUE = "qscale-billing-token"
 SERVER_KEY_VALUE = "qscale-server-key"
 PROVIDER_KEY_VALUE = "qscale-provider-key"
@@ -2621,6 +3593,8 @@ def _configure_billing_flows(
     port: int,
     credentials: _Credentials,
     cell_database: _CellDatabase,
+    *,
+    member_prepaid_dollars: int = 100,
 ) -> tuple[_BrowserSession, _BrowserFacts]:
     session = _BrowserSession(port)
     try:
@@ -2646,7 +3620,10 @@ def _configure_billing_flows(
         raise ProvisioningError("tariff_request_failed") from error
     if tariff.status != 303:
         raise ProvisioningError("tariff_update_refused")
-    for username in (ADMIN_USERNAME, MEMBER_USERNAME):
+    for username, amount_dollars in (
+        (ADMIN_USERNAME, "100"),
+        (MEMBER_USERNAME, str(member_prepaid_dollars)),
+    ):
         account_id = _user_id(cell_database, username)
         try:
             adjustment = session.post_form(
@@ -2654,7 +3631,7 @@ def _configure_billing_flows(
                 {
                     "account_id": account_id,
                     "bucket": "prepaid",
-                    "amount_dollars": "100",
+                    "amount_dollars": amount_dollars,
                     "reason": "qualification adjustment",
                 },
             )
@@ -5134,6 +6111,2386 @@ def _run_m008_reproduction(
     return 0 if run_status == "pass" else 2
 
 
+class _CapacityCleanupError(RuntimeError):
+    """A capacity-audit child or temporary resource could not be torn down."""
+
+
+@dataclass
+class _CapacityOutcome:
+    status: str
+    status_category: str
+    audits: dict[str, dict[str, JsonValue]]
+    observations: dict[str, JsonValue]
+    workload: dict[str, JsonValue]
+    window_seconds: float | None
+    metrics: dict[str, JsonValue]
+    unmeasured_surfaces: tuple[str, ...] = ()
+
+
+@dataclass
+class _CapacityHarness:
+    topology: TopologySpec
+    fixture: FixtureInfo
+    provider: LoopbackProvider
+    billing: LoopbackBilling
+    children: ChildSupervisor
+    root: Path
+    nodes: list[_RunningNode]
+    ports: list[int]
+    credentials: _Credentials
+    database: _CellDatabase
+    admin_session: _BrowserSession
+    member_session: _BrowserSession
+    admin_cookie: str
+    csrf_verified: bool
+    cross_node_status: int | None
+    unauthorized_status: int | None
+    authorized_status: int | None
+
+    @property
+    def is_multi(self) -> bool:
+        return self.topology.cluster_mode == "multi"
+
+    def admin_get(self, path: str) -> _HttpReply:
+        return _http_request(
+            self.ports[0],
+            "GET",
+            path,
+            headers={"Cookie": f"eggpool_session={self.admin_cookie}"},
+            timeout=15.0,
+        )
+
+    def runtime_snapshot(self) -> list[dict[str, JsonValue]]:
+        return [_capture_runtime(port, self.admin_cookie) for port in self.ports]
+
+
+def _capacity_gate(
+    passed: bool,
+    *,
+    observed: int | None,
+    category_ok: str,
+    category_fail: str,
+    violations: int = 0,
+) -> dict[str, JsonValue]:
+    if passed:
+        return _audit_result(
+            status="pass",
+            observed=observed,
+            violations=0,
+            category=category_ok,
+        )
+    return _audit_result(
+        status="fail",
+        observed=observed,
+        violations=max(1, violations),
+        category=category_fail,
+    )
+
+
+def _capacity_not_run(category: str) -> dict[str, JsonValue]:
+    return _audit_result(
+        status="not_run",
+        observed=None,
+        violations=None,
+        category=category,
+    )
+
+
+def _capacity_metrics_from_outcomes(
+    outcomes: Sequence[RequestOutcome],
+    wall_seconds: float,
+    *,
+    pool_wait_ms: float | None = None,
+    lock_wait_ms: float | None = None,
+    failover_seconds: float | None = None,
+    query_count: int | None = None,
+    stabilization_seconds: float | None = None,
+) -> dict[str, JsonValue]:
+    raw = _metrics_from_outcomes(outcomes, wall_seconds)
+    metrics: dict[str, JsonValue] = {
+        "completed_requests": raw.get("completed_requests"),
+        "requests_per_second": raw.get("requests_per_second"),
+        "p50_latency_ms": raw.get("p50_latency_ms"),
+        "p95_latency_ms": raw.get("p95_latency_ms"),
+        "p99_latency_ms": raw.get("p99_latency_ms"),
+        "ttft_p95_ms": raw.get("ttft_p95_ms"),
+        "error_count": raw.get("error_count"),
+        "refusal_count": raw.get("refusal_count"),
+        "cancelled_count": raw.get("cancelled_count"),
+        "database_pool_wait_ms": pool_wait_ms,
+        "database_lock_wait_ms": lock_wait_ms,
+        "failover_seconds": failover_seconds,
+        "query_count": query_count,
+        "stabilization_seconds": stabilization_seconds,
+    }
+    return metrics
+
+
+def _capacity_outcome_from_status(
+    status: int | None, elapsed_ms: float, *, refusal_code: str | None = None
+) -> RequestOutcome:
+    if status == 200:
+        category = "completed"
+    elif status == 429:
+        category = "refused"
+    elif status is None:
+        category = "transport_error"
+    elif 400 <= status < 500:
+        category = "client_error"
+    elif status >= 500:
+        category = "server_error"
+    else:
+        category = "other"
+    return RequestOutcome(
+        status=status,
+        category=category,
+        elapsed_ms=elapsed_ms,
+        ttft_ms=None,
+        refusal_code=refusal_code,
+    )
+
+
+def _capacity_outcome(
+    *,
+    audits: Mapping[str, Mapping[str, JsonValue]],
+    observations: Mapping[str, JsonValue],
+    workload: Mapping[str, JsonValue],
+    metrics: Mapping[str, JsonValue],
+    window_seconds: float | None,
+    pass_category: str,
+    unmeasured_surfaces: Sequence[str] = (),
+) -> _CapacityOutcome:
+    typed: dict[str, dict[str, JsonValue]] = {
+        name: dict(audit) for name, audit in audits.items()
+    }
+    failed = sorted(
+        name for name, audit in typed.items() if audit.get("status") == "fail"
+    )
+    if failed:
+        return _CapacityOutcome(
+            status="fail",
+            status_category=f"correctness_audit_failed_{failed[0]}"[:128],
+            audits=typed,
+            observations=dict(observations),
+            workload=dict(workload),
+            window_seconds=window_seconds,
+            metrics=dict(metrics),
+            unmeasured_surfaces=tuple(unmeasured_surfaces),
+        )
+    return _CapacityOutcome(
+        status="pass",
+        status_category=pass_category,
+        audits=typed,
+        observations=dict(observations),
+        workload=dict(workload),
+        window_seconds=window_seconds,
+        metrics=dict(metrics),
+        unmeasured_surfaces=tuple(unmeasured_surfaces),
+    )
+
+
+def _capacity_wait_for(
+    predicate: Callable[[], bool], timeout: float, *, poll_seconds: float = 0.25
+) -> bool:
+    deadline = time.monotonic() + max(0.1, timeout)
+    while True:
+        try:
+            if predicate():
+                return True
+        except ProvisioningError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll_seconds)
+
+
+def _capacity_state_counts(database: _CellDatabase, table: str) -> dict[str, int]:
+    allowed = {
+        "billing_settlement_delivery": "state",
+        "billing_topup_requests": "state",
+        "billing_plan_periods": "state",
+    }
+    column = allowed.get(table)
+    if column is None:
+        raise ProvisioningError("capacity_state_table_unexpected")
+    rows = _query_rows(
+        database, f"SELECT {column}, COUNT(*) FROM {table} GROUP BY {column}"
+    )
+    counts: dict[str, int] = {}
+    for row in rows:
+        if len(row) < 2:
+            continue
+        try:
+            counts[row[0]] = int(row[1])
+        except ValueError:
+            continue
+    return counts
+
+
+def _capacity_public_get(
+    port: int, path: str
+) -> tuple[int | None, bytes, dict[str, str], float]:
+    started = time.monotonic()
+    try:
+        reply = _http_request(port, "GET", path, timeout=15.0)
+    except (OSError, http.client.HTTPException):
+        return None, b"", {}, round((time.monotonic() - started) * 1000.0, 3)
+    headers: dict[str, str] = {}
+    for name, value in reply.headers:
+        headers[name.casefold()] = value
+    elapsed = round((time.monotonic() - started) * 1000.0, 3)
+    return reply.status, reply.body, headers, elapsed
+
+
+def _capacity_public_csrf(port: int, path: str) -> tuple[str, str] | None:
+    try:
+        reply = _http_request(port, "GET", path, timeout=10.0)
+    except (OSError, http.client.HTTPException):
+        return None
+    if reply.status != 200:
+        return None
+    cookie: str | None = None
+    for name, value in reply.headers:
+        if name.casefold() != "set-cookie":
+            continue
+        pair = value.split(";", 1)[0]
+        key, separator, cookie_value = pair.partition("=")
+        if separator and key.strip() == "eggpool_public_csrf" and cookie_value:
+            cookie = cookie_value.strip()
+    match = re.search(rb'name="csrf" value="([0-9a-fA-F]{16,128})"', reply.body)
+    if cookie is None or match is None:
+        return None
+    return cookie, match.group(1).decode("ascii")
+
+
+def _capacity_public_post(
+    port: int,
+    path: str,
+    fields: Mapping[str, str],
+    *,
+    csrf_cookie: str | None = None,
+    timeout: float = 30.0,
+) -> _HttpReply | None:
+    headers = {
+        "Origin": f"http://127.0.0.1:{port}",
+        "Referer": f"http://127.0.0.1:{port}{path}",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    if csrf_cookie is not None:
+        headers["Cookie"] = f"eggpool_public_csrf={csrf_cookie}"
+    try:
+        return _http_request(
+            port,
+            "POST",
+            path,
+            headers=headers,
+            body=urllib.parse.urlencode(dict(fields)).encode("utf-8"),
+            timeout=timeout,
+        )
+    except (OSError, http.client.HTTPException):
+        return None
+
+
+def _capacity_login_attempt(
+    port: int, username: str, password: str, *, timeout: float = 20.0
+) -> tuple[int | None, float, bool]:
+    started = time.monotonic()
+    try:
+        reply = _http_request(
+            port,
+            "POST",
+            "/login",
+            headers={
+                "Origin": f"http://127.0.0.1:{port}",
+                "Referer": f"http://127.0.0.1:{port}/login",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body=urllib.parse.urlencode(
+                {"username": username, "password": password}
+            ).encode("utf-8"),
+            timeout=timeout,
+        )
+    except (OSError, http.client.HTTPException):
+        return None, round((time.monotonic() - started) * 1000.0, 3), False
+    session_issued = False
+    for name, value in reply.headers:
+        if name.casefold() == "set-cookie" and "eggpool_session=" in value:
+            session_issued = True
+    return reply.status, round((time.monotonic() - started) * 1000.0, 3), session_issued
+
+
+def _capacity_credit_grant(
+    port: int, token: str, payload: Mapping[str, object]
+) -> tuple[int | None, dict[str, JsonValue] | None]:
+    try:
+        reply = _http_request(
+            port,
+            "POST",
+            "/payments/credit",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            body=json.dumps(dict(payload)).encode("utf-8"),
+            timeout=15.0,
+        )
+    except (OSError, http.client.HTTPException):
+        return None, None
+    parsed: dict[str, JsonValue] | None = None
+    try:
+        decoded = cast("object", json.loads(reply.body.decode("utf-8")))
+    except (UnicodeDecodeError, ValueError):
+        decoded = None
+    mapping = _mapping(decoded)
+    if mapping is not None:
+        parsed = {key: _scalar(value) for key, value in mapping.items()}
+    return reply.status, parsed
+
+
+def _capacity_seed_plan_grant(
+    database: _CellDatabase, plan_id: str, grant_microdollars: int
+) -> None:
+    if plan_id != PLAN_ID or grant_microdollars <= 0:
+        raise ProvisioningError("capacity_plan_grant_seed_refused")
+    if database.backend == "sqlite":
+        if database.sqlite_path is None:
+            raise ProvisioningError("capacity_sqlite_path_missing")
+        connection = sqlite3.connect(str(database.sqlite_path), timeout=10.0)
+        try:
+            connection.execute("PRAGMA busy_timeout = 5000")
+            connection.execute(
+                "UPDATE commercial_plans SET grant_microdollars = ? WHERE id = ?",
+                (grant_microdollars, plan_id),
+            )
+            connection.commit()
+        except sqlite3.Error as error:
+            raise ProvisioningError("capacity_plan_grant_seed_failed") from error
+        finally:
+            connection.close()
+        return
+    if database.endpoint is None or database.database_name is None:
+        raise ProvisioningError("capacity_postgres_target_missing")
+    if re.fullmatch(r"[a-z0-9_-]{1,64}", plan_id) is None:
+        raise ProvisioningError("capacity_plan_grant_seed_refused")
+    code, _stdout = _psql_exec(
+        database.endpoint,
+        database.database_name,
+        f"UPDATE commercial_plans SET grant_microdollars = {int(grant_microdollars)} "
+        f"WHERE id = '{plan_id}'",
+    )
+    if code != 0:
+        raise ProvisioningError("capacity_plan_grant_seed_failed")
+
+
+@contextlib.contextmanager
+def _open_capacity_harness(
+    *,
+    binary: Path,
+    topology_key: str,
+    endpoint: _PostgresEndpoint | None,
+    provider_delay_seconds: float = 0.0,
+    billing_delay_seconds: float = 0.0,
+    member_prepaid_dollars: int = 100,
+) -> Generator[_CapacityHarness]:
+    topology = TOPOLOGY_BY_KEY[topology_key]
+    fixture = inspect_fixture(
+        FIXTURE_ROOT / CAPACITY_FIXTURE_NAMES[topology_key], topology
+    )
+    is_postgres = topology.backend == "postgres"
+    is_multi = topology.cluster_mode == "multi"
+    try:
+        root = Path(tempfile.mkdtemp(prefix="qcap-", dir="/tmp"))
+    except OSError:
+        root = Path(tempfile.mkdtemp(prefix="qcap-"))
+    provider: LoopbackProvider | None = None
+    billing: LoopbackBilling | None = None
+    children: ChildSupervisor | None = None
+    provider_started = False
+    billing_started = False
+    database_name: str | None = None
+    created_db = False
+    nodes: list[_RunningNode] = []
+    pending_error: BaseException | None = None
+    cleanup_failure: Exception | None = None
+    stopped = False
+
+    def stop_children() -> None:
+        nonlocal stopped, cleanup_failure
+        if stopped or children is None:
+            return
+        stopped = True
+        for node in nodes:
+            if node.process is not None:
+                try:
+                    _graceful_stop_node(node, children)
+                except Exception as error:  # noqa: BLE001 - recorded and re-raised
+                    if cleanup_failure is None:
+                        cleanup_failure = error
+        try:
+            children.stop_all()
+        except Exception as error:  # noqa: BLE001 - recorded and re-raised
+            if cleanup_failure is None:
+                cleanup_failure = error
+
+    try:
+        provider = LoopbackProvider(response_delay_seconds=provider_delay_seconds)
+        provider.__enter__()
+        provider_started = True
+        billing = LoopbackBilling(response_delay_seconds=billing_delay_seconds)
+        billing.__enter__()
+        billing_started = True
+        children = ChildSupervisor()
+        cell_database: _CellDatabase | None = None
+        if is_postgres:
+            if endpoint is None:
+                raise ProvisioningError("postgresql_environment_missing")
+            database_name = f"qcap_{uuid.uuid4().hex[:18]}"
+            try:
+                _create_postgres_database(endpoint, database_name)
+            except ProvisioningError as error:
+                raise ProvisioningError(
+                    "postgresql_database_privilege_unavailable"
+                ) from error
+            created_db = True
+            node_database_url = _cell_database_url(endpoint, database_name)
+            cell_database = _CellDatabase(
+                backend="postgres",
+                endpoint=endpoint,
+                database_name=database_name,
+                node_database_url=node_database_url,
+            )
+        else:
+            node_database_url = None
+        plans = build_node_plans(topology.node_count, root / "nodes")
+        sqlite_db_path = plans[0].directory / "usage.sqlite3"
+        if not is_postgres:
+            cell_database = _CellDatabase(backend="sqlite", sqlite_path=sqlite_db_path)
+        provider_port = _url_port(provider.base_url)
+        billing_port = _url_port(billing.base_url)
+        for index, plan in enumerate(plans):
+            content = render_fixture(
+                fixture,
+                plan,
+                provider_port=provider_port,
+                billing_port=billing_port,
+                database_path=None if is_postgres else sqlite_db_path,
+            )
+            config_path = plan.directory / "config.toml"
+            config_path.write_text(content, encoding="utf-8")
+            os.chmod(config_path, 0o600)
+            environment = _node_environment(
+                topology,
+                plan.directory,
+                index,
+                database_url=node_database_url if is_postgres else None,
+                billing_token_env=fixture.billing_token_env,
+            )
+            environment[CAPACITY_PAYMENTS_SIGNING_KEY_ENV] = (
+                CAPACITY_PAYMENTS_SIGNING_KEY_VALUE
+            )
+            environment[CAPACITY_PAYMENTS_GRANT_TOKEN_ENV] = (
+                CAPACITY_PAYMENTS_GRANT_TOKEN_VALUE
+            )
+            if not _check_config(binary, config_path, environment, children):
+                raise ProvisioningError("config_validation_failed")
+            nodes.append(
+                _RunningNode(
+                    plan=plan,
+                    config_path=config_path,
+                    environment=environment,
+                )
+            )
+        credentials = _provision_cell(
+            binary, nodes[0].config_path, nodes[0].environment
+        )
+        for node in nodes:
+            _start_node(binary, node, children)
+        ports = [plan.listen_port for plan in plans]
+        if cell_database is None:
+            raise ProvisioningError("cell_database_target_missing")
+        if is_multi:
+            _require_live_node_leases(cell_database, len(plans), 10.0)
+        admin_session, _browser_facts = _configure_billing_flows(
+            ports[0],
+            credentials,
+            cell_database,
+            member_prepaid_dollars=member_prepaid_dollars,
+        )
+        admin_cookie = admin_session.cookies.get("eggpool_session", "")
+        if not admin_cookie:
+            raise ProvisioningError("admin_session_cookie_missing")
+        member_session = _BrowserSession(ports[0])
+        try:
+            member_session.login(MEMBER_USERNAME, credentials.member_password)
+        except BrowserFlowError as error:
+            raise ProvisioningError("member_login_failed") from error
+        try:
+            changed = member_session.post_form(
+                "/account/password",
+                {
+                    "current_password": credentials.member_password,
+                    "new_password": MEMBER_CHANGED_PASSWORD,
+                },
+            )
+        except BrowserFlowError as error:
+            raise ProvisioningError("member_password_change_failed") from error
+        if changed.status != 303:
+            raise ProvisioningError("member_password_change_failed")
+        member_session = _BrowserSession(ports[0])
+        try:
+            member_session.login(MEMBER_USERNAME, MEMBER_CHANGED_PASSWORD)
+        except BrowserFlowError as error:
+            raise ProvisioningError("member_password_change_failed") from error
+        if member_session.request("GET", "/my-account").status != 200:
+            raise ProvisioningError("member_password_change_failed")
+        replaced_token = _run_cli(
+            binary,
+            nodes[0].config_path,
+            nodes[0].environment,
+            (
+                "users",
+                "token",
+                MEMBER_USERNAME,
+                "--label",
+                "qscale-load-postchange",
+                "--show-secret",
+            ),
+        )
+        member_token = _extract_credential(
+            _require_cli_success(replaced_token, "member_token_failed")
+        )
+        credentials = _Credentials(
+            admin_token=credentials.admin_token,
+            member_token=member_token,
+            admin_password=credentials.admin_password,
+            member_password=MEMBER_CHANGED_PASSWORD,
+        )
+        try:
+            csrf_verified = _verify_csrf_rejection(admin_session)
+        except BrowserFlowError as error:
+            raise ProvisioningError("csrf_probe_failed") from error
+        cross_status = _cross_node_session_status(ports[-1], admin_session)
+        unauthorized_status = _probe_status(ports[0], INVALID_TOKEN_PROBE_VALUE)
+        authorized_status = _probe_status(ports[0], credentials.member_token)
+        probe_convergence = _wait_for_convergence(
+            cell_database, PROBE_CONVERGENCE_TIMEOUT_SECONDS
+        )
+        if not probe_convergence.converged:
+            raise ProvisioningError("probe_convergence_timeout")
+        harness = _CapacityHarness(
+            topology=topology,
+            fixture=fixture,
+            provider=provider,
+            billing=billing,
+            children=children,
+            root=root,
+            nodes=nodes,
+            ports=ports,
+            credentials=credentials,
+            database=cell_database,
+            admin_session=admin_session,
+            member_session=member_session,
+            admin_cookie=admin_cookie,
+            csrf_verified=csrf_verified,
+            cross_node_status=cross_status,
+            unauthorized_status=unauthorized_status,
+            authorized_status=authorized_status,
+        )
+        try:
+            yield harness
+        except BaseException as error:
+            pending_error = error
+    except BaseException as error:
+        if pending_error is None:
+            pending_error = error
+    finally:
+        stop_children()
+        if created_db and endpoint is not None and database_name is not None:
+            _drop_postgres_database(endpoint, database_name)
+        if provider is not None and provider_started:
+            with contextlib.suppress(Exception):
+                provider.__exit__(None, None, None)
+        if billing is not None and billing_started:
+            with contextlib.suppress(Exception):
+                billing.__exit__(None, None, None)
+        shutil.rmtree(root, ignore_errors=True)
+    if cleanup_failure is not None:
+        raise _CapacityCleanupError(
+            "capacity_child_cleanup_failed"
+        ) from cleanup_failure
+    if pending_error is not None:
+        raise pending_error
+
+
+def _capacity_audit_context(
+    harness: _CapacityHarness,
+    *,
+    scenario: str | None = None,
+    expected_live_nodes: int | None = None,
+) -> _AuditContext:
+    expected = (
+        expected_live_nodes
+        if expected_live_nodes is not None
+        else (len(harness.nodes) if harness.is_multi else 0)
+    )
+    return _AuditContext(
+        scenario=scenario,
+        topology_key=harness.topology.key,
+        is_postgres=harness.topology.backend == "postgres",
+        is_multi=harness.is_multi,
+        unauthorized_status=harness.unauthorized_status,
+        authorized_status=harness.authorized_status,
+        csrf_verified=harness.csrf_verified,
+        cross_node_session_status=harness.cross_node_status,
+        expected_live_node_count=expected,
+    )
+
+
+def _capacity_base_audits(
+    database: _CellDatabase, context: _AuditContext
+) -> dict[str, dict[str, JsonValue]]:
+    raw = _run_audits(database, context)
+    merged: dict[str, dict[str, JsonValue]] = {}
+    for name, entry in raw.items():
+        mapping = _mapping(entry)
+        if mapping is not None:
+            merged[name] = cast("dict[str, JsonValue]", dict(mapping))
+    return merged
+
+
+def _capacity_pool_delta(
+    before: Sequence[Mapping[str, JsonValue]],
+    after: Sequence[Mapping[str, JsonValue]],
+) -> float | None:
+    if len(before) != len(after) or not before:
+        return None
+    total = 0.0
+    for before_entry, after_entry in zip(before, after, strict=False):
+        delta = _pool_wait_delta(before_entry, after_entry)
+        if delta is None:
+            return None
+        total += delta
+    return total
+
+
+def _capacity_scenario_admission(
+    *,
+    binary: Path,
+    endpoint: _PostgresEndpoint | None,
+    topology_key: str,
+    stabilization_seconds: float,
+) -> _CapacityOutcome:
+    del stabilization_seconds
+    with _open_capacity_harness(
+        binary=binary,
+        topology_key=topology_key,
+        endpoint=endpoint,
+        provider_delay_seconds=0.05,
+    ) as h:
+        started = time.monotonic()
+        runtime_before = h.runtime_snapshot()
+        hot_total = 8
+        distinct_total = 8
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            hot_future = pool.submit(
+                _parallel_requests,
+                h.ports,
+                h.credentials.admin_token,
+                stream=False,
+                total=hot_total,
+            )
+            distinct_future = pool.submit(
+                _parallel_requests,
+                h.ports,
+                h.credentials.member_token,
+                stream=False,
+                total=distinct_total,
+            )
+            hot_groups, hot_wall = hot_future.result()
+            distinct_groups, distinct_wall = distinct_future.result()
+        hot_outcomes = [outcome for group in hot_groups for outcome in group]
+        distinct_outcomes = [outcome for group in distinct_groups for outcome in group]
+        large_body = json.dumps(
+            {
+                "model": MODEL_NAME,
+                "input": "q" * 262144,
+                "max_output_tokens": 16,
+            }
+        ).encode("utf-8")
+        large_started = time.monotonic()
+        try:
+            large_reply = _http_request(
+                h.ports[0],
+                "POST",
+                "/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {h.credentials.admin_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                body=large_body,
+                timeout=30.0,
+            )
+            large_status: int | None = large_reply.status
+        except (OSError, http.client.HTTPException):
+            large_status = None
+        large_ms = round((time.monotonic() - large_started) * 1000.0, 3)
+        large_outcome = _capacity_outcome_from_status(large_status, large_ms)
+        capacity_policy_set = _set_capacity_cap(h.admin_session)
+        cap_outcomes: list[RequestOutcome] = []
+        if capacity_policy_set:
+            cap_groups, _cap_wall = _parallel_requests(
+                h.ports,
+                h.credentials.admin_token,
+                stream=False,
+                total=8,
+            )
+            cap_outcomes = [outcome for group in cap_groups for outcome in group]
+        expired_observed = False
+        survivor_completed = 0
+        restarted_healthy = False
+        live_leases_ok = True
+        if h.is_multi and len(h.nodes) >= 2:
+            _wait_for_convergence(h.database, 15.0)
+            _kill_node(h.nodes[-1], h.children)
+            expired_observed = _wait_expired_node_lease(
+                h.database, EXPIRED_NODE_LEASE_TIMEOUT_SECONDS
+            )
+            survivor_groups, _survivor_wall = _parallel_requests(
+                [h.ports[0]],
+                h.credentials.admin_token,
+                stream=False,
+                total=2,
+            )
+            survivor_completed = sum(
+                1 for group in survivor_groups for outcome in group if outcome.completed
+            )
+            _reset_node_runtime_directory(h.nodes[-1])
+            _start_node(binary, h.nodes[-1], h.children)
+            restarted_healthy = _wait_health(h.ports[-1])
+            live_leases_ok = _wait_live_node_leases(h.database, len(h.nodes), 15.0)
+        convergence = _wait_for_convergence(h.database, 30.0)
+        runtime_after = h.runtime_snapshot()
+        elapsed = max(0.001, time.monotonic() - started)
+        all_outcomes = [
+            *hot_outcomes,
+            *distinct_outcomes,
+            *cap_outcomes,
+            large_outcome,
+        ]
+        pool_delta = _capacity_pool_delta(runtime_before, runtime_after)
+        hot_errors = sum(1 for outcome in hot_outcomes if not outcome.completed)
+        distinct_errors = sum(
+            1
+            for outcome in distinct_outcomes
+            if not outcome.completed and not outcome.refused
+        )
+        cap_errors = sum(
+            1
+            for outcome in cap_outcomes
+            if not outcome.completed and not outcome.refused
+        )
+        context = _capacity_audit_context(
+            h, scenario="node_kill" if h.is_multi else None
+        )
+        context.expired_node_lease_observed = expired_observed
+        audits = _capacity_base_audits(h.database, context)
+        audits["admission_fairness"] = _capacity_gate(
+            hot_errors == 0
+            and distinct_errors == 0
+            and any(o.completed for o in hot_outcomes)
+            and any(o.completed for o in distinct_outcomes),
+            observed=len(hot_outcomes) + len(distinct_outcomes),
+            category_ok="independent_principals_completed",
+            category_fail="admission_fairness_violated",
+            violations=hot_errors + distinct_errors,
+        )
+        audits["large_request"] = _capacity_gate(
+            large_status == 200,
+            observed=large_status,
+            category_ok="large_request_completed",
+            category_fail="large_request_refused",
+            violations=0 if large_status == 200 else 1,
+        )
+        audits["capacity_cap"] = _capacity_gate(
+            capacity_policy_set
+            and cap_errors == 0
+            and any(o.completed for o in cap_outcomes),
+            observed=len(cap_outcomes),
+            category_ok="capacity_cap_bounded",
+            category_fail="capacity_cap_violated",
+            violations=0 if capacity_policy_set else 1,
+        )
+        if h.is_multi:
+            audits["node_lease_loss"] = _capacity_gate(
+                expired_observed
+                and survivor_completed >= 1
+                and restarted_healthy
+                and live_leases_ok,
+                observed=survivor_completed,
+                category_ok="node_lease_loss_fenced",
+                category_fail="node_lease_loss_violated",
+                violations=0,
+            )
+        else:
+            audits["node_lease_loss"] = _capacity_not_run(
+                "single_node_has_no_shared_lease"
+            )
+        audits["convergence"] = _capacity_gate(
+            convergence.converged,
+            observed=convergence.pending_requests,
+            category_ok="reservations_and_requests_converged",
+            category_fail="convergence_window_exceeded",
+            violations=0 if convergence.converged else 1,
+        )
+        observations: dict[str, JsonValue] = {
+            "hot_completed": sum(1 for o in hot_outcomes if o.completed),
+            "hot_total": len(hot_outcomes),
+            "hot_refused": sum(1 for o in hot_outcomes if o.refused),
+            "distinct_completed": sum(1 for o in distinct_outcomes if o.completed),
+            "distinct_refused": sum(1 for o in distinct_outcomes if o.refused),
+            "distinct_total": len(distinct_outcomes),
+            "hot_wall_ms": round(hot_wall * 1000.0, 3),
+            "distinct_wall_ms": round(distinct_wall * 1000.0, 3),
+            "large_request_status": large_status,
+            "large_request_bytes": len(large_body),
+            "large_request_ms": large_ms,
+            "capacity_policy_set": capacity_policy_set,
+            "capacity_completed": sum(1 for o in cap_outcomes if o.completed),
+            "capacity_refused": sum(1 for o in cap_outcomes if o.refused),
+            "capacity_errors": cap_errors,
+            "expired_node_lease_observed": expired_observed,
+            "survivor_completed": survivor_completed,
+            "restarted_healthy": restarted_healthy,
+            "live_node_leases_observed": live_leases_ok,
+            "converged": convergence.converged,
+            "converged_waited_seconds": convergence.waited_seconds,
+        }
+        metrics = _capacity_metrics_from_outcomes(
+            all_outcomes,
+            elapsed,
+            pool_wait_ms=pool_delta,
+        )
+        workload: dict[str, JsonValue] = {
+            "hot_requests": hot_total,
+            "distinct_requests": distinct_total,
+            "large_request_bytes": len(large_body),
+            "capacity_cap_requests": len(cap_outcomes),
+            "capacity_max_concurrent": 2,
+        }
+        return _capacity_outcome(
+            audits=audits,
+            observations=observations,
+            workload=workload,
+            metrics=metrics,
+            window_seconds=round(elapsed, 3),
+            pass_category="admission_coordination_exercised",
+        )
+
+
+def _capacity_scenario_settlement(
+    *,
+    binary: Path,
+    endpoint: _PostgresEndpoint | None,
+    topology_key: str,
+    stabilization_seconds: float,
+) -> _CapacityOutcome:
+    del stabilization_seconds
+    with _open_capacity_harness(
+        binary=binary,
+        topology_key=topology_key,
+        endpoint=endpoint,
+        billing_delay_seconds=0.3,
+        member_prepaid_dollars=5,
+    ) as h:
+        started = time.monotonic()
+        runtime_before = h.runtime_snapshot()
+        consent_reply = h.member_session.post_form(
+            "/account/billing/consent", {"accepted": "on"}
+        )
+        auto_reply = h.member_session.post_form(
+            "/account/billing/auto-topup",
+            {
+                "enabled": "on",
+                "amount_dollars": "5",
+                "threshold_dollars": "5",
+            },
+        )
+        leader_index: int | None = None
+        old_holder: str | None = None
+        old_epoch: int | None = None
+        if h.is_multi:
+            leader_index = _find_leader_node(
+                h.ports,
+                h.admin_cookie,
+                h.database,
+                LEADER_TICK_TIMEOUT_SECONDS,
+            )
+            row = _leader_row(h.database)
+            if leader_index is not None and row is not None:
+                old_holder, old_epoch = row
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            admin_future = pool.submit(
+                _run_wave,
+                h.ports,
+                h.credentials.admin_token,
+                stream=False,
+                per_node_total=2,
+                load_shape="fleet_distributed",
+            )
+            member_future = pool.submit(
+                _parallel_requests,
+                h.ports,
+                h.credentials.member_token,
+                stream=False,
+                total=1,
+            )
+            admin_wave = admin_future.result()
+            member_groups, _member_wall = member_future.result()
+        admin_outcomes = [
+            outcome for group in admin_wave.outcomes_by_node for outcome in group
+        ]
+        member_outcomes = [outcome for group in member_groups for outcome in group]
+        settled_outcomes = [*admin_outcomes, *member_outcomes]
+        failover_verified = False
+        new_holder: str | None = None
+        new_epoch: int | None = None
+        takeover_waited: float | None = None
+        restarted_healthy = not h.is_multi
+        live_leases_ok = True
+        if (
+            h.is_multi
+            and leader_index is not None
+            and old_holder is not None
+            and old_epoch is not None
+        ):
+            _kill_node(h.nodes[leader_index], h.children)
+            takeover_started = time.monotonic()
+            deadline = takeover_started + CAPACITY_FAILOVER_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                row = _leader_row(h.database)
+                if row is not None and row[0] != old_holder and row[1] > old_epoch:
+                    new_holder, new_epoch = row
+                    break
+                time.sleep(LEADER_POLL_SECONDS)
+            takeover_waited = round(time.monotonic() - takeover_started, 3)
+            failover_verified = (
+                new_holder is not None
+                and new_epoch is not None
+                and new_epoch > old_epoch
+            )
+            _reset_node_runtime_directory(h.nodes[leader_index])
+            _start_node(binary, h.nodes[leader_index], h.children)
+            restarted_healthy = _wait_health(h.ports[leader_index])
+            live_leases_ok = _wait_live_node_leases(h.database, len(h.nodes), 15.0)
+        peak_pending = 0
+        drain_started = time.monotonic()
+
+        def delivery_drained() -> bool:
+            nonlocal peak_pending
+            settlement_states = _capacity_state_counts(
+                h.database, "billing_settlement_delivery"
+            )
+            peak_pending = max(peak_pending, settlement_states.get("pending", 0))
+            settlement_rows = _query_count(
+                h.database, "SELECT COUNT(*) FROM billing_settlements"
+            )
+            if settlement_rows < 1:
+                return False
+            if settlement_states.get("delivered", 0) != settlement_rows:
+                return False
+            topup_states = _capacity_state_counts(h.database, "billing_topup_requests")
+            topup_rows = _query_count(
+                h.database, "SELECT COUNT(*) FROM billing_topup_requests"
+            )
+            return (
+                topup_rows >= 1
+                and topup_states.get("delivered", 0) == topup_rows
+                and topup_states.get("failed", 0) == 0
+                and topup_states.get("pending", 0) == 0
+            )
+
+        drain_ok = _capacity_wait_for(delivery_drained, 180.0)
+        drain_waited = round(time.monotonic() - drain_started, 3)
+        _wait_for_convergence(h.database, 30.0)
+        runtime_after = h.runtime_snapshot()
+        settlement_states = _capacity_state_counts(
+            h.database, "billing_settlement_delivery"
+        )
+        settlement_rows = _query_count(
+            h.database, "SELECT COUNT(*) FROM billing_settlements"
+        )
+        topup_states = _capacity_state_counts(h.database, "billing_topup_requests")
+        topup_rows = _query_count(
+            h.database, "SELECT COUNT(*) FROM billing_topup_requests"
+        )
+        context = _capacity_audit_context(
+            h, scenario="leader_failover" if h.is_multi else None
+        )
+        context.old_fencing_epoch = old_epoch
+        context.new_fencing_epoch = new_epoch
+        context.failover_verified = failover_verified
+        audits = _capacity_base_audits(h.database, context)
+        audits["auto_topup_enrollment"] = _capacity_gate(
+            consent_reply.status == 303 and auto_reply.status == 303,
+            observed=2,
+            category_ok="auto_topup_enrolled",
+            category_fail="auto_topup_enrollment_refused",
+            violations=sum(
+                1
+                for status in (consent_reply.status, auto_reply.status)
+                if status != 303
+            ),
+        )
+        audits["settlement_drain"] = _capacity_gate(
+            drain_ok
+            and settlement_rows >= 1
+            and settlement_states.get("delivered", 0) == settlement_rows
+            and settlement_states.get("failed", 0) == 0
+            and settlement_states.get("pending", 0) == 0,
+            observed=settlement_rows,
+            category_ok="settlements_drained_to_delivered",
+            category_fail="settlement_drain_incomplete",
+            violations=0,
+        )
+        audits["topup_delivery"] = _capacity_gate(
+            topup_rows >= 1
+            and topup_states.get("delivered", 0) == topup_rows
+            and topup_states.get("failed", 0) == 0
+            and topup_states.get("pending", 0) == 0,
+            observed=topup_rows,
+            category_ok="topup_delivered_once",
+            category_fail="topup_delivery_incomplete",
+            violations=0,
+        )
+        if h.is_multi:
+            audits["leader_failover_bound"] = _capacity_gate(
+                failover_verified
+                and takeover_waited is not None
+                and takeover_waited <= CAPACITY_FAILOVER_TIMEOUT_SECONDS
+                and restarted_healthy
+                and live_leases_ok,
+                observed=new_epoch,
+                category_ok="leader_failover_within_bound",
+                category_fail="leader_failover_exceeded",
+                violations=0,
+            )
+        else:
+            audits["leader_failover_bound"] = _capacity_not_run(
+                "single_node_has_no_deployment_leader_rotation"
+            )
+        elapsed = max(0.001, time.monotonic() - started)
+        pool_delta = _capacity_pool_delta(runtime_before, runtime_after)
+        metrics = _capacity_metrics_from_outcomes(
+            settled_outcomes,
+            elapsed,
+            pool_wait_ms=pool_delta,
+            failover_seconds=takeover_waited if h.is_multi else None,
+        )
+        observations: dict[str, JsonValue] = {
+            "consent_status": consent_reply.status,
+            "auto_topup_status": auto_reply.status,
+            "leader_tick_observed": leader_index is not None,
+            "old_fencing_epoch": old_epoch,
+            "new_fencing_epoch": new_epoch,
+            "failover_verified": failover_verified,
+            "takeover_waited_seconds": takeover_waited,
+            "restarted_healthy": restarted_healthy,
+            "live_node_leases_observed": live_leases_ok,
+            "settlement_rows": settlement_rows,
+            "settlement_state_counts": cast("JsonValue", settlement_states),
+            "peak_pending_deliveries": peak_pending,
+            "topup_rows": topup_rows,
+            "topup_state_counts": cast("JsonValue", topup_states),
+            "drain_ok": drain_ok,
+            "drain_waited_seconds": drain_waited,
+        }
+        workload: dict[str, JsonValue] = {
+            "billable_requests": len(settled_outcomes),
+            "receiver_delay_ms": 300,
+            "topup_threshold_dollars": 5,
+        }
+        return _capacity_outcome(
+            audits=audits,
+            observations=observations,
+            workload=workload,
+            metrics=metrics,
+            window_seconds=round(elapsed, 3),
+            pass_category="settlement_and_topup_drained",
+        )
+
+
+def _capacity_scenario_operator_reads(
+    *,
+    binary: Path,
+    endpoint: _PostgresEndpoint | None,
+    topology_key: str,
+    stabilization_seconds: float,
+) -> _CapacityOutcome:
+    del stabilization_seconds
+    with _open_capacity_harness(
+        binary=binary,
+        topology_key=topology_key,
+        endpoint=endpoint,
+    ) as h:
+        started = time.monotonic()
+        runtime_before = h.runtime_snapshot()
+        seeded = 0
+        seed_failures = 0
+        for index in range(16):
+            name = f"qcap-op-{index:02d}"
+            result = _run_cli(
+                binary,
+                h.nodes[0].config_path,
+                h.nodes[0].environment,
+                (
+                    "users",
+                    "add",
+                    name,
+                    "--password-stdin",
+                    "--profile-id",
+                    POLICY_PROFILE_ID,
+                    "--actor",
+                    ADMIN_USERNAME,
+                ),
+                stdin_text=f"{h.credentials.member_password}\n",
+            )
+            if result.returncode != 0:
+                seed_failures += 1
+                continue
+            seeded += 1
+            if index < 8:
+                assigned = _run_cli(
+                    binary,
+                    h.nodes[0].config_path,
+                    h.nodes[0].environment,
+                    (
+                        "users",
+                        "plan",
+                        "assign",
+                        name,
+                        "--plan-id",
+                        PLAN_ID,
+                        "--actor",
+                        ADMIN_USERNAME,
+                    ),
+                )
+                if assigned.returncode != 0:
+                    seed_failures += 1
+        snapshot_initial_row = _query_single(
+            h.database,
+            "SELECT pending_count, failed_count FROM billing_diagnostic_snapshot "
+            "WHERE singleton = 1",
+        )
+        snapshot_initial_present = snapshot_initial_row is not None
+        read_paths = ("/users", "/admin/plans", "/admin/billing", "/api/status")
+        read_statuses: list[tuple[str, int | None]] = []
+        read_latencies: list[float] = []
+        billing_readings: list[dict[str, JsonValue]] = []
+        wave_pool = ThreadPoolExecutor(max_workers=1)
+        wave_future = wave_pool.submit(
+            _run_wave,
+            h.ports,
+            h.credentials.admin_token,
+            stream=False,
+            per_node_total=2,
+            load_shape="fleet_distributed",
+        )
+        try:
+            for round_index in range(3):
+                for path_index, path in enumerate(read_paths):
+                    port = h.ports[(round_index + path_index) % len(h.ports)]
+                    read_started = time.monotonic()
+                    try:
+                        reply = _http_request(
+                            port,
+                            "GET",
+                            path,
+                            headers={"Cookie": f"eggpool_session={h.admin_cookie}"},
+                            timeout=15.0,
+                        )
+                        status: int | None = reply.status
+                    except (OSError, http.client.HTTPException):
+                        status = None
+                        reply = None
+                    latency_ms = round((time.monotonic() - read_started) * 1000.0, 3)
+                    read_statuses.append((path, status))
+                    read_latencies.append(latency_ms)
+                    if (
+                        path == "/api/status"
+                        and reply is not None
+                        and reply.status == 200
+                    ):
+                        try:
+                            decoded = cast(
+                                "object",
+                                json.loads(reply.body.decode("utf-8")),
+                            )
+                        except (UnicodeDecodeError, ValueError):
+                            decoded = None
+                        payload = _mapping(decoded)
+                        billing = (
+                            _mapping(payload.get("billing"))
+                            if payload is not None
+                            else None
+                        )
+                        if billing is not None:
+                            billing_readings.append(
+                                {
+                                    "configured": _scalar(billing.get("configured")),
+                                    "pending": _scalar(billing.get("pending")),
+                                    "failed": _scalar(billing.get("failed")),
+                                }
+                            )
+            admin_wave = wave_future.result()
+        finally:
+            wave_pool.shutdown(wait=True)
+        wave_outcomes = [
+            outcome for group in admin_wave.outcomes_by_node for outcome in group
+        ]
+        snapshot_exists = _capacity_wait_for(
+            lambda: (
+                _query_count(
+                    h.database,
+                    "SELECT COUNT(*) FROM billing_diagnostic_snapshot",
+                )
+                > 0
+            ),
+            30.0,
+        )
+        summary_match = False
+        snapshot_values: list[str] | None = None
+        status_pending: JsonValue = None
+        status_failed: JsonValue = None
+        if snapshot_exists:
+            for _attempt in range(5):
+                snapshot_values = _query_single(
+                    h.database,
+                    "SELECT pending_count, failed_count "
+                    "FROM billing_diagnostic_snapshot WHERE singleton = 1",
+                )
+                status_reply = h.admin_get("/api/status")
+                if status_reply.status == 200:
+                    try:
+                        decoded_status = cast(
+                            "object",
+                            json.loads(status_reply.body.decode("utf-8")),
+                        )
+                    except (UnicodeDecodeError, ValueError):
+                        decoded_status = None
+                    status_mapping = _mapping(decoded_status)
+                    billing_mapping = (
+                        _mapping(status_mapping.get("billing"))
+                        if status_mapping is not None
+                        else None
+                    )
+                    if billing_mapping is not None:
+                        status_pending = _scalar(billing_mapping.get("pending"))
+                        status_failed = _scalar(billing_mapping.get("failed"))
+                if snapshot_values is not None and len(snapshot_values) >= 2:
+                    try:
+                        expected_pending = int(snapshot_values[0])
+                        expected_failed = int(snapshot_values[1])
+                    except ValueError:
+                        break
+                    if (
+                        status_pending == expected_pending
+                        and status_failed == expected_failed
+                    ):
+                        summary_match = True
+                        break
+                time.sleep(0.25)
+        initial_unknown_ok = True
+        initial_unknown_observed = False
+        if billing_readings:
+            first_billing = billing_readings[0]
+            if not snapshot_initial_present:
+                initial_unknown_observed = True
+                initial_unknown_ok = (
+                    first_billing.get("pending") is None
+                    and first_billing.get("failed") is None
+                )
+            else:
+                initial_unknown_ok = (
+                    type(first_billing.get("pending")) is int
+                    and type(first_billing.get("failed")) is int
+                )
+        else:
+            initial_unknown_ok = False
+        bad_reads = sum(1 for _p, status in read_statuses if status != 200)
+        billing_configured = all(
+            isinstance(reading.get("configured"), bool) for reading in billing_readings
+        )
+        _wait_for_convergence(h.database, 30.0)
+        runtime_after = h.runtime_snapshot()
+        context = _capacity_audit_context(h)
+        audits = _capacity_base_audits(h.database, context)
+        audits["operator_pages"] = _capacity_gate(
+            bad_reads == 0 and billing_configured and bool(billing_readings),
+            observed=len(read_statuses),
+            category_ok="operator_pages_bounded",
+            category_fail="operator_page_failed",
+            violations=bad_reads + (0 if billing_configured else 1),
+        )
+        audits["summary_unknown_not_zero"] = _capacity_gate(
+            initial_unknown_ok,
+            observed=len(billing_readings),
+            category_ok=(
+                "summary_unknown_observed_not_zero"
+                if initial_unknown_observed
+                else "summary_complete_values_integer"
+            ),
+            category_fail="summary_fabricated_zero",
+            violations=0 if initial_unknown_ok else 1,
+        )
+        audits["summary_freshness"] = _capacity_gate(
+            snapshot_exists and summary_match,
+            observed=len(snapshot_values) if snapshot_values is not None else None,
+            category_ok="summary_matches_complete_snapshot",
+            category_fail="summary_snapshot_mismatch",
+            violations=0 if snapshot_exists and summary_match else 1,
+        )
+        elapsed = max(0.001, time.monotonic() - started)
+        pool_delta = _capacity_pool_delta(runtime_before, runtime_after)
+        read_outcomes = [
+            _capacity_outcome_from_status(status, 0.0)
+            for _path, status in read_statuses
+        ]
+        all_outcomes = [*read_outcomes, *wave_outcomes]
+        metrics = _capacity_metrics_from_outcomes(
+            all_outcomes,
+            elapsed,
+            pool_wait_ms=pool_delta,
+        )
+        metrics["query_count"] = None
+        observations: dict[str, JsonValue] = {
+            "seeded_members": seeded,
+            "seed_failures": seed_failures,
+            "read_count": len(read_statuses),
+            "bad_reads": bad_reads,
+            "initial_snapshot_present": snapshot_initial_present,
+            "initial_unknown_observed": initial_unknown_observed,
+            "snapshot_exists_after_wait": snapshot_exists,
+            "summary_values_matched": summary_match,
+            "status_pending_matches_snapshot": status_pending
+            == (
+                int(snapshot_values[0])
+                if snapshot_values and snapshot_values[0].isdigit()
+                else None
+            ),
+            "status_failed_matches_snapshot": status_failed
+            == (
+                int(snapshot_values[1])
+                if snapshot_values
+                and len(snapshot_values) > 1
+                and snapshot_values[1].isdigit()
+                else None
+            ),
+            "billing_readings": cast("JsonValue", billing_readings[:4]),
+        }
+        workload: dict[str, JsonValue] = {
+            "admin_paths": 4,
+            "read_rounds": 3,
+            "seeded_members": seeded,
+            "concurrent_inference_requests": 4,
+        }
+        return _capacity_outcome(
+            audits=audits,
+            observations=observations,
+            workload=workload,
+            metrics=metrics,
+            window_seconds=round(elapsed, 3),
+            pass_category="operator_and_billing_reads_bounded",
+            unmeasured_surfaces=(
+                "operator_billing_reads.query_count",
+                "operator_billing_reads.stale_summary_window",
+            ),
+        )
+
+
+def _capacity_scenario_public_surface(
+    *,
+    binary: Path,
+    endpoint: _PostgresEndpoint | None,
+    topology_key: str,
+    stabilization_seconds: float,
+) -> _CapacityOutcome:
+    del stabilization_seconds
+    with _open_capacity_harness(
+        binary=binary,
+        topology_key=topology_key,
+        endpoint=endpoint,
+    ) as h:
+        started = time.monotonic()
+        runtime_before = h.runtime_snapshot()
+        offering_statuses: list[int] = []
+        for model_id in (MODEL_NAME, "qscale-mini"):
+            try:
+                reply = h.admin_session.post_form(
+                    "/admin/site/offering",
+                    {"action": "add", "model_id": model_id},
+                )
+                offering_statuses.append(reply.status)
+            except BrowserFlowError:
+                offering_statuses.append(0)
+        try:
+            stats_state_status = h.admin_session.post_form(
+                "/admin/site/state", {"stats_enabled": "1"}
+            ).status
+        except BrowserFlowError:
+            stats_state_status = 0
+        try:
+            warmup_reply = _http_request(
+                h.ports[0],
+                "POST",
+                "/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {h.credentials.admin_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                body=REQUEST_BODY_FINITE,
+                timeout=15.0,
+            )
+            warmup_status: int | None = warmup_reply.status
+        except (OSError, http.client.HTTPException):
+            warmup_status = None
+        public_paths: tuple[tuple[str, str], ...] = (
+            ("site_home", "/site"),
+            ("models_directory", "/site/models"),
+            ("stats", "/site/stats?period=1h"),
+            ("pricing", "/site/pricing"),
+            ("model_page", f"/site/models/{MODEL_NAME}"),
+            (
+                "compare",
+                f"/site/models/compare?model_a={MODEL_NAME}&model_b=qscale-mini",
+            ),
+            ("docs", "/site/docs"),
+            ("robots", "/site/robots.txt"),
+            ("sitemap", "/site/sitemap.xml"),
+        )
+        wave_pool = ThreadPoolExecutor(max_workers=1)
+        wave_future = wave_pool.submit(
+            _run_wave,
+            h.ports,
+            h.credentials.admin_token,
+            stream=False,
+            per_node_total=2,
+            load_shape="fleet_distributed",
+        )
+        try:
+            path_statuses: dict[str, list[int | None]] = {
+                name: [] for name, _path in public_paths
+            }
+            path_bodies: dict[str, bytes] = {}
+            path_headers: dict[str, dict[str, str]] = {}
+            public_outcomes: list[RequestOutcome] = []
+            for round_index in range(3):
+                for path_index, (name, path) in enumerate(public_paths):
+                    port = h.ports[(round_index + path_index) % len(h.ports)]
+                    status, body, headers, elapsed_ms = _capacity_public_get(port, path)
+                    path_statuses[name].append(status)
+                    if name not in path_bodies and status == 200:
+                        path_bodies[name] = body
+                        path_headers[name] = headers
+                    public_outcomes.append(
+                        _capacity_outcome_from_status(status, elapsed_ms)
+                    )
+            admin_wave = wave_future.result()
+        finally:
+            wave_pool.shutdown(wait=True)
+        wave_outcomes = [
+            outcome for group in admin_wave.outcomes_by_node for outcome in group
+        ]
+        html_responses = 0
+        csp_ok = 0
+        script_free = 0
+        for name, body in path_bodies.items():
+            lowered = body.lower()
+            if b"<html" in lowered or b"<!doctype" in lowered:
+                html_responses += 1
+                headers = path_headers.get(name, {})
+                csp = headers.get("content-security-policy", "").lower()
+                if "default-src 'none'" in csp:
+                    csp_ok += 1
+                if b"<script" not in lowered:
+                    script_free += 1
+        models_body = path_bodies.get("models_directory", b"")
+        model_body = path_bodies.get("model_page", b"")
+        compare_body = path_bodies.get("compare", b"")
+        sitemap_body = path_bodies.get("sitemap", b"")
+        stats_body = path_bodies.get("stats", b"")
+        models_contains_both = (
+            MODEL_NAME.encode() in models_body and b"qscale-mini" in models_body
+        )
+        model_contains_id = MODEL_NAME.encode() in model_body
+        compare_contains_both = (
+            MODEL_NAME.encode() in compare_body and b"qscale-mini" in compare_body
+        )
+        sitemap_contains_model = MODEL_NAME.encode() in sitemap_body
+        stats_has_table = b"<table" in stats_body.lower()
+        paths_ok = sum(
+            1
+            for name, _path in public_paths
+            if path_statuses[name]
+            and all(status == 200 for status in path_statuses[name])
+        )
+        public_errors = sum(
+            1
+            for status in [item for values in path_statuses.values() for item in values]
+            if status != 200
+        )
+        _wait_for_convergence(h.database, 30.0)
+        runtime_after = h.runtime_snapshot()
+        context = _capacity_audit_context(h)
+        audits = _capacity_base_audits(h.database, context)
+        audits["offering_configuration"] = _capacity_gate(
+            len(offering_statuses) == 2
+            and all(status == 303 for status in offering_statuses)
+            and stats_state_status == 303,
+            observed=len(offering_statuses) + 1,
+            category_ok="public_offering_published",
+            category_fail="public_offering_refused",
+            violations=sum(1 for status in offering_statuses if status != 303)
+            + (0 if stats_state_status == 303 else 1),
+        )
+        audits["stats_activity"] = _capacity_gate(
+            warmup_status == 200,
+            observed=warmup_status,
+            category_ok="public_stats_warmup_completed",
+            category_fail="public_stats_warmup_failed",
+            violations=0 if warmup_status == 200 else 1,
+        )
+        audits["public_surfaces"] = _capacity_gate(
+            paths_ok == len(public_paths),
+            observed=len(public_paths),
+            category_ok="public_surfaces_served",
+            category_fail="public_surface_refused",
+            violations=len(public_paths) - paths_ok,
+        )
+        audits["public_content_security"] = _capacity_gate(
+            html_responses > 0
+            and csp_ok == html_responses
+            and script_free == html_responses,
+            observed=html_responses,
+            category_ok="public_csp_and_script_free",
+            category_fail="public_csp_or_script_violated",
+            violations=(html_responses - csp_ok) + (html_responses - script_free),
+        )
+        audits["public_directory_content"] = _capacity_gate(
+            models_contains_both
+            and model_contains_id
+            and compare_contains_both
+            and sitemap_contains_model
+            and stats_has_table,
+            observed=5,
+            category_ok="public_directory_content_rendered",
+            category_fail="public_directory_content_missing",
+            violations=0,
+        )
+        elapsed = max(0.001, time.monotonic() - started)
+        pool_delta = _capacity_pool_delta(runtime_before, runtime_after)
+        all_outcomes = [*public_outcomes, *wave_outcomes]
+        metrics = _capacity_metrics_from_outcomes(
+            all_outcomes, elapsed, pool_wait_ms=pool_delta
+        )
+        observations: dict[str, JsonValue] = {
+            "offering_statuses": cast("JsonValue", offering_statuses),
+            "stats_state_status": stats_state_status,
+            "warmup_status": warmup_status,
+            "paths_total": len(public_paths),
+            "paths_fully_ok": paths_ok,
+            "public_errors": public_errors,
+            "html_responses": html_responses,
+            "csp_ok": csp_ok,
+            "script_free": script_free,
+            "models_directory_contains_both": models_contains_both,
+            "model_page_contains_id": model_contains_id,
+            "compare_contains_both": compare_contains_both,
+            "sitemap_contains_model": sitemap_contains_model,
+            "stats_has_table": stats_has_table,
+        }
+        for name, _path in public_paths:
+            statuses = path_statuses[name]
+            observations[f"{name}_status"] = statuses[0] if statuses else None
+        workload: dict[str, JsonValue] = {
+            "public_paths": len(public_paths),
+            "read_rounds": 3,
+            "concurrent_inference_requests": 4,
+        }
+        return _capacity_outcome(
+            audits=audits,
+            observations=observations,
+            workload=workload,
+            metrics=metrics,
+            window_seconds=round(elapsed, 3),
+            pass_category="public_surfaces_bounded",
+        )
+
+
+def _capacity_scenario_auth(
+    *,
+    binary: Path,
+    endpoint: _PostgresEndpoint | None,
+    topology_key: str,
+    stabilization_seconds: float,
+) -> _CapacityOutcome:
+    del stabilization_seconds
+    with _open_capacity_harness(
+        binary=binary,
+        topology_key=topology_key,
+        endpoint=endpoint,
+    ) as h:
+        started = time.monotonic()
+        runtime_before = h.runtime_snapshot()
+        wrong_password = "Wrong-Qscale-Pass-2026!"
+        known_status, known_ms, known_session = _capacity_login_attempt(
+            h.ports[0], MEMBER_USERNAME, wrong_password
+        )
+        unknown_status, unknown_ms, unknown_session = _capacity_login_attempt(
+            h.ports[0], "qcap-unknown-login", wrong_password
+        )
+        burst_username = "qcap-login-burst"
+        burst_statuses: list[int | None] = []
+        for _attempt in range(14):
+            status, _elapsed, _issued = _capacity_login_attempt(
+                h.ports[0], burst_username, wrong_password
+            )
+            burst_statuses.append(status)
+            if status == 429:
+                break
+        attempts_to_refusal = (
+            burst_statuses.index(429) + 1 if 429 in burst_statuses else None
+        )
+        hash_usernames = [f"qcap-hash-{index:02d}" for index in range(12)]
+        hash_statuses: list[int | None] = []
+        health_statuses: list[int | None] = []
+        health_latencies: list[float] = []
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            hash_futures = [
+                pool.submit(_capacity_login_attempt, h.ports[0], name, wrong_password)
+                for name in hash_usernames
+            ]
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                probe_started = time.monotonic()
+                try:
+                    health_reply = _http_request(
+                        h.ports[0], "GET", "/v1/healthz", timeout=5.0
+                    )
+                    health_statuses.append(health_reply.status)
+                except (OSError, http.client.HTTPException):
+                    health_statuses.append(None)
+                health_latencies.append(
+                    round((time.monotonic() - probe_started) * 1000.0, 3)
+                )
+                if all(future.done() for future in hash_futures):
+                    break
+                if len(health_statuses) >= 64:
+                    break
+            for future in hash_futures:
+                status, _elapsed, _issued = future.result()
+                hash_statuses.append(status)
+        health_all_ok = bool(health_statuses) and all(
+            status == 200 for status in health_statuses
+        )
+        health_max_ms = max(health_latencies) if health_latencies else None
+        registration_statuses: list[int | None] = []
+        csrf_pair = _capacity_public_csrf(h.ports[0], "/site/register")
+        if csrf_pair is not None:
+            cookie, token = csrf_pair
+            for index in range(7):
+                username = f"qcap-reg-{index:02d}"
+                reply = _capacity_public_post(
+                    h.ports[0],
+                    "/site/register",
+                    {
+                        "username": username,
+                        "email": f"{username}@example.test",
+                        "password": "Qscale-Reg-Pass-2026!",
+                        "csrf": token,
+                    },
+                    csrf_cookie=cookie,
+                )
+                status = reply.status if reply is not None else None
+                registration_statuses.append(status)
+                if status == 429:
+                    break
+        registration_429 = 429 in registration_statuses
+        registration_admitted = sum(
+            1 for status in registration_statuses if status in (200, 303)
+        )
+        registration_bad = sum(
+            1 for status in registration_statuses if status is None or status >= 500
+        )
+        try:
+            invite_reply = _http_request(
+                h.ports[0], "GET", "/site/invite", timeout=10.0
+            )
+            invite_status: int | None = invite_reply.status
+        except (OSError, http.client.HTTPException):
+            invite_status = None
+        throttle_before = (
+            _query_count(h.database, "SELECT COUNT(*) FROM coordination_throttles")
+            if h.is_multi
+            else 0
+        )
+        invalid_personal_token = "epk1_0123456789abcdef_qcapinvalid"
+        personal_statuses: list[int | None] = []
+        for _attempt in range(31):
+            try:
+                personal_reply = _http_request(
+                    h.ports[0],
+                    "POST",
+                    "/v1/responses",
+                    headers={
+                        "Authorization": f"Bearer {invalid_personal_token}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                    body=REQUEST_BODY_FINITE,
+                    timeout=10.0,
+                )
+                personal_statuses.append(personal_reply.status)
+            except (OSError, http.client.HTTPException):
+                personal_statuses.append(None)
+        throttle_after = (
+            _query_count(h.database, "SELECT COUNT(*) FROM coordination_throttles")
+            if h.is_multi
+            else 0
+        )
+        personal_bad = sum(
+            1 for status in personal_statuses if status not in (401, 403)
+        )
+        _wait_for_convergence(h.database, 30.0)
+        runtime_after = h.runtime_snapshot()
+        context = _capacity_audit_context(h)
+        audits = _capacity_base_audits(h.database, context)
+        audits["login_enumeration_resistance"] = _capacity_gate(
+            known_status is not None
+            and known_status == unknown_status
+            and known_status not in (200, 303)
+            and not known_session
+            and not unknown_session,
+            observed=2,
+            category_ok="login_enumeration_resisted",
+            category_fail="login_enumeration_violated",
+            violations=0,
+        )
+        burst_before_refusal = (
+            burst_statuses[: attempts_to_refusal - 1]
+            if attempts_to_refusal is not None
+            else burst_statuses
+        )
+        audits["login_throttle"] = _capacity_gate(
+            attempts_to_refusal is not None
+            and all(
+                status is not None and 400 <= status < 500
+                for status in burst_before_refusal
+            ),
+            observed=len(burst_statuses),
+            category_ok="login_throttle_refused_burst",
+            category_fail="login_throttle_not_observed",
+            violations=0 if attempts_to_refusal is not None else 1,
+        )
+        audits["hash_worker_responsiveness"] = _capacity_gate(
+            health_all_ok
+            and health_max_ms is not None
+            and health_max_ms <= 5000.0
+            and all(
+                status is not None and 400 <= status < 500 for status in hash_statuses
+            ),
+            observed=len(health_statuses),
+            category_ok="hash_workers_contained",
+            category_fail="hash_workers_unresponsive",
+            violations=0,
+        )
+        audits["registration_throttle"] = _capacity_gate(
+            csrf_pair is not None and registration_429 and registration_bad == 0,
+            observed=len(registration_statuses),
+            category_ok="registration_throttle_refused_burst",
+            category_fail="registration_throttle_not_observed",
+            violations=registration_bad + (0 if registration_429 else 1),
+        )
+        audits["personal_token_throttle"] = _capacity_gate(
+            len(personal_statuses) == 31
+            and personal_bad == 0
+            and (not h.is_multi or throttle_after > throttle_before),
+            observed=len(personal_statuses),
+            category_ok="personal_token_attempts_bounded",
+            category_fail="personal_token_throttle_unobserved",
+            violations=personal_bad,
+        )
+        if invite_status == 404:
+            audits["invitation_surface"] = _capacity_not_run(
+                "invitations_disabled_in_fixture"
+            )
+            unmeasured = ("auth_throttle_hash.invitation_throttle",)
+        else:
+            audits["invitation_surface"] = _capacity_gate(
+                invite_status is not None and invite_status < 500,
+                observed=invite_status,
+                category_ok="invitation_surface_bounded",
+                category_fail="invitation_surface_failed",
+                violations=0
+                if invite_status is not None and invite_status < 500
+                else 1,
+            )
+            unmeasured = ()
+        elapsed = max(0.001, time.monotonic() - started)
+        pool_delta = _capacity_pool_delta(runtime_before, runtime_after)
+        login_latencies = [
+            known_ms,
+            unknown_ms,
+            *(latency for latency in health_latencies),
+        ]
+        completed_requests = (
+            sum(1 for status in health_statuses if status == 200)
+            + registration_admitted
+        )
+        error_count = registration_bad + sum(
+            1
+            for status in [
+                known_status,
+                unknown_status,
+                *burst_statuses,
+                *hash_statuses,
+                *personal_statuses,
+            ]
+            if status is None or status >= 500
+        )
+        refusal_count = sum(
+            1 for status in [*burst_statuses, *registration_statuses] if status == 429
+        )
+        metrics: dict[str, JsonValue] = {
+            "completed_requests": completed_requests,
+            "requests_per_second": round(completed_requests / elapsed, 3),
+            "p50_latency_ms": _percentile(login_latencies, 50.0),
+            "p95_latency_ms": _percentile(login_latencies, 95.0),
+            "p99_latency_ms": _percentile(login_latencies, 99.0),
+            "ttft_p95_ms": None,
+            "error_count": error_count,
+            "refusal_count": refusal_count,
+            "cancelled_count": 0,
+            "database_pool_wait_ms": pool_delta,
+            "database_lock_wait_ms": None,
+            "failover_seconds": None,
+            "query_count": None,
+            "stabilization_seconds": None,
+        }
+        observations: dict[str, JsonValue] = {
+            "known_login_status": known_status,
+            "unknown_login_status": unknown_status,
+            "known_login_ms": known_ms,
+            "unknown_login_ms": unknown_ms,
+            "known_login_session_issued": known_session,
+            "unknown_login_session_issued": unknown_session,
+            "login_burst_statuses": cast("JsonValue", burst_statuses),
+            "login_refusal_attempt": attempts_to_refusal,
+            "hash_burst_statuses": cast("JsonValue", hash_statuses),
+            "health_probe_count": len(health_statuses),
+            "health_all_ok": health_all_ok,
+            "health_max_latency_ms": health_max_ms,
+            "registration_attempt_count": len(registration_statuses),
+            "registration_statuses": cast("JsonValue", registration_statuses),
+            "registration_admitted": registration_admitted,
+            "registration_429_observed": registration_429,
+            "invite_status": invite_status,
+            "personal_token_attempt_count": len(personal_statuses),
+            "personal_token_refused_count": sum(
+                1 for status in personal_statuses if status in (401, 403)
+            ),
+            "personal_token_bad_count": personal_bad,
+            "personal_token_throttle_rows_delta": throttle_after - throttle_before,
+        }
+        workload: dict[str, JsonValue] = {
+            "login_burst_attempts": len(burst_statuses),
+            "hash_burst_attempts": len(hash_usernames),
+            "registration_attempts": len(registration_statuses),
+            "personal_token_attempts": len(personal_statuses),
+        }
+        return _capacity_outcome(
+            audits=audits,
+            observations=observations,
+            workload=workload,
+            metrics=metrics,
+            window_seconds=round(elapsed, 3),
+            pass_category="authentication_contained",
+            unmeasured_surfaces=unmeasured,
+        )
+
+
+def _capacity_scenario_financial(
+    *,
+    binary: Path,
+    endpoint: _PostgresEndpoint | None,
+    topology_key: str,
+    stabilization_seconds: float,
+) -> _CapacityOutcome:
+    del stabilization_seconds
+    with _open_capacity_harness(
+        binary=binary,
+        topology_key=topology_key,
+        endpoint=endpoint,
+    ) as h:
+        started = time.monotonic()
+        runtime_before = h.runtime_snapshot()
+        member_id = _user_id(h.database, MEMBER_USERNAME)
+        _capacity_seed_plan_grant(h.database, PLAN_ID, 20_000_000)
+        grant_reply = h.admin_session.post_form(
+            "/admin/billing/grant",
+            {
+                "account_id": member_id,
+                "plan_id": PLAN_ID,
+                "period_start": "2020-01-01 00:00:00",
+                "period_end": "2020-01-02 00:00:00",
+            },
+        )
+        plan_grant_ok = grant_reply.status == 303
+
+        def payment_work() -> dict[str, JsonValue]:
+            payload: dict[str, object] = {
+                "reference": "qcap-grant-ref-1",
+                "account_id": member_id,
+                "amount_microdollars": 5_000_000,
+                "purpose": "topup",
+            }
+            with ThreadPoolExecutor(max_workers=2) as grants:
+                first_future = grants.submit(
+                    _capacity_credit_grant,
+                    h.ports[0],
+                    CAPACITY_PAYMENTS_GRANT_TOKEN_VALUE,
+                    payload,
+                )
+                second_future = grants.submit(
+                    _capacity_credit_grant,
+                    h.ports[0],
+                    CAPACITY_PAYMENTS_GRANT_TOKEN_VALUE,
+                    payload,
+                )
+                first_status, first_payload = first_future.result()
+                second_status, second_payload = second_future.result()
+            credit_statuses = [first_status, second_status]
+            credit_outcomes: list[str] = []
+            for parsed in (first_payload, second_payload):
+                if parsed is not None:
+                    value = parsed.get("status")
+                    credit_outcomes.append(
+                        value if isinstance(value, str) else "unknown"
+                    )
+                else:
+                    credit_outcomes.append("unknown")
+            conflict_payload: dict[str, object] = {
+                "reference": "qcap-grant-ref-1",
+                "account_id": member_id,
+                "amount_microdollars": 6_000_000,
+                "purpose": "topup",
+            }
+            conflict_status, _conflict_result = _capacity_credit_grant(
+                h.ports[0],
+                CAPACITY_PAYMENTS_GRANT_TOKEN_VALUE,
+                conflict_payload,
+            )
+            positive_adjustment = h.admin_session.post_form(
+                "/admin/billing/adjustment",
+                {
+                    "account_id": member_id,
+                    "bucket": "prepaid",
+                    "amount_dollars": "10",
+                    "reason": "qualification credit adjustment",
+                },
+            )
+            return {
+                "credit_statuses": cast("JsonValue", credit_statuses),
+                "credit_outcomes": cast("JsonValue", credit_outcomes),
+                "credit_conflict_status": conflict_status,
+                "adjustment_positive_status": positive_adjustment.status,
+            }
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            admin_future = pool.submit(
+                _parallel_requests,
+                h.ports,
+                h.credentials.admin_token,
+                stream=False,
+                total=4,
+            )
+            member_future = pool.submit(
+                _parallel_requests,
+                h.ports,
+                h.credentials.member_token,
+                stream=False,
+                total=2,
+            )
+            payment_future = pool.submit(payment_work)
+            admin_groups, admin_wall = admin_future.result()
+            member_groups, member_wall = member_future.result()
+            payment_result = payment_future.result()
+        admin_outcomes = [outcome for group in admin_groups for outcome in group]
+        member_outcomes = [outcome for group in member_groups for outcome in group]
+        wave_outcomes = [*admin_outcomes, *member_outcomes]
+        expiry_started = time.monotonic()
+        expiry_ok = False
+        if plan_grant_ok:
+            expiry_ok = _capacity_wait_for(
+                lambda: (
+                    _query_count(
+                        h.database,
+                        "SELECT COUNT(*) FROM billing_plan_periods "
+                        "WHERE state = 'open'",
+                    )
+                    == 0
+                    and _query_count(
+                        h.database,
+                        "SELECT COUNT(*) FROM billing_plan_periods",
+                    )
+                    >= 1
+                ),
+                40.0,
+            )
+        expiry_waited = round(time.monotonic() - expiry_started, 3)
+        _capacity_wait_for(
+            lambda: (
+                _audit_pending_requests(h.database).get("status") == "pass"
+                and _audit_active_reservations(h.database).get("status") == "pass"
+                and _audit_settlements(h.database).get("status") == "pass"
+                and _audit_ledger_postings(h.database).get("status") == "pass"
+                and _audit_balance_cache(h.database).get("status") == "pass"
+            ),
+            60.0,
+        )
+        runtime_after = h.runtime_snapshot()
+        plan_state_counts = _capacity_state_counts(h.database, "billing_plan_periods")
+        plan_period_rows = _query_count(
+            h.database, "SELECT COUNT(*) FROM billing_plan_periods"
+        )
+        credit_outcomes_value = payment_result.get("credit_outcomes")
+        credit_outcome_list: list[str] = []
+        if isinstance(credit_outcomes_value, list):
+            for item in cast("list[object]", credit_outcomes_value):
+                if isinstance(item, str):
+                    credit_outcome_list.append(item)
+        applied_count = credit_outcome_list.count("applied")
+        replayed_count = credit_outcome_list.count("replayed")
+        credit_statuses_value = payment_result.get("credit_statuses")
+        credit_status_list: list[JsonValue] = []
+        if isinstance(credit_statuses_value, list):
+            for item in cast("list[object]", credit_statuses_value):
+                credit_status_list.append(_scalar(item))
+        credit_ok = (
+            credit_status_list == [200, 200]
+            and applied_count == 1
+            and replayed_count == 1
+            and payment_result.get("credit_conflict_status") == 409
+        )
+        adjustments_ok = payment_result.get("adjustment_positive_status") == 303
+        wave_errors = sum(1 for outcome in wave_outcomes if not outcome.completed)
+        context = _capacity_audit_context(h)
+        audits = _capacity_base_audits(h.database, context)
+        audits["payment_replay"] = _capacity_gate(
+            credit_ok,
+            observed=len(credit_outcome_list),
+            category_ok="payment_applied_replayed_and_conflicted",
+            category_fail="payment_replay_invariant_violated",
+            violations=0 if credit_ok else 1,
+        )
+        audits["plan_period_expiry"] = _capacity_gate(
+            plan_grant_ok and expiry_ok,
+            observed=plan_period_rows,
+            category_ok="plan_period_granted_and_expired",
+            category_fail="plan_period_expiry_incomplete",
+            violations=0 if plan_grant_ok and expiry_ok else 1,
+        )
+        audits["admin_adjustments"] = _capacity_gate(
+            adjustments_ok,
+            observed=1,
+            category_ok="adjustments_posted",
+            category_fail="adjustment_refused",
+            violations=0 if adjustments_ok else 1,
+        )
+        audits["financial_wave"] = _capacity_gate(
+            wave_errors == 0 and bool(wave_outcomes),
+            observed=len(wave_outcomes),
+            category_ok="financial_load_completed",
+            category_fail="financial_load_failed",
+            violations=wave_errors,
+        )
+        elapsed = max(0.001, time.monotonic() - started)
+        pool_delta = _capacity_pool_delta(runtime_before, runtime_after)
+        metrics = _capacity_metrics_from_outcomes(
+            wave_outcomes, elapsed, pool_wait_ms=pool_delta
+        )
+        observations: dict[str, JsonValue] = {
+            "plan_grant_status": grant_reply.status,
+            "plan_period_rows": plan_period_rows,
+            "plan_period_state_counts": cast("JsonValue", plan_state_counts),
+            "plan_expiry_observed": expiry_ok,
+            "plan_expiry_waited_seconds": expiry_waited,
+            "credit_statuses": cast("JsonValue", credit_status_list),
+            "credit_outcomes": cast("JsonValue", credit_outcome_list),
+            "credit_applied_count": applied_count,
+            "credit_replayed_count": replayed_count,
+            "credit_conflict_status": payment_result.get("credit_conflict_status"),
+            "adjustment_positive_status": payment_result.get(
+                "adjustment_positive_status"
+            ),
+            "wave_completed": sum(1 for o in wave_outcomes if o.completed),
+            "wave_error_count": wave_errors,
+            "admin_wall_ms": round(admin_wall * 1000.0, 3),
+            "member_wall_ms": round(member_wall * 1000.0, 3),
+        }
+        workload: dict[str, JsonValue] = {
+            "admin_wave_requests": len(admin_outcomes),
+            "member_wave_requests": len(member_outcomes),
+            "credit_replay_requests": 2,
+            "plan_grant_periods": 1,
+        }
+        return _capacity_outcome(
+            audits=audits,
+            observations=observations,
+            workload=workload,
+            metrics=metrics,
+            window_seconds=round(elapsed, 3),
+            pass_category="financial_write_path_held",
+        )
+
+
+CAPACITY_SCENARIO_RUNNERS: dict[
+    str,
+    Callable[..., _CapacityOutcome],
+] = {
+    "admission_coordination": _capacity_scenario_admission,
+    "settlement_topup_drain": _capacity_scenario_settlement,
+    "operator_billing_reads": _capacity_scenario_operator_reads,
+    "public_surface_load": _capacity_scenario_public_surface,
+    "auth_throttle_hash": _capacity_scenario_auth,
+    "financial_concurrency": _capacity_scenario_financial,
+}
+
+
+def _run_capacity_scenarios(
+    *,
+    binary: Path,
+    topology_key: str,
+    endpoint: _PostgresEndpoint | None,
+    representative_environment: bool,
+    stabilization_seconds: float,
+) -> list[dict[str, JsonValue]]:
+    entries: list[dict[str, JsonValue]] = []
+    for spec in CAPACITY_SCENARIO_SPECS:
+        runner = CAPACITY_SCENARIO_RUNNERS[spec.scenario_id]
+        try:
+            outcome = runner(
+                binary=binary,
+                endpoint=endpoint,
+                topology_key=topology_key,
+                stabilization_seconds=stabilization_seconds,
+            )
+        except ProvisioningError as error:
+            category = error.category[:128]
+            blocked = category in BLOCKED_PROVISIONING_CATEGORIES
+            outcome = _CapacityOutcome(
+                status="blocked" if blocked else "fail",
+                status_category=category,
+                audits={
+                    "scenario_execution": _audit_result(
+                        status="not_run",
+                        observed=None,
+                        violations=None,
+                        category=category,
+                    )
+                },
+                observations={"scenario_exception_category": category},
+                workload={},
+                window_seconds=None,
+                metrics={},
+            )
+        except BrowserFlowError:
+            category = "browser_flow_failed"
+            outcome = _CapacityOutcome(
+                status="fail",
+                status_category=category,
+                audits={
+                    "scenario_execution": _audit_result(
+                        status="not_run",
+                        observed=None,
+                        violations=None,
+                        category=category,
+                    )
+                },
+                observations={"scenario_exception_category": category},
+                workload={},
+                window_seconds=None,
+                metrics={},
+            )
+        except RunnerTimeoutError:
+            category = "scenario_timeout"
+            outcome = _CapacityOutcome(
+                status="fail",
+                status_category=category,
+                audits={
+                    "scenario_execution": _audit_result(
+                        status="not_run",
+                        observed=None,
+                        violations=None,
+                        category=category,
+                    )
+                },
+                observations={"scenario_exception_category": category},
+                workload={},
+                window_seconds=None,
+                metrics={},
+            )
+        entry, _unmeasured = _capacity_scenario_entry(
+            spec,
+            topology=topology_key,
+            status=outcome.status,
+            status_category=outcome.status_category,
+            audits=outcome.audits,
+            observations=outcome.observations,
+            workload=outcome.workload,
+            window_seconds=outcome.window_seconds,
+            metrics=outcome.metrics,
+            representative_environment=representative_environment,
+            unmeasured_surfaces=outcome.unmeasured_surfaces,
+        )
+        entries.append(entry)
+    return entries
+
+
+def _capacity_execute_matrix(
+    *,
+    binary: Path,
+    endpoint: _PostgresEndpoint,
+    stabilization_seconds: float,
+) -> list[dict[str, JsonValue]]:
+    fixtures = {
+        topology.key: inspect_fixture(FIXTURE_ROOT / topology.fixture_name, topology)
+        for topology in TOPOLOGIES
+    }
+    cells = generate_matrix(
+        fixtures,
+        run_id=uuid.uuid4().hex,
+        disposition="not_run",
+        status_category="capacity_matrix_pending",
+        stabilization_seconds=stabilization_seconds,
+    )
+    _validate_matrix_cells(cells)
+    stop_matrix = False
+    for index, cell in enumerate(cells):
+        if stop_matrix:
+            cell["disposition"] = "not_run"
+            cell["status_category"] = "stopped_after_earlier_cell_failure"
+            continue
+        topology = TOPOLOGY_BY_KEY[cast("str", cell.get("topology"))]
+        cell_endpoint = endpoint if topology.backend == "postgres" else None
+        executed, should_stop = _execute_cell(
+            cell,
+            topology,
+            fixtures[topology.key],
+            binary=binary,
+            endpoint=cell_endpoint,
+            stabilization_seconds=stabilization_seconds,
+        )
+        cells[index] = executed
+        stop_matrix = should_stop
+        print(
+            json.dumps(
+                {
+                    "cell_id": executed.get("cell_id"),
+                    "disposition": executed.get("disposition"),
+                    "status_category": executed.get("status_category"),
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    _validate_matrix_cells(cells)
+    return cells
+
+
+def _run_capacity_audit(
+    *, binary: Path, stabilization_seconds: float, output: Path
+) -> int:
+    fixtures = {
+        topology.key: inspect_fixture(FIXTURE_ROOT / topology.fixture_name, topology)
+        for topology in TOPOLOGIES
+    }
+    database_url = os.environ.get(FUNCTIONAL_DATABASE_URL_ENV)
+    if database_url is not None and not database_url.strip():
+        database_url = None
+    database_present = database_url is not None
+    preflight = _postgres_preflight(
+        database_url if database_present else "",
+        pool_single=fixtures["postgres_single"].pool_max_connections,
+        pool_multi=fixtures["postgres_multi"].pool_max_connections,
+    )
+    postgres_block = _postgres_report_block(preflight)
+    host = _host_facts()
+    repository = _repository_facts()
+    binary_facts = _binary_facts(binary)
+    inputs: dict[str, JsonValue] = {
+        "database_environment": {
+            "name": FUNCTIONAL_DATABASE_URL_ENV,
+            "present": database_present,
+        }
+    }
+    classification = _capacity_classification(
+        host=host,
+        postgresql=postgres_block,
+        inputs=inputs,
+        repository=repository,
+        binary=binary_facts,
+    )
+    representative_environment = (
+        classification.get("representative_environment") is True
+    )
+    endpoint: _PostgresEndpoint | None = None
+    matrix_cells: list[dict[str, JsonValue]] | None = None
+    if representative_environment:
+        topology_key = "postgres_multi"
+        endpoint = preflight.endpoint
+        if endpoint is None:
+            raise ProvisioningError("postgresql_service_unavailable")
+        matrix_cells = _capacity_execute_matrix(
+            binary=binary,
+            endpoint=endpoint,
+            stabilization_seconds=stabilization_seconds,
+        )
+    else:
+        topology_key = "sqlite_single"
+        endpoint = None
+    scenario_entries = _run_capacity_scenarios(
+        binary=binary,
+        topology_key=topology_key,
+        endpoint=endpoint,
+        representative_environment=representative_environment,
+        stabilization_seconds=stabilization_seconds,
+    )
+    report = build_capacity_audit_report(
+        binary=binary,
+        stabilization_seconds=stabilization_seconds,
+        database_url_present=database_present,
+        postgresql=postgres_block,
+        scenarios=scenario_entries,
+        matrix_cells=matrix_cells,
+        topology=topology_key,
+    )
+    write_report(output, report)
+    print(
+        json.dumps(
+            {
+                "status": report.get("run_status"),
+                "evidence_class": report.get("evidence_class"),
+                "qualification_evidence": report.get("qualification_evidence"),
+                "scenario_count": len(scenario_entries),
+                "report_written": True,
+            }
+        )
+    )
+    return 0 if report.get("run_status") in {"pass", "functional_only"} else 2
+
+
 def _positive_seconds(value: str) -> float:
     try:
         parsed = float(value)
@@ -5149,8 +8506,9 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Generate the non-shipping public-scale matrix, execute it on "
             "representative Linux hardware, run the M008 paced-stream "
-            "reproduction, or run a clearly labelled functional-only smoke. "
-            "No capacity claim is produced without measured evidence."
+            "reproduction, run a clearly labelled functional-only smoke, or "
+            "record the M032-M038 capacity audit. No capacity claim is "
+            "produced without measured evidence."
         )
     )
     modes = parser.add_mutually_exclusive_group()
@@ -5178,6 +8536,16 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "Execute the SQLite paced-stream 1,024 and 1,025 reproduction and "
             "record supervisor counters plus bounded convergence."
+        ),
+    )
+    modes.add_argument(
+        "--capacity-audit",
+        action="store_true",
+        help=(
+            "Run the M032-M038 capacity audit scenarios and record the "
+            "sanitized report; representative capacity facts require "
+            "representative Linux hardware, clean evidence, and a live "
+            "PostgreSQL service."
         ),
     )
     parser.add_argument(
@@ -5223,8 +8591,10 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Sanitized JSON output path (default: artifacts/.../matrix.json, or "
-            "artifacts/.../m020/reproduction.json for --m008-reproduction)."
+            "Sanitized JSON output path (default: artifacts/.../matrix.json, "
+            "artifacts/.../m020/reproduction.json for --m008-reproduction, or "
+            "artifacts/.../public-production-m038/capacity-audit.json for "
+            "--capacity-audit)."
         ),
     )
     return parser
@@ -5236,6 +8606,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     database_url = os.environ.get(FUNCTIONAL_DATABASE_URL_ENV)
     if database_url is not None and not database_url.strip():
         database_url = None
+    if args.capacity_audit:
+        if (
+            args.cell is not None
+            or args.fixture is not None
+            or args.topology is not None
+        ):
+            print(
+                "--capacity-audit does not accept --cell, --fixture, or --topology.",
+                file=sys.stderr,
+            )
+            return 2
+        if binary is None:
+            print("This mode requires --binary.", file=sys.stderr)
+            return 2
+        capacity_output: Path = (
+            args.output.expanduser()
+            if args.output is not None
+            else DEFAULT_CAPACITY_AUDIT_OUTPUT
+        )
+        try:
+            return _run_capacity_audit(
+                binary=binary,
+                stabilization_seconds=args.stabilization_seconds,
+                output=capacity_output,
+            )
+        except (
+            FixtureRefusalError,
+            OSError,
+            SanitizationFailureError,
+            ValueError,
+            TypeError,
+            ProvisioningError,
+            BrowserFlowError,
+            RunnerTimeoutError,
+            _CapacityCleanupError,
+        ):
+            print("Capacity audit report was not published.", file=sys.stderr)
+            return 2
     if args.cell and not args.run_matrix:
         print("--cell requires --run-matrix.", file=sys.stderr)
         return 2

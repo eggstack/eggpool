@@ -1,5 +1,5 @@
 {
-  "schema_version": 90,
+  "schema_version": 91,
   "seed_rows": [
     {
       "table": "billing_tariff_state",
@@ -650,6 +650,337 @@
           "on_delete": "CASCADE"
         }
       ]
+    },
+    {
+      "name": "billing_diagnostic_findings",
+      "scope": "shared",
+      "columns": [
+        {
+          "name": "account_id",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "bucket",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "cached_microdollars",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "delta_microdollars",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "pass_id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "posted_microdollars",
+          "logical_type": "integer",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "pass_id",
+        "account_id",
+        "bucket"
+      ],
+      "unique_constraints": [],
+      "indexes": [],
+      "checks": [
+        {
+          "column": "pass_id",
+          "expression": "pass_id >= 1"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "billing_diagnostic_progress",
+      "scope": "shared",
+      "columns": [
+        {
+          "name": "complete",
+          "logical_type": "boolean",
+          "nullable": false
+        },
+        {
+          "name": "cursor_integer",
+          "logical_type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "cursor_text",
+          "logical_type": "text",
+          "nullable": true
+        },
+        {
+          "name": "partial_buckets",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "partial_delivered",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "partial_delta_microdollars",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "partial_failed",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "partial_mismatches",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "partial_pending",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "partial_truncated",
+          "logical_type": "boolean",
+          "nullable": false
+        },
+        {
+          "name": "partial_unbillable",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "pass_id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "scan_kind",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "started_at",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "updated_at",
+          "logical_type": "text",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "scan_kind"
+      ],
+      "unique_constraints": [],
+      "indexes": [],
+      "checks": [
+        {
+          "column": "complete",
+          "expression": "complete in(0,1)"
+        },
+        {
+          "column": "partial_buckets",
+          "expression": "partial_buckets >= 0"
+        },
+        {
+          "column": "partial_delivered",
+          "expression": "partial_delivered >= 0"
+        },
+        {
+          "column": "partial_failed",
+          "expression": "partial_failed >= 0"
+        },
+        {
+          "column": "partial_mismatches",
+          "expression": "partial_mismatches >= 0"
+        },
+        {
+          "column": "partial_pending",
+          "expression": "partial_pending >= 0"
+        },
+        {
+          "column": "partial_truncated",
+          "expression": "partial_truncated in(0,1)"
+        },
+        {
+          "column": "partial_unbillable",
+          "expression": "partial_unbillable >= 0"
+        },
+        {
+          "column": "pass_id",
+          "expression": "pass_id >= 1"
+        },
+        {
+          "column": "scan_kind",
+          "expression": "scan_kind in('delivery','unbillable','reconciliation')"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "billing_diagnostic_refresh",
+      "scope": "shared",
+      "columns": [
+        {
+          "name": "pass_id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "singleton",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "started_at",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "updated_at",
+          "logical_type": "text",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "singleton"
+      ],
+      "unique_constraints": [],
+      "indexes": [],
+      "checks": [
+        {
+          "column": "pass_id",
+          "expression": "pass_id >= 1"
+        },
+        {
+          "column": "singleton",
+          "expression": "singleton = 1"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "billing_diagnostic_snapshot",
+      "scope": "shared",
+      "columns": [
+        {
+          "name": "completed_at",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "delivered_count",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "failed_count",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "findings_truncated",
+          "logical_type": "boolean",
+          "nullable": false
+        },
+        {
+          "name": "mismatch_count",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "mismatch_delta_microdollars",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "pass_id",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "pending_count",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "reconciled_bucket_count",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "singleton",
+          "logical_type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "started_at",
+          "logical_type": "text",
+          "nullable": false
+        },
+        {
+          "name": "unbillable_count",
+          "logical_type": "integer",
+          "nullable": false
+        }
+      ],
+      "primary_key": [
+        "singleton"
+      ],
+      "unique_constraints": [],
+      "indexes": [],
+      "checks": [
+        {
+          "column": "delivered_count",
+          "expression": "delivered_count >= 0"
+        },
+        {
+          "column": "failed_count",
+          "expression": "failed_count >= 0"
+        },
+        {
+          "column": "findings_truncated",
+          "expression": "findings_truncated in(0,1)"
+        },
+        {
+          "column": "mismatch_count",
+          "expression": "mismatch_count >= 0"
+        },
+        {
+          "column": "pass_id",
+          "expression": "pass_id >= 1"
+        },
+        {
+          "column": "pending_count",
+          "expression": "pending_count >= 0"
+        },
+        {
+          "column": "reconciled_bucket_count",
+          "expression": "reconciled_bucket_count >= 0"
+        },
+        {
+          "column": "singleton",
+          "expression": "singleton = 1"
+        },
+        {
+          "column": "unbillable_count",
+          "expression": "unbillable_count >= 0"
+        }
+      ],
+      "foreign_keys": []
     },
     {
       "name": "billing_ledger_postings",

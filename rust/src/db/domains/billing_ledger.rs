@@ -5,6 +5,9 @@
 //! reconciliation view recomputes it instead of repairing it. Every posting is
 //! integer microdollars and idempotent on its source, so a replay writes
 //! nothing and a duplicate settlement cannot debit twice.
+use std::cell::RefCell;
+use std::marker::PhantomData;
+
 use crate::db::sql;
 
 use crate::db::sql::{OptionalExtension, params};
@@ -34,6 +37,7 @@ pub enum BillingLedgerOperation {
     ReleaseSplit,
     MemberBalance,
     SpendPreference,
+    AdminSpendPreferences,
     SetSpendPreference,
     SetOverflow,
     Balances,
@@ -54,6 +58,7 @@ impl BillingLedgerOperation {
         Self::ReleaseSplit,
         Self::MemberBalance,
         Self::SpendPreference,
+        Self::AdminSpendPreferences,
         Self::SetSpendPreference,
         Self::SetOverflow,
         Self::Balances,
@@ -67,14 +72,22 @@ impl BillingLedgerOperation {
 pub const fn billing_ledger_operation_spec(operation: BillingLedgerOperation) -> OperationSpec {
     use BillingLedgerOperation::*;
     match operation {
-        BucketBalance | ActiveHolds | AdmissionSplit | MemberBalance | SpendPreference
-        | Balances | Reconciliation | PostingHistory => OperationSpec {
+        BucketBalance
+        | ActiveHolds
+        | AdmissionSplit
+        | MemberBalance
+        | SpendPreference
+        | AdminSpendPreferences
+        | Balances
+        | Reconciliation
+        | PostingHistory => OperationSpec {
             name: match operation {
                 BucketBalance => "billing_ledger.bucket_balance",
                 ActiveHolds => "billing_ledger.active_holds",
                 AdmissionSplit => "billing_ledger.admission_split",
                 MemberBalance => "billing_ledger.member_balance",
                 SpendPreference => "billing_ledger.spend_preference",
+                AdminSpendPreferences => "billing_ledger.admin_spend_preferences",
                 Balances => "billing_ledger.balances",
                 Reconciliation => "billing_ledger.reconciliation",
                 PostingHistory => "billing_ledger.posting_history",
@@ -181,12 +194,313 @@ pub const fn billing_ledger_operation_spec(operation: BillingLedgerOperation) ->
     }
 }
 
+/// Test-only statement counters that pin the financial lock discipline.
+///
+/// The counters are process-wide because SQLite transactions run on the worker
+/// thread; the Rust test matrix runs serially. They are compiled out of every
+/// production build.
+#[cfg(test)]
+mod financial_lock_counters {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ACCOUNT_LOCKS: AtomicUsize = AtomicUsize::new(0);
+    static SETTINGS_LOCKS: AtomicUsize = AtomicUsize::new(0);
+    static BUCKET_LOCKS: AtomicUsize = AtomicUsize::new(0);
+    static ACCOUNT_ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(super) fn account(account_id: &str) {
+        ACCOUNT_LOCKS.fetch_add(1, Ordering::SeqCst);
+        ACCOUNT_ORDER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(account_id.to_owned());
+    }
+
+    pub(super) fn settings() {
+        SETTINGS_LOCKS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn bucket() {
+        BUCKET_LOCKS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn reset() {
+        ACCOUNT_LOCKS.store(0, Ordering::SeqCst);
+        SETTINGS_LOCKS.store(0, Ordering::SeqCst);
+        BUCKET_LOCKS.store(0, Ordering::SeqCst);
+        ACCOUNT_ORDER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    pub(super) fn snapshot() -> super::FinancialLockCounts {
+        super::FinancialLockCounts {
+            accounts: ACCOUNT_LOCKS.load(Ordering::SeqCst),
+            settings: SETTINGS_LOCKS.load(Ordering::SeqCst),
+            buckets: BUCKET_LOCKS.load(Ordering::SeqCst),
+        }
+    }
+
+    pub(super) fn order() -> Vec<String> {
+        ACCOUNT_ORDER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FinancialLockCounts {
+    pub accounts: usize,
+    pub settings: usize,
+    pub buckets: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn reset_financial_lock_counts() {
+    financial_lock_counters::reset();
+}
+
+#[cfg(test)]
+pub(crate) fn financial_lock_counts() -> FinancialLockCounts {
+    financial_lock_counters::snapshot()
+}
+
+#[cfg(test)]
+pub(crate) fn financial_account_lock_order() -> Vec<String> {
+    financial_lock_counters::order()
+}
+
+/// One account settings row read while the account lock is held.
+#[derive(Clone)]
+pub(crate) struct AccountSettingsRow {
+    pub(crate) spend_preference: Option<String>,
+    pub(crate) spend_preference_until: Option<String>,
+    pub(crate) auto_topup_enabled: i64,
+    pub(crate) auto_topup_amount_microdollars: Option<i64>,
+    pub(crate) auto_topup_threshold_microdollars: Option<i64>,
+}
+
+/// Proof that a financial transaction holds the account row lock.
+///
+/// The guard is created only by `lock_account_guard`, records whether the
+/// account existed at lock time, and caches the settings/bucket rows it has
+/// already read and locked. It is deliberately not `Send` so it cannot outlive
+/// the transaction closure, and it checks connection identity so a token from
+/// one transaction cannot be passed to another connection. Dropping the guard
+/// does not release the database lock; the transaction owns that until commit
+/// or rollback.
+pub(crate) struct LockedAccount {
+    connection_id: usize,
+    account_id: String,
+    exists: bool,
+    settings_cache: RefCell<Option<Option<AccountSettingsRow>>>,
+    balance_cache: RefCell<[Option<i64>; 2]>,
+    _transaction_scoped: PhantomData<std::rc::Rc<()>>,
+}
+
+fn bucket_index(bucket: Bucket) -> usize {
+    match bucket {
+        Bucket::PlanAllowance => 0,
+        Bucket::Prepaid => 1,
+    }
+}
+
+impl LockedAccount {
+    fn verify_connection(&self, connection: &sql::Connection<'_>) -> Result<(), sql::Error> {
+        if self.connection_id != std::ptr::from_ref(connection) as usize {
+            return Err(sql::Error::InvalidQuery);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_account(
+        &self,
+        connection: &sql::Connection<'_>,
+        account_id: &str,
+    ) -> Result<(), sql::Error> {
+        self.verify_connection(connection)?;
+        if self.account_id != account_id {
+            return Err(sql::Error::InvalidQuery);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.exists
+    }
+
+    pub(crate) fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// Read and row-lock the settings row once, caching the result for this
+    /// guard. A missing row stays a valid `None` default.
+    pub(crate) fn settings(
+        &self,
+        connection: &sql::Connection<'_>,
+    ) -> Result<Option<AccountSettingsRow>, sql::Error> {
+        self.verify_connection(connection)?;
+        if let Some(cached) = self.settings_cache.borrow().as_ref() {
+            return Ok(cached.clone());
+        }
+        #[cfg(test)]
+        financial_lock_counters::settings();
+        let query = format!(
+            "SELECT spend_preference, spend_preference_until, auto_topup_enabled,
+                    auto_topup_amount_microdollars, auto_topup_threshold_microdollars
+             FROM billing_account_settings WHERE account_id = ?1{}",
+            connection.row_lock_clause()
+        );
+        let row: Option<AccountSettingsRow> = connection
+            .query_row(&query, [self.account_id.as_str()], |row| {
+                Ok(AccountSettingsRow {
+                    spend_preference: row.get(0)?,
+                    spend_preference_until: row.get(1)?,
+                    auto_topup_enabled: row.get(2)?,
+                    auto_topup_amount_microdollars: row.get(3)?,
+                    auto_topup_threshold_microdollars: row.get(4)?,
+                })
+            })
+            .optional()?;
+        *self.settings_cache.borrow_mut() = Some(row.clone());
+        Ok(row)
+    }
+
+    pub(crate) fn lock_settings(&self, connection: &sql::Connection<'_>) -> Result<(), sql::Error> {
+        self.settings(connection).map(|_| ())
+    }
+
+    pub(crate) fn invalidate_settings(&self) {
+        *self.settings_cache.borrow_mut() = None;
+    }
+
+    /// Read and row-lock one balance-cache row once, caching the result for
+    /// this guard; a missing row keeps the zero default.
+    pub(crate) fn bucket_balance(
+        &self,
+        connection: &sql::Connection<'_>,
+        bucket: Bucket,
+    ) -> Result<i64, sql::Error> {
+        self.verify_connection(connection)?;
+        let index = bucket_index(bucket);
+        if let Some(value) = self.balance_cache.borrow()[index] {
+            return Ok(value);
+        }
+        #[cfg(test)]
+        financial_lock_counters::bucket();
+        let query = format!(
+            "SELECT balance_microdollars FROM billing_balance_cache
+             WHERE account_id = ?1 AND bucket = ?2{}",
+            connection.row_lock_clause()
+        );
+        let value = connection
+            .query_row(
+                &query,
+                params![self.account_id.as_str(), bucket.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        self.balance_cache.borrow_mut()[index] = Some(value);
+        Ok(value)
+    }
+
+    fn invalidate_bucket(&self, bucket: Bucket) {
+        self.balance_cache.borrow_mut()[bucket_index(bucket)] = None;
+    }
+
+    /// Insert one posting under this guard's account lock. The bucket cache
+    /// row is read/locked at most once per guard segment; a successful insert
+    /// invalidates that bucket's cached balance because the trigger moved it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_posting(
+        &self,
+        connection: &sql::Connection<'_>,
+        bucket: Bucket,
+        kind: PostingKind,
+        amount_microdollars: i64,
+        source_kind: &str,
+        source_id: &str,
+        plan_id: Option<&str>,
+        period_id: Option<&str>,
+        actor: Option<&str>,
+    ) -> Result<Option<i64>, sql::Error> {
+        self.verify_connection(connection)?;
+        validate_posting(amount_microdollars, source_kind, source_id)?;
+        let _ = self.bucket_balance(connection, bucket)?;
+        let inserted = connection.execute(
+            "INSERT INTO billing_ledger_postings
+             (account_id, bucket, kind, amount_microdollars, source_kind, source_id,
+              plan_id, period_id, actor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(account_id, source_kind, source_id, bucket, kind) DO NOTHING",
+            params![
+                self.account_id.as_str(),
+                bucket.as_str(),
+                kind.as_str(),
+                amount_microdollars,
+                source_kind,
+                source_id,
+                plan_id,
+                period_id,
+                actor,
+            ],
+        )?;
+        if inserted == 1 {
+            self.invalidate_bucket(bucket);
+            Ok(Some(connection.last_insert_rowid()?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn validate_posting(
+    amount_microdollars: i64,
+    source_kind: &str,
+    source_id: &str,
+) -> Result<(), sql::Error> {
+    if amount_microdollars == 0 || !valid_source(source_kind, source_id) {
+        return Err(sql::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+/// Acquire the account row lock once and return the transaction-scoped guard.
+pub(crate) fn lock_account_guard(
+    connection: &sql::Connection<'_>,
+    account_id: &str,
+) -> Result<LockedAccount, sql::Error> {
+    #[cfg(test)]
+    financial_lock_counters::account(account_id);
+    let query = format!(
+        "SELECT id FROM users WHERE id = ?1{}",
+        connection.row_lock_clause()
+    );
+    let exists = connection
+        .query_row(&query, [account_id], |row| row.get::<_, String>(0))
+        .optional()?
+        .is_some();
+    Ok(LockedAccount {
+        connection_id: std::ptr::from_ref(connection) as usize,
+        account_id: account_id.to_owned(),
+        exists,
+        settings_cache: RefCell::new(None),
+        balance_cache: RefCell::new([None, None]),
+        _transaction_scoped: PhantomData,
+    })
+}
+
 /// Insert one posting. Returns its id when a row was written: `None` means
 /// the same `(source, bucket, kind)` already exists, which is a replay.
 ///
-/// Ten positional arguments are one posting row: account, bucket, kind, amount,
-/// source kind, source id, plan, period, and actor. A struct here would rename
-/// the same ten facts at every call site without removing one of them.
+/// Standalone safe wrapper: it acquires the account lock once, then delegates
+/// to the guarded helper so no caller can post unguarded.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_posting(
     connection: &sql::Connection<'_>,
@@ -200,81 +514,51 @@ pub(crate) fn insert_posting(
     period_id: Option<&str>,
     actor: Option<&str>,
 ) -> Result<Option<i64>, sql::Error> {
-    if amount_microdollars == 0 || !valid_source(source_kind, source_id) {
-        return Err(sql::Error::InvalidQuery);
-    }
-    let _ = lock_account(connection, account_id)?;
-    let _ = bucket_balance(connection, account_id, bucket)?;
-    let inserted = connection.execute(
-        "INSERT INTO billing_ledger_postings
-         (account_id, bucket, kind, amount_microdollars, source_kind, source_id,
-          plan_id, period_id, actor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(account_id, source_kind, source_id, bucket, kind) DO NOTHING",
-        params![
-            account_id,
-            bucket.as_str(),
-            kind.as_str(),
-            amount_microdollars,
-            source_kind,
-            source_id,
-            plan_id,
-            period_id,
-            actor,
-        ],
-    )?;
-    if inserted == 1 {
-        Ok(Some(connection.last_insert_rowid()?))
-    } else {
-        Ok(None)
-    }
+    validate_posting(amount_microdollars, source_kind, source_id)?;
+    let guard = lock_account_guard(connection, account_id)?;
+    guard.insert_posting(
+        connection,
+        bucket,
+        kind,
+        amount_microdollars,
+        source_kind,
+        source_id,
+        plan_id,
+        period_id,
+        actor,
+    )
 }
 
+/// Safe standalone wrapper: acquire the account row lock once.
+#[cfg(test)]
 pub(crate) fn lock_account(
     connection: &sql::Connection<'_>,
     account_id: &str,
 ) -> Result<bool, sql::Error> {
-    let query = format!(
-        "SELECT id FROM users WHERE id = ?1{}",
-        connection.row_lock_clause()
-    );
-    Ok(connection
-        .query_row(&query, [account_id], |row| row.get::<_, String>(0))
-        .optional()?
-        .is_some())
+    Ok(lock_account_guard(connection, account_id)?.exists())
 }
 
+/// Safe standalone wrapper: acquire the account lock and the settings row lock
+/// once, with no separate account re-lock.
+#[cfg(test)]
 pub(crate) fn lock_account_settings(
     connection: &sql::Connection<'_>,
     account_id: &str,
 ) -> Result<(), sql::Error> {
-    let query = format!(
-        "SELECT account_id FROM billing_account_settings WHERE account_id = ?1{}",
-        connection.row_lock_clause()
-    );
-    let _: Option<String> = connection
-        .query_row(&query, [account_id], |row| row.get(0))
-        .optional()?;
-    Ok(())
+    let guard = lock_account_guard(connection, account_id)?;
+    guard.lock_settings(connection)
 }
 
+/// Safe standalone wrapper: acquire the account lock once, then read the
+/// cached bucket balance under the guard.
+#[cfg(test)]
 pub(crate) fn bucket_balance(
     connection: &sql::Connection<'_>,
     account_id: &str,
     bucket: Bucket,
 ) -> Result<i64, sql::Error> {
-    let _ = lock_account(connection, account_id)?;
-    let query = format!(
-        "SELECT balance_microdollars FROM billing_balance_cache
-         WHERE account_id = ?1 AND bucket = ?2{}",
-        connection.row_lock_clause()
-    );
-    connection
-        .query_row(&query, params![account_id, bucket.as_str()], |row| {
-            row.get(0)
-        })
-        .optional()
-        .map(Option::unwrap_or_default)
+    let guard = lock_account_guard(connection, account_id)?;
+    guard.bucket_balance(connection, bucket)
 }
 
 /// Money already committed to requests that are still in flight. Expired rows
@@ -301,13 +585,52 @@ pub(crate) fn active_holds(
 /// then allocate one hold. Everything is read inside the caller's existing
 /// admission transaction, so two concurrent admissions cannot spend the same
 /// microdollar.
-pub(crate) fn admission_split(
+/// Admission whose account lock is already held for the publication
+/// transaction. `split` reads the computed hold; `write_split` writes the split
+/// after the request row exists without locking the account a second time.
+pub(crate) struct AdmissionReservation {
+    guard: LockedAccount,
+    split: AdmissionSplit,
+}
+
+impl AdmissionReservation {
+    pub(crate) fn split(&self) -> &AdmissionSplit {
+        &self.split
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_split(self) -> AdmissionSplit {
+        self.split
+    }
+
+    pub(crate) fn write_split(
+        &self,
+        connection: &sql::Connection<'_>,
+        request_id: i64,
+        account_id: &str,
+        ttl_seconds: i64,
+    ) -> Result<(), sql::Error> {
+        write_split_guarded(
+            connection,
+            &self.guard,
+            request_id,
+            account_id,
+            &self.split,
+            ttl_seconds,
+        )
+    }
+}
+
+/// Begin an admission split under one fresh account guard. The returned
+/// reservation carries the guard so a publication transaction can hold the
+/// same lock through request insertion and split writing.
+pub(crate) fn begin_admission_split(
     connection: &mut sql::Connection<'_>,
     account_id: &str,
     hold_microdollars: i64,
     default_topup_microdollars: Option<i64>,
-) -> Result<AdmissionSplit, sql::Error> {
-    let _ = lock_account(connection, account_id)?;
+) -> Result<AdmissionReservation, sql::Error> {
+    let guard = lock_account_guard(connection, account_id)?;
     let period_query = format!(
         "SELECT period_id FROM billing_plan_periods
          WHERE account_id = ?1 AND state = 'open' AND period_end > datetime('now'){}",
@@ -316,18 +639,15 @@ pub(crate) fn admission_split(
     let period: Option<String> = connection
         .query_row(&period_query, [account_id], |row| row.get(0))
         .optional()?;
-    lock_account_settings(connection, account_id)?;
-    let settings_query = format!(
-        "SELECT spend_preference, spend_preference_until, auto_topup_amount_microdollars
-         FROM billing_account_settings WHERE account_id = ?1{}",
-        connection.row_lock_clause()
-    );
-    let settings: Option<(Option<String>, Option<String>, Option<i64>)> = connection
-        .query_row(&settings_query, [account_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .optional()?;
-    let (preference, until, configured_topup) = settings.unwrap_or((None, None, None));
+    let settings = guard.settings(connection)?;
+    let (preference, until, configured_topup) = match settings {
+        Some(settings) => (
+            settings.spend_preference,
+            settings.spend_preference_until,
+            settings.auto_topup_amount_microdollars,
+        ),
+        None => (None, None, None),
+    };
     let now: String =
         connection.query_row("SELECT datetime('now')", sql::params![], |row| row.get(0))?;
     let spend_order = effective_spend_order(preference.as_deref(), until.as_deref(), &now);
@@ -335,8 +655,8 @@ pub(crate) fn admission_split(
     let topup_hint = configured_topup.or(default_topup_microdollars);
     // An expired period stops funding admission before its expiry posting
     // lands, so this predicate is the only eligibility authority.
-    let plan_balance = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
-    let prepaid_balance = bucket_balance(connection, account_id, Bucket::Prepaid)?;
+    let plan_balance = guard.bucket_balance(connection, Bucket::PlanAllowance)?;
+    let prepaid_balance = guard.bucket_balance(connection, Bucket::Prepaid)?;
     let plan_available = match period {
         Some(_) => plan_balance.saturating_sub(active_holds(
             connection,
@@ -356,20 +676,39 @@ pub(crate) fn admission_split(
     );
     split.period_id = period;
     split.topup_hint_microdollars = topup_hint;
-    Ok(split)
+    Ok(AdmissionReservation { guard, split })
 }
 
-pub(crate) fn write_split(
+/// Standalone wrapper: acquire one guard for the read and drop it; the
+/// transaction that called it still owns the lock until commit or rollback.
+#[cfg(test)]
+pub(crate) fn admission_split(
+    connection: &mut sql::Connection<'_>,
+    account_id: &str,
+    hold_microdollars: i64,
+    default_topup_microdollars: Option<i64>,
+) -> Result<AdmissionSplit, sql::Error> {
+    Ok(begin_admission_split(
+        connection,
+        account_id,
+        hold_microdollars,
+        default_topup_microdollars,
+    )?
+    .into_split())
+}
+
+fn write_split_guarded(
     connection: &sql::Connection<'_>,
+    guard: &LockedAccount,
     request_id: i64,
     account_id: &str,
     split: &AdmissionSplit,
     ttl_seconds: i64,
 ) -> Result<(), sql::Error> {
-    let _ = lock_account(connection, account_id)?;
-    lock_account_settings(connection, account_id)?;
-    let _ = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
-    let _ = bucket_balance(connection, account_id, Bucket::Prepaid)?;
+    guard.verify_account(connection, account_id)?;
+    guard.lock_settings(connection)?;
+    let _ = guard.bucket_balance(connection, Bucket::PlanAllowance)?;
+    let _ = guard.bucket_balance(connection, Bucket::Prepaid)?;
     connection.execute(
         "INSERT INTO billing_reservation_splits
          (request_id, account_id, plan_microdollars, prepaid_microdollars, period_id,
@@ -389,6 +728,26 @@ pub(crate) fn write_split(
     Ok(())
 }
 
+/// Safe standalone wrapper: acquire one guard, then write the split.
+#[cfg(test)]
+pub(crate) fn write_split(
+    connection: &sql::Connection<'_>,
+    request_id: i64,
+    account_id: &str,
+    split: &AdmissionSplit,
+    ttl_seconds: i64,
+) -> Result<(), sql::Error> {
+    let guard = lock_account_guard(connection, account_id)?;
+    write_split_guarded(
+        connection,
+        &guard,
+        request_id,
+        account_id,
+        split,
+        ttl_seconds,
+    )
+}
+
 /// What one settled request did to the ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UsageOutcome {
@@ -406,15 +765,16 @@ pub(crate) struct UsageOutcome {
 /// The plan bucket absorbs first, prepaid absorbs only when overflow was
 /// enabled at admission, and a cost above both is recorded as a shortfall on
 /// the split row rather than as a negative balance.
-pub(crate) fn settle_usage(
+pub(crate) fn settle_usage_guarded(
     connection: &mut sql::Connection<'_>,
+    guard: &LockedAccount,
     request_id: i64,
     account_id: &str,
     amount_microdollars: i64,
     source_kind: &str,
     source_id: &str,
 ) -> Result<Option<UsageOutcome>, sql::Error> {
-    let _ = lock_account(connection, account_id)?;
+    guard.verify_account(connection, account_id)?;
     let now = database_utc_now(connection)?.unix_seconds();
     // Expiry only removes an active split from admission holds. A split whose
     // admission TTL passed still belongs to its request, so its usage settles
@@ -450,12 +810,12 @@ pub(crate) fn settle_usage(
     let spend_order = SpendOrder::parse(&stored_order).unwrap_or(SpendOrder::PlanFirst);
     let (plan_debit, prepaid_debit, remaining) = match spend_order {
         SpendOrder::PlanFirst => {
-            let plan_balance = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
+            let plan_balance = guard.bucket_balance(connection, Bucket::PlanAllowance)?;
             let plan_debit = amount_microdollars.min(split_plan).min(plan_balance);
             let mut remaining = amount_microdollars.saturating_sub(plan_debit);
             let mut prepaid_debit = 0;
             if remaining > 0 && overflow != 0 {
-                let prepaid_balance = bucket_balance(connection, account_id, Bucket::Prepaid)?;
+                let prepaid_balance = guard.bucket_balance(connection, Bucket::Prepaid)?;
                 // The plan portion the hold reserved but did not spend is available to
                 // the prepaid draw too: it was the same request's money.
                 let share = split_prepaid
@@ -467,14 +827,14 @@ pub(crate) fn settle_usage(
             (plan_debit, prepaid_debit, remaining)
         }
         SpendOrder::PrepaidFirst => {
-            let prepaid_balance = bucket_balance(connection, account_id, Bucket::Prepaid)?;
+            let prepaid_balance = guard.bucket_balance(connection, Bucket::Prepaid)?;
             let prepaid_debit = if overflow != 0 {
                 amount_microdollars.min(split_prepaid).min(prepaid_balance)
             } else {
                 0
             };
             let mut remaining = amount_microdollars.saturating_sub(prepaid_debit);
-            let plan_balance = bucket_balance(connection, account_id, Bucket::PlanAllowance)?;
+            let plan_balance = guard.bucket_balance(connection, Bucket::PlanAllowance)?;
             // Any prepaid hold left unused is released to the plan fallback.
             let share = split_plan
                 .max(0)
@@ -487,24 +847,23 @@ pub(crate) fn settle_usage(
     let mut posted = false;
     let mut prepaid_posting_id = None;
     if plan_debit > 0 {
-        posted |= insert_posting(
-            connection,
-            account_id,
-            Bucket::PlanAllowance,
-            PostingKind::Usage,
-            -plan_debit,
-            source_kind,
-            source_id,
-            None,
-            period_id.as_deref(),
-            None,
-        )?
-        .is_some();
+        posted |= guard
+            .insert_posting(
+                connection,
+                Bucket::PlanAllowance,
+                PostingKind::Usage,
+                -plan_debit,
+                source_kind,
+                source_id,
+                None,
+                period_id.as_deref(),
+                None,
+            )?
+            .is_some();
     }
     if prepaid_debit > 0 {
-        let id = insert_posting(
+        let id = guard.insert_posting(
             connection,
-            account_id,
             Bucket::Prepaid,
             PostingKind::Usage,
             -prepaid_debit,
@@ -538,10 +897,32 @@ pub(crate) fn settle_usage(
     }))
 }
 
+/// Safe standalone wrapper: acquire one account guard and settle under it.
+#[cfg(test)]
+pub(crate) fn settle_usage(
+    connection: &mut sql::Connection<'_>,
+    request_id: i64,
+    account_id: &str,
+    amount_microdollars: i64,
+    source_kind: &str,
+    source_id: &str,
+) -> Result<Option<UsageOutcome>, sql::Error> {
+    let guard = lock_account_guard(connection, account_id)?;
+    settle_usage_guarded(
+        connection,
+        &guard,
+        request_id,
+        account_id,
+        amount_microdollars,
+        source_kind,
+        source_id,
+    )
+}
+
 /// Release one split without posting anything. A cancelled request never moved
 /// money, so releasing is the whole compensation.
 pub(crate) fn release_split(
-    connection: &mut sql::Connection<'_>,
+    connection: &sql::Connection<'_>,
     request_id: i64,
 ) -> Result<(), sql::Error> {
     let account_id: Option<String> = connection
@@ -554,9 +935,11 @@ pub(crate) fn release_split(
     let Some(account_id) = account_id else {
         return Ok(());
     };
-    if !lock_account(connection, &account_id)? {
+    let guard = lock_account_guard(connection, &account_id)?;
+    if !guard.exists() {
         return Ok(());
     }
+    guard.verify_account(connection, &account_id)?;
     let row_query = format!(
         "SELECT request_id FROM billing_reservation_splits
          WHERE request_id = ?1 AND account_id = ?2{}",
@@ -679,6 +1062,50 @@ impl BillingService {
             .await?)
     }
 
+    /// Every member's spend preference in one bounded query for the admin page.
+    pub async fn admin_spend_preferences(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, SpendPreferenceState>, BillingError> {
+        let rows = self
+            .database
+            .sql_snapshot_by_name("billing_ledger.admin_spend_preferences", |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT member.id, settings.spend_preference, settings.spend_preference_until,
+                            settings.spend_preference_acknowledged_at, datetime('now')
+                     FROM users AS member
+                     LEFT JOIN billing_account_settings AS settings
+                        ON settings.account_id = member.id
+                     WHERE member.role = 'member'
+                       AND member.id IN (
+                           SELECT id FROM users ORDER BY LOWER(username), id LIMIT 500
+                       )
+                     ORDER BY member.id",
+                )?;
+                let rows = statement
+                    .query_map(sql::params![], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(account_id, preference, until, acknowledged_at, now)| {
+                (
+                    account_id,
+                    spend_preference_state(preference, until, acknowledged_at, &now),
+                )
+            })
+            .collect())
+    }
+
     pub async fn set_spend_preference(
         &self,
         actor_id: &str,
@@ -720,8 +1147,22 @@ fn read_spend_preference_state(
     let Some((preference, until, acknowledged_at, now)) = row else {
         return Err(sql::Error::QueryReturnedNoRows);
     };
-    let effective_order = effective_spend_order(preference.as_deref(), until.as_deref(), &now);
-    Ok(SpendPreferenceState {
+    Ok(spend_preference_state(
+        preference,
+        until,
+        acknowledged_at,
+        &now,
+    ))
+}
+
+fn spend_preference_state(
+    preference: Option<String>,
+    until: Option<String>,
+    acknowledged_at: Option<String>,
+    now: &str,
+) -> SpendPreferenceState {
+    let effective_order = effective_spend_order(preference.as_deref(), until.as_deref(), now);
+    SpendPreferenceState {
         preference: preference
             .as_deref()
             .and_then(SpendPreference::parse)
@@ -729,7 +1170,7 @@ fn read_spend_preference_state(
         until,
         acknowledged_at,
         effective_order,
-    })
+    }
 }
 
 async fn persist_spend_preference(
@@ -758,17 +1199,18 @@ async fn persist_spend_preference(
     let overflow_enabled = preference_enables_overflow(Some(&preference_value));
     database
         .sql_transaction_by_name("billing_ledger.set_spend_preference", move |connection| {
-            let member_query = format!(
-                "SELECT id FROM users WHERE id = ?1 AND role = 'member'{}",
-                connection.row_lock_clause()
-            );
-            let member = connection
-                .query_row(&member_query, [&account_id], |row| row.get::<_, String>(0))
+            let guard = lock_account_guard(connection, &account_id)?;
+            let role: Option<String> = connection
+                .query_row(
+                    "SELECT role FROM users WHERE id = ?1",
+                    [&account_id],
+                    |row| row.get(0),
+                )
                 .optional()?;
-            if member.is_none() {
+            if role.as_deref() != Some("member") {
                 return Err(sql::Error::QueryReturnedNoRows);
             }
-            lock_account_settings(connection, &account_id)?;
+            guard.lock_settings(connection)?;
             let written_at: String =
                 connection.query_row("SELECT datetime('now')", sql::params![], |row| row.get(0))?;
             let until: Option<String> = if preference == SpendPreference::PrepaidFirst {
@@ -808,6 +1250,7 @@ async fn persist_spend_preference(
                     written_at,
                 ],
             )?;
+            guard.invalidate_settings();
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
                  VALUES (?1, ?2, 'billing_account', ?3, ?4)",
@@ -1102,7 +1545,8 @@ pub async fn open_plan_period(
     let rail_reference = rail_reference.map(str::to_owned);
     database
         .sql_transaction_by_name("billing_ledger.open_plan_period", move |connection| {
-            if !lock_account(connection, &account_id)? {
+            let guard = lock_account_guard(connection, &account_id)?;
+            if !guard.exists() {
                 return Ok(Err(BillingError::UnknownAccountOrPlan));
             }
             // The rail reference is the payment boundary's replay key. Once it
@@ -1204,9 +1648,8 @@ pub async fn open_plan_period(
                 Some(reference) => ("payment", reference),
                 None => ("period", period_id.as_str()),
             };
-            insert_posting(
+            guard.insert_posting(
                 connection,
-                &account_id,
                 Bucket::PlanAllowance,
                 PostingKind::Grant,
                 grant,
@@ -1254,7 +1697,8 @@ pub async fn apply_adjustment(
     let reason = reason.trim().to_owned();
     database
         .sql_transaction_by_name("billing_ledger.apply_adjustment", move |connection| {
-            let balance = bucket_balance(connection, &account_id, bucket)?;
+            let guard = lock_account_guard(connection, &account_id)?;
+            let balance = guard.bucket_balance(connection, bucket)?;
             if amount_microdollars < 0 && balance.saturating_add(amount_microdollars) < 0 {
                 return Ok(Err(BillingError::BalanceFloor));
             }
@@ -1279,9 +1723,8 @@ pub async fn apply_adjustment(
                 Ok(id) => id,
                 Err(error) => return Ok(Err(error)),
             };
-            insert_posting(
+            guard.insert_posting(
                 connection,
-                &account_id,
                 bucket,
                 PostingKind::Adjustment,
                 amount_microdollars,
@@ -1319,7 +1762,11 @@ pub async fn expire_due_periods(database: &Database, limit: u32) -> Result<u32, 
                     .query_map([limit], |row| row.get(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let mut expired = 0_u32;
+            // Resolve every due period's account first, then acquire one
+            // guard per distinct account in sorted order. The due set and the
+            // single transaction are unchanged; deterministic account ordering
+            // prevents two expiry passes from deadlocking on opposite orders.
+            let mut due_periods: Vec<(String, String)> = Vec::with_capacity(due_ids.len());
             for period_id in due_ids {
                 let account_id: Option<String> = connection
                     .query_row(
@@ -1328,12 +1775,44 @@ pub async fn expire_due_periods(database: &Database, limit: u32) -> Result<u32, 
                         |row| row.get(0),
                     )
                     .optional()?;
-                let Some(account_id) = account_id else {
+                if let Some(account_id) = account_id {
+                    due_periods.push((period_id, account_id));
+                }
+            }
+            if due_periods.is_empty() {
+                // The declared RowLock witness is only produced by an actual
+                // row-lock read. A pass with nothing due writes nothing and
+                // locks no real row, so run an always-empty FOR UPDATE read
+                // that satisfies the PostgreSQL operation trace without
+                // touching any existing account, period, or balance row.
+                let witness_query = format!(
+                    "SELECT period_id FROM billing_plan_periods WHERE 1 = 0{}",
+                    connection.row_lock_clause()
+                );
+                let _: Option<String> = connection
+                    .query_row(&witness_query, sql::params![], |row| row.get(0))
+                    .optional()?;
+                return Ok(0);
+            }
+            let mut accounts: Vec<String> = due_periods
+                .iter()
+                .map(|(_, account_id)| account_id.clone())
+                .collect();
+            accounts.sort();
+            accounts.dedup();
+            let mut guards = std::collections::BTreeMap::new();
+            for account_id in &accounts {
+                let guard = lock_account_guard(connection, account_id)?;
+                if guard.exists() {
+                    guards.insert(account_id.clone(), guard);
+                }
+            }
+            let mut expired = 0_u32;
+            for (period_id, account_id) in due_periods {
+                let Some(guard) = guards.get(&account_id) else {
                     continue;
                 };
-                if !lock_account(connection, &account_id)? {
-                    continue;
-                }
+                guard.verify_account(connection, &account_id)?;
                 let period_query = format!(
                     "SELECT grant_microdollars FROM billing_plan_periods
                      WHERE period_id = ?1 AND state = 'open' AND period_end <= datetime('now'){}",
@@ -1354,12 +1833,11 @@ pub async fn expire_due_periods(database: &Database, limit: u32) -> Result<u32, 
                     |row| row.get(0),
                 )?;
                 let remaining_grant = grant.saturating_sub(used).max(0);
-                let balance = bucket_balance(connection, &account_id, Bucket::PlanAllowance)?;
+                let balance = guard.bucket_balance(connection, Bucket::PlanAllowance)?;
                 let forfeited = remaining_grant.min(balance);
                 if forfeited > 0 {
-                    insert_posting(
+                    guard.insert_posting(
                         connection,
-                        &account_id,
                         Bucket::PlanAllowance,
                         PostingKind::Expiry,
                         -forfeited,

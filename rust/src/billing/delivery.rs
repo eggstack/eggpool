@@ -1,6 +1,6 @@
 //! Delivery policy, transport orchestration, and public persistence operation facade.
 
-use std::time::{Duration, Instant};
+use std::{collections::HashSet, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::{
     billing::{
-        BillingError, contract::SettlementContract, settlement::SettlementTokens,
+        BillingError, contract::SettlementContract, drain, settlement::SettlementTokens,
         tariff::TariffPrice,
     },
     config::BillingConfig,
@@ -18,6 +18,10 @@ use crate::{
 
 pub const RESPONSE_BODY_LIMIT: usize = 16 * 1024;
 pub const DELIVERY_PASS_DEADLINE: Duration = Duration::from_secs(60);
+/// Code-owned cap on concurrent settlement sends in one duty page.
+pub const DELIVERY_MAX_IN_FLIGHT: usize = 8;
+/// Code-owned cap on due pages one settlement duty may drain per tick.
+pub const DELIVERY_MAX_BATCHES_PER_PASS: usize = 8;
 pub const DELIVERY_BASE_BACKOFF: Duration = Duration::from_secs(30);
 pub const DELIVERY_MAX_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DELIVERY_MAX_ATTEMPTS: i64 = 10;
@@ -188,18 +192,74 @@ async fn send_one(
     classify(status, reference.as_deref())
 }
 
+/// Drain due settlement batches within the default code-owned pass bound.
 pub async fn run_pass(
     database: &Database,
     delivery: &BillingDeliveryClient,
 ) -> Result<(), BillingError> {
-    let rows = repository::read_due(database, i64::from(delivery.batch_size)).await?;
-    let deadline = Instant::now() + DELIVERY_PASS_DEADLINE;
-    for row in rows {
-        if Instant::now() >= deadline {
+    run_pass_within(database, delivery, DELIVERY_PASS_DEADLINE).await
+}
+
+/// Drain due settlement batches within a bounded duty turn.
+///
+/// Each page is read from a snapshot, sent with at most
+/// [`DELIVERY_MAX_IN_FLIGHT`] concurrent requests, and recorded through the
+/// existing compare-and-set repository operation before the next page is
+/// read. At most [`DELIVERY_MAX_BATCHES_PER_PASS`] pages and `budget` (capped
+/// at [`DELIVERY_PASS_DEADLINE`]) bound one pass. A pass-local set defends
+/// against a duplicate identifier across snapshots. No SQL transaction spans a
+/// network send, and a deadline or cancellation leaves ambiguous rows pending
+/// for an idempotent retry.
+pub async fn run_pass_within(
+    database: &Database,
+    delivery: &BillingDeliveryClient,
+    budget: Duration,
+) -> Result<(), BillingError> {
+    let deadline = tokio::time::Instant::now() + budget.min(DELIVERY_PASS_DEADLINE);
+    let page_size = i64::from(delivery.batch_size);
+    let mut seen = HashSet::new();
+    for _ in 0..DELIVERY_MAX_BATCHES_PER_PASS {
+        if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let result = send_one(&delivery.client, &delivery.target, &delivery.token, &row).await;
-        repository::record_result(database, &row, result).await?;
+        let rows = repository::read_due(database, page_size).await?;
+        if rows.is_empty() {
+            break;
+        }
+        let full_page = rows.len() as i64 == page_size;
+        let page: Vec<StoredSettlement> = rows
+            .into_iter()
+            .filter(|row| seen.insert(row.settlement_id.clone()))
+            .collect();
+        if page.is_empty() {
+            break;
+        }
+        let client = delivery.client.clone();
+        let target = delivery.target.clone();
+        let token = delivery.token.clone();
+        drain::drain_page(
+            page,
+            DELIVERY_MAX_IN_FLIGHT,
+            deadline,
+            move |row: StoredSettlement| {
+                let client = client.clone();
+                let target = target.clone();
+                let token = token.clone();
+                async move {
+                    let result = send_one(&client, &target, &token, &row).await;
+                    (row, result)
+                }
+            },
+            |row, result| async move {
+                repository::record_result(database, &row, result)
+                    .await
+                    .map_err(BillingError::Database)
+            },
+        )
+        .await?;
+        if !full_page {
+            break;
+        }
     }
     Ok(())
 }

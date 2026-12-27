@@ -518,6 +518,50 @@ async fn exercise_read_paths(database: &Database) {
         .scanned,
         0
     );
+
+    let initial_summary = eggpool::billing::summary::load_summary(database)
+        .await
+        .expect("initial diagnostic summary reads");
+    assert!(initial_summary.snapshot.is_none());
+    assert!(initial_summary.refresh.is_none());
+    assert_eq!(
+        eggpool::billing::summary::fresh_complete_counts(&initial_summary),
+        None
+    );
+    let outcome =
+        eggpool::billing::summary::refresh_bounded(database, std::time::Duration::from_secs(5))
+            .await
+            .expect("bounded diagnostic refresh completes");
+    assert!(matches!(
+        outcome,
+        eggpool::billing::summary::RefreshOutcome::Published { .. }
+    ));
+    let published = eggpool::billing::summary::load_summary(database)
+        .await
+        .expect("published diagnostic summary reads");
+    let snapshot = published
+        .snapshot
+        .as_ref()
+        .expect("complete diagnostic snapshot publishes");
+    assert_eq!(
+        (
+            snapshot.pending_count,
+            snapshot.delivered_count,
+            snapshot.failed_count,
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(snapshot.unbillable_count, 3);
+    assert!(snapshot.fresh);
+    assert!(published.refresh.is_none());
+    assert_eq!(
+        eggpool::billing::summary::fresh_complete_counts(&published),
+        Some((1, 1))
+    );
+    assert_eq!(
+        eggpool::billing::summary::status_billing_counts(database).await,
+        Some((1, 1))
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -5,7 +5,15 @@
 //! enqueue and the delivery failure rule are internal to the crate and are
 //! covered by `billing::write_path_tests`.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use eggpool::{
     Config,
@@ -20,6 +28,7 @@ use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot, watch},
 };
 
 async fn open_migrated_database(path: &Path) -> Database {
@@ -1283,4 +1292,475 @@ async fn administrator_account_page_and_member_money_writes_enforce_the_member_r
         "refused member money writes leave no consent, settings, or audit row"
     );
     stop_member_server(fixture).await;
+}
+
+fn topup_response(status: u16) -> String {
+    format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn topup_id_from_body(body: &[u8]) -> String {
+    let value: serde_json::Value = serde_json::from_slice(body).expect("top-up body JSON");
+    value["topup_request_id"]
+        .as_str()
+        .expect("topup_request_id field")
+        .to_owned()
+}
+
+async fn insert_due_topups(database: &Database, ids: &[String], attempts: i64) {
+    let ids = ids.to_vec();
+    database
+        .call(move |connection| {
+            for (index, id) in ids.iter().enumerate() {
+                connection.execute(
+                    "INSERT INTO billing_topup_requests
+                     (topup_request_id, account_id, posting_id, amount_microdollars,
+                      idempotency_key, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES (?1, 'user-1', ?2, 20000000, ?3, 'pending', ?4,
+                             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                    (id, (index + 1) as i64, id, attempts),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("top-up fixtures inserted");
+}
+
+async fn seed_auto_topup_settings(database: &Database) {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO billing_account_settings(account_id, auto_topup_enabled)
+                 VALUES ('user-1', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("auto top-up settings insert");
+}
+
+async fn wait_for_topup_state_count(database: &Database, state: &str, expected: i64) {
+    let state = state.to_owned();
+    let started = tokio::time::Instant::now();
+    loop {
+        let query_state = state.clone();
+        let count: i64 = database
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_topup_requests WHERE state = ?1",
+                    [&query_state],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("top-up state count reads");
+        if count == expected {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed out waiting for top-up {state}={expected}; saw {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn topup_config_for(address: std::net::SocketAddr) -> PaymentsConfig {
+    PaymentsConfig {
+        topup_url: format!("http://{address}/topup"),
+        signing_key: Some("test-signing-key".into()),
+        ..PaymentsConfig::default()
+    }
+}
+
+struct HoldTopupReceiver {
+    address: std::net::SocketAddr,
+    started: mpsc::UnboundedReceiver<String>,
+    hold: Arc<std::sync::Mutex<HashSet<String>>>,
+    release: watch::Sender<bool>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl HoldTopupReceiver {
+    async fn new(hold_ids: impl IntoIterator<Item = String>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback receiver");
+        let address = listener.local_addr().expect("receiver address");
+        let hold = Arc::new(std::sync::Mutex::new(
+            hold_ids.into_iter().collect::<HashSet<_>>(),
+        ));
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let (release, _) = watch::channel(false);
+        let hold_loop = Arc::clone(&hold);
+        let release_loop = release.clone();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_tx = started_tx.clone();
+                let hold = Arc::clone(&hold_loop);
+                let mut release_rx = release_loop.subscribe();
+                tokio::spawn(async move {
+                    let (header, body) = read_topup_request(&mut stream).await;
+                    let _ = header;
+                    let id = topup_id_from_body(&body);
+                    let held = hold.lock().expect("hold set").contains(&id);
+                    if held {
+                        let _ = started_tx.send(id);
+                        while !*release_rx.borrow() {
+                            if release_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let response = topup_response(201);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        Self {
+            address,
+            started,
+            hold,
+            release,
+            accept_task,
+        }
+    }
+
+    async fn next_started(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(3), self.started.recv())
+            .await
+            .expect("held top-up request starts")
+            .expect("started channel open")
+    }
+
+    fn release_all(&self) {
+        self.hold.lock().expect("hold set").clear();
+        let _ = self.release.send(true);
+    }
+}
+
+impl Drop for HoldTopupReceiver {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+/// Read one bounded loopback request the way the billing payment boundary does.
+async fn read_topup_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut head = Vec::new();
+    loop {
+        let mut byte = [0_u8; 1];
+        stream
+            .read_exact(&mut byte)
+            .await
+            .expect("request header byte");
+        head.push(byte[0]);
+        assert!(head.len() <= 16 * 1024, "bounded request headers");
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header = String::from_utf8(head).expect("HTTP headers are UTF-8");
+    let content_length = header
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().expect("content length"))
+        })
+        .unwrap_or(0);
+    let mut body = vec![0_u8; content_length];
+    stream.read_exact(&mut body).await.expect("request body");
+    (header, body)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_concurrent_drain_bounds_in_flight_and_isolates_slow_row() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let total = payments::TOPUP_MAX_IN_FLIGHT + 1;
+    let ids: Vec<String> = (0..total)
+        .map(|index| format!("topup-conc-{index:02}"))
+        .collect();
+    insert_due_topups(&database, &ids, 0).await;
+    let slow_id = ids[0].clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_loop = Arc::clone(&active);
+    let max_loop = Arc::clone(&max_active);
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<u16>)>();
+    let receiver = tokio::spawn(async move {
+        for _ in 0..total {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let active = Arc::clone(&active_loop);
+            let max_active = Arc::clone(&max_loop);
+            let started_tx = started_tx.clone();
+            tokio::spawn(async move {
+                active.fetch_add(1, Ordering::AcqRel);
+                max_active.fetch_max(active.load(Ordering::Acquire), Ordering::AcqRel);
+                let (_, body) = read_topup_request(&mut stream).await;
+                let id = topup_id_from_body(&body);
+                let (reply_tx, reply_rx) = oneshot::channel();
+                started_tx.send((id, reply_tx)).expect("started event sent");
+                let status = reply_rx.await.expect("test responds");
+                active.fetch_sub(1, Ordering::AcqRel);
+                let response = topup_response(status);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let config = topup_config_for(address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    let pass_database = database.clone();
+    let pass = tokio::spawn(async move {
+        payments::run_topup_pass_within(&pass_database, &client, Duration::from_secs(5)).await
+    });
+    let mut initial = Vec::new();
+    for _ in 0..payments::TOPUP_MAX_IN_FLIGHT {
+        initial.push(
+            tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+                .await
+                .expect("initial top-up starts")
+                .expect("started channel open"),
+        );
+    }
+    let initial_ids: HashSet<String> = initial.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(initial_ids.len(), payments::TOPUP_MAX_IN_FLIGHT);
+    assert!(initial_ids.contains(&slow_id));
+    let mut slow_reply = None;
+    let mut fast_replies = Vec::new();
+    for (id, reply) in initial {
+        if id == slow_id {
+            slow_reply = Some(reply);
+        } else {
+            fast_replies.push(reply);
+        }
+    }
+    let slow_reply = slow_reply.expect("slow top-up starts in initial page");
+    for reply in fast_replies {
+        let _ = reply.send(201);
+    }
+    let (last_id, last_reply) = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("next top-up starts when a slot frees")
+        .expect("started channel open");
+    assert!(!initial_ids.contains(&last_id), "no top-up id starts twice");
+    assert_ne!(last_id, slow_id);
+    let _ = last_reply.send(201);
+    wait_for_topup_state_count(&database, "delivered", (total - 1) as i64).await;
+    let slow_query = slow_id.clone();
+    let slow_state: String = database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT state FROM billing_topup_requests WHERE topup_request_id = ?1",
+                [&slow_query],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("slow topup state reads");
+    assert_eq!(slow_state, "pending");
+    let _ = slow_reply.send(201);
+    let result = tokio::time::timeout(Duration::from_secs(3), pass)
+        .await
+        .expect("top-up pass completes")
+        .expect("pass task does not panic");
+    assert!(result.is_ok(), "pass result: {result:?}");
+    receiver.await.expect("receiver accept loop completes");
+    assert_eq!(
+        max_active.load(Ordering::Acquire),
+        payments::TOPUP_MAX_IN_FLIGHT
+    );
+    wait_for_topup_state_count(&database, "delivered", total as i64).await;
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_drains_multiple_bounded_pages() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let total = payments::TOPUP_BATCH_SIZE as usize + 1;
+    let ids: Vec<String> = (0..total)
+        .map(|index| format!("topup-page-{index:02}"))
+        .collect();
+    insert_due_topups(&database, &ids, 0).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let receiver = tokio::spawn(async move {
+        let mut received = 0;
+        for _ in 0..total {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let _ = read_topup_request(&mut stream).await;
+            let response = topup_response(201);
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("receiver response");
+            received += 1;
+        }
+        received
+    });
+    let config = topup_config_for(address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    payments::run_topup_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("multi-page top-up pass");
+    assert_eq!(receiver.await.expect("receiver completes"), total);
+    wait_for_topup_state_count(&database, "delivered", total as i64).await;
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_deadline_leaves_ambiguous_rows_pending_and_retryable() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let ids = vec!["topup-deadline-a".to_owned(), "topup-deadline-b".to_owned()];
+    insert_due_topups(&database, &ids, 0).await;
+    let mut receiver = HoldTopupReceiver::new(ids.clone()).await;
+    let config = topup_config_for(receiver.address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    let retry_client = payments::TopupDeliveryClient::new(&config).expect("retry client");
+    let pass_database = database.clone();
+    let pass = tokio::spawn(async move {
+        payments::run_topup_pass_within(&pass_database, &client, Duration::from_millis(300)).await
+    });
+    let mut held = HashSet::new();
+    while held.len() < ids.len() {
+        held.insert(receiver.next_started().await);
+    }
+    assert_eq!(held, ids.iter().cloned().collect::<HashSet<_>>());
+    let result = tokio::time::timeout(Duration::from_secs(3), pass)
+        .await
+        .expect("deadline bounds the top-up pass")
+        .expect("pass task does not panic");
+    assert!(
+        result.is_ok(),
+        "deadline stop is a bounded turn: {result:?}"
+    );
+    for id in &ids {
+        let query_id = id.clone();
+        let state: (String, i64, Option<String>) = database
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT state, attempts, next_attempt_at FROM billing_topup_requests
+                     WHERE topup_request_id = ?1",
+                    [&query_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .await
+            .expect("topup state reads");
+        assert_eq!(state.0, "pending");
+        assert_eq!(state.1, 0);
+        assert!(state.2.is_some());
+    }
+    receiver.release_all();
+    payments::run_topup_pass_within(&database, &retry_client, Duration::from_secs(5))
+        .await
+        .expect("retry pass delivers pending top-ups");
+    wait_for_topup_state_count(&database, "delivered", ids.len() as i64).await;
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_terminal_retry_limit_disables_auto_topup_once() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    seed_auto_topup_settings(&database).await;
+    let ids = vec!["topup-terminal".to_owned()];
+    insert_due_topups(&database, &ids, 9).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let receiver = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+        let _ = read_topup_request(&mut stream).await;
+        let response = topup_response(503);
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("receiver response");
+    });
+    let config = topup_config_for(address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    payments::run_topup_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("terminal top-up pass");
+    receiver.await.expect("receiver completes");
+    let request: (String, i64, Option<String>, Option<String>) = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT state, attempts, last_outcome, failed_at
+                 FROM billing_topup_requests WHERE topup_request_id = 'topup-terminal'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+        })
+        .await
+        .expect("topup state reads");
+    assert_eq!(request.0, "failed");
+    assert_eq!(request.1, 10);
+    assert_eq!(request.2.as_deref(), Some("http_retryable"));
+    assert!(request.3.is_some());
+    let enabled: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT auto_topup_enabled FROM billing_account_settings WHERE account_id = 'user-1'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("settings read");
+    assert_eq!(enabled, 0, "terminal failure disables auto top-up");
+    let audit: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM user_admin_audit
+                 WHERE action = 'billing_auto_topup_disabled' AND target_id = 'user-1'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("audit count reads");
+    assert_eq!(audit, 1, "the disable audit is written once");
+    // A second pass has no due row and cannot disable again.
+    payments::run_topup_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("empty follow-up pass");
+    let audit_after: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM user_admin_audit
+                 WHERE action = 'billing_auto_topup_disabled' AND target_id = 'user-1'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("audit count reads");
+    assert_eq!(audit_after, 1);
+    let _ = database.close().await;
 }

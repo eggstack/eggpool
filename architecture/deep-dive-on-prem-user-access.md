@@ -62,11 +62,20 @@ bytes.
 Password hashing is Argon2id with fixed parameters (`m = 19456`, `t = 2`,
 `p = 1`) and a per-password salt. `verify_password` rejects any stored hash
 whose algorithm, version, or parameters differ from the pinned values, so a
-weakened or foreign hash cannot be accepted. Hashing runs on a bounded
-two-slot semaphore *before* the SQLite gate is acquired, so a slow hash never
-holds the single database gate. An unknown username is verified against a
-lazily initialized dummy hash, so a missing user and a wrong password take the
-same work.
+weakened or foreign hash cannot be accepted. One process-wide semaphore sizes
+both hashing and verification from a code-owned CPU-derived budget
+(`hash_worker_budget`): available parallelism clamped to a floor of two and a
+ceiling of eight workers, with roughly 19 MiB of Argon2 working memory per
+active worker (at most about 152 MiB at the ceiling). The budget is computed
+once from `std::thread::available_parallelism` and has no configuration leaf
+or environment override. A permit waits at most the existing five seconds and
+returns the existing `HashWorker` refusal when the budget is saturated instead
+of queueing unbounded blocking work; the permit is owned by the blocking
+closure until the Argon2 work exits, even if the async caller is cancelled.
+Hashing runs in `spawn_blocking` *before* the SQLite gate is acquired, so the
+current-thread runtime stays responsive and a slow hash never holds the single
+database gate. An unknown username is verified against a lazily initialized
+dummy hash, so a missing user and a wrong password take the same work.
 
 Personal API credentials are high-entropy `epk1_<selector>_<secret>` tokens.
 Only the SHA-256 digest is stored; the row is found by the non-secret
@@ -166,6 +175,24 @@ deliberately survives, because clearing it would let any valid account reset an
 address's cross-account failure budget and multiply that address's brute-force
 throughput without bound. Failed token digests are remembered for one second so
 a repeated wrong token is rejected before it reaches SQLite.
+
+In multi mode the same login limits, window, bucket capacity, and eviction
+order are stored in `coordination_throttles` and shared across nodes. Each
+operation locks only its hashed namespace keys — account and IP together in
+sorted/deduplicated order for `login_allowed` and failure recording, account
+for `clear_login_failures`, and registration/personal-token keys for their
+operations — plus the shared node-lease key; lock names never expose raw
+usernames, IP addresses, or tokens. Where a missing or expired key needs the
+exact live bucket count or oldest-row eviction, a two-pass outer retry
+pre-locks only the narrow login-bucket or registration-bucket namespace gate
+before `BEGIN`; existing active keys never take that gate and update under
+their subject key alone. Registration keeps its typed
+`Admitted`/`Exceeded`/`AtCapacity` verdicts, login and token buckets keep
+exact eviction order, and clearing removes only the matching login-account
+row. Every shared operation verifies the live node lease read-only, uses
+database time, and fails closed on lease, database, or cancellation failure;
+session, CSRF, cookie, status/`Retry-After`, and account-enumeration responses
+are unchanged, and no auth outcome is lease-cached.
 
 `web_session::SessionFence` is the transaction-time fence for browser-originated
 mutations. It binds a mutation to the exact session and privilege snapshot

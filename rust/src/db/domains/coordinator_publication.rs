@@ -717,18 +717,21 @@ pub(crate) async fn publish(
                                     .as_ref()
                                     .map_or(projected_cost, |(_, hold)| hold.microdollars)
                             };
-                            let split = crate::db::domains::billing_ledger::admission_split(
-                                connection,
-                                user_id,
-                                hold_microdollars,
-                                default_topup_microdollars,
-                            )?;
-                            if !split.funded {
+                            let reservation =
+                                crate::db::domains::billing_ledger::begin_admission_split(
+                                    connection,
+                                    user_id,
+                                    hold_microdollars,
+                                    default_topup_microdollars,
+                                )?;
+                            if !reservation.split().funded {
                                 return Ok(TransactionOutcome::InsufficientFunds {
-                                    topup_hint_microdollars: split.topup_hint_microdollars,
+                                    topup_hint_microdollars: reservation
+                                        .split()
+                                        .topup_hint_microdollars,
                                 });
                             }
-                            Some(split)
+                            Some(reservation)
                         }
                         None => None,
                     }
@@ -748,8 +751,10 @@ pub(crate) async fn publish(
                 // prepaid hold or a zero hold selects the prepaid set, and an
                 // unpriced or accounting-disabled admission keeps the
                 // assignment set.
-                let (rate_source, has_funding_source) =
-                    rate_source_for_split_fn(ledger_split.as_ref(), hold_microdollars);
+                let (rate_source, has_funding_source) = rate_source_for_split_fn(
+                    ledger_split.as_ref().map(|reservation| reservation.split()),
+                    hold_microdollars,
+                );
                 // A request with no funding source performed no funding
                 // prediction, so there is nothing a prediction could disagree
                 // with and the counter stays silent.
@@ -817,11 +822,10 @@ pub(crate) async fn publish(
                 if let (Some(user_id), Some(split)) =
                     (ledger_account.as_deref(), ledger_split.as_ref())
                 {
-                    crate::db::domains::billing_ledger::write_split(
+                    split.write_split(
                         connection,
                         request_id,
                         user_id,
-                        split,
                         input.reservation_ttl_seconds,
                     )?;
                 }

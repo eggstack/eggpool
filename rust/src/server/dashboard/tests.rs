@@ -2070,14 +2070,30 @@ fn the_timeseries_grouped_detail_is_disclosed() {
 #[test]
 fn the_billing_tables_state_an_empty_body_and_render_populated_rows() {
     let payments = super::render::PaymentsAdminFacts::default();
+    let fresh_zero = crate::billing::summary::BillingSummaryRead {
+        snapshot: Some(crate::billing::summary::DiagnosticSnapshot {
+            pass_id: 1,
+            pending_count: 0,
+            delivered_count: 0,
+            failed_count: 0,
+            unbillable_count: 0,
+            reconciled_bucket_count: 0,
+            mismatch_count: 0,
+            mismatch_delta_microdollars: 0,
+            findings_truncated: false,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            completed_at: "2026-01-01 00:00:00".to_owned(),
+            fresh: true,
+        }),
+        refresh: None,
+        findings: Vec::new(),
+    };
     let empty = super::render::render_billing_admin(super::render::BillingAdminInputs {
         revision: 0,
         tariffs: &[],
         settlements: &[],
-        counts: (0, 0, 0),
-        unbillable: 0,
+        summary: Some(&fresh_zero),
         balances: &[],
-        reconciliation: &[],
         topups: &[],
         accounting_enabled: false,
         payments: &payments,
@@ -2138,10 +2154,8 @@ fn the_billing_tables_state_an_empty_body_and_render_populated_rows() {
         revision: 1,
         tariffs: &tariffs,
         settlements: &settlements,
-        counts: (0, 0, 1),
-        unbillable: 0,
+        summary: Some(&fresh_zero),
         balances: &balances,
-        reconciliation: &[],
         topups: &topups,
         accounting_enabled: false,
         payments: &payments,
@@ -2152,6 +2166,155 @@ fn the_billing_tables_state_an_empty_body_and_render_populated_rows() {
     assert!(populated.contains("topup-1"));
     assert!(populated.contains("settlement-1"));
     assert!(populated.contains(">ada<"));
+}
+
+#[test]
+fn billing_diagnostic_states_are_explicit_and_never_zero_substituted() {
+    use crate::billing::summary::{
+        BillingSummaryRead, DIAGNOSTIC_SCAN_COUNT, DiagnosticRefreshState, DiagnosticSnapshot,
+    };
+    use crate::db::domains::billing_ledger::ReconciliationRow;
+    use crate::server::dashboard::render::{BillingAdminInputs, render_billing_admin};
+
+    let payments = super::render::PaymentsAdminFacts::default();
+    let render = |summary: Option<&BillingSummaryRead>| {
+        render_billing_admin(BillingAdminInputs {
+            revision: 0,
+            tariffs: &[],
+            settlements: &[],
+            summary,
+            balances: &[],
+            topups: &[],
+            accounting_enabled: false,
+            payments: &payments,
+            csrf: "csrf",
+        })
+    };
+
+    let unavailable = render(None);
+    assert!(unavailable.contains(
+        "Billing diagnostic summary is unavailable; delivery and reconciliation counts are unknown, not zero."
+    ));
+    assert!(!unavailable.contains("Pending deliveries:"));
+    assert!(!unavailable.contains("Every cached bucket equals the sum of its postings."));
+
+    let unknown = BillingSummaryRead {
+        snapshot: None,
+        refresh: None,
+        findings: Vec::new(),
+    };
+    let unknown_html = render(Some(&unknown));
+    assert!(unknown_html.contains("not yet computed"));
+    assert!(unknown_html.contains(
+        "Billing diagnostic summary is not yet computed; delivery and unbillable counts are unknown, not zero."
+    ));
+    assert!(!unknown_html.contains("Pending deliveries:"));
+    assert!(unknown_html.contains(
+        "Reconciliation findings are unknown because no complete diagnostic snapshot exists."
+    ));
+
+    let in_progress = BillingSummaryRead {
+        snapshot: None,
+        refresh: Some(DiagnosticRefreshState {
+            pass_id: 4,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            updated_at: "2026-01-01 00:00:00".to_owned(),
+            stale: false,
+            completed_scans: 1,
+        }),
+        findings: Vec::new(),
+    };
+    let in_progress_html = render(Some(&in_progress));
+    assert_eq!(DIAGNOSTIC_SCAN_COUNT, 3);
+    assert!(in_progress_html.contains(
+        "Billing diagnostic summary refresh is in progress (1 of 3 scans complete); counts remain unknown until the refresh completes."
+    ));
+    assert!(in_progress_html.contains("Billing diagnostic summary is in progress;"));
+    assert!(!in_progress_html.contains("Pending deliveries:"));
+    assert!(!in_progress_html.contains("Failed:"));
+
+    let stale = BillingSummaryRead {
+        snapshot: Some(DiagnosticSnapshot {
+            pass_id: 3,
+            pending_count: 2,
+            delivered_count: 7,
+            failed_count: 1,
+            unbillable_count: 4,
+            reconciled_bucket_count: 9,
+            mismatch_count: 0,
+            mismatch_delta_microdollars: 0,
+            findings_truncated: false,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            completed_at: "2026-01-01 00:05:00".to_owned(),
+            fresh: false,
+        }),
+        refresh: None,
+        findings: Vec::new(),
+    };
+    let stale_html = render(Some(&stale));
+    assert!(stale_html.contains(
+        "Billing diagnostic snapshot is stale (completed at 2026-01-01 00:05:00); delivery and unbillable counts are the last complete snapshot, not current zeros."
+    ));
+    assert!(stale_html.contains("Pending deliveries: 2"));
+    assert!(stale_html.contains("Failed: 1"));
+    assert!(stale_html.contains("Unbillable completed logical requests in the last seven days: 4"));
+    assert!(stale_html.contains("Every cached bucket equals the sum of its postings."));
+
+    let findings = (0..16)
+        .map(|index| ReconciliationRow {
+            account_id: format!("acct-{index:02}"),
+            bucket: "prepaid".to_owned(),
+            cached_microdollars: 1_050,
+            posted_microdollars: 1_000,
+            delta_microdollars: 50,
+        })
+        .collect::<Vec<_>>();
+    let truncated = BillingSummaryRead {
+        snapshot: Some(DiagnosticSnapshot {
+            pass_id: 5,
+            pending_count: 0,
+            delivered_count: 12,
+            failed_count: 0,
+            unbillable_count: 0,
+            reconciled_bucket_count: 20,
+            mismatch_count: 20,
+            mismatch_delta_microdollars: 1_000,
+            findings_truncated: true,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            completed_at: "2026-01-01 00:06:00".to_owned(),
+            fresh: true,
+        }),
+        refresh: None,
+        findings,
+    };
+    let truncated_html = render(Some(&truncated));
+    assert!(
+        truncated_html
+            .contains("Billing diagnostic snapshot completed at 2026-01-01 00:06:00 (fresh).")
+    );
+    assert!(truncated_html.contains("20 bucket(s) diverged with net delta"));
+    assert!(
+        truncated_html.contains("Findings are truncated: showing 16 of 20 mismatched bucket(s).")
+    );
+    assert_eq!(truncated_html.matches("<tr><td>acct-").count(), 16);
+    assert!(!truncated_html.contains("Every cached bucket equals the sum of its postings."));
+}
+
+#[test]
+fn billing_and_status_handlers_never_call_full_history_scan_helpers() {
+    for source in [include_str!("billing.rs"), include_str!("../health.rs")] {
+        for banned in [
+            "delivery_counts",
+            "unbillable_request_count",
+            "billing_ledger::reconciliation",
+            "ledger::reconciliation",
+        ] {
+            assert!(
+                !source.contains(banned),
+                "a request handler references the full-history helper {banned}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2196,4 +2359,255 @@ fn the_console_standalone_page_is_exposed_only_to_the_server() {
     let page =
         crate::server::dashboard::dashboard_standalone_page("Audit", "usage", "Nord", "<p>b</p>");
     assert!(page.contains("class=\"topnav-menu\""));
+}
+
+async fn admin_loader_test_database() -> (tempfile::TempDir, crate::db::Database) {
+    let directory = tempfile::tempdir().expect("temporary admin loader database");
+    let database = crate::db::Database::open(crate::db::DatabaseConfig {
+        path: directory
+            .path()
+            .join("admin-loaders.sqlite3")
+            .to_string_lossy()
+            .into_owned(),
+        ..crate::db::DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    crate::db::MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations run");
+    (directory, database)
+}
+
+async fn insert_loader_users(database: &crate::db::Database, start: usize, end: usize) {
+    database
+        .call(move |connection| {
+            for index in start..end {
+                let id = format!("user-{index:03}");
+                let username = format!("user-{index:03}");
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, password_hash, role, state,
+                                        must_change_password, auth_epoch, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'unused-test-hash', 'member', 'active', 0, 1,
+                             datetime('now'), datetime('now'))",
+                    (&id, &username, &username),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("users insert");
+}
+
+#[tokio::test]
+async fn admin_user_facts_loader_keeps_a_constant_database_call_count() {
+    let (_directory, database) = admin_loader_test_database().await;
+    insert_loader_users(&database, 0, 1).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO user_budget_rules(user_id, model_id, \"window\", max_requests,
+                                               enforcement, source, version, created_at, updated_at)
+                 VALUES ('user-000', NULL, 'day', 5, 'estimated', 'adhoc', 1,
+                         datetime('now'), datetime('now'))",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO user_credentials(id, user_id, selector, digest, scopes, label, created_at)
+                 VALUES ('cred-old', 'user-000', 'sel-old', 'digest-old', 'inference', 'old',
+                         '2026-01-01 00:00:00'),
+                        ('cred-new', 'user-000', 'sel-new', 'digest-new', 'inference', 'new',
+                         '2026-01-02 00:00:00')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO personal_upstream_grants(scope, user_id, effect, updated_by, updated_at)
+                 VALUES ('user', 'user-000', 'deny', 'test', datetime('now'))",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO personal_upstream_bindings(provider_id, account_name, user_id, state,
+                                                        created_at, updated_at)
+                 VALUES ('provider-a', 'acct-a', 'user-000', 'active',
+                         datetime('now'), datetime('now'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("user fact fixtures");
+
+    let before_small = database.stats().calls;
+    let small = super::admin::load_users_admin_data(&database)
+        .await
+        .expect("small roster loads");
+    let small_calls = database.stats().calls - before_small;
+    assert_eq!(small.users.len(), 1);
+    let small_facts = small.facts.get("user-000").expect("facts for user");
+    assert_eq!(small_facts.rules.len(), 1);
+    assert_eq!(small_facts.rules[0].max_requests, Some(5));
+    assert_eq!(
+        small_facts
+            .credentials
+            .iter()
+            .map(|credential| credential.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cred-new", "cred-old"]
+    );
+    assert_eq!(small_facts.upstream_grant, "deny");
+    assert_eq!(
+        small_facts.upstreams,
+        vec![(
+            "provider-a".to_owned(),
+            "acct-a".to_owned(),
+            "active".to_owned()
+        )]
+    );
+    let spend = small_facts
+        .spend_preference
+        .as_ref()
+        .expect("member spend preference");
+    assert_eq!(
+        spend.preference,
+        crate::billing::ledger::SpendPreference::Auto
+    );
+
+    insert_loader_users(&database, 1, 500).await;
+    let before_large = database.stats().calls;
+    let large = super::admin::load_users_admin_data(&database)
+        .await
+        .expect("maximum roster loads");
+    let large_calls = database.stats().calls - before_large;
+    assert_eq!(large.users.len(), 500);
+    assert_eq!(large.users[0].id, "user-000");
+    assert_eq!(large.users[499].id, "user-499");
+    assert_eq!(
+        small_calls, large_calls,
+        "admin user facts must use a constant number of database calls"
+    );
+    let untouched = large.facts.get("user-499").expect("facts for last user");
+    assert!(untouched.rules.is_empty());
+    assert!(untouched.credentials.is_empty());
+    assert_eq!(untouched.upstream_grant, "inherit");
+    assert!(untouched.upstreams.is_empty());
+    assert!(untouched.spend_preference.is_some());
+
+    database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn admin_plan_details_loader_keeps_a_constant_database_call_count() {
+    let (_directory, database) = admin_loader_test_database().await;
+    insert_loader_users(&database, 0, 1).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(id, name, description, price_microdollars, interval, version)
+                 VALUES ('plan-000', 'Plan 0', 'plan fixture', 1000, 'month', 1)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO commercial_plan_limits(plan_id, model_id, \"window\", max_requests, enforcement)
+                 VALUES ('plan-000', NULL, 'day', 10, 'estimated')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("plan fixture");
+
+    let before_small = database.stats().calls;
+    let small = super::admin::load_plans_admin_data(&database)
+        .await
+        .expect("small plan set loads");
+    let small_calls = database.stats().calls - before_small;
+    assert_eq!(small.details.len(), 1);
+    assert_eq!(small.details[0].plan.id, "plan-000");
+    assert_eq!(small.details[0].limits.len(), 1);
+    assert_eq!(small.details[0].limits[0].max_requests, Some(10));
+    assert_eq!(
+        small.names.get("user-000").map(String::as_str),
+        Some("user-000")
+    );
+
+    database
+        .call(|connection| {
+            for index in 1..50 {
+                let id = format!("plan-{index:03}");
+                let name = format!("Plan {index}");
+                connection.execute(
+                    "INSERT INTO commercial_plans(id, name, description, price_microdollars, interval, version)
+                     VALUES (?1, ?2, 'plan fixture', 1000, 'month', 1)",
+                    (&id, &name),
+                )?;
+                connection.execute(
+                    "INSERT INTO commercial_plan_limits(plan_id, model_id, \"window\", max_requests, enforcement)
+                     VALUES (?1, NULL, 'day', ?2, 'estimated')",
+                    (&id, index as i64),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("large plan fixture");
+
+    let before_large = database.stats().calls;
+    let large = super::admin::load_plans_admin_data(&database)
+        .await
+        .expect("maximum plan set loads");
+    let large_calls = database.stats().calls - before_large;
+    assert_eq!(large.details.len(), 50);
+    assert_eq!(large.details[0].plan.id, "plan-000");
+    assert_eq!(large.details[49].plan.id, "plan-049");
+    assert_eq!(
+        large.details[49].limits[0].max_requests,
+        Some(49),
+        "limits stay grouped with their own plan"
+    );
+    assert_eq!(
+        small_calls, large_calls,
+        "admin plan details must use a constant number of database calls"
+    );
+    let service = crate::commercial_plan::CommercialPlanService::new(database.clone());
+    let one = service.show("plan-000").await.expect("show plan");
+    assert_eq!(large.details[0], one);
+
+    database.close().await.expect("database closes");
+}
+
+#[test]
+fn admin_handlers_do_not_await_per_user_or_per_plan_reads() {
+    let source = include_str!("admin.rs");
+    for forbidden in [
+        "billing.spend_preference(&user.id).await",
+        "budgets.rules(&user.id).await",
+        "identity::list_user_credentials(&state.database, &user.id).await",
+        "personal_upstream::stored_user_grant(&state.database, &user.id).await",
+        "personal_upstream::list_bindings(&state.database, Some(&user.id)).await",
+        "service.show(&plan.id).await",
+        "for plan in plans",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "admin handler contains a row-proportional await/read: {forbidden}"
+        );
+    }
+    let loop_start = source
+        .find("for user in &users {")
+        .expect("the synchronous user fact loop is present");
+    let loop_end = source[loop_start..]
+        .find("facts.insert(")
+        .expect("the fact map insertion follows the loop body")
+        + loop_start;
+    assert!(
+        !source[loop_start..loop_end].contains(".await"),
+        "the per-user fact loop must not await"
+    );
+    assert!(source.contains("service.details().await"));
+    assert!(source.contains("billing.admin_spend_preferences().await"));
+    assert!(source.contains("budgets.admin_rules().await"));
+    assert!(source.contains("identity::admin_user_credentials(database)"));
+    assert!(source.contains("personal_upstream::admin_stored_user_grants(database)"));
+    assert!(source.contains("personal_upstream::admin_bindings(database)"));
 }

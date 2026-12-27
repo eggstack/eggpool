@@ -186,9 +186,10 @@ threshold, one row is written to `billing_topup_requests` keyed by the posting
 that crossed it, so one crossing enqueues exactly once and a retry cannot
 enqueue a second. The request is delivered to `topup_url` as a signed body over
 the same single outbound transport owner the settlement delivery uses, with a
-10 second timeout, at most 16 rows per pass, and a 60 second pass deadline. It
-reuses the settlement delivery retry policy: capped backoff from 30 seconds to
-24 hours, at most 10 attempts, then `failed`. A terminal failure, or an
+10 second timeout, 16-row due pages drained with at most 4 concurrent sends and
+at most 8 pages within its bounded duty share. It reuses the settlement delivery
+retry policy: capped backoff from 30 seconds to 24 hours, at most 10 attempts,
+then `failed`. A terminal failure, or an
 exhausted retry budget, **disables auto top-up for that account** rather than
 asking again, and `/admin/billing` shows the pending and failed rows with a
 re-enable action.

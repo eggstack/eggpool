@@ -640,18 +640,18 @@ def test_select_keyword_heuristic_distinguishes_prose_from_sql() -> None:
     assert _scan_text('let sql = "select * from users";') == (1, 0)
 
 
-def test_schema_manifest_aligns_with_v90_migration_authority() -> None:
+def test_schema_manifest_aligns_with_v91_migration_authority() -> None:
     manifest = json.loads(_read(MANIFEST))
     migration_files = sorted(MIGRATIONS.glob("*.sql"))
     versions = [int(path.name.split("_", 1)[0]) for path in migration_files]
     checksums = json.loads(_read(MIGRATIONS / "checksums.json"))["files"]
-    assert len(migration_files) == 90
-    assert max(versions) == 90
-    assert len(checksums) == 90
+    assert len(migration_files) == 91
+    assert max(versions) == 91
+    assert len(checksums) == 91
     assert set(checksums) == {path.name for path in migration_files}
-    assert manifest["schema_version"] == 90
-    assert len(manifest["tables"]) == 91
-    assert sum(1 for table in manifest["tables"] if table["scope"] == "shared") == 84
+    assert manifest["schema_version"] == 91
+    assert len(manifest["tables"]) == 95
+    assert sum(1 for table in manifest["tables"] if table["scope"] == "shared") == 88
     assert (
         sum(1 for table in manifest["tables"] if table["scope"] == "postgre_sql") == 7
     )

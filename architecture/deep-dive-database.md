@@ -45,7 +45,7 @@ the raw, multiline, concatenated/formatted, and driver-reference cases in its
 self-tests.
 
 `rust/assets/db/schema_manifest.json` is the one logical schema authority for
-schema v90: every table, column, logical type, nullability, primary key,
+schema v91: every table, column, logical type, nullability, primary key,
 unique constraint, explicit index, CHECK expression, foreign key, and
 observable trigger effect, tagged with its backend scope (`shared` for all
 tables, `sqlite` for the SQLite trigger mechanisms, or `postgresql` for
@@ -53,15 +53,16 @@ backend-only objects). The SQLite validator in `rust/src/db/schema_manifest.rs`
 introspects the live schema through `PRAGMA`/sqlite_master and fails closed on
 table, column, logical-type, nullability, key, unique, check, index,
 foreign-key, or trigger-effect drift; `validate_live_schema` checks the
-90-entry migration checksum authority and requires manifest head 90. The same
+91-entry migration checksum authority and requires manifest head 91. The same
 module contains a PostgreSQL live-schema comparison against this logical
 manifest, normalizing shared index direction, foreign-key actions, CHECK
 expressions, seed rows, and SQLite-authored trigger effects promoted to the
 shared PostgreSQL mechanism. PostgreSQL migration numbering is separate from
 the logical schema version: the frozen v87 baseline is followed by the
 PostgreSQL-only v88 coordination migration, paired v89 security-event CHECK
-migration, M015's v90 `090_payment_replay_account_scope.sql`, and M003's v91
-`091_capacity_policy.sql`; the logical schema head is v90. Trigger effects remain structured
+migration, M015's v90 `090_payment_replay_account_scope.sql`, M003's v91
+`091_capacity_policy.sql`, and M035's v92 `092_billing_diagnostic.sql`; the
+logical schema head is v91. Trigger effects remain structured
 behavioral expectations (for example, a conditional revision increment or a
 cache add) plus the dialect-owned mechanism, never copied trigger SQL. The
 manifest carries no secrets or runtime data.
@@ -114,13 +115,14 @@ baseline is frozen history, generated from the frozen v87 CHECK expressions and
 never hand-edited: update the manifest, run
 `uv run python scripts/generate_postgres_schema.py --write` (which also
 rewrites `rust/assets/db/postgres/checksums.json`), and never change a
-SQLite v1-v90 migration or either checksum ledger. The generated baseline is
+SQLite v1-v91 migration or either checksum ledger. The generated baseline is
 `rust/assets/db/postgres/087_postgres_baseline.sql`; later shared changes are incremental migrations derived from the same
 manifest, including PostgreSQL `089_security_event_payment_codes.sql`,
-`090_payment_replay_account_scope.sql`, and `091_capacity_policy.sql`.
-PostgreSQL `090` pairs with SQLite `0089_payment_replay_account_scope.sql`,
-and PostgreSQL `091` pairs with SQLite `0090_capacity_policy.sql`; the logical
-schema head is v90, not v91.
+`090_payment_replay_account_scope.sql`, `091_capacity_policy.sql`, and
+`092_billing_diagnostic.sql`. PostgreSQL `090` pairs with SQLite
+`0089_payment_replay_account_scope.sql`, PostgreSQL `091` pairs with SQLite
+`0090_capacity_policy.sql`, and PostgreSQL `092` pairs with SQLite
+`0091_billing_diagnostic.sql`; the logical schema head is v91, not v92.
 
 ## Domain persistence port (public-production M003)
 
@@ -217,6 +219,29 @@ in this repository split.
   until public-production M007.
 - **Request completion:** condition completion on the row still being pending.
 
+### Financial write-path lock discipline (public-production M037)
+
+Financial writes share one account-row lock acquisition per top-level
+transaction through `billing_ledger::lock_account_guard`: it selects the
+`users` row with `FOR UPDATE` on PostgreSQL (a plain select under SQLite's
+serialized gate), records existence, and returns a transaction-scoped,
+non-`Send` guard. Guarded settings, bucket-cache, and posting helpers lock each
+dependent row at most once per transaction, invalidate cached reads after a
+write, and keep the canonical order account → settings/cache → period/split/
+posting. `expire_due_periods` resolves its bounded due set and then locks each
+distinct account in sorted order once; an empty due set completes as a checked
+no-op with an always-empty row-lock read so `billing_ledger.expire_due_periods`
+still satisfies its declared `RowLock` trace on PostgreSQL. Every financial
+command remains one strict `sql_transaction_by_name` command with unchanged
+isolation, constraints, replay keys, floor checks, and error mapping; no SQL
+moves into handlers and no schema, configuration, or isolation changed.
+`db/domains/billing_write_path_tests.rs` pins one account lock per top-level
+command and the guarded-helper source rule; `postgres_concurrency`'s
+`guarded financial write-path transactions` case covers held-lock
+different-account progress and same-account serialization, concurrent credits,
+sorted expiry without deadlock, concurrent settlements, consent/settings
+serialization, and one auto-top-up disable across concurrent delivery passes.
+
 SQLite tests serialize writers behind the single gate and therefore cannot
 prove cross-session concurrency. M006 runs these operations with concurrent
 PostgreSQL sessions across independent pooled connections in
@@ -234,6 +259,37 @@ serializable snapshot fixed before an advisory-lock wait); the corrected
 binary's rerun results, raw error rates, and binding limits are recorded in the
 [M009 evidence index](../artifacts/qualification/public-production-m009/README.md);
 no capacity guarantee is inferred from them.
+
+### Capacity-audit persistence coverage (public-production M038)
+
+The non-shipping `--capacity-audit` mode drives the shipped persistence
+contract and never adds a qualification-only backend, schema, or SQL path
+(ADR-0042). Functional runs use the local SQLite single-node database; a
+representative run uses the disposable PostgreSQL multi-node database derived
+from the operator-supplied URL and the shipped two-node fenced coordination
+path (ADR-0043). Each scenario observes state only through the existing
+domain repositories and bounded read-only audit queries, and records
+machine-readable correctness audits for ledger postings, balance-cache
+reconciliation, settlements, credits, plan periods, pending requests, active
+reservations, capacity permits, task-leader fencing, shared limits, access
+control, PostgreSQL outage fail-closure, and lease fencing. A failed audit
+forces the scenario `fail` and withholds its capacity fact.
+
+The financial-concurrency scenario exercises payment replay and conflict
+classification by reference, concurrent consent/settings and top-up request
+creation, plan-period expiry under sorted per-account row locks, guarded
+ledger and settlement commits, and ledger/balance-cache reconciliation. The
+admission and auth scenarios observe node/leader lease epochs, expired lease
+rows, scoped throttle rows, capacity permits, and settlement/top-up delivery
+state through bounded allowlisted queries. The runner records only counts,
+bounded categories, and database-time-derived facts; DSNs, credentials,
+accounts, and raw rows never enter a report. Database pool/lock waits and
+other surfaces the scenario does not measure are recorded as explicit
+`unmeasured_surfaces` (null facts are never zero), and no report is written
+when sanitization, validation, child cleanup, or a correctness gate fails.
+Representative execution remains an operator step and M038 stays blocked until
+then; no schema, migration, configuration, or persistence boundary changes in
+this milestone.
 
 ## PostgreSQL backend (public-production M006)
 
@@ -392,6 +448,62 @@ timeout; a partial-acquire or unlock failure discards the pooled lease so a
 lock-bearing connection cannot reach another caller. Bounded serialization
 replay keeps holding the same session lock set.
 
+Shared admission fairness and raw-body reservations use namespace-scoped hashed
+advisory keys instead of one global lock per operation (M032). The coordinator
+helper derives `eggpool:{namespace}:{hash}` from an explicit namespace and
+hashed subject key (fairness global/principal, raw-body principal), builds
+sorted/deduplicated session lock sets with exclusive dominating shared, and
+uses `eggpool:{namespace}:namespace-gate` only when creating a new tracked
+principal requires the exact live-count check. Fairness pre-locks only the
+configured global key and the requesting principal key; existing-principal
+consumption never takes the namespace gate. A first-time principal uses a
+two-pass outer retry: the first serializable attempt returns without writing
+when the bucket is absent, and the retry pre-locks the namespace gate before
+`BEGIN`, so the live count, expiry, insert, or existing
+`principal_state_capacity` refusal is decided under the gate with database
+time. Raw-body reserve and grow lock only the hashed principal key (grow reads
+the reservation's immutable principal first, then re-verifies lease, expiry,
+principal relationship, and other reservations), while a new active principal
+uses the same two-pass raw-body gate for its exact `max_tracked_principals`
+check. The exact global fairness bucket remains one deliberate serialization
+point when configured; an unconfigured global limit takes no global key.
+Node-lease fencing, fail-closed busy/lease-loss mapping, cancellation cleanup,
+reverse unlock, and residual-lock discipline are unchanged.
+
+Shared authentication throttles use the same namespace-scoped hashed
+advisory-key pattern without changing the v88 `coordination_throttles`
+schema (M036). Login checks and failure recording lock the hashed account and
+IP keys together in sorted/deduplicated order plus the shared node key;
+registration, personal-token, and clear operations lock only their hashed
+subject key (login-account, registration, personal-token) plus the node key.
+A missing or expired key that needs the exact live bucket count or oldest-row
+eviction uses a two-pass outer retry: the first serializable attempt returns
+without writing, and the retry pre-locks the narrow login-bucket gate (shared
+by login account, IP, and personal-token bucket capacity) or the
+registration-bucket gate before `BEGIN`, then rechecks count/expiry with
+database time and performs the insert or eviction under that gate. Existing
+active keys update without taking the namespace gate.
+`clear_login_failures` deletes only the matching login-account row under the
+account key and a live-lease check. Same-account operations (across IPs),
+same-IP operations (across accounts), same-registration-key,
+same-token-key, and new-key gate operations remain serialized as documented;
+unrelated keys proceed concurrently. Lock names contain namespace + hash and
+never raw usernames, addresses, or tokens; lease-loss, busy, and cancellation
+failures fail closed and leave no residual advisory locks.
+
+The global-task leader lease (`lease_kind = 'leader'`) uses one code-owned
+60-second database-time TTL and a derived TTL/3 (20-second) renewal cadence
+from `rust/src/coordination/mod.rs`; acquisition, renewal, verification, and
+release keep holder-id, fencing-epoch, and `expires_at > now` predicates. A
+follower cannot acquire before database-time expiry, an expired or replaced
+holder cannot renew, delete the new holder's row, or commit a leader-fenced
+write, and exactly one contender acquires the next epoch. The task supervisor
+renews concurrently during an active callback and aborts it with
+`LeaderUnavailable` on renewal failure; renewal is aborted and awaited on every
+callback exit. No schema, migration, configuration leaf, or lock-order change
+accompanies the shorter TTL, and failover is bounded only while database time
+and scheduler execution are healthy.
+
 The node lease has a 30-second database-time TTL and a ten-second renewal due
 cadence. `renew_node_lease` is the sole writer of the node lease row: under the
 exclusive node lock it extends the lease or, after another node took ownership,
@@ -473,8 +585,22 @@ finalization error. `MigrationChecksumMismatch`, `UnknownMigration`, `MigrationN
 
 ## Migrations
 
-Migrations are embedded from `rust/assets/db/migrations/` (zero-padded `0001_*.sql`…`0090_*.sql` = versions 1–90) with `checksums.json` (`files` map, 90 entries), validated by `MigrationRunner::validate_embedded_checksums` before any database use. Migration 55 adds downstream identity and credential storage without repurposing upstream `accounts`; migration 56 adds browser sessions and CSRF digests; migration 57 adds user/auth-epoch attribution to request rows and selector-parent linkage; migration 58 adds local model-policy profiles, exact rules, per-user overrides, instance denials, and a monotonic policy revision; migration 59 adds user budget rules, request holds, attempt usage, audit, and bounded user/model/time rollups; migration 60 adds bounded secret-free administrative audit events; migration 61 adds the hard/estimated enforcement mode, worst-case hold facts, and price provenance to the budget tables; migration 62 adds the instance-global budget scope (rules, request holds, per-model usage buckets, audit, policy-revision triggers) with no user reference; migration 63 adds one audited, instance-local default member profile without changing existing assignments; migration 64 enforces the account-backoff scope when `model_id` is NULL and removes the legacy `model_unavailable` rows that carry no model identity. Migration 65 adds scoped tool grants; migration 66 adds personal-upstream grants and bindings; migration 67 adds bounded security-event aggregates; migration 68 extends that event-code constraint for legacy shared-key refusals while preserving existing rows and indexes. Migration 69 adds the operator routing policy overlay — a singleton revision plus exposure mode, per-model enablement, and metadata overrides — where a stored row is an explicit override and absence inherits the configuration baseline and then the upstream catalog fact. Migration 70 widens the budget window vocabulary from day/month to day/five-hour/week/month by rebuilding each constrained table, adds the period tables that anchor a five-hour and a week window, and records each window start on both reservation tables. Migration 71 adds commercial plan bundles, their per-model per-window limits, and one assignment per user; assignment materializes ordinary budget rules plus a policy-profile assignment in one transaction so admission keeps exactly one evaluator. Migration 72 adds the pending registration store, the selector-plus-digest email token store, and one nullable verification override that inherits the configured baseline when it is NULL. Migration 73 rebuilds `security_events` to add the three registration event codes, copying every row and both indexes. Migration 74 adds the tariff state and revision tables, the immutable settlement record, the delivery state machine, and three nullable snapshot columns on `requests`. Migration 75 adds the prepaid ledger: append-only postings, the trigger-maintained balance cache with its non-negative floor, per-account spending settings, plan periods with one open period per account, reservation splits that snapshot an admission, and the absolute grant columns on `commercial_plans`. Migration 76 adds the payment boundary: recorded payment consent, top-up requests keyed by the posting that crossed the threshold, auto-top-up columns on the settings row, and a unique rail reference on plan periods. Migration 77 adds the three optional member rate ceilings (concurrent requests, requests per minute, requested tokens per second) to authorization profiles, where a NULL means inherit. Migration 78 adds the member spend preference with its acknowledgement instant and lazy expiry to the account settings row, the snapshotted `spend_order` on reservation splits, and the designated prepaid tier on `policy_state`. Migration 88 rebuilds `security_events` to add `payment_grant_rejected` and `operator_service` to its event-code and principal-kind vocabularies, copying every row and both indexes. Migration 89 scopes the billing-ledger source and plan-period rail-reference unique indexes by `account_id` for payment replay. Migration 90 (`0090_capacity_policy.sql`) adds the `capacity_policy` table keyed by `key_kind` (`provider`, `provider_model`, `account`) with the target-specific CHECK, integer `max_concurrent`, `queue_depth`, `wait_budget_ms`, and `enabled`, a unique key index, and insert/update/delete triggers that advance
-`routing_policy_state`. Schema history is never rewritten or renumbered, and the SQLite v1-v90
+Migrations are embedded from `rust/assets/db/migrations/` (zero-padded `0001_*.sql`…`0091_*.sql` = versions 1–91) with `checksums.json` (`files` map, 91 entries), validated by `MigrationRunner::validate_embedded_checksums` before any database use. Migration 55 adds downstream identity and credential storage without repurposing upstream `accounts`; migration 56 adds browser sessions and CSRF digests; migration 57 adds user/auth-epoch attribution to request rows and selector-parent linkage; migration 58 adds local model-policy profiles, exact rules, per-user overrides, instance denials, and a monotonic policy revision; migration 59 adds user budget rules, request holds, attempt usage, audit, and bounded user/model/time rollups; migration 60 adds bounded secret-free administrative audit events; migration 61 adds the hard/estimated enforcement mode, worst-case hold facts, and price provenance to the budget tables; migration 62 adds the instance-global budget scope (rules, request holds, per-model usage buckets, audit, policy-revision triggers) with no user reference; migration 63 adds one audited, instance-local default member profile without changing existing assignments; migration 64 enforces the account-backoff scope when `model_id` is NULL and removes the legacy `model_unavailable` rows that carry no model identity. Migration 65 adds scoped tool grants; migration 66 adds personal-upstream grants and bindings; migration 67 adds bounded security-event aggregates; migration 68 extends that event-code constraint for legacy shared-key refusals while preserving existing rows and indexes. Migration 69 adds the operator routing policy overlay — a singleton revision plus exposure mode, per-model enablement, and metadata overrides — where a stored row is an explicit override and absence inherits the configuration baseline and then the upstream catalog fact. Migration 70 widens the budget window vocabulary from day/month to day/five-hour/week/month by rebuilding each constrained table, adds the period tables that anchor a five-hour and a week window, and records each window start on both reservation tables. Migration 71 adds commercial plan bundles, their per-model per-window limits, and one assignment per user; assignment materializes ordinary budget rules plus a policy-profile assignment in one transaction so admission keeps exactly one evaluator. Migration 72 adds the pending registration store, the selector-plus-digest email token store, and one nullable verification override that inherits the configured baseline when it is NULL. Migration 73 rebuilds `security_events` to add the three registration event codes, copying every row and both indexes. Migration 74 adds the tariff state and revision tables, the immutable settlement record, the delivery state machine, and three nullable snapshot columns on `requests`. Migration 75 adds the prepaid ledger: append-only postings, the trigger-maintained balance cache with its non-negative floor, per-account spending settings, plan periods with one open period per account, reservation splits that snapshot an admission, and the absolute grant columns on `commercial_plans`. Migration 76 adds the payment boundary: recorded payment consent, top-up requests keyed by the posting that crossed the threshold, auto-top-up columns on the settings row, and a unique rail reference on plan periods. Migration 77 adds the three optional member rate ceilings (concurrent requests, requests per minute, requested tokens per second) to authorization profiles, where a NULL means inherit. Migration 78 adds the member spend preference with its acknowledgement instant and lazy expiry to the account settings row, the snapshotted `spend_order` on reservation splits, and the designated prepaid tier on `policy_state`. Migration 88 rebuilds `security_events` to add `payment_grant_rejected` and `operator_service` to its event-code and principal-kind vocabularies, copying every row and both indexes. Migration 89 scopes the billing-ledger source and plan-period rail-reference unique indexes by `account_id` for payment replay. Migration 90 (`0090_capacity_policy.sql`) adds the `capacity_policy` table keyed by `key_kind` (`provider`, `provider_model`, `account`) with the target-specific CHECK, integer `max_concurrent`, `queue_depth`, `wait_budget_ms`, and `enabled`, a unique key index, and insert/update/delete triggers that advance
+`routing_policy_state`. Migration 91 (`0091_billing_diagnostic.sql`) adds the
+four bounded billing diagnostic tables (`billing_diagnostic_refresh`,
+`billing_diagnostic_progress`, `billing_diagnostic_findings`, and
+`billing_diagnostic_snapshot`). The four billing diagnostic tables are derived
+and non-authoritative: the refresh singleton records the active pass id and
+liveness timestamp, progress records each of the three scans' keyset cursor and
+partial aggregate, findings store at most 16 bounded mismatch rows keyed by
+pass id, and the snapshot singleton stores only a complete pass's counts and
+findings with completion database time. Scan transactions update cursor,
+partial aggregate, and findings atomically under a pass-id fence (`FOR UPDATE`
+on PostgreSQL; the serialized writer on SQLite); only completion upserts the
+snapshot. No trigger, foreign key, or authoritative table is added or changed,
+and every read is a bounded keyset page or singleton lookup. No configuration
+leaf controls page size, freshness, abandonment, or finding count. Schema
+history is never rewritten or renumbered, and the SQLite v1-v91
 migrations and `checksums.json` remain immutable. `MigrationRunner::run` keeps
 the `_migrations` ledger, rejects unknown versions and ledger-name mismatches,
 and refuses migration marked read-only. SQLite applies all pending migrations
@@ -484,9 +610,9 @@ checksum manifest, takes the fixed session advisory lock, re-reads
 own transaction with its ledger row, and removes the lock before the lease
 returns. The frozen v87 baseline, PostgreSQL-only v88 coordination migration, paired
 v89 security-event CHECK migration, M015's paired v90 payment-replay
-migration, and M003's paired v91 capacity-policy migration live under
-`rust/assets/db/postgres/` with the PostgreSQL `checksums.json`; the logical
-manifest head is v90. Restore validation additionally checks the staged ledger
+migration, M003's paired v91 capacity-policy migration, and M035's paired v92
+billing-diagnostic migration live under `rust/assets/db/postgres/` with the
+PostgreSQL `checksums.json`; the logical manifest head is v91. Restore validation additionally checks the staged ledger
 against this inventory.
 
 Migration 79 (`0079_public_site_content.sql`) creates `public_site_state` and

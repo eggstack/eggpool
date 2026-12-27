@@ -1,6 +1,6 @@
 //! Payment boundary policy, signing, and network orchestration.
 
-use std::time::{Duration, Instant};
+use std::{collections::HashSet, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    billing::BillingError,
+    billing::{BillingError, drain},
     config::PaymentsConfig,
     db::{Database, domains::billing_payments as repository},
     providers::{ProviderHttpClient, ProviderHttpConfig},
@@ -30,8 +30,12 @@ pub const GRANT_PAYLOAD_MAX: usize = 4 * 1024;
 
 pub(crate) const CHECKOUT_LIFETIME_SECONDS: i64 = 15 * 60;
 const TOPUP_TIMEOUT: Duration = Duration::from_secs(10);
-const TOPUP_BATCH_SIZE: u32 = 16;
-const TOPUP_PASS_DEADLINE: Duration = Duration::from_secs(60);
+pub const TOPUP_BATCH_SIZE: u32 = 16;
+pub const TOPUP_PASS_DEADLINE: Duration = Duration::from_secs(60);
+/// Code-owned cap on concurrent top-up sends in one duty page.
+pub const TOPUP_MAX_IN_FLIGHT: usize = 4;
+/// Code-owned cap on due pages one top-up duty may drain per tick.
+pub const TOPUP_MAX_BATCHES_PER_PASS: usize = 8;
 pub(crate) const MICRODOLLARS_PER_DOLLAR: i64 = 1_000_000;
 
 /// HMAC-SHA256 over the canonical form. Implemented over the sha2 crate so no
@@ -401,24 +405,70 @@ async fn send_topup(
     }
 }
 
+/// Drain due top-up batches within the default code-owned pass bound.
 pub async fn run_topup_pass(
     database: &Database,
     delivery: &TopupDeliveryClient,
 ) -> Result<(), BillingError> {
-    let rows = repository::read_due_topups(database, i64::from(delivery.batch_size)).await?;
-    let deadline = Instant::now() + TOPUP_PASS_DEADLINE;
-    for row in rows {
-        if Instant::now() >= deadline {
+    run_topup_pass_within(database, delivery, TOPUP_PASS_DEADLINE).await
+}
+
+/// Drain due top-up batches within a bounded duty turn.
+///
+/// This mirrors the settlement runner: one snapshot page at a time, at most
+/// [`TOPUP_MAX_IN_FLIGHT`] concurrent sends, at most
+/// [`TOPUP_MAX_BATCHES_PER_PASS`] pages, a pass-local duplicate guard, and
+/// each completed result recorded once through the existing compare-and-set
+/// repository operation. The top-up request timeout, idempotency key, response
+/// classification, and terminal auto-top-up disablement are unchanged.
+pub async fn run_topup_pass_within(
+    database: &Database,
+    delivery: &TopupDeliveryClient,
+    budget: Duration,
+) -> Result<(), BillingError> {
+    let deadline = tokio::time::Instant::now() + budget.min(TOPUP_PASS_DEADLINE);
+    let page_size = i64::from(delivery.batch_size);
+    let mut seen = HashSet::new();
+    for _ in 0..TOPUP_MAX_BATCHES_PER_PASS {
+        if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let result = send_topup(
-            &delivery.client,
-            &delivery.target,
-            &delivery.signing_key,
-            &row,
+        let rows = repository::read_due_topups(database, page_size).await?;
+        if rows.is_empty() {
+            break;
+        }
+        let full_page = rows.len() as i64 == page_size;
+        let page: Vec<DueTopup> = rows
+            .into_iter()
+            .filter(|row| seen.insert(row.topup_request_id.clone()))
+            .collect();
+        if page.is_empty() {
+            break;
+        }
+        let client = delivery.client.clone();
+        let target = delivery.target.clone();
+        let signing_key = delivery.signing_key.clone();
+        drain::drain_page(
+            page,
+            TOPUP_MAX_IN_FLIGHT,
+            deadline,
+            move |row: DueTopup| {
+                let client = client.clone();
+                let target = target.clone();
+                let signing_key = signing_key.clone();
+                async move {
+                    let result = send_topup(&client, &target, &signing_key, &row).await;
+                    (row, result)
+                }
+            },
+            |row, result| async move {
+                repository::record_topup_result(database, &row, result).await
+            },
         )
-        .await;
-        repository::record_topup_result(database, &row, result).await?;
+        .await?;
+        if !full_page {
+            break;
+        }
     }
     Ok(())
 }

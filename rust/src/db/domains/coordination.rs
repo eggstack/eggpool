@@ -168,6 +168,7 @@ pub(crate) struct QuotaReservationInput<'a> {
     pub(crate) policy: QuotaPolicy,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct LoginThrottlePolicy {
     pub(crate) account_limit: i64,
     pub(crate) ip_limit: i64,
@@ -290,10 +291,14 @@ fn verify_leader_tx(
     }
 }
 
-const FAIRNESS_LOCK_KEY: &str = "eggpool:fairness";
-const RAW_BODY_LOCK_KEY: &str = "eggpool:raw-body";
-const LOGIN_THROTTLE_LOCK_KEY: &str = "eggpool:throttle:login";
-const REGISTRATION_THROTTLE_LOCK_KEY: &str = "eggpool:throttle:registration";
+const FAIRNESS_NAMESPACE: &str = "fairness";
+const RAW_BODY_NAMESPACE: &str = "raw-body";
+const LOGIN_ACCOUNT_THROTTLE_NAMESPACE: &str = "throttle-login-account";
+const LOGIN_IP_THROTTLE_NAMESPACE: &str = "throttle-login-ip";
+const PERSONAL_TOKEN_THROTTLE_NAMESPACE: &str = "throttle-personal-token";
+const REGISTRATION_THROTTLE_NAMESPACE: &str = "throttle-registration";
+const LOGIN_BUCKET_THROTTLE_NAMESPACE: &str = "throttle-login-bucket";
+const REGISTRATION_BUCKET_THROTTLE_NAMESPACE: &str = "throttle-registration-bucket";
 
 fn node_lock_key(node_id: &str) -> String {
     format!("eggpool:node:{node_id}")
@@ -305,6 +310,151 @@ fn quota_lock_key(account_id: i64) -> String {
 
 fn capacity_lock_key(cap_kind: &str, cap_key: &str) -> String {
     format!("eggpool:capacity:{cap_kind}:{cap_key}")
+}
+
+/// Derive one hashed, namespace-scoped advisory lock key for a subject key.
+/// The namespace is part of both the printable key and the hash input so
+/// fairness, raw-body, and future throttle namespaces cannot collide.
+fn scoped_subject_lock_key(namespace: &str, subject: &str) -> String {
+    format!(
+        "eggpool:{namespace}:{}",
+        crate::coordination::hash_key(namespace, subject)
+    )
+}
+
+fn namespace_gate_key(namespace: &str) -> String {
+    format!("eggpool:{namespace}:namespace-gate")
+}
+
+fn fairness_global_lock_key() -> String {
+    scoped_subject_lock_key(FAIRNESS_NAMESPACE, "global")
+}
+
+fn fairness_principal_lock_key(principal_key: &str) -> String {
+    scoped_subject_lock_key(FAIRNESS_NAMESPACE, principal_key)
+}
+
+fn fairness_namespace_gate_key() -> String {
+    namespace_gate_key(FAIRNESS_NAMESPACE)
+}
+
+fn raw_body_principal_lock_key(principal_key: &str) -> String {
+    scoped_subject_lock_key(RAW_BODY_NAMESPACE, principal_key)
+}
+
+fn raw_body_namespace_gate_key() -> String {
+    namespace_gate_key(RAW_BODY_NAMESPACE)
+}
+
+fn login_account_throttle_lock_key(subject: &str) -> String {
+    scoped_subject_lock_key(LOGIN_ACCOUNT_THROTTLE_NAMESPACE, subject)
+}
+
+fn login_ip_throttle_lock_key(subject: &str) -> String {
+    scoped_subject_lock_key(LOGIN_IP_THROTTLE_NAMESPACE, subject)
+}
+
+fn personal_token_throttle_lock_key(subject: &str) -> String {
+    scoped_subject_lock_key(PERSONAL_TOKEN_THROTTLE_NAMESPACE, subject)
+}
+
+fn registration_throttle_lock_key(subject: &str) -> String {
+    scoped_subject_lock_key(REGISTRATION_THROTTLE_NAMESPACE, subject)
+}
+
+fn login_bucket_throttle_gate_key() -> String {
+    namespace_gate_key(LOGIN_BUCKET_THROTTLE_NAMESPACE)
+}
+
+fn registration_bucket_throttle_gate_key() -> String {
+    namespace_gate_key(REGISTRATION_BUCKET_THROTTLE_NAMESPACE)
+}
+
+fn token_rate_lock_key(key: &str) -> String {
+    format!("eggpool:token-rate:{key}")
+}
+
+/// Build the canonical sorted, deduplicated session pre-lock set: the shared
+/// node fence key followed by every scoped key this operation may need.
+fn keyed_session_locks(
+    node_id: &str,
+    keys: impl IntoIterator<Item = SessionLockKey>,
+) -> Vec<SessionLockKey> {
+    let mut locks = Vec::new();
+    locks.push(SessionLockKey::shared(node_lock_key(node_id)));
+    locks.extend(keys);
+    crate::db::connection::normalize_session_lock_keys(locks)
+}
+
+/// Replay in-transaction reentrant usage locks in canonical key order. Every
+/// key in the slice was already acquired as a session lock before BEGIN, so
+/// these calls only defend the transaction body and never wait on new state.
+fn lock_session_keys_reentrant(
+    connection: &mut sql::Connection<'_>,
+    keys: &[String],
+) -> Result<(), sql::Error> {
+    let mut ordered = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    ordered.sort_unstable();
+    ordered.dedup();
+    for key in ordered {
+        advisory_lock(connection, key)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn fairness_principal_lock_key_for_test(principal_key: &str) -> String {
+    fairness_principal_lock_key(principal_key)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn fairness_global_lock_key_for_test() -> String {
+    fairness_global_lock_key()
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn raw_body_principal_lock_key_for_test(principal_key: &str) -> String {
+    raw_body_principal_lock_key(principal_key)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn fairness_namespace_gate_key_for_test() -> String {
+    fairness_namespace_gate_key()
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn raw_body_namespace_gate_key_for_test() -> String {
+    raw_body_namespace_gate_key()
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn login_account_throttle_lock_key_for_test(subject: &str) -> String {
+    login_account_throttle_lock_key(subject)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn login_ip_throttle_lock_key_for_test(subject: &str) -> String {
+    login_ip_throttle_lock_key(subject)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn personal_token_throttle_lock_key_for_test(subject: &str) -> String {
+    personal_token_throttle_lock_key(subject)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn registration_throttle_lock_key_for_test(subject: &str) -> String {
+    registration_throttle_lock_key(subject)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn login_bucket_throttle_gate_key_for_test() -> String {
+    login_bucket_throttle_gate_key()
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn registration_bucket_throttle_gate_key_for_test() -> String {
+    registration_bucket_throttle_gate_key()
 }
 
 /// Session advisory keys a capacity acquisition pre-locks before BEGIN. The
@@ -497,27 +647,71 @@ pub(crate) async fn prune_expired(database: &Database) -> Result<i64, Coordinati
         .map_err(map_database_error)
 }
 
+enum FairnessAttempt {
+    Decision(AdmissionFairnessDecision),
+    NeedsNamespaceGate,
+}
+
+async fn admit_fairness_attempt(
+    database: &Database,
+    node_id: &str,
+    policy: AdmissionFairnessPolicy,
+    principal_key: Option<&str>,
+    gate_prelocked: bool,
+) -> Result<FairnessAttempt, DatabaseError> {
+    let mut extra_locks = Vec::new();
+    if policy.global_requests_per_minute.is_some() {
+        extra_locks.push(SessionLockKey::exclusive(fairness_global_lock_key()));
+    }
+    if let Some(key) = principal_key
+        && policy.requests_per_minute_per_principal.is_some()
+    {
+        extra_locks.push(SessionLockKey::exclusive(fairness_principal_lock_key(key)));
+    }
+    if gate_prelocked {
+        extra_locks.push(SessionLockKey::exclusive(fairness_namespace_gate_key()));
+    }
+    let session_locks = keyed_session_locks(node_id, extra_locks);
+    let node_id = node_id.to_owned();
+    let principal_key = principal_key.map(str::to_owned);
+    database
+        .sql_coordination_transaction_by_name(
+            "coordination.admit_fairness",
+            session_locks,
+            move |connection| {
+                admit_fairness_tx(
+                    connection,
+                    &node_id,
+                    policy,
+                    principal_key.as_deref(),
+                    gate_prelocked,
+                )
+            },
+        )
+        .await
+}
+
 pub(crate) async fn admit_fairness(
     database: &Database,
     node_id: &str,
     policy: AdmissionFairnessPolicy,
     principal_key: Option<&str>,
 ) -> Result<AdmissionFairnessDecision, CoordinationStoreError> {
-    let node_id = node_id.to_owned();
-    let principal_key = principal_key.map(str::to_owned);
-    database
-        .sql_coordination_transaction_by_name(
-            "coordination.admit_fairness",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(FAIRNESS_LOCK_KEY),
-            ],
-            move |connection| {
-                admit_fairness_tx(connection, &node_id, policy, principal_key.as_deref())
-            },
-        )
+    match admit_fairness_attempt(database, node_id, policy, principal_key, false)
         .await
-        .map_err(map_database_error)
+        .map_err(map_database_error)?
+    {
+        FairnessAttempt::Decision(decision) => Ok(decision),
+        FairnessAttempt::NeedsNamespaceGate => {
+            match admit_fairness_attempt(database, node_id, policy, principal_key, true)
+                .await
+                .map_err(map_database_error)?
+            {
+                FairnessAttempt::Decision(decision) => Ok(decision),
+                FairnessAttempt::NeedsNamespaceGate => Err(CoordinationStoreError::Invalid),
+            }
+        }
+    }
 }
 
 /// Certify a possible global fairness refusal without consuming tokens or
@@ -564,6 +758,123 @@ pub(crate) async fn certify_fairness_global_refusal(
         .map_err(map_database_error)
 }
 
+enum RawBodyReserveAttempt {
+    Complete(Result<Option<(i64, i64)>, RawBodyBudgetRefusal>),
+    NeedsCapacityGate,
+}
+
+struct RawBodyReserveTx<'a> {
+    node_id: &'a str,
+    principal_key: &'a str,
+    principal_lock_key: &'a str,
+    amount: i64,
+    ceiling: usize,
+    max_tracked: usize,
+    gate_prelocked: bool,
+}
+
+fn reserve_raw_body_tx(
+    connection: &mut sql::Connection<'_>,
+    request: RawBodyReserveTx<'_>,
+) -> Result<RawBodyReserveAttempt, sql::Error> {
+    let RawBodyReserveTx {
+        node_id,
+        principal_key,
+        principal_lock_key,
+        amount,
+        ceiling,
+        max_tracked,
+        gate_prelocked,
+    } = request;
+    let (epoch, now) = verify_active_node_lease_tx(connection, node_id, None)?;
+    let mut reentrant = vec![principal_lock_key.to_owned()];
+    if gate_prelocked {
+        reentrant.push(raw_body_namespace_gate_key());
+    }
+    lock_session_keys_reentrant(connection, &reentrant)?;
+    let current = principal_bytes(connection, principal_key, now)?;
+    let next = current
+        .checked_add(amount)
+        .ok_or_else(|| sql::Error::Backend {
+            detail: "raw body reservation overflow".to_owned(),
+        })?;
+    let ceiling_i64 = i64::try_from(ceiling).map_err(|_| sql::Error::Backend {
+        detail: "raw body ceiling out of range".to_owned(),
+    })?;
+    if next > ceiling_i64 {
+        return Ok(RawBodyReserveAttempt::Complete(Err(
+            RawBodyBudgetRefusal::Principal,
+        )));
+    }
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT reservation_id FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND expires_at > ?2 LIMIT 1",
+            params![principal_key, now],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        if !gate_prelocked {
+            return Ok(RawBodyReserveAttempt::NeedsCapacityGate);
+        }
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(DISTINCT principal_key) FROM coordination_raw_body_reservations WHERE expires_at > ?1",
+            params![now],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= max_tracked {
+            return Ok(RawBodyReserveAttempt::Complete(Err(
+                RawBodyBudgetRefusal::PrincipalKeyCapacity,
+            )));
+        }
+    }
+    connection.execute(
+        "INSERT INTO coordination_raw_body_reservations (principal_key, node_id, node_epoch, bytes, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![principal_key, node_id, epoch, amount, now, now + RAW_BODY_TTL_SECONDS],
+    )?;
+    let id = connection.last_insert_rowid()?;
+    Ok(RawBodyReserveAttempt::Complete(Ok(Some((id, epoch)))))
+}
+
+async fn reserve_raw_body_attempt(
+    database: &Database,
+    node_id: &str,
+    principal_key: &str,
+    amount: i64,
+    ceiling: usize,
+    max_tracked: usize,
+    gate_prelocked: bool,
+) -> Result<RawBodyReserveAttempt, DatabaseError> {
+    let principal_lock_key = raw_body_principal_lock_key(principal_key);
+    let mut extra_locks = vec![SessionLockKey::exclusive(principal_lock_key.clone())];
+    if gate_prelocked {
+        extra_locks.push(SessionLockKey::exclusive(raw_body_namespace_gate_key()));
+    }
+    let session_locks = keyed_session_locks(node_id, extra_locks);
+    let node_id = node_id.to_owned();
+    let principal_key = principal_key.to_owned();
+    database
+        .sql_coordination_transaction_by_name(
+            "coordination.reserve_raw_body",
+            session_locks,
+            move |connection| {
+                reserve_raw_body_tx(
+                    connection,
+                    RawBodyReserveTx {
+                        node_id: node_id.as_str(),
+                        principal_key: principal_key.as_str(),
+                        principal_lock_key: principal_lock_key.as_str(),
+                        amount,
+                        ceiling,
+                        max_tracked,
+                        gate_prelocked,
+                    },
+                )
+            },
+        )
+        .await
+}
+
 pub(crate) async fn reserve_raw_body(
     database: &Database,
     node_id: &str,
@@ -572,54 +883,35 @@ pub(crate) async fn reserve_raw_body(
     ceiling: usize,
     max_tracked: usize,
 ) -> Result<Result<Option<(i64, i64)>, RawBodyBudgetRefusal>, CoordinationStoreError> {
-    let node_id = node_id.to_owned();
-    let principal_key = principal_key.to_owned();
-    database
-        .sql_coordination_transaction_by_name(
-            "coordination.reserve_raw_body",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(RAW_BODY_LOCK_KEY),
-            ],
-            move |connection| {
-            let (epoch, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
-            advisory_lock(connection, RAW_BODY_LOCK_KEY)?;
-            let current = principal_bytes(connection, &principal_key, now)?;
-            let next = current.checked_add(amount).ok_or_else(|| sql::Error::Backend {
-                detail: "raw body reservation overflow".to_owned(),
-            })?;
-            let ceiling_i64 = i64::try_from(ceiling).map_err(|_| sql::Error::Backend {
-                detail: "raw body ceiling out of range".to_owned(),
-            })?;
-            if next > ceiling_i64 {
-                return Ok(Err(RawBodyBudgetRefusal::Principal));
-            }
-            let exists: Option<i64> = connection
-                .query_row(
-                    "SELECT reservation_id FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND expires_at > ?2 LIMIT 1",
-                    params![principal_key, now],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
-                let count: i64 = connection.query_row(
-                    "SELECT COUNT(DISTINCT principal_key) FROM coordination_raw_body_reservations WHERE expires_at > ?1",
-                    params![now],
-                    |row| row.get(0),
-                )?;
-                if usize::try_from(count).unwrap_or(usize::MAX) >= max_tracked {
-                    return Ok(Err(RawBodyBudgetRefusal::PrincipalKeyCapacity));
-                }
-            }
-            connection.execute(
-                "INSERT INTO coordination_raw_body_reservations (principal_key, node_id, node_epoch, bytes, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![principal_key, node_id, epoch, amount, now, now + RAW_BODY_TTL_SECONDS],
-            )?;
-            let id = connection.last_insert_rowid()?;
-            Ok(Ok(Some((id, epoch))))
-        })
+    match reserve_raw_body_attempt(
+        database,
+        node_id,
+        principal_key,
+        amount,
+        ceiling,
+        max_tracked,
+        false,
+    )
+    .await
+    .map_err(map_database_error)?
+    {
+        RawBodyReserveAttempt::Complete(outcome) => Ok(outcome),
+        RawBodyReserveAttempt::NeedsCapacityGate => match reserve_raw_body_attempt(
+            database,
+            node_id,
+            principal_key,
+            amount,
+            ceiling,
+            max_tracked,
+            true,
+        )
         .await
-        .map_err(map_database_error)
+        .map_err(map_database_error)?
+        {
+            RawBodyReserveAttempt::Complete(outcome) => Ok(outcome),
+            RawBodyReserveAttempt::NeedsCapacityGate => Err(CoordinationStoreError::Invalid),
+        },
+    }
 }
 
 pub(crate) async fn grow_raw_body(
@@ -630,57 +922,79 @@ pub(crate) async fn grow_raw_body(
     additional: i64,
     ceiling: usize,
 ) -> Result<RawBodyGrowOutcome, CoordinationStoreError> {
+    let lookup_node_id = node_id.to_owned();
+    let principal_key = database
+        .sql_call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT principal_key FROM coordination_raw_body_reservations WHERE reservation_id = ?1 AND node_id = ?2",
+                    params![reservation_id, lookup_node_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })
+        .await
+        .map_err(map_database_error)?;
+    let Some(principal_key) = principal_key else {
+        return Ok(RawBodyGrowOutcome::LeaseLost);
+    };
     let node_id = node_id.to_owned();
+    let principal_lock_key = raw_body_principal_lock_key(&principal_key);
+    let session_locks = keyed_session_locks(
+        &node_id,
+        vec![SessionLockKey::exclusive(principal_lock_key.clone())],
+    );
     database
         .sql_coordination_transaction_by_name(
             "coordination.grow_raw_body",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(RAW_BODY_LOCK_KEY),
-            ],
+            session_locks,
             move |connection| {
-            let Some((_, now)) =
-                active_node_lease_tx(connection, &node_id, Some(node_epoch))?
-            else {
-                return Ok(RawBodyGrowOutcome::LeaseLost);
-            };
-            advisory_lock(connection, RAW_BODY_LOCK_KEY)?;
-            let row: Option<(String, i64, f64)> = connection
-                .query_row(
-                    "SELECT principal_key, bytes, expires_at FROM coordination_raw_body_reservations WHERE reservation_id = ?1 AND node_id = ?2",
-                    params![reservation_id, node_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            let Some((principal_key, bytes, expires_at)) = row else {
-                return Ok(RawBodyGrowOutcome::LeaseLost);
-            };
-            if expires_at <= now {
-                return Ok(RawBodyGrowOutcome::LeaseLost);
-            }
-            let others: i64 = connection.query_row(
-                "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND reservation_id <> ?2 AND expires_at > ?3",
-                params![principal_key, reservation_id, now],
-                |row| row.get(0),
-            )?;
-            let next_bytes = bytes.checked_add(additional).ok_or_else(|| sql::Error::Backend {
-                detail: "raw body reservation overflow".to_owned(),
-            })?;
-            let total = others.checked_add(next_bytes).ok_or_else(|| sql::Error::Backend {
-                detail: "raw body reservation overflow".to_owned(),
-            })?;
-            let ceiling_i64 = i64::try_from(ceiling).map_err(|_| sql::Error::Backend {
-                detail: "raw body ceiling out of range".to_owned(),
-            })?;
-            if total > ceiling_i64 {
-                return Ok(RawBodyGrowOutcome::Refused(RawBodyBudgetRefusal::Principal));
-            }
-            connection.execute(
-                "UPDATE coordination_raw_body_reservations SET bytes = ?1, expires_at = ?2 WHERE reservation_id = ?3 AND node_id = ?4",
-                params![next_bytes, now + RAW_BODY_TTL_SECONDS, reservation_id, node_id],
-            )?;
-            Ok(RawBodyGrowOutcome::Applied)
-        })
+                let Some((_, now)) =
+                    active_node_lease_tx(connection, &node_id, Some(node_epoch))?
+                else {
+                    return Ok(RawBodyGrowOutcome::LeaseLost);
+                };
+                lock_session_keys_reentrant(
+                    connection,
+                    std::slice::from_ref(&principal_lock_key),
+                )?;
+                let row: Option<(String, i64, f64)> = connection
+                    .query_row(
+                        "SELECT principal_key, bytes, expires_at FROM coordination_raw_body_reservations WHERE reservation_id = ?1 AND node_id = ?2",
+                        params![reservation_id, node_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((row_principal_key, bytes, expires_at)) = row else {
+                    return Ok(RawBodyGrowOutcome::LeaseLost);
+                };
+                if row_principal_key != principal_key || expires_at <= now {
+                    return Ok(RawBodyGrowOutcome::LeaseLost);
+                }
+                let others: i64 = connection.query_row(
+                    "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM coordination_raw_body_reservations WHERE principal_key = ?1 AND reservation_id <> ?2 AND expires_at > ?3",
+                    params![principal_key.as_str(), reservation_id, now],
+                    |row| row.get(0),
+                )?;
+                let next_bytes = bytes.checked_add(additional).ok_or_else(|| sql::Error::Backend {
+                    detail: "raw body reservation overflow".to_owned(),
+                })?;
+                let total = others.checked_add(next_bytes).ok_or_else(|| sql::Error::Backend {
+                    detail: "raw body reservation overflow".to_owned(),
+                })?;
+                let ceiling_i64 = i64::try_from(ceiling).map_err(|_| sql::Error::Backend {
+                    detail: "raw body ceiling out of range".to_owned(),
+                })?;
+                if total > ceiling_i64 {
+                    return Ok(RawBodyGrowOutcome::Refused(RawBodyBudgetRefusal::Principal));
+                }
+                connection.execute(
+                    "UPDATE coordination_raw_body_reservations SET bytes = ?1, expires_at = ?2 WHERE reservation_id = ?3 AND node_id = ?4",
+                    params![next_bytes, now + RAW_BODY_TTL_SECONDS, reservation_id, node_id],
+                )?;
+                Ok(RawBodyGrowOutcome::Applied)
+            },
+        )
         .await
         .map_err(map_database_error)
 }
@@ -1192,6 +1506,82 @@ pub(crate) async fn record_flush_event(
         .map_err(map_database_error)
 }
 
+enum ThrottleAttempt<T> {
+    Complete(T),
+    NeedsNamespaceGate,
+}
+
+async fn check_registration_throttle_attempt(
+    database: &Database,
+    node_id: &str,
+    key: &str,
+    limit: u32,
+    window_seconds: f64,
+    bucket_limit: usize,
+    gate_prelocked: bool,
+) -> Result<ThrottleAttempt<ThrottleVerdict>, DatabaseError> {
+    let subject_lock = registration_throttle_lock_key(key);
+    let gate_key = registration_bucket_throttle_gate_key();
+    let mut extra_locks = vec![SessionLockKey::exclusive(subject_lock.clone())];
+    if gate_prelocked {
+        extra_locks.push(SessionLockKey::exclusive(gate_key.clone()));
+    }
+    let session_locks = keyed_session_locks(node_id, extra_locks);
+    let node_id = node_id.to_owned();
+    let key = key.to_owned();
+    database
+        .sql_coordination_transaction_by_name(
+            "coordination.check_registration_throttle",
+            session_locks,
+            move |connection| {
+                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+                let mut reentrant = vec![subject_lock.clone()];
+                if gate_prelocked {
+                    reentrant.push(gate_key.clone());
+                }
+                lock_session_keys_reentrant(connection, &reentrant)?;
+                let existing: Option<i64> = connection
+                    .query_row(
+                        "SELECT attempts FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at > ?3",
+                        params![REGISTRATION_THROTTLE_KIND, key, now],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(attempts) = existing {
+                    if attempts >= i64::from(limit) {
+                        return Ok(ThrottleAttempt::Complete(ThrottleVerdict::Exceeded));
+                    }
+                    connection.execute(
+                        "UPDATE coordination_throttles SET attempts = attempts + 1 WHERE throttle_kind = ?1 AND throttle_key = ?2",
+                        params![REGISTRATION_THROTTLE_KIND, key],
+                    )?;
+                    return Ok(ThrottleAttempt::Complete(ThrottleVerdict::Admitted));
+                }
+                if !gate_prelocked {
+                    return Ok(ThrottleAttempt::NeedsNamespaceGate);
+                }
+                let count: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = ?1 AND expires_at > ?2",
+                    params![REGISTRATION_THROTTLE_KIND, now],
+                    |row| row.get(0),
+                )?;
+                if usize::try_from(count).unwrap_or(usize::MAX) >= bucket_limit {
+                    return Ok(ThrottleAttempt::Complete(ThrottleVerdict::AtCapacity));
+                }
+                connection.execute(
+                    "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at <= ?3",
+                    params![REGISTRATION_THROTTLE_KIND, key, now],
+                )?;
+                connection.execute(
+                    "INSERT INTO coordination_throttles (throttle_kind, throttle_key, attempts, window_started, expires_at) VALUES (?1, ?2, 1, ?3, ?4)",
+                    params![REGISTRATION_THROTTLE_KIND, key, now, now + window_seconds],
+                )?;
+                Ok(ThrottleAttempt::Complete(ThrottleVerdict::Admitted))
+            },
+        )
+        .await
+}
+
 pub(crate) async fn check_registration_throttle(
     database: &Database,
     node_id: &str,
@@ -1200,55 +1590,35 @@ pub(crate) async fn check_registration_throttle(
     window_seconds: f64,
     bucket_limit: usize,
 ) -> Result<ThrottleVerdict, CoordinationStoreError> {
-    let node_id = node_id.to_owned();
-    let key = key.to_owned();
-    database
-        .sql_coordination_transaction_by_name(
-            "coordination.check_registration_throttle",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(REGISTRATION_THROTTLE_LOCK_KEY),
-            ],
-            move |connection| {
-            let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
-            advisory_lock(connection, REGISTRATION_THROTTLE_LOCK_KEY)?;
-            let existing: Option<i64> = connection
-                .query_row(
-                    "SELECT attempts FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at > ?3",
-                    params![REGISTRATION_THROTTLE_KIND, key, now],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(attempts) = existing {
-                if attempts >= i64::from(limit) {
-                    return Ok(ThrottleVerdict::Exceeded);
-                }
-                connection.execute(
-                    "UPDATE coordination_throttles SET attempts = attempts + 1 WHERE throttle_kind = ?1 AND throttle_key = ?2",
-                    params![REGISTRATION_THROTTLE_KIND, key],
-                )?;
-                return Ok(ThrottleVerdict::Admitted);
-            }
-            let count: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = ?1 AND expires_at > ?2",
-                params![REGISTRATION_THROTTLE_KIND, now],
-                |row| row.get(0),
-            )?;
-            if usize::try_from(count).unwrap_or(usize::MAX) >= bucket_limit {
-                return Ok(ThrottleVerdict::AtCapacity);
-            }
-            connection.execute(
-                "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at <= ?3",
-                params![REGISTRATION_THROTTLE_KIND, key, now],
-            )?;
-            connection.execute(
-                "INSERT INTO coordination_throttles (throttle_kind, throttle_key, attempts, window_started, expires_at) VALUES (?1, ?2, 1, ?3, ?4)",
-                params![REGISTRATION_THROTTLE_KIND, key, now, now + window_seconds],
-            )?;
-            Ok(ThrottleVerdict::Admitted)
-        })
+    match check_registration_throttle_attempt(
+        database,
+        node_id,
+        key,
+        limit,
+        window_seconds,
+        bucket_limit,
+        false,
+    )
+    .await
+    .map_err(map_database_error)?
+    {
+        ThrottleAttempt::Complete(verdict) => Ok(verdict),
+        ThrottleAttempt::NeedsNamespaceGate => match check_registration_throttle_attempt(
+            database,
+            node_id,
+            key,
+            limit,
+            window_seconds,
+            bucket_limit,
+            true,
+        )
         .await
-        .map_err(map_database_error)
+        .map_err(map_database_error)?
+        {
+            ThrottleAttempt::Complete(verdict) => Ok(verdict),
+            ThrottleAttempt::NeedsNamespaceGate => Err(CoordinationStoreError::Invalid),
+        },
+    }
 }
 
 pub(crate) async fn login_allowed(
@@ -1259,19 +1629,25 @@ pub(crate) async fn login_allowed(
     account_limit: i64,
     ip_limit: i64,
 ) -> Result<bool, CoordinationStoreError> {
+    let account_lock = login_account_throttle_lock_key(account_key);
+    let ip_lock = login_ip_throttle_lock_key(ip_key);
+    let session_locks = keyed_session_locks(
+        node_id,
+        vec![
+            SessionLockKey::exclusive(account_lock.clone()),
+            SessionLockKey::exclusive(ip_lock.clone()),
+        ],
+    );
     let node_id = node_id.to_owned();
     let account_key = account_key.to_owned();
     let ip_key = ip_key.to_owned();
     database
         .sql_coordination_transaction_by_name(
             "coordination.login_allowed",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
-            ],
+            session_locks,
             move |connection| {
                 let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
-                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
+                lock_session_keys_reentrant(connection, &[account_lock.clone(), ip_lock.clone()])?;
                 let account = login_attempts(connection, LOGIN_ACCOUNT_KIND, &account_key, now)?;
                 let ip = login_attempts(connection, LOGIN_IP_KIND, &ip_key, now)?;
                 Ok(account.is_none_or(|attempts| attempts < account_limit)
@@ -1282,32 +1658,51 @@ pub(crate) async fn login_allowed(
         .map_err(map_database_error)
 }
 
-pub(crate) async fn record_login_failure(
+async fn record_login_failure_attempt(
     database: &Database,
     node_id: &str,
     account_key: &str,
     ip_key: &str,
     policy: LoginThrottlePolicy,
-) -> Result<(), CoordinationStoreError> {
+    gate_prelocked: bool,
+) -> Result<ThrottleAttempt<()>, DatabaseError> {
     let LoginThrottlePolicy {
         account_limit,
         ip_limit,
         window_seconds,
         bucket_limit,
     } = policy;
+    let account_lock = login_account_throttle_lock_key(account_key);
+    let ip_lock = login_ip_throttle_lock_key(ip_key);
+    let gate_key = login_bucket_throttle_gate_key();
+    let mut extra_locks = vec![
+        SessionLockKey::exclusive(account_lock.clone()),
+        SessionLockKey::exclusive(ip_lock.clone()),
+    ];
+    if gate_prelocked {
+        extra_locks.push(SessionLockKey::exclusive(gate_key.clone()));
+    }
+    let session_locks = keyed_session_locks(node_id, extra_locks);
     let node_id = node_id.to_owned();
     let account_key = account_key.to_owned();
     let ip_key = ip_key.to_owned();
     database
         .sql_coordination_transaction_by_name(
             "coordination.record_login_failure",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
-            ],
+            session_locks,
             move |connection| {
                 let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
-                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
+                let mut reentrant = vec![account_lock.clone(), ip_lock.clone()];
+                if gate_prelocked {
+                    reentrant.push(gate_key.clone());
+                }
+                lock_session_keys_reentrant(connection, &reentrant)?;
+                let account_active =
+                    login_bucket_is_active(connection, LOGIN_ACCOUNT_KIND, &account_key, now)?;
+                let ip_active = login_bucket_is_active(connection, LOGIN_IP_KIND, &ip_key, now)?;
+                if !(account_active && ip_active) && !gate_prelocked {
+                    return Ok(ThrottleAttempt::NeedsNamespaceGate);
+                }
                 record_login_bucket(
                     connection,
                     LOGIN_ACCOUNT_KIND,
@@ -1326,27 +1721,59 @@ pub(crate) async fn record_login_failure(
                     window_seconds,
                     bucket_limit,
                 )?;
-                Ok(())
+                Ok(ThrottleAttempt::Complete(()))
             },
         )
         .await
-        .map_err(map_database_error)
+}
+
+pub(crate) async fn record_login_failure(
+    database: &Database,
+    node_id: &str,
+    account_key: &str,
+    ip_key: &str,
+    policy: LoginThrottlePolicy,
+) -> Result<(), CoordinationStoreError> {
+    match record_login_failure_attempt(database, node_id, account_key, ip_key, policy, false)
+        .await
+        .map_err(map_database_error)?
+    {
+        ThrottleAttempt::Complete(()) => Ok(()),
+        ThrottleAttempt::NeedsNamespaceGate => {
+            match record_login_failure_attempt(database, node_id, account_key, ip_key, policy, true)
+                .await
+                .map_err(map_database_error)?
+            {
+                ThrottleAttempt::Complete(()) => Ok(()),
+                ThrottleAttempt::NeedsNamespaceGate => Err(CoordinationStoreError::Invalid),
+            }
+        }
+    }
 }
 
 pub(crate) async fn clear_login_failures(
     database: &Database,
+    node_id: &str,
     account_key: &str,
 ) -> Result<(), CoordinationStoreError> {
+    let subject_lock = login_account_throttle_lock_key(account_key);
+    let session_locks = keyed_session_locks(
+        node_id,
+        vec![SessionLockKey::exclusive(subject_lock.clone())],
+    );
+    let node_id = node_id.to_owned();
     let key = account_key.to_owned();
     database
         .sql_coordination_transaction_by_name(
             "coordination.clear_login_failures",
-            Vec::new(),
+            session_locks,
             move |connection| {
+                verify_active_node_lease_tx(connection, &node_id, None)?;
+                lock_session_keys_reentrant(connection, std::slice::from_ref(&subject_lock))?;
                 connection.execute(
-                "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2",
-                params![LOGIN_ACCOUNT_KIND, key],
-            )?;
+                    "DELETE FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2",
+                    params![LOGIN_ACCOUNT_KIND, key],
+                )?;
                 Ok(())
             },
         )
@@ -1360,24 +1787,75 @@ pub(crate) async fn personal_token_allowed(
     key: &str,
     limit: i64,
 ) -> Result<bool, CoordinationStoreError> {
+    let subject_lock = personal_token_throttle_lock_key(key);
+    let session_locks = keyed_session_locks(
+        node_id,
+        vec![SessionLockKey::exclusive(subject_lock.clone())],
+    );
     let node_id = node_id.to_owned();
     let key = key.to_owned();
     database
         .sql_coordination_transaction_by_name(
             "coordination.personal_token_allowed",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
-            ],
+            session_locks,
             move |connection| {
                 let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
-                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
+                lock_session_keys_reentrant(connection, std::slice::from_ref(&subject_lock))?;
                 let attempts = login_attempts(connection, PERSONAL_TOKEN_KIND, &key, now)?;
                 Ok(attempts.is_none_or(|attempts| attempts < limit))
             },
         )
         .await
         .map_err(map_database_error)
+}
+
+async fn record_personal_token_failure_attempt(
+    database: &Database,
+    node_id: &str,
+    key: &str,
+    limit: i64,
+    window_seconds: f64,
+    bucket_limit: usize,
+    gate_prelocked: bool,
+) -> Result<ThrottleAttempt<()>, DatabaseError> {
+    let subject_lock = personal_token_throttle_lock_key(key);
+    let gate_key = login_bucket_throttle_gate_key();
+    let mut extra_locks = vec![SessionLockKey::exclusive(subject_lock.clone())];
+    if gate_prelocked {
+        extra_locks.push(SessionLockKey::exclusive(gate_key.clone()));
+    }
+    let session_locks = keyed_session_locks(node_id, extra_locks);
+    let node_id = node_id.to_owned();
+    let key = key.to_owned();
+    database
+        .sql_coordination_transaction_by_name(
+            "coordination.record_personal_token_failure",
+            session_locks,
+            move |connection| {
+                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
+                let mut reentrant = vec![subject_lock.clone()];
+                if gate_prelocked {
+                    reentrant.push(gate_key.clone());
+                }
+                lock_session_keys_reentrant(connection, &reentrant)?;
+                if !login_bucket_is_active(connection, PERSONAL_TOKEN_KIND, &key, now)?
+                    && !gate_prelocked
+                {
+                    return Ok(ThrottleAttempt::NeedsNamespaceGate);
+                }
+                record_login_bucket(
+                    connection,
+                    PERSONAL_TOKEN_KIND,
+                    &key,
+                    limit,
+                    now,
+                    window_seconds,
+                    bucket_limit,
+                )?;
+                Ok(ThrottleAttempt::Complete(()))
+            },
+        )
+        .await
 }
 
 pub(crate) async fn record_personal_token_failure(
@@ -1388,32 +1866,35 @@ pub(crate) async fn record_personal_token_failure(
     window_seconds: f64,
     bucket_limit: usize,
 ) -> Result<(), CoordinationStoreError> {
-    let node_id = node_id.to_owned();
-    let key = key.to_owned();
-    database
-        .sql_coordination_transaction_by_name(
-            "coordination.record_personal_token_failure",
-            vec![
-                SessionLockKey::shared(node_lock_key(&node_id)),
-                SessionLockKey::exclusive(LOGIN_THROTTLE_LOCK_KEY),
-            ],
-            move |connection| {
-                let (_, now) = verify_active_node_lease_tx(connection, &node_id, None)?;
-                advisory_lock(connection, LOGIN_THROTTLE_LOCK_KEY)?;
-                record_login_bucket(
-                    connection,
-                    PERSONAL_TOKEN_KIND,
-                    &key,
-                    limit,
-                    now,
-                    window_seconds,
-                    bucket_limit,
-                )?;
-                Ok(())
-            },
+    match record_personal_token_failure_attempt(
+        database,
+        node_id,
+        key,
+        limit,
+        window_seconds,
+        bucket_limit,
+        false,
+    )
+    .await
+    .map_err(map_database_error)?
+    {
+        ThrottleAttempt::Complete(()) => Ok(()),
+        ThrottleAttempt::NeedsNamespaceGate => match record_personal_token_failure_attempt(
+            database,
+            node_id,
+            key,
+            limit,
+            window_seconds,
+            bucket_limit,
+            true,
         )
         .await
-        .map_err(map_database_error)
+        .map_err(map_database_error)?
+        {
+            ThrottleAttempt::Complete(()) => Ok(()),
+            ThrottleAttempt::NeedsNamespaceGate => Err(CoordinationStoreError::Invalid),
+        },
+    }
 }
 
 fn refill_tokens(
@@ -1492,15 +1973,31 @@ fn admit_fairness_tx(
     node_id: &str,
     policy: AdmissionFairnessPolicy,
     principal_key: Option<&str>,
-) -> Result<AdmissionFairnessDecision, sql::Error> {
+    gate_prelocked: bool,
+) -> Result<FairnessAttempt, sql::Error> {
     let (_, now) = verify_active_node_lease_tx(connection, node_id, None)?;
-    advisory_lock(connection, FAIRNESS_LOCK_KEY)?;
+    let mut reentrant = Vec::new();
+    if policy.global_requests_per_minute.is_some() {
+        reentrant.push(fairness_global_lock_key());
+    }
+    if let Some(key) = principal_key
+        && policy.requests_per_minute_per_principal.is_some()
+    {
+        reentrant.push(fairness_principal_lock_key(key));
+    }
+    if gate_prelocked {
+        reentrant.push(fairness_namespace_gate_key());
+    }
+    lock_session_keys_reentrant(connection, &reentrant)?;
     let principal_capacity = policy.requests_per_minute_per_principal;
     let principal_existing = match (principal_capacity, principal_key) {
         (Some(_), Some(key)) => bucket_row(connection, FAIRNESS_PRINCIPAL_KIND, key, now)?,
         _ => None,
     };
     if principal_capacity.is_some() && principal_key.is_some() && principal_existing.is_none() {
+        if !gate_prelocked {
+            return Ok(FairnessAttempt::NeedsNamespaceGate);
+        }
         let count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind = ?1 AND expires_at > ?2",
             params![FAIRNESS_PRINCIPAL_KIND, now],
@@ -1518,10 +2015,12 @@ fn admit_fairness_tx(
             let retry_after_seconds = earliest
                 .map(|expires_at| (expires_at - now).floor().max(1.0) as u64)
                 .unwrap_or(1);
-            return Ok(AdmissionFairnessDecision::Limited {
-                retry_after_seconds,
-                scope: "principal_state_capacity",
-            });
+            return Ok(FairnessAttempt::Decision(
+                AdmissionFairnessDecision::Limited {
+                    retry_after_seconds,
+                    scope: "principal_state_capacity",
+                },
+            ));
         }
     }
     let mut principal_bucket = match (principal_capacity, principal_existing) {
@@ -1545,18 +2044,22 @@ fn admit_fairness_tx(
     if let Some((tokens, capacity)) = principal_bucket
         && tokens < 1.0
     {
-        return Ok(AdmissionFairnessDecision::Limited {
-            retry_after_seconds: retry_after_tokens(tokens, capacity, FAIRNESS_WINDOW_SECONDS),
-            scope: "principal",
-        });
+        return Ok(FairnessAttempt::Decision(
+            AdmissionFairnessDecision::Limited {
+                retry_after_seconds: retry_after_tokens(tokens, capacity, FAIRNESS_WINDOW_SECONDS),
+                scope: "principal",
+            },
+        ));
     }
     if let Some((tokens, capacity)) = global_bucket
         && tokens < 1.0
     {
-        return Ok(AdmissionFairnessDecision::Limited {
-            retry_after_seconds: retry_after_tokens(tokens, capacity, FAIRNESS_WINDOW_SECONDS),
-            scope: "global",
-        });
+        return Ok(FairnessAttempt::Decision(
+            AdmissionFairnessDecision::Limited {
+                retry_after_seconds: retry_after_tokens(tokens, capacity, FAIRNESS_WINDOW_SECONDS),
+                scope: "global",
+            },
+        ));
     }
     let mut remaining = u32::MAX;
     if let (Some(key), Some((tokens, _))) = (principal_key, principal_bucket.as_mut()) {
@@ -1578,7 +2081,9 @@ fn admit_fairness_tx(
         (false, true) => "global",
         (false, false) => "none",
     };
-    Ok(AdmissionFairnessDecision::Allowed { remaining, scope })
+    Ok(FairnessAttempt::Decision(
+        AdmissionFairnessDecision::Allowed { remaining, scope },
+    ))
 }
 
 // This connection-composable operation remains in the DB module because
@@ -1596,7 +2101,7 @@ pub(crate) fn consume_token_rate(
     // no session lock: the live-lease check is a point-in-time fail-closed
     // gate and every later shared operation verifies the lease again.
     let (_, now) = verify_active_node_lease_tx(connection, node_id, None)?;
-    advisory_lock(connection, &format!("eggpool:token-rate:{key}"))?;
+    advisory_lock(connection, &token_rate_lock_key(&key))?;
     let existing = bucket_row(connection, TOKEN_RATE_KIND, &key, now)?;
     let capacity = f64::from(limit);
     let required = (tokens.max(1)) as f64;
@@ -1648,6 +2153,22 @@ fn principal_bytes(
         params![principal_key, now],
         |row| row.get(0),
     )
+}
+
+fn login_bucket_is_active(
+    connection: &mut sql::Connection<'_>,
+    throttle_kind: &str,
+    throttle_key: &str,
+    now: f64,
+) -> Result<bool, sql::Error> {
+    let existing: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM coordination_throttles WHERE throttle_kind = ?1 AND throttle_key = ?2 AND expires_at > ?3 LIMIT 1",
+            params![throttle_kind, throttle_key, now],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(existing.is_some())
 }
 
 fn login_attempts(
@@ -1912,5 +2433,145 @@ mod tests {
             entry.key() == "eggpool:capacity:account:7"
                 && entry.mode() == SessionLockMode::Exclusive
         }));
+    }
+
+    #[test]
+    fn scoped_lock_keys_are_deterministic_hashed_and_namespaced() {
+        let principal = "account-123456";
+        let fairness = fairness_principal_lock_key(principal);
+        let raw = raw_body_principal_lock_key(principal);
+        assert_eq!(fairness, fairness_principal_lock_key(principal));
+        assert_eq!(raw, raw_body_principal_lock_key(principal));
+        assert_ne!(fairness, raw);
+        assert_ne!(fairness, fairness_principal_lock_key("account-654321"));
+        assert_ne!(fairness, fairness_global_lock_key());
+        assert!(
+            !fairness.contains(principal) && !raw.contains(principal),
+            "raw principal identifiers never appear in advisory lock keys"
+        );
+        assert_eq!(
+            fairness,
+            format!(
+                "eggpool:fairness:{}",
+                crate::coordination::hash_key("fairness", principal)
+            )
+        );
+        assert_eq!(
+            raw,
+            format!(
+                "eggpool:raw-body:{}",
+                crate::coordination::hash_key("raw-body", principal)
+            )
+        );
+        assert_eq!(
+            fairness_namespace_gate_key(),
+            "eggpool:fairness:namespace-gate"
+        );
+        assert_eq!(
+            raw_body_namespace_gate_key(),
+            "eggpool:raw-body:namespace-gate"
+        );
+        assert_eq!(token_rate_lock_key("abc"), "eggpool:token-rate:abc");
+    }
+
+    #[test]
+    fn keyed_session_locks_are_sorted_deduplicated_and_exclusive_dominant() {
+        let locks = keyed_session_locks(
+            "node-a",
+            vec![
+                SessionLockKey::shared("eggpool:bbb"),
+                SessionLockKey::shared("eggpool:aaa"),
+                SessionLockKey::exclusive("eggpool:bbb"),
+                SessionLockKey::shared("eggpool:aaa"),
+            ],
+        );
+        assert_eq!(locks.len(), 3);
+        assert_eq!(locks[0].key(), "eggpool:aaa");
+        assert_eq!(locks[0].mode(), SessionLockMode::Shared);
+        assert_eq!(locks[1].key(), "eggpool:bbb");
+        assert_eq!(locks[1].mode(), SessionLockMode::Exclusive);
+        assert_eq!(locks[2].key(), "eggpool:node:node-a");
+        assert_eq!(locks[2].mode(), SessionLockMode::Shared);
+    }
+
+    #[test]
+    fn shared_coordination_has_no_global_fairness_or_raw_body_lock() {
+        let source = include_str!("coordination.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("test module follows production source");
+        assert!(!production.contains("FAIRNESS_LOCK_KEY"));
+        assert!(!production.contains("RAW_BODY_LOCK_KEY"));
+        assert!(!production.contains("\"eggpool:fairness\""));
+        assert!(!production.contains("\"eggpool:raw-body\""));
+    }
+
+    #[test]
+    fn throttle_lock_keys_are_hashed_namespaced_and_never_expose_subjects() {
+        let subject = "login-username:0123456789abcdef";
+        let account = login_account_throttle_lock_key(subject);
+        let ip = login_ip_throttle_lock_key(subject);
+        let token = personal_token_throttle_lock_key(subject);
+        let registration = registration_throttle_lock_key(subject);
+        assert_eq!(account, login_account_throttle_lock_key(subject));
+        assert_ne!(account, ip);
+        assert_ne!(account, token);
+        assert_ne!(account, registration);
+        assert_ne!(ip, token);
+        assert_eq!(
+            account,
+            format!(
+                "eggpool:throttle-login-account:{}",
+                crate::coordination::hash_key("throttle-login-account", subject)
+            )
+        );
+        assert_eq!(
+            registration,
+            format!(
+                "eggpool:throttle-registration:{}",
+                crate::coordination::hash_key("throttle-registration", subject)
+            )
+        );
+        let raw_subject = "alice@example.com";
+        let raw_lock = login_account_throttle_lock_key(raw_subject);
+        assert!(
+            !account.contains(subject)
+                && !ip.contains(subject)
+                && !token.contains(subject)
+                && !registration.contains(subject)
+                && !raw_lock.contains(raw_subject),
+            "raw throttle subjects never appear in advisory lock keys"
+        );
+        assert_eq!(
+            login_account_throttle_lock_key("other"),
+            login_account_throttle_lock_key("other")
+        );
+        assert_ne!(raw_lock, login_account_throttle_lock_key("bob@example.com"));
+        assert_eq!(
+            login_bucket_throttle_gate_key(),
+            "eggpool:throttle-login-bucket:namespace-gate"
+        );
+        assert_eq!(
+            registration_bucket_throttle_gate_key(),
+            "eggpool:throttle-registration-bucket:namespace-gate"
+        );
+        assert_ne!(account, login_bucket_throttle_gate_key());
+        assert_ne!(registration, registration_bucket_throttle_gate_key());
+    }
+
+    #[test]
+    fn shared_throttle_operations_have_no_global_auth_lock() {
+        let source = include_str!("coordination.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("test module follows production source");
+        assert!(!production.contains("LOGIN_THROTTLE_LOCK_KEY"));
+        assert!(!production.contains("REGISTRATION_THROTTLE_LOCK_KEY"));
+        assert!(!production.contains("\"eggpool:throttle:login\""));
+        assert!(!production.contains("\"eggpool:throttle:registration\""));
+        assert!(production.contains("login_bucket_throttle_gate_key"));
+        assert!(production.contains("registration_bucket_throttle_gate_key"));
     }
 }

@@ -202,20 +202,10 @@ pub(in crate::server) async fn billing_page(
         Ok(value) => value,
         Err(_) => return degraded("billing administration unavailable"),
     };
-    let counts = match crate::billing::delivery::delivery_counts(&state.database).await {
-        Ok(value) => value,
-        Err(_) => return degraded("billing administration unavailable"),
-    };
-    let unbillable = match crate::billing::delivery::unbillable_request_count(&state.database).await
-    {
-        Ok(value) => value,
-        Err(_) => return degraded("billing administration unavailable"),
-    };
+    let summary = crate::billing::summary::load_summary(&state.database)
+        .await
+        .ok();
     let balances = match crate::billing::ledger::balances(&state.database, 200).await {
-        Ok(value) => value,
-        Err(_) => return degraded("billing administration unavailable"),
-    };
-    let reconciliation = match crate::billing::ledger::reconciliation(&state.database).await {
         Ok(value) => value,
         Err(_) => return degraded("billing administration unavailable"),
     };
@@ -228,10 +218,8 @@ pub(in crate::server) async fn billing_page(
         revision,
         tariffs: &tariffs,
         settlements: &settlements,
-        counts,
-        unbillable,
+        summary: summary.as_ref(),
         balances: &balances,
-        reconciliation: &reconciliation,
         topups: &topups,
         accounting_enabled: state.server.accounting_enabled(),
         payments: &facts,

@@ -7,6 +7,7 @@ pub mod accounts;
 pub mod admission;
 pub mod backup;
 pub mod billing_delivery;
+pub mod billing_diagnostic;
 pub mod billing_ledger;
 pub mod billing_payments;
 pub mod billing_tariff;

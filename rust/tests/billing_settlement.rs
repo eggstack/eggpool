@@ -1,4 +1,12 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use clap::Parser;
 use eggpool::{
@@ -22,7 +30,10 @@ use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot, watch},
 };
+
+type SettlementDeliveryRow = (String, String, i64, Option<String>, Option<String>, i64);
 
 async fn open_migrated_database(path: &Path) -> Database {
     let database = Database::open(DatabaseConfig {
@@ -1245,6 +1256,641 @@ async fn a_paid_profile_settles_one_completed_request_while_delivery_is_unreacha
         .expect("server joins")
         .expect("server stops cleanly");
     provider_task.await.expect("provider joins");
+    let _ = database.close().await;
+    drop(directory);
+}
+
+fn settlement_id_from_body(body: &[u8]) -> String {
+    let contract: serde_json::Value =
+        serde_json::from_slice(body).expect("settlement contract JSON");
+    contract["settlement_id"]
+        .as_str()
+        .expect("settlement_id field")
+        .to_owned()
+}
+
+fn settlement_response(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+async fn settlement_config(address: std::net::SocketAddr, batch_size: u32) -> BillingConfig {
+    BillingConfig {
+        endpoint: format!("http://{address}/settlements"),
+        token: Some("billing-test-token".into()),
+        batch_size,
+        ..BillingConfig::default()
+    }
+}
+
+fn settlement_id(label: &str) -> String {
+    let mut id = label.to_owned();
+    assert!(id.len() <= 32, "settlement id label fits the schema bound");
+    id.push_str(&"0".repeat(32 - id.len()));
+    id
+}
+
+async fn wait_for_settlement_state_count(database: &Database, state: &str, expected: i64) {
+    let state = state.to_owned();
+    let started = tokio::time::Instant::now();
+    loop {
+        let query_state = state.clone();
+        let count: i64 = database
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_settlement_delivery WHERE state = ?1",
+                    [&query_state],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("delivery state count reads");
+        if count == expected {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed out waiting for {state}={expected}; saw {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+struct HoldSettlementReceiver {
+    address: std::net::SocketAddr,
+    started: mpsc::UnboundedReceiver<String>,
+    hold: Arc<std::sync::Mutex<HashSet<String>>>,
+    release: watch::Sender<bool>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl HoldSettlementReceiver {
+    async fn new(hold_ids: impl IntoIterator<Item = String>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback receiver");
+        let address = listener.local_addr().expect("receiver address");
+        let hold = Arc::new(std::sync::Mutex::new(
+            hold_ids.into_iter().collect::<HashSet<_>>(),
+        ));
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let (release, _) = watch::channel(false);
+        let hold_loop = Arc::clone(&hold);
+        let release_loop = release.clone();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_tx = started_tx.clone();
+                let hold = Arc::clone(&hold_loop);
+                let mut release_rx = release_loop.subscribe();
+                tokio::spawn(async move {
+                    let (_, body) = read_receiver_request(&mut stream).await;
+                    let id = settlement_id_from_body(&body);
+                    let held = hold.lock().expect("hold set").contains(&id);
+                    if held {
+                        let _ = started_tx.send(id);
+                        while !*release_rx.borrow() {
+                            if release_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let response = settlement_response(201, r#"{"reference":"ok"}"#);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        Self {
+            address,
+            started,
+            hold,
+            release,
+            accept_task,
+        }
+    }
+
+    async fn next_started(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(3), self.started.recv())
+            .await
+            .expect("held request starts")
+            .expect("started channel open")
+    }
+
+    fn release_all(&self) {
+        self.hold.lock().expect("hold set").clear();
+        let _ = self.release.send(true);
+    }
+}
+
+impl Drop for HoldSettlementReceiver {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_concurrent_drain_bounds_in_flight_and_isolates_slow_row() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("billing.sqlite3");
+    let database = open_migrated_database(&path).await;
+    let total = delivery::DELIVERY_MAX_IN_FLIGHT + 1;
+    let ids: Vec<String> = (0..total)
+        .map(|index| settlement_id(&format!("conc-{index:02}")))
+        .collect();
+    for id in &ids {
+        insert_settlement(&database, id, "2026-01-04 00:00:00", "pending").await;
+    }
+    let slow_id = ids[0].clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_loop = Arc::clone(&active);
+    let max_loop = Arc::clone(&max_active);
+    let (started_tx, mut started_rx) =
+        mpsc::unbounded_channel::<(String, oneshot::Sender<(u16, String)>)>();
+    let receiver = tokio::spawn(async move {
+        for _ in 0..total {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let active = Arc::clone(&active_loop);
+            let max_active = Arc::clone(&max_loop);
+            let started_tx = started_tx.clone();
+            tokio::spawn(async move {
+                active.fetch_add(1, Ordering::AcqRel);
+                max_active.fetch_max(active.load(Ordering::Acquire), Ordering::AcqRel);
+                let (_, body) = read_receiver_request(&mut stream).await;
+                let id = settlement_id_from_body(&body);
+                let (reply_tx, reply_rx) = oneshot::channel();
+                started_tx.send((id, reply_tx)).expect("started event sent");
+                let (status, body) = reply_rx.await.expect("test responds");
+                // Release the counted slot before writing so a bounded client
+                // cannot overlap a new send with the finished slot.
+                active.fetch_sub(1, Ordering::AcqRel);
+                let response = settlement_response(status, &body);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let config = settlement_config(address, total as u32).await;
+    let client = delivery::BillingDeliveryClient::new(&config).expect("delivery client");
+    let pass_database = database.clone();
+    let pass = tokio::spawn(async move {
+        delivery::run_pass_within(&pass_database, &client, Duration::from_secs(5)).await
+    });
+
+    let mut initial = Vec::new();
+    for _ in 0..delivery::DELIVERY_MAX_IN_FLIGHT {
+        let started = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+            .await
+            .expect("initial request starts")
+            .expect("started channel open");
+        initial.push(started);
+    }
+    let initial_ids: HashSet<String> = initial.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(
+        initial_ids.len(),
+        delivery::DELIVERY_MAX_IN_FLIGHT,
+        "at most the code-owned in-flight bound starts"
+    );
+    assert!(initial_ids.contains(&slow_id));
+
+    let mut slow_reply = None;
+    let mut fast_replies = Vec::new();
+    for (id, reply) in initial {
+        if id == slow_id {
+            slow_reply = Some(reply);
+        } else {
+            fast_replies.push(reply);
+        }
+    }
+    let slow_reply = slow_reply.expect("slow row starts in the initial page");
+    for reply in fast_replies {
+        let _ = reply.send((201, r#"{"reference":"ok"}"#.to_owned()));
+    }
+
+    let (last_id, last_reply) = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("next row starts when a slot frees")
+        .expect("started channel open");
+    assert!(!initial_ids.contains(&last_id), "no row id starts twice");
+    assert_ne!(last_id, slow_id);
+    let _ = last_reply.send((201, r#"{"reference":"ok"}"#.to_owned()));
+
+    wait_for_settlement_state_count(&database, "delivered", (total - 1) as i64).await;
+    let slow_query = slow_id.clone();
+    let slow_state: String = database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT state FROM billing_settlement_delivery WHERE settlement_id = ?1",
+                [&slow_query],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("slow row state reads");
+    assert_eq!(
+        slow_state, "pending",
+        "the held slow row does not block the other rows from completing"
+    );
+
+    let _ = slow_reply.send((201, r#"{"reference":"ok"}"#.to_owned()));
+    let result = tokio::time::timeout(Duration::from_secs(3), pass)
+        .await
+        .expect("pass completes after slow row releases")
+        .expect("pass task does not panic");
+    assert!(result.is_ok(), "pass records every row: {result:?}");
+    receiver.await.expect("receiver accept loop completes");
+    assert_eq!(
+        max_active.load(Ordering::Acquire),
+        delivery::DELIVERY_MAX_IN_FLIGHT,
+        "exact code-owned in-flight bound observed"
+    );
+    wait_for_settlement_state_count(&database, "delivered", total as i64).await;
+    let _ = database.close().await;
+    drop(directory);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_run_pass_drains_multiple_bounded_pages() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("billing.sqlite3");
+    let database = open_migrated_database(&path).await;
+    let rows = delivery::DELIVERY_MAX_BATCHES_PER_PASS + 2;
+    for index in 0..rows {
+        insert_settlement(
+            &database,
+            &settlement_id(&format!("page-{index:02}")),
+            "2026-01-04 00:00:00",
+            "pending",
+        )
+        .await;
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let receiver = tokio::spawn(async move {
+        let mut received = 0;
+        for _ in 0..rows {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let _ = read_receiver_request(&mut stream).await;
+            let response = settlement_response(201, r#"{"reference":"ok"}"#);
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("receiver response");
+            received += 1;
+        }
+        received
+    });
+    let config = settlement_config(address, 1).await;
+    let client = delivery::BillingDeliveryClient::new(&config).expect("delivery client");
+    delivery::run_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("first bounded pass");
+    wait_for_settlement_state_count(
+        &database,
+        "delivered",
+        delivery::DELIVERY_MAX_BATCHES_PER_PASS as i64,
+    )
+    .await;
+    let pending: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM billing_settlement_delivery WHERE state = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("pending count reads");
+    assert_eq!(
+        pending, 2,
+        "one pass drains at most the code-owned page bound"
+    );
+    delivery::run_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("second bounded pass");
+    assert_eq!(receiver.await.expect("receiver completes"), rows);
+    wait_for_settlement_state_count(&database, "delivered", rows as i64).await;
+    let _ = database.close().await;
+    drop(directory);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_deadline_stops_launches_and_leaves_ambiguous_rows_pending() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("billing.sqlite3");
+    let database = open_migrated_database(&path).await;
+    let fast_id = settlement_id("deadline-fast");
+    let slow_ids = vec![
+        settlement_id("deadline-slow-a"),
+        settlement_id("deadline-slow-b"),
+    ];
+    insert_settlement(&database, &fast_id, "2026-01-04 00:00:00", "pending").await;
+    for id in &slow_ids {
+        insert_settlement(&database, id, "2026-01-04 00:00:00", "pending").await;
+    }
+    let mut receiver = HoldSettlementReceiver::new(slow_ids.clone()).await;
+    let config = settlement_config(receiver.address, 8).await;
+    let client = delivery::BillingDeliveryClient::new(&config).expect("delivery client");
+    let retry_client = delivery::BillingDeliveryClient::new(&config).expect("retry client");
+    let pass_database = database.clone();
+    let pass = tokio::spawn(async move {
+        delivery::run_pass_within(&pass_database, &client, Duration::from_millis(400)).await
+    });
+    let mut held_started = HashSet::new();
+    while held_started.len() < slow_ids.len() {
+        held_started.insert(receiver.next_started().await);
+    }
+    assert_eq!(
+        held_started,
+        slow_ids.iter().cloned().collect::<HashSet<_>>()
+    );
+    let result = tokio::time::timeout(Duration::from_secs(3), pass)
+        .await
+        .expect("deadline bounds the pass")
+        .expect("pass task does not panic");
+    assert!(
+        result.is_ok(),
+        "deadline stop is a bounded turn: {result:?}"
+    );
+    wait_for_settlement_state_count(&database, "delivered", 1).await;
+    for id in &slow_ids {
+        let query_id = id.clone();
+        let state: (String, i64, Option<String>) = database
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT state, attempts, next_attempt_at FROM billing_settlement_delivery
+                     WHERE settlement_id = ?1",
+                    [&query_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .await
+            .expect("slow row state reads");
+        assert_eq!(state.0, "pending");
+        assert_eq!(state.1, 2, "an aborted send invents no attempt outcome");
+        assert!(state.2.is_some(), "the aborted row remains due for retry");
+    }
+    receiver.release_all();
+    delivery::run_pass_within(&database, &retry_client, Duration::from_secs(5))
+        .await
+        .expect("retry pass delivers the remaining rows");
+    wait_for_settlement_state_count(&database, "delivered", 3).await;
+    let _ = database.close().await;
+    drop(directory);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_cancellation_leaves_rows_pending_and_retryable() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("billing.sqlite3");
+    let database = open_migrated_database(&path).await;
+    let ids = vec![settlement_id("cancel-a"), settlement_id("cancel-b")];
+    for id in &ids {
+        insert_settlement(&database, id, "2026-01-04 00:00:00", "pending").await;
+    }
+    let mut receiver = HoldSettlementReceiver::new(ids.clone()).await;
+    let config = settlement_config(receiver.address, 8).await;
+    let client = delivery::BillingDeliveryClient::new(&config).expect("delivery client");
+    let retry_client = delivery::BillingDeliveryClient::new(&config).expect("retry client");
+    let pass_database = database.clone();
+    let pass = tokio::spawn(async move { delivery::run_pass(&pass_database, &client).await });
+    let mut started = HashSet::new();
+    while started.len() < ids.len() {
+        started.insert(receiver.next_started().await);
+    }
+    pass.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(2), pass)
+        .await
+        .expect("cancelled pass joins");
+    assert!(joined.is_err(), "aborted task reports cancellation");
+    for id in &ids {
+        let query_id = id.clone();
+        let state: (String, i64, Option<String>) = database
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT state, attempts, next_attempt_at FROM billing_settlement_delivery
+                     WHERE settlement_id = ?1",
+                    [&query_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .await
+            .expect("cancelled row state reads");
+        assert_eq!(state.0, "pending");
+        assert_eq!(state.1, 2);
+        assert!(state.2.is_some());
+    }
+    receiver.release_all();
+    delivery::run_pass_within(&database, &retry_client, Duration::from_secs(5))
+        .await
+        .expect("retry pass after cancellation");
+    wait_for_settlement_state_count(&database, "delivered", ids.len() as i64).await;
+    let _ = database.close().await;
+    drop(directory);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_duplicate_snapshot_advances_the_row_once() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("billing.sqlite3");
+    let database = open_migrated_database(&path).await;
+    let id = settlement_id("cas-dup-settlement");
+    insert_settlement(&database, &id, "2026-01-04 00:00:00", "pending").await;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let (started_tx, mut started_rx) =
+        mpsc::unbounded_channel::<(String, Vec<u8>, oneshot::Sender<()>)>();
+    let receiver = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let started_tx = started_tx.clone();
+            tokio::spawn(async move {
+                let (_, body) = read_receiver_request(&mut stream).await;
+                let settlement_id = settlement_id_from_body(&body);
+                let (reply_tx, reply_rx) = oneshot::channel();
+                started_tx
+                    .send((settlement_id, body, reply_tx))
+                    .expect("duplicate request event sent");
+                reply_rx.await.expect("test releases duplicate response");
+                let response = settlement_response(201, r#"{"reference":"cas-ok"}"#);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    let config = settlement_config(address, 8).await;
+    let client_a = delivery::BillingDeliveryClient::new(&config).expect("client a");
+    let client_b = delivery::BillingDeliveryClient::new(&config).expect("client b");
+    let database_a = database.clone();
+    let database_b = database.clone();
+    let pass_a = tokio::spawn(async move {
+        delivery::run_pass_within(&database_a, &client_a, Duration::from_secs(5)).await
+    });
+    let pass_b = tokio::spawn(async move {
+        delivery::run_pass_within(&database_b, &client_b, Duration::from_secs(5)).await
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("first duplicate request starts")
+        .expect("started channel open");
+    let second = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("second duplicate request starts")
+        .expect("started channel open");
+    let expected_id = id.clone();
+    assert_eq!(first.0, expected_id);
+    assert_eq!(second.0, expected_id);
+    assert_eq!(
+        first.1, second.1,
+        "both workers send the identical contract body"
+    );
+    let _ = first.2.send(());
+    let _ = second.2.send(());
+    for pass in [pass_a, pass_b] {
+        let result = tokio::time::timeout(Duration::from_secs(3), pass)
+            .await
+            .expect("duplicate snapshot pass completes")
+            .expect("pass task does not panic");
+        assert!(result.is_ok(), "pass result: {result:?}");
+    }
+    receiver.await.expect("receiver accept loop completes");
+    let state: (String, i64, Option<String>) = database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT state, attempts, last_outcome FROM billing_settlement_delivery
+                 WHERE settlement_id = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .await
+        .expect("settlement delivery state reads");
+    assert_eq!(
+        state,
+        ("delivered".to_owned(), 3, Some("delivered".to_owned())),
+        "the stale snapshot cannot advance the attempt a second time"
+    );
+    let _ = database.close().await;
+    drop(directory);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_row_transport_failure_is_isolated_from_other_rows() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("billing.sqlite3");
+    let database = open_migrated_database(&path).await;
+    let delivered_id = settlement_id("err-delivered");
+    let terminal_id = settlement_id("err-terminal");
+    let transport_id = settlement_id("err-transport");
+    for id in [&delivered_id, &terminal_id, &transport_id] {
+        insert_settlement(&database, id, "2026-01-04 00:00:00", "pending").await;
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let receiver_delivered = delivered_id.clone();
+    let receiver_terminal = terminal_id.clone();
+    let receiver_transport = transport_id.clone();
+    let receiver = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let delivered_id = receiver_delivered.clone();
+            let terminal_id = receiver_terminal.clone();
+            let transport_id = receiver_transport.clone();
+            tokio::spawn(async move {
+                let (_, body) = read_receiver_request(&mut stream).await;
+                let id = settlement_id_from_body(&body);
+                if id == transport_id {
+                    drop(stream);
+                } else if id == delivered_id {
+                    let response = settlement_response(201, r#"{"reference":"ok"}"#);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                } else if id == terminal_id {
+                    let response = settlement_response(400, r#"{"error":"bad"}"#);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                } else {
+                    panic!("unexpected settlement {id}");
+                }
+            });
+        }
+    });
+    let config = settlement_config(address, 8).await;
+    let client = delivery::BillingDeliveryClient::new(&config).expect("delivery client");
+    delivery::run_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("row failure is isolated");
+    receiver.await.expect("receiver accept loop completes");
+    let rows: Vec<SettlementDeliveryRow> = database
+        .call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT settlement_id, state, attempts, last_outcome, reference,
+                        next_attempt_at IS NOT NULL
+                 FROM billing_settlement_delivery ORDER BY settlement_id",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .expect("delivery rows read");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                delivered_id,
+                "delivered".to_owned(),
+                3,
+                Some("delivered".to_owned()),
+                Some("ok".to_owned()),
+                0
+            ),
+            (
+                terminal_id,
+                "failed".to_owned(),
+                3,
+                Some("http_status_400".to_owned()),
+                None,
+                0
+            ),
+            (
+                transport_id,
+                "pending".to_owned(),
+                3,
+                Some("transport_failure".to_owned()),
+                None,
+                1
+            ),
+        ]
+    );
     let _ = database.close().await;
     drop(directory);
 }

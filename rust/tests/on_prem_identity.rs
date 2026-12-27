@@ -559,3 +559,75 @@ async fn multi_instance_member_upstream_writes_refuse_before_db_or_file_changes(
     let _ = std::fs::remove_dir_all(&directory);
     database.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn password_hash_keeps_argon2id_parameters_and_unknown_users_take_the_dummy_path() {
+    let database = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) =
+        identity::bootstrap_admin(&database, "admin", "M036 strong password phrase 0001")
+            .await
+            .expect("administrator bootstraps");
+    let stored_hash = database
+        .call({
+            let admin_id = admin.id.clone();
+            move |connection| {
+                connection.query_row(
+                    "SELECT password_hash FROM users WHERE id = ?1",
+                    [&admin_id],
+                    |row| row.get::<_, String>(0),
+                )
+            }
+        })
+        .await
+        .expect("stored password hash reads");
+    assert!(
+        stored_hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+        "password hashes keep the exact Argon2id v19 parameter contract: {stored_hash}"
+    );
+    assert!(!stored_hash.contains("M036 strong password phrase 0001"));
+    assert_eq!(
+        identity::verify_password(
+            &database,
+            "missing-user",
+            "M036 strong password phrase 0001"
+        )
+        .await
+        .expect("unknown user verification returns cleanly"),
+        None,
+        "unknown users fail without revealing whether the account exists"
+    );
+    assert_eq!(
+        identity::verify_password(&database, "admin", "wrong password phrase 0001")
+            .await
+            .expect("wrong password verification returns cleanly"),
+        None
+    );
+    let (unknown, correct, wrong) = tokio::join!(
+        identity::verify_password(
+            &database,
+            "missing-user",
+            "M036 strong password phrase 0001"
+        ),
+        identity::verify_password(&database, "admin", "M036 strong password phrase 0001"),
+        identity::verify_password(&database, "admin", "wrong password phrase 0001"),
+    );
+    assert!(
+        unknown
+            .expect("unknown concurrent verification returns")
+            .is_none()
+    );
+    assert_eq!(
+        correct
+            .expect("correct concurrent verification returns")
+            .expect("admin exists")
+            .id,
+        admin.id
+    );
+    assert!(
+        wrong
+            .expect("wrong concurrent verification returns")
+            .is_none()
+    );
+    database.close().await.unwrap();
+}

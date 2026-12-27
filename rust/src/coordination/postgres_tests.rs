@@ -141,6 +141,19 @@ fn postgres_coordination_child_checks() {
         node_lease_read_only_verification_and_shared_locks(&database).await;
         coordination_expiry_filters_and_prune_bounds(&database).await;
         fairness_certification_is_non_consuming(&database).await;
+        scoped_fairness_locks_allow_independent_principals(&database).await;
+        scoped_fairness_global_lock_only_binds_configured_limits(&database).await;
+        scoped_fairness_gate_bounds_concurrent_new_principals(&database).await;
+        scoped_raw_body_locks_allow_independent_principals(&database).await;
+        scoped_raw_body_gate_bounds_new_principals(&database).await;
+        scoped_coordination_cancellation_releases_locks(&database).await;
+        scoped_throttle_held_keys_bound_only_their_subjects(&database).await;
+        scoped_throttle_locks_allow_independent_keys(&database).await;
+        scoped_throttle_concurrent_limits_are_exact(&database).await;
+        scoped_throttle_registration_capacity_is_exact(&database).await;
+        scoped_throttle_gate_blocks_new_keys_not_existing(&database).await;
+        scoped_throttle_eviction_preserves_capacity_and_order(&database).await;
+        scoped_throttle_clear_is_account_scoped_and_fenced(&database).await;
         advisory_lock_wait_is_bounded_and_recovers(&database).await;
         off_runtime_guard_drops_release_shared_state(&database).await;
         database.close().await.expect("PostgreSQL fixture closes");
@@ -851,43 +864,168 @@ async fn visibility_revisions_are_shared(database: &Database) {
 }
 
 async fn leader_lease_is_single_and_fenced(database: &Database) {
+    assert_eq!(
+        crate::coordination::leader_renewal_interval(crate::coordination::LEADER_LEASE_TTL_SECONDS),
+        std::time::Duration::from_secs(20),
+        "production renewal cadence is derived as TTL/3"
+    );
+    const {
+        assert!(
+            crate::coordination::LEADER_LEASE_TTL_SECONDS > 0.0
+                && crate::coordination::LEADER_LEASE_TTL_SECONDS <= 60.0,
+            "production leader TTL stays bounded"
+        );
+    }
     let (first, second) = two_nodes(database).await;
     let lease = first
-        .acquire_leader("catalog_refresh", 300.0)
+        .acquire_leader(
+            "catalog_refresh",
+            crate::coordination::LEADER_LEASE_TTL_SECONDS,
+        )
         .await
         .expect("leader acquire")
         .expect("first node leads");
     assert_eq!(lease.epoch(), 1);
+    assert_eq!(
+        lease.renewal_interval(),
+        crate::coordination::leader_renewal_interval(crate::coordination::LEADER_LEASE_TTL_SECONDS),
+        "an acquired production lease exposes the single derived cadence"
+    );
+    assert_eq!(
+        fixture_scalar_i64(
+            database,
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh' AND expires_at - updated_at BETWEEN 59.0 AND 61.0",
+            vec![],
+        )
+        .await
+        .expect("production leader TTL query"),
+        1,
+        "production acquisition stores the 60-second database-time window"
+    );
     assert!(
         second
-            .acquire_leader("catalog_refresh", 300.0)
+            .acquire_leader(
+                "catalog_refresh",
+                crate::coordination::LEADER_LEASE_TTL_SECONDS,
+            )
             .await
             .expect("leader acquire")
             .is_none(),
         "only one leader holds a global task"
     );
+    lease
+        .renew(crate::coordination::LEADER_LEASE_TTL_SECONDS)
+        .await
+        .expect("the live leader renews before expiry");
+    assert_eq!(
+        fixture_scalar_i64(
+            database,
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh' AND expires_at - updated_at BETWEEN 59.0 AND 61.0",
+            vec![],
+        )
+        .await
+        .expect("renewed leader TTL query"),
+        1,
+        "renewal extends the same production database-time window"
+    );
     // Expire the lease through database time state, not a process sleep.
     crate::db::domains::coordination::expire_leader_lease_fixture(database, "catalog_refresh")
         .await
         .expect("leader lease expiry fixture update");
-    let takeover = second
-        .acquire_leader("catalog_refresh", 300.0)
-        .await
-        .expect("leader acquire")
-        .expect("a waiting node takes over after expiry");
-    assert_eq!(takeover.epoch(), 2);
+    assert!(
+        matches!(
+            lease
+                .renew(crate::coordination::LEADER_LEASE_TTL_SECONDS)
+                .await,
+            Err(CoordinationError::LeaseLost)
+        ),
+        "an expired leader cannot renew"
+    );
     assert!(
         matches!(lease.verify().await, Err(CoordinationError::LeaseLost)),
-        "the paused old leader is fenced by the new epoch"
+        "the paused old leader is fenced after expiry"
+    );
+    let first_for_takeover = Arc::clone(&first);
+    let second_for_takeover = Arc::clone(&second);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let first_barrier = Arc::clone(&barrier);
+    let first_takeover = tokio::spawn(async move {
+        first_barrier.wait().await;
+        first_for_takeover
+            .acquire_leader(
+                "catalog_refresh",
+                crate::coordination::LEADER_LEASE_TTL_SECONDS,
+            )
+            .await
+    });
+    let second_barrier = Arc::clone(&barrier);
+    let second_takeover = tokio::spawn(async move {
+        second_barrier.wait().await;
+        second_for_takeover
+            .acquire_leader(
+                "catalog_refresh",
+                crate::coordination::LEADER_LEASE_TTL_SECONDS,
+            )
+            .await
+    });
+    let first_result = first_takeover.await.expect("first takeover task joins");
+    let second_result = second_takeover.await.expect("second takeover task joins");
+    let mut winners = [first_result, second_result]
+        .into_iter()
+        .filter_map(|result| result.expect("leader acquire"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one follower acquires the expired leader lease"
+    );
+    let takeover = winners.pop().expect("one takeover winner");
+    assert_eq!(takeover.epoch(), 2);
+    assert!(
+        matches!(
+            lease
+                .renew(crate::coordination::LEADER_LEASE_TTL_SECONDS)
+                .await,
+            Err(CoordinationError::LeaseLost)
+        ),
+        "the expired holder cannot renew after takeover"
     );
     lease
         .release()
         .await
         .expect("fenced lease release is harmless");
+    takeover
+        .verify()
+        .await
+        .expect("an old holder release cannot delete the new epoch");
+    takeover
+        .renew(crate::coordination::LEADER_LEASE_TTL_SECONDS)
+        .await
+        .expect("the new epoch renews after stale release");
     takeover.release().await.expect("leader release");
+    let short_lease = second
+        .acquire_leader("short_ttl_leader", 7.0)
+        .await
+        .expect("short TTL leader acquire")
+        .expect("short TTL leader fits");
+    assert_eq!(
+        fixture_scalar_i64(
+            database,
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = 'short_ttl_leader' AND expires_at - updated_at BETWEEN 6.5 AND 7.5",
+            vec![],
+        )
+        .await
+        .expect("short TTL leader query"),
+        1,
+        "test-only short TTL remains available through acquire_leader"
+    );
+    short_lease.release().await.expect("short TTL release");
     assert!(
         first
-            .acquire_leader("catalog_refresh", 300.0)
+            .acquire_leader(
+                "catalog_refresh",
+                crate::coordination::LEADER_LEASE_TTL_SECONDS,
+            )
             .await
             .expect("leader acquire")
             .is_some(),
@@ -1061,6 +1199,45 @@ async fn wait_for_pending_advisory_query(admin: &tokio_postgres::Client) -> Stri
     })
     .await
     .expect("a backend waits on the held advisory lock")
+}
+
+async fn wait_for_pending_advisory_count(admin: &tokio_postgres::Client, expected: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let count: i64 = admin
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    &[],
+                )
+                .await
+                .expect("pending advisory lock count succeeds")
+                .get(0);
+            if count >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected advisory lock waiters become visible");
+}
+
+async fn hold_session_lock(admin: &tokio_postgres::Client, key: &str) {
+    admin
+        .batch_execute(&format!(
+            "SELECT pg_advisory_lock(hashtextextended('{key}', 0))"
+        ))
+        .await
+        .expect("test holds the session advisory lock");
+}
+
+async fn release_session_lock(admin: &tokio_postgres::Client, key: &str) {
+    admin
+        .batch_execute(&format!(
+            "SELECT pg_advisory_unlock(hashtextextended('{key}', 0))"
+        ))
+        .await
+        .expect("test releases the session advisory lock");
 }
 
 async fn held_advisory_lock_count(database: &Database) -> i64 {
@@ -3033,10 +3210,10 @@ async fn advisory_lock_wait_is_bounded_and_recovers(database: &Database) {
         .await
         .expect("bounded lock wait node lease creates");
     let (admin, admin_task) = scoped_admin_client().await;
-    admin
-        .batch_execute("SELECT pg_advisory_lock(hashtextextended('eggpool:fairness', 0))")
-        .await
-        .expect("admin holds the fairness session lock");
+    let held_key = crate::db::domains::coordination::fairness_principal_lock_key_for_test(
+        "m028-bounded-principal",
+    );
+    hold_session_lock(&admin, &held_key).await;
     let policy = AdmissionFairnessPolicy {
         requests_per_minute_per_principal: Some(60),
         global_requests_per_minute: Some(600),
@@ -3063,10 +3240,7 @@ async fn advisory_lock_wait_is_bounded_and_recovers(database: &Database) {
         elapsed >= std::time::Duration::from_secs(4),
         "the failed wait is bounded by the five-second session lock_timeout (elapsed: {elapsed:?})"
     );
-    admin
-        .batch_execute("SELECT pg_advisory_unlock(hashtextextended('eggpool:fairness', 0))")
-        .await
-        .expect("admin releases the fairness session lock");
+    release_session_lock(&admin, &held_key).await;
     assert_eq!(
         held_advisory_lock_count(database).await,
         0,
@@ -3099,13 +3273,633 @@ async fn advisory_lock_wait_is_bounded_and_recovers(database: &Database) {
     admin_task.abort();
 }
 
+async fn scoped_fairness_locks_allow_independent_principals(database: &Database) {
+    const NODE_ID: &str = "m032-fairness-independent-node";
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M032 fairness node lease creates");
+    let (admin, admin_task) = scoped_admin_client().await;
+    let held_key =
+        crate::db::domains::coordination::fairness_principal_lock_key_for_test("m032-principal-a");
+    hold_session_lock(&admin, &held_key).await;
+    let policy = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(60),
+        global_requests_per_minute: None,
+        max_tracked_principals: 8,
+    };
+    let database_for_task = database.clone();
+    let pending = tokio::spawn(async move {
+        crate::db::domains::coordination::admit_fairness(
+            &database_for_task,
+            NODE_ID,
+            policy,
+            Some("m032-principal-a"),
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock"),
+        "principal A waits on its scoped fairness key: {pending_query}"
+    );
+    let independent = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::admit_fairness(
+            database,
+            NODE_ID,
+            policy,
+            Some("m032-principal-b"),
+        ),
+    )
+    .await
+    .expect("an independent principal is not blocked by principal A fairness lock")
+    .expect("independent fairness admission succeeds");
+    assert_eq!(
+        independent,
+        AdmissionFairnessDecision::Allowed {
+            remaining: 59,
+            scope: "principal",
+        }
+    );
+    release_session_lock(&admin, &held_key).await;
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+        .await
+        .expect("principal A resumes after its key is released")
+        .expect("pending fairness task joins")
+        .expect("principal A fairness admission succeeds");
+    assert_eq!(
+        waited,
+        AdmissionFairnessDecision::Allowed {
+            remaining: 59,
+            scope: "principal",
+        }
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "scoped fairness admissions leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_fairness_global_lock_only_binds_configured_limits(database: &Database) {
+    const NODE_ID: &str = "m032-fairness-global-node";
+    fixture_execute(
+        database,
+        "DELETE FROM coordination_buckets WHERE bucket_kind IN ('fairness:global', 'fairness:principal')",
+        vec![],
+    )
+    .await
+    .expect("fairness bucket fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M032 fairness global node lease creates");
+    let (admin, admin_task) = scoped_admin_client().await;
+    let global_key = crate::db::domains::coordination::fairness_global_lock_key_for_test();
+    hold_session_lock(&admin, &global_key).await;
+    let principal_only = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(60),
+        global_requests_per_minute: None,
+        max_tracked_principals: 8,
+    };
+    let without_global = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::admit_fairness(
+            database,
+            NODE_ID,
+            principal_only,
+            Some("m032-no-global-principal"),
+        ),
+    )
+    .await
+    .expect("a principal-only policy does not wait on the global fairness key")
+    .expect("principal-only admission succeeds");
+    assert_eq!(
+        without_global,
+        AdmissionFairnessDecision::Allowed {
+            remaining: 59,
+            scope: "principal",
+        }
+    );
+    let with_global = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(60),
+        global_requests_per_minute: Some(600),
+        max_tracked_principals: 8,
+    };
+    let database_for_task = database.clone();
+    let pending = tokio::spawn(async move {
+        crate::db::domains::coordination::admit_fairness(
+            &database_for_task,
+            NODE_ID,
+            with_global,
+            Some("m032-with-global-principal"),
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock"),
+        "a configured global limit serializes on the global fairness key: {pending_query}"
+    );
+    release_session_lock(&admin, &global_key).await;
+    let decided = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+        .await
+        .expect("global admission resumes after the global key is released")
+        .expect("pending global task joins")
+        .expect("global admission succeeds");
+    assert_eq!(
+        decided,
+        AdmissionFairnessDecision::Allowed {
+            remaining: 59,
+            scope: "principal,global",
+        }
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "global fairness admissions leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_fairness_gate_bounds_concurrent_new_principals(database: &Database) {
+    const NODE_ID: &str = "m032-fairness-gate-node";
+    fixture_execute(
+        database,
+        "DELETE FROM coordination_buckets WHERE bucket_kind IN ('fairness:global', 'fairness:principal')",
+        vec![],
+    )
+    .await
+    .expect("fairness bucket fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M032 fairness gate node lease creates");
+    let policy = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(60),
+        global_requests_per_minute: None,
+        max_tracked_principals: 1,
+    };
+    let first = crate::db::domains::coordination::admit_fairness(
+        database,
+        NODE_ID,
+        policy,
+        Some("m032-existing-principal"),
+    )
+    .await
+    .expect("existing principal admission succeeds");
+    assert!(matches!(
+        first,
+        AdmissionFairnessDecision::Allowed {
+            scope: "principal",
+            ..
+        }
+    ));
+    let (admin, admin_task) = scoped_admin_client().await;
+    let gate_key = crate::db::domains::coordination::fairness_namespace_gate_key_for_test();
+    hold_session_lock(&admin, &gate_key).await;
+    let database_for_task = database.clone();
+    let first_new = tokio::spawn({
+        let database = database_for_task.clone();
+        async move {
+            crate::db::domains::coordination::admit_fairness(
+                &database,
+                NODE_ID,
+                policy,
+                Some("m032-new-principal-a"),
+            )
+            .await
+        }
+    });
+    let second_new = tokio::spawn(async move {
+        crate::db::domains::coordination::admit_fairness(
+            &database_for_task,
+            NODE_ID,
+            policy,
+            Some("m032-new-principal-b"),
+        )
+        .await
+    });
+    wait_for_pending_advisory_count(&admin, 2).await;
+    let existing = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::admit_fairness(
+            database,
+            NODE_ID,
+            policy,
+            Some("m032-existing-principal"),
+        ),
+    )
+    .await
+    .expect("existing principal does not wait on the fairness namespace gate")
+    .expect("existing principal admission succeeds while the gate is held");
+    assert!(matches!(
+        existing,
+        AdmissionFairnessDecision::Allowed {
+            scope: "principal",
+            ..
+        }
+    ));
+    let active_principals = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind = 'fairness:principal' AND expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("active fairness principal count");
+    assert_eq!(
+        active_principals, 1,
+        "a gated new principal writes nothing before the gate is released"
+    );
+    release_session_lock(&admin, &gate_key).await;
+    let outcomes = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        (first_new.await, second_new.await)
+    })
+    .await
+    .expect("gated new principals finish after the gate is released");
+    for outcome in [
+        outcomes.0.expect("first new principal task joins"),
+        outcomes.1.expect("second new principal task joins"),
+    ] {
+        let decision = outcome.expect("gated new principal admission returns a decision");
+        assert!(
+            matches!(
+                decision,
+                AdmissionFairnessDecision::Limited {
+                    scope: "principal_state_capacity",
+                    ..
+                }
+            ),
+            "a new principal beyond tracked capacity is refused: {decision:?}"
+        );
+    }
+    let active_principals = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind = 'fairness:principal' AND expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("active fairness principal count after gate release");
+    assert_eq!(
+        active_principals, 1,
+        "concurrent first-time principals never exceed max_tracked_principals"
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "gated fairness admissions leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_raw_body_locks_allow_independent_principals(database: &Database) {
+    const NODE_ID: &str = "m032-raw-independent-node";
+    fixture_batch(database, "DELETE FROM coordination_raw_body_reservations")
+        .await
+        .expect("raw body fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M032 raw body node lease creates");
+    let (admin, admin_task) = scoped_admin_client().await;
+    let held_key =
+        crate::db::domains::coordination::raw_body_principal_lock_key_for_test("m032-raw-a");
+    hold_session_lock(&admin, &held_key).await;
+    let database_for_task = database.clone();
+    let first = tokio::spawn(async move {
+        crate::db::domains::coordination::reserve_raw_body(
+            &database_for_task,
+            NODE_ID,
+            "m032-raw-a",
+            64,
+            100,
+            8,
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock"),
+        "raw body principal A waits on its scoped key: {pending_query}"
+    );
+    let database_for_task = database.clone();
+    let second = tokio::spawn(async move {
+        crate::db::domains::coordination::reserve_raw_body(
+            &database_for_task,
+            NODE_ID,
+            "m032-raw-a",
+            64,
+            100,
+            8,
+        )
+        .await
+    });
+    wait_for_pending_advisory_count(&admin, 2).await;
+    let independent = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::reserve_raw_body(
+            database,
+            NODE_ID,
+            "m032-raw-b",
+            64,
+            100,
+            8,
+        ),
+    )
+    .await
+    .expect("an independent raw body principal is not blocked by principal A")
+    .expect("independent raw body reservation succeeds")
+    .expect("independent raw body reservation fits")
+    .expect("independent raw body reservation returns an id");
+    let (independent_id, independent_epoch) = independent;
+    release_session_lock(&admin, &held_key).await;
+    let outcomes = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        (first.await, second.await)
+    })
+    .await
+    .expect("same-principal raw body reservations finish after release");
+    let mut allowed = 0usize;
+    let mut refused = 0usize;
+    for outcome in [
+        outcomes.0.expect("first raw body task joins"),
+        outcomes.1.expect("second raw body task joins"),
+    ] {
+        match outcome.expect("same-principal raw body reservation returns an outcome") {
+            Ok(Some(_)) => allowed += 1,
+            Err(RawBodyBudgetRefusal::Principal) => refused += 1,
+            other => panic!("unexpected same-principal raw body outcome: {other:?}"),
+        }
+    }
+    assert_eq!(
+        (allowed, refused),
+        (1, 1),
+        "same-principal reservations serialize exactly and never exceed the ceiling"
+    );
+    let principal_sum = fixture_scalar_i64(
+        database,
+        "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM coordination_raw_body_reservations WHERE principal_key = 'm032-raw-a' AND expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("raw body principal sum");
+    assert_eq!(
+        principal_sum, 64,
+        "only the winning same-principal reservation is stored"
+    );
+    let grow_applied = crate::db::domains::coordination::grow_raw_body(
+        database,
+        NODE_ID,
+        independent_id,
+        independent_epoch,
+        30,
+        100,
+    )
+    .await
+    .expect("raw body grow succeeds");
+    assert!(matches!(grow_applied, RawBodyGrowOutcome::Applied));
+    let grow_refused = crate::db::domains::coordination::grow_raw_body(
+        database,
+        NODE_ID,
+        independent_id,
+        independent_epoch,
+        7,
+        100,
+    )
+    .await
+    .expect("raw body grow returns a refusal");
+    assert!(matches!(
+        grow_refused,
+        RawBodyGrowOutcome::Refused(RawBodyBudgetRefusal::Principal)
+    ));
+    let wrong_epoch = crate::db::domains::coordination::grow_raw_body(
+        database,
+        NODE_ID,
+        independent_id,
+        independent_epoch + 1,
+        1,
+        100,
+    )
+    .await
+    .expect("wrong-epoch grow returns an outcome");
+    assert!(matches!(wrong_epoch, RawBodyGrowOutcome::LeaseLost));
+    let wrong_node = crate::db::domains::coordination::grow_raw_body(
+        database,
+        "m032-raw-wrong-node",
+        independent_id,
+        independent_epoch,
+        1,
+        100,
+    )
+    .await
+    .expect("wrong-node grow returns an outcome");
+    assert!(matches!(wrong_node, RawBodyGrowOutcome::LeaseLost));
+    crate::db::domains::coordination::release_raw_body(database, NODE_ID, independent_id)
+        .await
+        .expect("raw body release succeeds");
+    crate::db::domains::coordination::release_raw_body(database, NODE_ID, independent_id)
+        .await
+        .expect("raw body release is idempotent");
+    let after_release = crate::db::domains::coordination::grow_raw_body(
+        database,
+        NODE_ID,
+        independent_id,
+        independent_epoch,
+        1,
+        100,
+    )
+    .await
+    .expect("released grow returns an outcome");
+    assert!(matches!(after_release, RawBodyGrowOutcome::LeaseLost));
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "scoped raw body operations leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_raw_body_gate_bounds_new_principals(database: &Database) {
+    const NODE_ID: &str = "m032-raw-gate-node";
+    fixture_batch(database, "DELETE FROM coordination_raw_body_reservations")
+        .await
+        .expect("raw body fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M032 raw gate node lease creates");
+    let existing = crate::db::domains::coordination::reserve_raw_body(
+        database,
+        NODE_ID,
+        "m032-raw-existing",
+        10,
+        100,
+        1,
+    )
+    .await
+    .expect("existing raw body principal reservation runs")
+    .expect("existing raw body principal reservation fits")
+    .expect("existing raw body principal reservation returns an id");
+    let (admin, admin_task) = scoped_admin_client().await;
+    let gate_key = crate::db::domains::coordination::raw_body_namespace_gate_key_for_test();
+    hold_session_lock(&admin, &gate_key).await;
+    let database_for_task = database.clone();
+    let first_new = tokio::spawn(async move {
+        crate::db::domains::coordination::reserve_raw_body(
+            &database_for_task,
+            NODE_ID,
+            "m032-raw-new-a",
+            10,
+            100,
+            1,
+        )
+        .await
+    });
+    let database_for_task = database.clone();
+    let second_new = tokio::spawn(async move {
+        crate::db::domains::coordination::reserve_raw_body(
+            &database_for_task,
+            NODE_ID,
+            "m032-raw-new-b",
+            10,
+            100,
+            1,
+        )
+        .await
+    });
+    wait_for_pending_advisory_count(&admin, 2).await;
+    let existing_again = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::reserve_raw_body(
+            database,
+            NODE_ID,
+            "m032-raw-existing",
+            10,
+            100,
+            1,
+        ),
+    )
+    .await
+    .expect("existing raw body principal does not wait on the namespace gate")
+    .expect("existing raw body principal reservation runs")
+    .expect("existing raw body principal reservation fits")
+    .expect("existing raw body principal reservation returns an id");
+    assert_ne!(existing.0, existing_again.0);
+    release_session_lock(&admin, &gate_key).await;
+    let outcomes = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        (first_new.await, second_new.await)
+    })
+    .await
+    .expect("gated raw body principals finish after the gate is released");
+    for outcome in [
+        outcomes.0.expect("first raw body principal task joins"),
+        outcomes.1.expect("second raw body principal task joins"),
+    ] {
+        let result = outcome.expect("gated raw body principal reservation returns an outcome");
+        assert!(
+            matches!(result, Err(RawBodyBudgetRefusal::PrincipalKeyCapacity)),
+            "a new raw body principal beyond tracked capacity is refused: {result:?}"
+        );
+    }
+    let active_principals = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(DISTINCT principal_key) FROM coordination_raw_body_reservations WHERE expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("active raw body principal count");
+    assert_eq!(
+        active_principals, 1,
+        "concurrent first-time raw body principals never exceed max_tracked"
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "gated raw body admissions leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_coordination_cancellation_releases_locks(database: &Database) {
+    const NODE_ID: &str = "m032-cancel-node";
+    fixture_execute(
+        database,
+        "DELETE FROM coordination_buckets WHERE bucket_kind IN ('fairness:global', 'fairness:principal')",
+        vec![],
+    )
+    .await
+    .expect("fairness bucket fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M032 cancellation node lease creates");
+    let (admin, admin_task) = scoped_admin_client().await;
+    let node_key = format!("eggpool:node:{NODE_ID}");
+    hold_session_lock(&admin, &node_key).await;
+    let policy = AdmissionFairnessPolicy {
+        requests_per_minute_per_principal: Some(60),
+        global_requests_per_minute: Some(600),
+        max_tracked_principals: 8,
+    };
+    let database_for_task = database.clone();
+    let pending = tokio::spawn(async move {
+        crate::db::domains::coordination::admit_fairness(
+            &database_for_task,
+            NODE_ID,
+            policy,
+            Some("m032-cancel-principal"),
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock_shared")
+            || pending_query.contains("pg_advisory_lock"),
+        "the admission waits after acquiring its keyed session locks: {pending_query}"
+    );
+    pending.abort();
+    let _ = pending.await;
+    release_session_lock(&admin, &node_key).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let locks = held_advisory_lock_count(database).await;
+            let in_use = database
+                .postgres_pool_diagnostics()
+                .expect("PostgreSQL pool diagnostics are available")
+                .in_use;
+            if locks == 0 && in_use == 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a cancelled coordination wait releases its session locks and pooled connection");
+    let buckets = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_buckets WHERE bucket_kind IN ('fairness:global', 'fairness:principal')",
+        vec![],
+    )
+    .await
+    .expect("fairness bucket count after cancellation");
+    assert_eq!(
+        buckets, 0,
+        "a cancelled admission consumes no token and writes no bucket"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
 async fn off_runtime_guard_drops_release_shared_state(database: &Database) {
     let coordination = SharedCoordination::start(database.clone())
         .await
         .expect("off-runtime guard node starts");
     let node_id = coordination.node_id().to_owned();
     let leader = coordination
-        .acquire_leader("m028-offruntime-leader", 300.0)
+        .acquire_leader(
+            "m028-offruntime-leader",
+            crate::coordination::LEADER_LEASE_TTL_SECONDS,
+        )
         .await
         .expect("leader acquire")
         .expect("leader lease is available");
@@ -3542,7 +4336,12 @@ fn postgres_coordination_concurrent_admission_child() {
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                coordination.acquire_leader("concurrent-leader", 300.0).await
+                coordination
+                    .acquire_leader(
+                        "concurrent-leader",
+                        crate::coordination::LEADER_LEASE_TTL_SECONDS,
+                    )
+                    .await
             }));
         }
         let mut leaders = Vec::new();
@@ -3586,14 +4385,17 @@ fn postgres_coordination_concurrent_admission_child() {
                 second.node_id(),
                 "error-cleanup-leader",
                 999,
-                300.0,
+                crate::coordination::LEADER_LEASE_TTL_SECONDS,
             )
             .await,
             Err(CoordinationStoreError::LeaseLost)
         ));
         let acquired = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            first.acquire_leader("error-cleanup-leader", 60.0),
+            first.acquire_leader(
+                "error-cleanup-leader",
+                crate::coordination::LEADER_LEASE_TTL_SECONDS,
+            ),
         )
         .await
         .expect("error cleanup leaves locks acquirable")
@@ -3652,7 +4454,10 @@ fn postgres_coordination_concurrent_admission_child() {
         let cancel_coordination = Arc::clone(&cancel_node);
         let cancelled = tokio::spawn(async move {
             cancel_coordination
-                .acquire_leader("cancel-wait", 60.0)
+                .acquire_leader(
+                    "cancel-wait",
+                    crate::coordination::LEADER_LEASE_TTL_SECONDS,
+                )
                 .await
         });
         let mut waiting = false;
@@ -3730,4 +4535,910 @@ fn postgres_coordination_concurrent_admission_child() {
             .await
             .expect("single-connection PostgreSQL fixture closes");
     });
+}
+
+async fn scoped_throttle_held_keys_bound_only_their_subjects(database: &Database) {
+    const NODE_ID: &str = "m036-throttle-held-node";
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("throttle fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M036 held-key node lease creates");
+    let (admin, admin_task) = scoped_admin_client().await;
+
+    let held_ip =
+        crate::db::domains::coordination::login_ip_throttle_lock_key_for_test("m036-held-ip");
+    hold_session_lock(&admin, &held_ip).await;
+    let database_for_task = database.clone();
+    let pending = tokio::spawn(async move {
+        crate::db::domains::coordination::login_allowed(
+            &database_for_task,
+            NODE_ID,
+            "m036-held-ip-account",
+            "m036-held-ip",
+            5,
+            5,
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock"),
+        "a held ip key blocks only that ip subject: {pending_query}"
+    );
+    let other_ip = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::login_allowed(
+            database,
+            NODE_ID,
+            "m036-other-account",
+            "m036-other-ip",
+            5,
+            5,
+        ),
+    )
+    .await
+    .expect("an unrelated IP subject is not blocked by the held IP key")
+    .expect("unrelated login check completes");
+    assert!(other_ip);
+    release_session_lock(&admin, &held_ip).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+        .await
+        .expect("held IP login check resumes after release")
+        .expect("held IP login task joins")
+        .expect("held IP login check completes");
+
+    let held_registration =
+        crate::db::domains::coordination::registration_throttle_lock_key_for_test(
+            "m036-held-registration",
+        );
+    hold_session_lock(&admin, &held_registration).await;
+    let database_for_task = database.clone();
+    let pending = tokio::spawn(async move {
+        crate::db::domains::coordination::check_registration_throttle(
+            &database_for_task,
+            NODE_ID,
+            "m036-held-registration",
+            5,
+            60.0,
+            16,
+        )
+        .await
+    });
+    wait_for_pending_advisory_query(&admin).await;
+    let other_registration = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::check_registration_throttle(
+            database,
+            NODE_ID,
+            "m036-other-registration",
+            5,
+            60.0,
+            16,
+        ),
+    )
+    .await
+    .expect("an unrelated registration key is not blocked by the held key")
+    .expect("unrelated registration check completes");
+    assert_eq!(
+        other_registration,
+        crate::registration::ThrottleVerdict::Admitted
+    );
+    release_session_lock(&admin, &held_registration).await;
+    let held_registration_outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+            .await
+            .expect("held registration check resumes after release")
+            .expect("held registration task joins")
+            .expect("held registration check completes");
+    assert_eq!(
+        held_registration_outcome,
+        crate::registration::ThrottleVerdict::Admitted
+    );
+
+    let held_token = crate::db::domains::coordination::personal_token_throttle_lock_key_for_test(
+        "m036-held-token",
+    );
+    hold_session_lock(&admin, &held_token).await;
+    let database_for_task = database.clone();
+    let pending = tokio::spawn(async move {
+        crate::db::domains::coordination::personal_token_allowed(
+            &database_for_task,
+            NODE_ID,
+            "m036-held-token",
+            5,
+        )
+        .await
+    });
+    wait_for_pending_advisory_query(&admin).await;
+    let other_token = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::personal_token_allowed(
+            database,
+            NODE_ID,
+            "m036-other-token",
+            5,
+        ),
+    )
+    .await
+    .expect("an unrelated personal-token key is not blocked by the held key")
+    .expect("unrelated personal-token check completes");
+    assert!(other_token);
+    release_session_lock(&admin, &held_token).await;
+    let held_token_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+        .await
+        .expect("held personal-token check resumes after release")
+        .expect("held personal-token task joins")
+        .expect("held personal-token check completes");
+    assert!(held_token_outcome);
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "held-key throttle operations leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_throttle_locks_allow_independent_keys(database: &Database) {
+    const NODE_ID: &str = "m036-throttle-independent-node";
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("throttle fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M036 throttle node lease creates");
+    let (admin, admin_task) = scoped_admin_client().await;
+    let held_account = crate::db::domains::coordination::login_account_throttle_lock_key_for_test(
+        "m036-throttle-account-a",
+    );
+    hold_session_lock(&admin, &held_account).await;
+    let policy = crate::db::domains::coordination::LoginThrottlePolicy {
+        account_limit: 5,
+        ip_limit: 5,
+        window_seconds: 60.0,
+        bucket_limit: 32,
+    };
+    let database_for_task = database.clone();
+    let blocked_record = tokio::spawn(async move {
+        crate::db::domains::coordination::record_login_failure(
+            &database_for_task,
+            NODE_ID,
+            "m036-throttle-account-a",
+            "m036-throttle-ip-a",
+            policy,
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock"),
+        "same-account login failure waits on its hashed account key: {pending_query}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let registration = crate::db::domains::coordination::check_registration_throttle(
+            database,
+            NODE_ID,
+            "m036-independent-registration",
+            5,
+            60.0,
+            8,
+        )
+        .await
+        .expect("independent registration throttle completes");
+        assert_eq!(registration, crate::registration::ThrottleVerdict::Admitted);
+        let login = crate::db::domains::coordination::login_allowed(
+            database,
+            NODE_ID,
+            "m036-independent-account",
+            "m036-independent-ip",
+            5,
+            5,
+        )
+        .await
+        .expect("independent login check completes");
+        assert!(login, "independent login account is admitted");
+        crate::db::domains::coordination::record_login_failure(
+            database,
+            NODE_ID,
+            "m036-independent-account",
+            "m036-independent-ip",
+            policy,
+        )
+        .await
+        .expect("independent login failure records");
+        let token_allowed = crate::db::domains::coordination::personal_token_allowed(
+            database,
+            NODE_ID,
+            "m036-independent-token",
+            5,
+        )
+        .await
+        .expect("independent personal-token check completes");
+        assert!(token_allowed, "independent personal-token key is admitted");
+        crate::db::domains::coordination::record_personal_token_failure(
+            database,
+            NODE_ID,
+            "m036-independent-token",
+            5,
+            60.0,
+            16,
+        )
+        .await
+        .expect("independent personal-token failure records");
+        crate::db::domains::coordination::clear_login_failures(
+            database,
+            NODE_ID,
+            "m036-independent-clear",
+        )
+        .await
+        .expect("independent clear completes");
+    })
+    .await
+    .expect("unrelated throttle keys are never blocked by the held account key");
+
+    let database_for_task = database.clone();
+    let blocked_allowed = tokio::spawn(async move {
+        crate::db::domains::coordination::login_allowed(
+            &database_for_task,
+            NODE_ID,
+            "m036-throttle-account-a",
+            "m036-throttle-ip-b",
+            5,
+            5,
+        )
+        .await
+    });
+    wait_for_pending_advisory_count(&admin, 2).await;
+    release_session_lock(&admin, &held_account).await;
+    let outcomes = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        (blocked_record.await, blocked_allowed.await)
+    })
+    .await
+    .expect("same-account throttle operations finish after their key is released");
+    outcomes
+        .0
+        .expect("blocked login failure task joins")
+        .expect("blocked login failure records after release");
+    assert!(
+        outcomes
+            .1
+            .expect("blocked login check task joins")
+            .expect("blocked login check completes after release"),
+        "same-account login check reflects the recorded failure below limit"
+    );
+    let account_attempts = fixture_scalar_i64(
+        database,
+        "SELECT attempts FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-throttle-account-a'",
+        vec![],
+    )
+    .await
+    .expect("same-account attempts");
+    assert_eq!(account_attempts, 1);
+    let ip_attempts = fixture_scalar_i64(
+        database,
+        "SELECT attempts FROM coordination_throttles WHERE throttle_kind = 'login-ip' AND throttle_key = 'm036-throttle-ip-a'",
+        vec![],
+    )
+    .await
+    .expect("same-account ip attempts");
+    assert_eq!(ip_attempts, 1);
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "scoped throttle operations leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_throttle_concurrent_limits_are_exact(database: &Database) {
+    const NODE_ID: &str = "m036-throttle-limits-node";
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("throttle fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M036 throttle limits node lease creates");
+    let account_policy = crate::db::domains::coordination::LoginThrottlePolicy {
+        account_limit: 3,
+        ip_limit: 100,
+        window_seconds: 60.0,
+        bucket_limit: 64,
+    };
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let database = database.clone();
+        tasks.push(tokio::spawn(async move {
+            let ip = format!("m036-account-ip-{index}");
+            crate::db::domains::coordination::record_login_failure(
+                &database,
+                NODE_ID,
+                "m036-account-concurrent",
+                &ip,
+                account_policy,
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        task.await
+            .expect("account limit task joins")
+            .expect("account limit failure records");
+    }
+    let account_attempts = fixture_scalar_i64(
+        database,
+        "SELECT attempts FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-account-concurrent'",
+        vec![],
+    )
+    .await
+    .expect("concurrent account attempts");
+    assert_eq!(
+        account_attempts, 3,
+        "concurrent failures across IPs clamp exactly to the account limit"
+    );
+    let account_admitted = crate::db::domains::coordination::login_allowed(
+        database,
+        NODE_ID,
+        "m036-account-concurrent",
+        "m036-account-fresh-ip",
+        3,
+        100,
+    )
+    .await
+    .expect("account limit login check completes");
+    assert!(
+        !account_admitted,
+        "an account at its concurrent limit is refused on a fresh IP"
+    );
+
+    let ip_policy = crate::db::domains::coordination::LoginThrottlePolicy {
+        account_limit: 100,
+        ip_limit: 2,
+        window_seconds: 60.0,
+        bucket_limit: 64,
+    };
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let database = database.clone();
+        tasks.push(tokio::spawn(async move {
+            let account = format!("m036-ip-account-{index}");
+            crate::db::domains::coordination::record_login_failure(
+                &database,
+                NODE_ID,
+                &account,
+                "m036-ip-concurrent",
+                ip_policy,
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        task.await
+            .expect("ip limit task joins")
+            .expect("ip limit failure records");
+    }
+    let ip_attempts = fixture_scalar_i64(
+        database,
+        "SELECT attempts FROM coordination_throttles WHERE throttle_kind = 'login-ip' AND throttle_key = 'm036-ip-concurrent'",
+        vec![],
+    )
+    .await
+    .expect("concurrent ip attempts");
+    assert_eq!(
+        ip_attempts, 2,
+        "concurrent failures across accounts clamp exactly to the ip limit"
+    );
+    let ip_admitted = crate::db::domains::coordination::login_allowed(
+        database,
+        NODE_ID,
+        "m036-ip-fresh-account",
+        "m036-ip-concurrent",
+        100,
+        2,
+    )
+    .await
+    .expect("ip limit login check completes");
+    assert!(
+        !ip_admitted,
+        "an IP at its concurrent limit is refused for a fresh account"
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "exact concurrent throttle limits leave no residual advisory locks"
+    );
+}
+
+async fn scoped_throttle_registration_capacity_is_exact(database: &Database) {
+    const NODE_ID: &str = "m036-throttle-registration-node";
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("throttle fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M036 registration node lease creates");
+    let mut verdicts = Vec::new();
+    for _ in 0..4 {
+        verdicts.push(
+            crate::db::domains::coordination::check_registration_throttle(
+                database,
+                NODE_ID,
+                "m036-registration-limit",
+                3,
+                60.0,
+                8,
+            )
+            .await
+            .expect("registration limit check completes"),
+        );
+    }
+    assert_eq!(
+        verdicts,
+        vec![
+            crate::registration::ThrottleVerdict::Admitted,
+            crate::registration::ThrottleVerdict::Admitted,
+            crate::registration::ThrottleVerdict::Admitted,
+            crate::registration::ThrottleVerdict::Exceeded,
+        ],
+        "registration attempts admit exactly the configured limit before refusing"
+    );
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("registration capacity fixture clears");
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let database = database.clone();
+        tasks.push(tokio::spawn(async move {
+            let key = format!("m036-registration-capacity-{index}");
+            crate::db::domains::coordination::check_registration_throttle(
+                &database, NODE_ID, &key, 5, 60.0, 3,
+            )
+            .await
+        }));
+    }
+    let mut admitted = 0usize;
+    let mut at_capacity = 0usize;
+    for task in tasks {
+        match task
+            .await
+            .expect("registration capacity task joins")
+            .expect("registration capacity check completes")
+        {
+            crate::registration::ThrottleVerdict::Admitted => admitted += 1,
+            crate::registration::ThrottleVerdict::AtCapacity => at_capacity += 1,
+            crate::registration::ThrottleVerdict::Exceeded => {
+                panic!("a new registration key is not exceeded")
+            }
+        }
+    }
+    assert_eq!(
+        (admitted, at_capacity),
+        (3, 5),
+        "concurrent new registration keys admit exactly the bucket capacity"
+    );
+    let active = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'registration' AND expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("active registration count");
+    assert_eq!(
+        active, 3,
+        "concurrent registration capacity never exceeds the bucket limit"
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "registration capacity checks leave no residual advisory locks"
+    );
+}
+
+async fn scoped_throttle_gate_blocks_new_keys_not_existing(database: &Database) {
+    const NODE_ID: &str = "m036-throttle-gate-node";
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("throttle fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M036 throttle gate node lease creates");
+    let policy = crate::db::domains::coordination::LoginThrottlePolicy {
+        account_limit: 5,
+        ip_limit: 5,
+        window_seconds: 60.0,
+        bucket_limit: 32,
+    };
+    crate::db::domains::coordination::record_login_failure(
+        database,
+        NODE_ID,
+        "m036-login-gate-existing",
+        "m036-login-gate-existing-ip",
+        policy,
+    )
+    .await
+    .expect("existing login throttle row seeds");
+    let first_registration = crate::db::domains::coordination::check_registration_throttle(
+        database,
+        NODE_ID,
+        "m036-reg-gate-existing",
+        5,
+        60.0,
+        2,
+    )
+    .await
+    .expect("existing registration throttle seeds");
+    assert_eq!(
+        first_registration,
+        crate::registration::ThrottleVerdict::Admitted
+    );
+
+    let (admin, admin_task) = scoped_admin_client().await;
+    let registration_gate =
+        crate::db::domains::coordination::registration_bucket_throttle_gate_key_for_test();
+    hold_session_lock(&admin, &registration_gate).await;
+    let database_for_task = database.clone();
+    let first_new_registration = tokio::spawn(async move {
+        crate::db::domains::coordination::check_registration_throttle(
+            &database_for_task,
+            NODE_ID,
+            "m036-reg-gate-new-a",
+            5,
+            60.0,
+            2,
+        )
+        .await
+    });
+    let database_for_task = database.clone();
+    let second_new_registration = tokio::spawn(async move {
+        crate::db::domains::coordination::check_registration_throttle(
+            &database_for_task,
+            NODE_ID,
+            "m036-reg-gate-new-b",
+            5,
+            60.0,
+            2,
+        )
+        .await
+    });
+    wait_for_pending_advisory_count(&admin, 2).await;
+    let existing_registration = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::check_registration_throttle(
+            database,
+            NODE_ID,
+            "m036-reg-gate-existing",
+            5,
+            60.0,
+            2,
+        ),
+    )
+    .await
+    .expect("an existing registration key does not wait on the bucket gate")
+    .expect("existing registration check completes while the gate is held");
+    assert_eq!(
+        existing_registration,
+        crate::registration::ThrottleVerdict::Admitted
+    );
+    release_session_lock(&admin, &registration_gate).await;
+    let outcomes = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        (first_new_registration.await, second_new_registration.await)
+    })
+    .await
+    .expect("gated registration keys finish after the gate is released");
+    let mut admitted = 0usize;
+    let mut at_capacity = 0usize;
+    for outcome in [
+        outcomes
+            .0
+            .expect("first new registration task joins")
+            .expect("first new registration check completes"),
+        outcomes
+            .1
+            .expect("second new registration task joins")
+            .expect("second new registration check completes"),
+    ] {
+        match outcome {
+            crate::registration::ThrottleVerdict::Admitted => admitted += 1,
+            crate::registration::ThrottleVerdict::AtCapacity => at_capacity += 1,
+            crate::registration::ThrottleVerdict::Exceeded => {
+                panic!("a new registration key is not exceeded")
+            }
+        }
+    }
+    assert_eq!(
+        (admitted, at_capacity),
+        (1, 1),
+        "gated new registration keys respect exact bucket capacity"
+    );
+
+    let login_gate = crate::db::domains::coordination::login_bucket_throttle_gate_key_for_test();
+    hold_session_lock(&admin, &login_gate).await;
+    let database_for_task = database.clone();
+    let pending_login = tokio::spawn(async move {
+        crate::db::domains::coordination::record_login_failure(
+            &database_for_task,
+            NODE_ID,
+            "m036-login-gate-new",
+            "m036-login-gate-new-ip",
+            policy,
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock"),
+        "a new login key waits on the login bucket gate: {pending_query}"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::db::domains::coordination::record_login_failure(
+            database,
+            NODE_ID,
+            "m036-login-gate-existing",
+            "m036-login-gate-existing-ip",
+            policy,
+        ),
+    )
+    .await
+    .expect("existing login keys do not wait on the bucket gate")
+    .expect("existing login failure records while the gate is held");
+    let existing_attempts = fixture_scalar_i64(
+        database,
+        "SELECT attempts FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-login-gate-existing'",
+        vec![],
+    )
+    .await
+    .expect("existing login attempts");
+    assert_eq!(existing_attempts, 2);
+    release_session_lock(&admin, &login_gate).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), pending_login)
+        .await
+        .expect("gated login failure finishes after the gate is released")
+        .expect("gated login failure task joins")
+        .expect("gated login failure records");
+    let new_login_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-login-gate-new' AND attempts = 1 AND expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("new login row count");
+    assert_eq!(new_login_rows, 1);
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "gated throttle operations leave no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
+}
+
+async fn scoped_throttle_eviction_preserves_capacity_and_order(database: &Database) {
+    const NODE_ID: &str = "m036-throttle-eviction-node";
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("throttle fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M036 throttle eviction node lease creates");
+    fixture_batch(
+        database,
+        "INSERT INTO coordination_throttles (throttle_kind, throttle_key, attempts, window_started, expires_at) VALUES ('login-account', 'm036-evict-expired', 1, 0, 0), ('login-account', 'm036-evict-old', 1, CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION) - 20, CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION) + 60), ('login-ip', 'm036-evict-newer', 1, CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION) - 10, CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION) + 60)",
+    )
+    .await
+    .expect("throttle eviction fixture seeds");
+    crate::db::domains::coordination::record_personal_token_failure(
+        database,
+        NODE_ID,
+        "m036-evict-inserted",
+        5,
+        60.0,
+        2,
+    )
+    .await
+    .expect("evicting throttle insert succeeds");
+    let old_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-evict-old'",
+        vec![],
+    )
+    .await
+    .expect("evicted old bucket count");
+    assert_eq!(old_rows, 0, "the oldest active bucket is evicted");
+    let newer_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-ip' AND throttle_key = 'm036-evict-newer'",
+        vec![],
+    )
+    .await
+    .expect("newer active bucket count");
+    assert_eq!(newer_rows, 1, "a newer active bucket is kept");
+    let expired_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-evict-expired' AND expires_at = 0",
+        vec![],
+    )
+    .await
+    .expect("expired peer bucket count");
+    assert_eq!(
+        expired_rows, 1,
+        "eviction never deletes an expired peer row"
+    );
+    let inserted_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'personal-token-ip' AND throttle_key = 'm036-evict-inserted' AND attempts = 1 AND expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("inserted evicting bucket count");
+    assert_eq!(inserted_rows, 1);
+
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("concurrent eviction fixture clears");
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let database = database.clone();
+        tasks.push(tokio::spawn(async move {
+            let key = format!("m036-evict-concurrent-{index}");
+            crate::db::domains::coordination::record_personal_token_failure(
+                &database, NODE_ID, &key, 5, 60.0, 3,
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        task.await
+            .expect("concurrent eviction task joins")
+            .expect("concurrent eviction failure records");
+    }
+    let active = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind IN ('login-account', 'login-ip', 'personal-token-ip') AND expires_at > CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS DOUBLE PRECISION)",
+        vec![],
+    )
+    .await
+    .expect("active login bucket count");
+    assert_eq!(
+        active, 3,
+        "concurrent new keys under the gate never exceed bucket capacity"
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "eviction throttle operations leave no residual advisory locks"
+    );
+}
+
+async fn scoped_throttle_clear_is_account_scoped_and_fenced(database: &Database) {
+    const NODE_ID: &str = "m036-throttle-clear-node";
+    fixture_batch(database, "DELETE FROM coordination_throttles")
+        .await
+        .expect("throttle fixture clears");
+    crate::db::domains::coordination::renew_node_lease(database, NODE_ID)
+        .await
+        .expect("M036 throttle clear node lease creates");
+    let policy = crate::db::domains::coordination::LoginThrottlePolicy {
+        account_limit: 5,
+        ip_limit: 5,
+        window_seconds: 60.0,
+        bucket_limit: 32,
+    };
+    crate::db::domains::coordination::record_login_failure(
+        database,
+        NODE_ID,
+        "m036-clear-account",
+        "m036-clear-ip",
+        policy,
+    )
+    .await
+    .expect("clear target login failure records");
+    crate::db::domains::coordination::record_login_failure(
+        database,
+        NODE_ID,
+        "m036-clear-other",
+        "m036-clear-other-ip",
+        policy,
+    )
+    .await
+    .expect("clear peer login failure records");
+    crate::db::domains::coordination::record_personal_token_failure(
+        database,
+        NODE_ID,
+        "m036-clear-account",
+        5,
+        60.0,
+        32,
+    )
+    .await
+    .expect("clear target personal-token failure records");
+    let (admin, admin_task) = scoped_admin_client().await;
+    let held = crate::db::domains::coordination::login_account_throttle_lock_key_for_test(
+        "m036-clear-account",
+    );
+    hold_session_lock(&admin, &held).await;
+    let database_for_task = database.clone();
+    let pending_clear = tokio::spawn(async move {
+        crate::db::domains::coordination::clear_login_failures(
+            &database_for_task,
+            NODE_ID,
+            "m036-clear-account",
+        )
+        .await
+    });
+    let pending_query = wait_for_pending_advisory_query(&admin).await;
+    assert!(
+        pending_query.contains("pg_advisory_lock"),
+        "clear waits on the account throttle key: {pending_query}"
+    );
+    release_session_lock(&admin, &held).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), pending_clear)
+        .await
+        .expect("clear finishes after its account key is released")
+        .expect("pending clear task joins")
+        .expect("clear succeeds");
+    let account_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-clear-account'",
+        vec![],
+    )
+    .await
+    .expect("cleared account row count");
+    assert_eq!(account_rows, 0, "clear removes the matching login account");
+    let ip_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-ip' AND throttle_key = 'm036-clear-ip'",
+        vec![],
+    )
+    .await
+    .expect("clear ip row count");
+    assert_eq!(ip_rows, 1, "clear never removes a login IP row");
+    let peer_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-clear-other'",
+        vec![],
+    )
+    .await
+    .expect("clear peer row count");
+    assert_eq!(peer_rows, 1, "clear leaves other account rows intact");
+    let token_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'personal-token-ip' AND throttle_key = 'm036-clear-account'",
+        vec![],
+    )
+    .await
+    .expect("clear personal-token row count");
+    assert_eq!(
+        token_rows, 1,
+        "clear never removes a personal-token row with the same key text"
+    );
+    assert!(matches!(
+        crate::db::domains::coordination::clear_login_failures(
+            database,
+            "m036-clear-missing-node",
+            "m036-clear-other",
+        )
+        .await,
+        Err(crate::db::domains::coordination::CoordinationStoreError::LeaseLost)
+    ));
+    let peer_rows = fixture_scalar_i64(
+        database,
+        "SELECT COUNT(*) FROM coordination_throttles WHERE throttle_kind = 'login-account' AND throttle_key = 'm036-clear-other'",
+        vec![],
+    )
+    .await
+    .expect("clear peer row count after missing lease");
+    assert_eq!(
+        peer_rows, 1,
+        "a lease-lost clear deletes nothing and fails closed"
+    );
+    assert_eq!(
+        held_advisory_lock_count(database).await,
+        0,
+        "clear leaves no residual advisory locks"
+    );
+    drop(admin);
+    admin_task.abort();
 }

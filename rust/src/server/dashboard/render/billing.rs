@@ -48,11 +48,9 @@ pub(in crate::server::dashboard) struct BillingAdminInputs<'a> {
     pub(in crate::server::dashboard) tariffs: &'a [crate::billing::tariff::TariffListingEntry],
     pub(in crate::server::dashboard) settlements:
         &'a [crate::billing::delivery::SettlementAdminRow],
-    pub(in crate::server::dashboard) counts: (i64, i64, i64),
-    pub(in crate::server::dashboard) unbillable: i64,
+    pub(in crate::server::dashboard) summary:
+        Option<&'a crate::billing::summary::BillingSummaryRead>,
     pub(in crate::server::dashboard) balances: &'a [crate::billing::ledger::AccountBalanceRow],
-    pub(in crate::server::dashboard) reconciliation:
-        &'a [crate::billing::ledger::ReconciliationRow],
     pub(in crate::server::dashboard) topups: &'a [crate::billing::payments::TopupAdminRow],
     pub(in crate::server::dashboard) accounting_enabled: bool,
     pub(in crate::server::dashboard) payments: &'a PaymentsAdminFacts,
@@ -81,15 +79,106 @@ fn render_tariff_rows(tariffs: &[crate::billing::tariff::TariffListingEntry]) ->
         .collect()
 }
 
+fn render_diagnostic_facts(
+    summary: Option<&crate::billing::summary::BillingSummaryRead>,
+) -> (String, String) {
+    let Some(summary) = summary else {
+        return (
+            "<p role=\"alert\">Billing diagnostic summary is unavailable; delivery and reconciliation counts are unknown, not zero.</p>".to_owned(),
+            "<p>Reconciliation findings are unknown because the diagnostic summary is not available.</p>".to_owned(),
+        );
+    };
+    let mut notice = String::new();
+    if let Some(refresh) = summary.refresh.as_ref() {
+        notice.push_str(&format!(
+            "<p role=\"status\">Billing diagnostic summary refresh is in progress ({} of {} scans complete); counts remain unknown until the refresh completes.</p>",
+            refresh.completed_scans,
+            crate::billing::summary::DIAGNOSTIC_SCAN_COUNT,
+        ));
+        if refresh.stale {
+            notice.push_str(&format!(
+                "<p role=\"alert\">Refresh progress has not advanced since {}; the next leader may abandon it.</p>",
+                html_escape(&refresh.updated_at),
+            ));
+        }
+    }
+    let Some(snapshot) = summary.snapshot.as_ref() else {
+        let state = if summary.refresh.is_some() {
+            "in progress"
+        } else {
+            "not yet computed"
+        };
+        notice.push_str(&format!(
+            "<p>Billing diagnostic summary is {state}; delivery and unbillable counts are unknown, not zero.</p>"
+        ));
+        return (
+            notice,
+            "<p>Reconciliation findings are unknown because no complete diagnostic snapshot exists.</p>".to_owned(),
+        );
+    };
+    if !snapshot.fresh {
+        notice.push_str(&format!(
+            "<p role=\"alert\">Billing diagnostic snapshot is stale (completed at {}); delivery and unbillable counts are the last complete snapshot, not current zeros.</p>",
+            html_escape(&snapshot.completed_at),
+        ));
+    } else {
+        notice.push_str(&format!(
+            "<p>Billing diagnostic snapshot completed at {} (fresh).</p>",
+            html_escape(&snapshot.completed_at),
+        ));
+    }
+    notice.push_str(&format!(
+        "<ul><li>Pending deliveries: {}</li><li>Delivered: {}</li><li>Failed: {}</li><li>Unbillable completed logical requests in the last seven days: {}</li><li>Reconciled buckets checked: {}</li></ul>",
+        snapshot.pending_count,
+        snapshot.delivered_count,
+        snapshot.failed_count,
+        snapshot.unbillable_count,
+        snapshot.reconciled_bucket_count,
+    ));
+    let reconciliation = if snapshot.mismatch_count == 0 {
+        "<p>Every cached bucket equals the sum of its postings.</p>".to_owned()
+    } else {
+        let mut note = format!(
+            "<p role=\"alert\">{} bucket(s) diverged with net delta {}; this view reports the difference and repairs nothing. The cache is derived, so investigate the posting path rather than editing a balance.</p>",
+            snapshot.mismatch_count,
+            money(snapshot.mismatch_delta_microdollars),
+        );
+        if snapshot.findings_truncated {
+            note.push_str(&format!(
+                "<p>Findings are truncated: showing {} of {} mismatched bucket(s).</p>",
+                summary.findings.len(),
+                snapshot.mismatch_count,
+            ));
+        }
+        let rows = summary
+            .findings
+            .iter()
+            .map(|row| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    html_escape(&row.account_id),
+                    html_escape(&row.bucket),
+                    money(row.cached_microdollars),
+                    money(row.posted_microdollars),
+                    money(row.delta_microdollars),
+                )
+            })
+            .collect::<String>();
+        note.push_str(&format!(
+            "<div class=\"table-scroll\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Account</th><th>Bucket</th><th>Cached</th><th>Posted</th><th>Delta</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        ));
+        note
+    };
+    (notice, reconciliation)
+}
+
 pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInputs<'_>) -> String {
     let BillingAdminInputs {
         revision,
         tariffs,
         settlements,
-        counts,
-        unbillable,
+        summary,
         balances,
-        reconciliation,
         topups,
         accounting_enabled,
         payments,
@@ -144,31 +233,7 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
     } else {
         balance_rows
     };
-    let drifted = reconciliation
-        .iter()
-        .filter(|row| row.delta_microdollars != 0)
-        .collect::<Vec<_>>();
-    let reconciliation_note = if drifted.is_empty() {
-        "<p>Every cached bucket equals the sum of its postings.</p>".to_owned()
-    } else {
-        let rows = drifted
-            .iter()
-            .map(|row| {
-                format!(
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    html_escape(&row.account_id),
-                    html_escape(&row.bucket),
-                    money(row.cached_microdollars),
-                    money(row.posted_microdollars),
-                    money(row.delta_microdollars),
-                )
-            })
-            .collect::<String>();
-        format!(
-            "<p role=\"alert\">{} bucket(s) diverged. This view reports the difference and repairs nothing; the cache is derived, so investigate the posting path rather than editing a balance.</p><div class=\"table-scroll\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Account</th><th>Bucket</th><th>Cached</th><th>Posted</th><th>Delta</th></tr></thead><tbody>{rows}</tbody></table></div>",
-            drifted.len(),
-        )
-    };
+    let (diagnostic_summary, reconciliation_note) = render_diagnostic_facts(summary);
     let topup_rows = topups
         .iter()
         .map(|row| {
@@ -222,7 +287,7 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
     };
     format!(
         r#"<section class="panel"><h1>Billing</h1><p>Active tariff revision: <strong>{revision}</strong></p>
-        <ul><li>Pending deliveries: {}</li><li>Delivered: {}</li><li>Failed: {}</li><li>Unbillable completed logical requests in the last seven days: {unbillable}</li></ul>
+        <h2>Billing diagnostics</h2>{diagnostic_summary}
         <h2>Prepaid accounting</h2>{accounting_note}
         <h2>Balances</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Member</th><th>Account</th><th>Plan allowance</th><th>Prepaid</th><th>Period ends</th><th>Overflow</th><th>Cache</th></tr></thead><tbody>{balance_rows}</tbody></table></div>
         <h2>Reconciliation</h2>{reconciliation_note}
@@ -235,9 +300,6 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
         <p><label>Provider <input name="provider_id" required maxlength="2048"></label> <label>Model <input name="model_id" required maxlength="2048"></label></p>
         <p><label>Input price <input type="number" min="0" name="input_price" required></label> <label>Output price <input type="number" min="0" name="output_price" required></label> <label>Cache-read price <input type="number" min="0" name="cache_read_price" required></label> <label>Cache-write price <input type="number" min="0" name="cache_write_price" required></label> <label><input type="checkbox" name="free"> Free</label></p><button type="submit">Create tariff revision</button></form>
         <h2>Recent settlements</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Settlement</th><th>Request</th><th>User</th><th>Microdollars</th><th>Free</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{settlement_rows}</tbody></table></div></section>"#,
-        counts.0,
-        counts.1,
-        counts.2,
         html_escape(csrf),
         html_escape(csrf),
         html_escape(csrf),

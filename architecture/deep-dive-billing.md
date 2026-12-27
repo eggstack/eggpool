@@ -154,13 +154,41 @@ is `failed`. Those four numbers are constants, not configuration: an operator
 cannot widen them into an unbounded retry.
 
 `billing_delivery` is the eighth `RUNTIME_TASK_NAMES` entry and runs on a 15 s
-fixed delay as `ActiveGenerationLeased`, like every other leased task. A pass
-selects due rows from the index in `(next_attempt_at, settlement_id)` order up
-to `[billing].batch_size`, delivers them one at a time with the configured
-timeout, stops at a 60 s deadline, and leaves the remainder for the next tick. A
-pass runs outside every request, publication, and finalization transaction. With
-no `[billing]` section or no leased generation it does nothing and scans
-nothing.
+fixed delay as `ActiveGenerationLeased`, like every other leased task. One
+fenced callback owns four named sequential duties with bounded shares: plan
+period expiry (5 s), settlement delivery (25 s), top-up delivery (20 s), and
+billing diagnostic summary refresh (10 s) within a 60 s code-owned allocation.
+Settlement delivery selects due rows from
+the index in `(next_attempt_at, settlement_id)` order up to
+`[billing].batch_size` per page, sends at most `DELIVERY_MAX_IN_FLIGHT` (8)
+requests concurrently, and drains at most `DELIVERY_MAX_BATCHES_PER_PASS` (8)
+pages under a 60 s pass deadline. Each page is recorded through the row-locked
+compare-and-set repository operation before the next page is read, a pass-local
+set rejects duplicate identifiers across snapshots, and no SQL transaction spans
+a network send. At the deadline no new send starts, in-flight sends are aborted,
+and only results that completed before the cutoff are recorded within the
+bounded drain grace; an aborted or ambiguous row stays pending/due under its
+unchanged idempotency key. Cancellation or leader-lease loss aborts the owned
+send tasks promptly without marking a row delivered. A pass runs outside every
+request, publication, and finalization transaction. With no `[billing]` section
+or no leased generation it does nothing and scans nothing.
+
+The fourth duty keeps the operator billing diagnostic read model current without
+any request-path scan. Each tick runs `billing::summary::refresh_bounded` for
+its 10 s share: it starts a pass, resumes an active pass, or abandons a pass
+whose liveness timestamp is older than 300 s of database time; advances at most
+one 256-row keyset page of each incomplete scan (delivery state counts, the
+fixed seven-day unbillable count anchored to the pass start, and
+cache-vs-postings reconciliation); and publishes the singleton snapshot only
+when all three scans of the same pass finish. Cursors, partial aggregates, and
+at most 16 findings are written atomically with the page cursor under the
+pass-id fence, so a stale pass cannot advance or publish and a failed or
+cancelled tick leaves the last complete snapshot intact. A completed snapshot is
+fresh for 300 s of database time. The read model is derived, disposable, and
+non-authoritative: it never repairs a reconciliation difference, never writes a
+ledger, balance, settlement, request, or plan row, and has no configuration
+leaf. Missing tables or a failed summary read are treated as unavailable, never
+zero.
 
 An unreachable endpoint therefore never delays or fails a request: the durable
 local row is the boundary of record, and the network is a courier.
@@ -299,6 +327,46 @@ record of it; each bucket ends at zero, preserving the prepaid non-negative
 floor. The ledger does not rebuild `user_budget_reservations`; it consumes the
 split the admission wrote.
 
+## Financial write-path lock discipline
+
+Every financial write transaction owns one account's row lock for its whole
+transaction. `lock_account_guard` in `db/domains/billing_ledger.rs` selects
+the `users` row with the backend's row-lock clause once, records whether the
+account exists, and returns a transaction-scoped `LockedAccount` guard that is
+neither `Send` nor valid across connections. The guard caches the settings row
+lock and each bucket balance row lock it has already taken, and invalidates a
+cached bucket when it inserts a posting and the settings cache after a settings
+write. One transaction therefore locks the account row once, the settings row
+at most once, each bucket balance row at most once, and then the period, split,
+and posting rows in their existing order.
+
+`admission_split`/`write_split`, `settle_usage_guarded`,
+`apply_adjustment`, `open_plan_period`, `release_split`, and every payment
+command (`apply_credit_grant`, `record_consent`, `set_auto_topup`,
+`maybe_enqueue_topup_guarded`, `record_topup_result`,
+`reenable_auto_topup`) acquire one guard in the top-level transaction and pass
+it through guarded helpers; a helper never calls the unguarded account-lock
+path. The standalone lock-acquiring wrappers are test-only or narrow
+compatibility entries, and a source guard pins that production helpers use only
+guarded operations inside `sql_transaction_by_name`. Finalization acquires one
+account guard before `settle_usage_guarded` and reuses it for
+`maybe_enqueue_topup_guarded`, so settlement and threshold-crossing enqueue
+share one account lock and commit atomically; publication acquires its guard in
+`begin_admission_split` and reuses it in `write_split` across the request
+insert. Guard cache invalidation preserves missing-row defaults and
+reconciliation reads; the append-only postings, trigger-maintained balance
+cache, non-negative CHECK, replay keys, shortfall recording, and all existing
+isolation and transaction boundaries are unchanged. No lock is held across
+network I/O.
+
+Multi-account expiry resolves the bounded due set first and acquires guards for
+the distinct accounts in sorted account-id order inside one transaction, so due
+order cannot invert the lock order and two concurrent expiry passes cannot
+deadlock; each account is locked once and each due period is still conditioned
+on `state = 'open'` and `period_end <= datetime('now')`. A pass with no due
+period performs a checked no-op read with the declared row-lock witness and
+writes nothing.
+
 ## Plan periods, grants, and expiry
 
 `billing_plan_periods` carries the frozen grant, the plan and its price, the
@@ -334,7 +402,10 @@ independent, and a plan grant and top-up are separate purposes in one account.
 
 The leased `billing_delivery` loop also expires due periods: for each open
 period whose end has passed it posts `-min(remaining allowance, bucket balance)`
-as an `expiry` posting and marks the period `expired`. The remaining allowance
+as an `expiry` posting and marks the period `expired`. The transaction locks
+each distinct due account once in sorted order (see "Financial write-path lock
+discipline" above), so concurrent passes converge without deadlock and the
+zero-due pass is an idempotent checked no-op. The remaining allowance
 accounts for usage and in-period plan adjustments tagged with the period, so a
 positive in-period adjustment is forfeited with the period grant instead of
 surviving as unspendable balance. Expiry therefore cannot go negative and never
@@ -383,8 +454,12 @@ a prepaid debit writes one `billing_topup_requests` row keyed by the posting tha
 crossed it (`UNIQUE(account_id, posting_id)`), so a retry cannot enqueue a second
 ask. Delivery reuses the single leased `billing_delivery` loop, its one outbound
 transport owner, and its fixed retry policy with a 10 second timeout, 16 rows per
-pass, and a 60 second deadline; a terminal failure or an exhausted retry budget
-disables the preference rather than asking again. A delivery is not a credit.
+page, up to `TOPUP_MAX_IN_FLIGHT` (4) concurrent sends, at most
+`TOPUP_MAX_BATCHES_PER_PASS` (8) pages under its bounded duty share, and a
+pass-local duplicate guard; each result is recorded once through the unchanged
+compare-and-set repository operation. A terminal failure or an exhausted retry
+budget disables the preference once in the same transaction rather than asking
+again. A delivery is not a credit.
 
 ## Member surface
 
@@ -417,12 +492,24 @@ address, so an export can leave the instance without leaking content.
 ## Operator surfaces
 
 `GET /admin/billing` shows the tariff with its revision, the recent settlements
-(bounded to 200) with state, attempts, and last outcome, and the pending,
-delivered, failed, and unbillable counts. The unbillable count is computed from
-the request rows' own snapshot columns over a fixed window - it needs no new
-table and no estimate. Only a completed logical request that captured a tariff
-revision can be unbillable, so under `local` or `public-invited` the count is
-zero instead of every request the instance ever served.
+(bounded to 200) with state, attempts, and last outcome, and the bounded
+diagnostic summary: pending, delivered, failed, and unbillable counts plus the
+bounded reconciliation findings. The page issues a constant number of bounded
+reads and never scans delivery, request, ledger, or balance history. The
+summary is rendered with explicit state: unavailable, not yet computed,
+in-progress (with completed scans of 3), stale (with the last completion
+timestamp), or fresh; an unknown count is never shown as zero, and a truncated
+finding list says how many mismatched buckets are hidden beyond the 16 stored.
+The unbillable scan covers a fixed seven-day window anchored to the pass start
+and reads the request rows' own snapshot columns. Only a completed logical
+request that captured a tariff revision can be unbillable, so under `local` or
+`public-invited` the count is zero instead of every request the instance ever
+served.
+
+`GET /api/status` keeps the `billing` object keys `configured`, `pending`, and
+`failed`. `pending` and `failed` are JSON `null` unless a completed snapshot is
+fresh (within 300 s of database time) and no refresh pass is active; the status
+handler reads only the bounded summary and never runs a full-history aggregate.
 
 `POST /admin/billing/tariff` prices one `(provider_id, model_id)` path: it
 writes one full revision at `revision + 1` with a compare-and-swap on the
@@ -461,6 +548,7 @@ the pending and failed top-up rows with a re-enable action.
 | 74 `billing_settlement` | `billing_tariff_state`, `billing_tariff_revisions`, `billing_settlements`, `billing_settlement_delivery`, and `requests.tariff_revision`, `requests.plan_id`, `requests.plan_assignment_version` |
 | 75 `prepaid_ledger` | `billing_ledger_postings`, `billing_balance_cache`, `billing_account_settings`, `billing_plan_periods`, `billing_reservation_splits`, and `commercial_plans.grant_microdollars`, `commercial_plans.grant_multiplier_bps` |
 | 76 `payment_boundary` | `billing_payment_consent`, `billing_topup_requests`, auto-top-up columns on `billing_account_settings`, and `billing_plan_periods.rail_reference` |
+| 91 `billing_diagnostic` | `billing_diagnostic_refresh`, `billing_diagnostic_progress`, `billing_diagnostic_findings`, and `billing_diagnostic_snapshot` (derived, non-authoritative, no triggers) |
 
 Immutability is structural rather than conventional: the billable facts and the
 delivery state live in different tables with different owners, the billable
@@ -498,3 +586,7 @@ pricing a request is one indexed lookup with no interval arithmetic.
   enqueues one request, and a delivery writes no posting.
 - No payment instrument, cardholder datum, processor credential, or processor SDK
   exists anywhere in the tree.
+- The billing diagnostic summary is derived and disposable: it never decides a
+  balance, settlement, admission, or authorization outcome, never repairs a
+  reconciliation difference, and an unavailable, incomplete, or stale summary is
+  reported as unknown or null rather than zero.

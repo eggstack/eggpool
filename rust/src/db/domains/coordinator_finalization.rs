@@ -472,14 +472,22 @@ pub(crate) async fn finalize_durable(
                             None => ("request", identity.db_request_id.to_string()),
                         };
                         let account_id = user_id.clone().unwrap_or_default();
-                        if let Some(outcome) = crate::db::domains::billing_ledger::settle_usage(
-                            connection,
-                            identity.db_request_id,
-                            &account_id,
-                            amount,
-                            source_kind,
-                            &source_id,
-                        )? {
+                        let account_guard =
+                            crate::db::domains::billing_ledger::lock_account_guard(
+                                connection,
+                                &account_id,
+                            )?;
+                        if let Some(outcome) =
+                            crate::db::domains::billing_ledger::settle_usage_guarded(
+                                connection,
+                                &account_guard,
+                                identity.db_request_id,
+                                &account_id,
+                                amount,
+                                source_kind,
+                                &source_id,
+                            )?
+                        {
                             if outcome.shortfall_microdollars > 0 {
                                 tracing::error!(
                                     request_id = identity.db_request_id,
@@ -488,8 +496,9 @@ pub(crate) async fn finalize_durable(
                                 );
                             }
                             if let Some((default_amount, default_threshold)) = topup_defaults {
-                                crate::db::domains::billing_payments::maybe_enqueue_topup(
+                                crate::db::domains::billing_payments::maybe_enqueue_topup_guarded(
                                     connection,
+                                    &account_guard,
                                     &account_id,
                                     outcome.prepaid_posting_id,
                                     default_amount,

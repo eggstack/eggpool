@@ -71,6 +71,7 @@ pub enum IdentityOperation {
     SetUserEnabled,
     AdminResetPassword,
     ListUserCredentials,
+    AdminUserCredentials,
     RevokeUserCredential,
     TransitionToManaged,
     AdminAudit,
@@ -100,6 +101,7 @@ impl IdentityOperation {
         Self::SetUserEnabled,
         Self::AdminResetPassword,
         Self::ListUserCredentials,
+        Self::AdminUserCredentials,
         Self::RevokeUserCredential,
         Self::TransitionToManaged,
         Self::AdminAudit,
@@ -196,6 +198,11 @@ pub const fn identity_operation_spec(operation: IdentityOperation) -> OperationS
         },
         IdentityOperation::ListUserCredentials => OperationSpec {
             name: "identity.list_user_credentials",
+            kind: OperationKind::Read,
+            concurrency: ConcurrencyRequirement::SnapshotRead,
+        },
+        IdentityOperation::AdminUserCredentials => OperationSpec {
+            name: "identity.admin_user_credentials",
             kind: OperationKind::Read,
             concurrency: ConcurrencyRequirement::SnapshotRead,
         },
@@ -801,6 +808,52 @@ pub(crate) async fn list_user_credentials(
                     })
                 })?
                 .collect()
+        })
+        .await
+}
+
+pub(crate) async fn admin_user_credentials(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, Vec<CredentialSummary>>, DatabaseError> {
+    database
+        .sql_snapshot_by_name("identity.admin_user_credentials", |connection| {
+            let mut statement = connection.prepare(
+                "SELECT user_id, id, label, created_at, last_used_at, expires_at
+                 FROM (
+                     SELECT user_id, id, label, created_at, last_used_at, expires_at,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY user_id
+                                ORDER BY created_at DESC, id DESC
+                            ) AS credential_rank
+                     FROM user_credentials
+                     WHERE revoked_at IS NULL
+                       AND user_id IN (
+                           SELECT id FROM users ORDER BY LOWER(username), id LIMIT 500
+                       )
+                 ) AS ranked
+                 WHERE credential_rank <= 100
+                 ORDER BY user_id, created_at DESC, id DESC",
+            )?;
+            let rows = statement
+                .query_map(sql::params![], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        CredentialSummary {
+                            id: row.get(1)?,
+                            label: row.get(2)?,
+                            created_at: row.get(3)?,
+                            last_used_at: row.get(4)?,
+                            expires_at: row.get(5)?,
+                        },
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut grouped: std::collections::BTreeMap<String, Vec<CredentialSummary>> =
+                std::collections::BTreeMap::new();
+            for (user_id, credential) in rows {
+                grouped.entry(user_id).or_default().push(credential);
+            }
+            Ok(grouped)
         })
         .await
 }

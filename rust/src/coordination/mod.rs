@@ -27,7 +27,15 @@ use crate::request::AdmissionFairnessDecision;
 use crate::request::admission_fairness::AdmissionFairnessPolicy;
 use crate::request::resource_budget::{RawBodyBudgetContext, RawBodyBudgetRefusal};
 
-pub(crate) const LEADER_LEASE_TTL_SECONDS: f64 = 300.0;
+/// Production leader-lease lifetime. One code-owned authority; there is no
+/// configuration or environment override.
+pub(crate) const LEADER_LEASE_TTL_SECONDS: f64 = 60.0;
+
+/// Renewal cadence is derived from the leader lease TTL (TTL/3) so acquisition
+/// and renewal cannot drift to a second timing authority.
+pub(crate) fn leader_renewal_interval(ttl_seconds: f64) -> Duration {
+    Duration::from_secs_f64(ttl_seconds / 3.0)
+}
 /// Renew the node lease at most this often while tasks run.
 const NODE_LEASE_RENEW_SECONDS: u64 = 10;
 /// Clean up expired coordination rows at most this often per process.
@@ -375,6 +383,7 @@ impl SharedCoordination {
                 coordination: Arc::clone(self),
                 task_kind,
                 epoch,
+                ttl_seconds,
                 released: AtomicBool::new(false),
                 runtime: tokio::runtime::Handle::try_current().ok(),
             }),
@@ -499,7 +508,7 @@ impl SharedCoordination {
         username: &str,
     ) -> Result<(), CoordinationError> {
         let key = login_account_key(username);
-        coordination_db::clear_login_failures(&self.database, &key)
+        coordination_db::clear_login_failures(&self.database, &self.node_id, &key)
             .await
             .map_err(coordination_error)
     }
@@ -536,6 +545,7 @@ struct LeaderLeaseInner {
     coordination: Arc<SharedCoordination>,
     task_kind: String,
     epoch: i64,
+    ttl_seconds: f64,
     released: AtomicBool,
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -566,6 +576,15 @@ impl LeaderLease {
             self.inner.task_kind.clone(),
             self.inner.epoch,
         )
+    }
+
+    pub(crate) fn ttl_seconds(&self) -> f64 {
+        self.inner.ttl_seconds
+    }
+
+    /// The single derived renewal cadence for this lease's TTL.
+    pub(crate) fn renewal_interval(&self) -> Duration {
+        leader_renewal_interval(self.inner.ttl_seconds)
     }
 
     pub(crate) async fn renew(&self, ttl_seconds: f64) -> Result<(), CoordinationError> {
@@ -1087,6 +1106,31 @@ mod tests {
         assert_eq!(retry_after_tokens(0.0, 60, 60.0), 1);
         assert_eq!(retry_after_tokens(0.5, 30, 60.0), 1);
         assert_eq!(retry_after_tokens(0.0, 2, 60.0), 30);
+    }
+
+    #[test]
+    fn leader_lease_ttl_and_renewal_cadence_are_single_and_bounded() {
+        assert!(
+            LEADER_LEASE_TTL_SECONDS.is_finite(),
+            "leader lease TTL must be finite"
+        );
+        const {
+            assert!(LEADER_LEASE_TTL_SECONDS > 0.0);
+            assert!(LEADER_LEASE_TTL_SECONDS <= 60.0);
+        }
+        assert_eq!(LEADER_LEASE_TTL_SECONDS, 60.0);
+        let cadence = leader_renewal_interval(LEADER_LEASE_TTL_SECONDS);
+        assert_eq!(cadence, Duration::from_secs(20));
+        assert!(cadence.as_secs_f64() <= LEADER_LEASE_TTL_SECONDS / 3.0);
+        assert!(
+            LEADER_LEASE_TTL_SECONDS / cadence.as_secs_f64() >= 2.0,
+            "the lease window must leave at least two renewal attempts"
+        );
+        assert_eq!(
+            leader_renewal_interval(0.9),
+            Duration::from_millis(300),
+            "short internal test TTLs derive cadence from the same helper"
+        );
     }
 
     #[test]
