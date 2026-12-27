@@ -46,9 +46,17 @@ administrator session before normal 404 handling.
 Downstream human identity is separate from provider `accounts`. Migration 55
 adds local users, credentials, and access state; migration 56 adds opaque
 browser sessions with only token and CSRF digests stored. Passwords use
-bounded Argon2id hashes, and personal `epk1` credentials and `eps1` sessions
-store a SHA-256 digest plus a random selector. Password hashing runs in a
-bounded blocking worker pool outside the SQLite gate. Personal credentials
+bounded Argon2id hashes (`m = 19456`, `t = 2`, `p = 1`, v19), and personal
+`epk1` credentials and `eps1` sessions store a SHA-256 digest plus a random
+selector. Password hashing and verification share one process semaphore sized
+by a code-owned CPU-derived budget (floor two, ceiling eight workers; roughly
+19 MiB per active worker, at most about 152 MiB at the ceiling). Permit
+waiting is bounded to five seconds and saturation returns the existing typed
+`HashWorker` refusal without weakening Argon2, the dummy-hash unknown-user
+path, or permit ownership across caller cancellation. Hashing runs in a
+bounded blocking worker outside the SQLite gate, keeping the current-thread
+runtime responsive while the budget is saturated; the worker budget and permit
+wait have no configuration or environment override. Personal credentials
 authenticate only inference, `/v1/models`, and the scoped integration-profile
 endpoint; sessions authenticate dashboard administration and account routes
 but never inference. `eggpool users reset-password` revokes API credentials
@@ -106,8 +114,20 @@ trust.
 `security.allow_insecure_web_auth` is an explicit development override and
 emits a startup warning.
 
-Browser sign-in throttling is process-local and unpersisted: ten failures per
-account and thirty per peer address inside a fifteen-minute window. The
+Browser sign-in and registration throttling use the same policy in single
+mode (process-local and unpersisted) and multi mode (shared PostgreSQL rows
+fenced by the live node lease): ten failures per account and thirty per peer
+address inside a fifteen-minute window, thirty personal-token failures per
+peer address, the registration limits, and the 2048-bucket capacity and
+oldest-row eviction order are unchanged. Verdicts, HTTP statuses,
+`Retry-After`, CSRF, and cookies are unchanged. In multi mode unrelated
+account, IP, registration, and personal-token keys use separate hashed
+namespaces and proceed independently; same-key operations serialize, and only
+a missing or expired key takes the narrow namespace gate for the exact
+capacity/eviction check in sorted/deduplicated lock order before `BEGIN`.
+Every shared throttle operation verifies the live node lease, uses database
+time, and fails closed on lease, database, or cancellation failure; no
+authorization, session, CSRF, or throttle outcome is lease-cached. The
 account budget is keyed on the normalized username alone and is a hard refusal
 consulted before the credential check, so a new source address does not reset
 it and an exhausted budget is not broken by a correct password. A successful

@@ -31,6 +31,8 @@ POSTGRES_GATE_TESTS = {
         "postgres_concurrency_transaction_cancellation",
         "postgres_concurrency_checked_locking_primitives",
         "postgres_concurrency_duplicate_publication",
+        "postgres_concurrency_concurrent_diagnostic_refresh",
+        "postgres_concurrency_guarded_financial_transactions",
     ),
     "rust/tests/multi_instance.rs": (
         "two_nodes_serve_inference_and_sse_over_one_postgres_schema",
@@ -48,6 +50,8 @@ POSTGRES_GATE_TESTS = {
         "shared_login_failure_throttle_refuses_other_node",
         "cross_node_browser_session_and_admin_csrf",
         "shared_registration_throttle_refuses_other_node",
+        "shared_login_throttle_scopes_account_and_ip_across_nodes",
+        "shared_personal_token_throttle_refuses_other_node",
         "db_outage_fails_closed_and_recovers_without_sqlite_fallback",
         "node_kill_expires_node_lease_reclaims_quota_and_fails_over_leader",
         "leader_lease_loss_during_callback_fences_the_stale_effect",
@@ -64,6 +68,7 @@ POSTGRES_GATE_TESTS = {
     ),
     "rust/src/task_supervisor.rs": (
         "postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env",
+        "postgres_leader_renewal_fixture_uses_a_disposable_schema_and_unique_url_env",
     ),
     "rust/src/db/postgres.rs": (
         "postgres_pool_capacity_invariant_holds_under_churn",
@@ -73,7 +78,7 @@ POSTGRES_GATE_TESTS = {
 
 POSTGRES_MIGRATION_GATE_TESTS = (
     "postgres_empty_to_head_migrates_once_then_noops",
-    "postgres_existing_v87_upgrades_through_v91",
+    "postgres_existing_v87_upgrades_through_v92",
     "postgres_version_ahead_is_refused",
     "postgres_concurrent_migrators_serialize",
     "postgres_baseline_failure_rolls_back",
@@ -89,7 +94,10 @@ POSTGRES_HELPERS_BY_FILE = {
         "postgres_coordination_child_checks",
         "postgres_coordination_concurrent_admission_child",
     ),
-    "rust/src/task_supervisor.rs": ("postgres_maintenance_child_checks",),
+    "rust/src/task_supervisor.rs": (
+        "postgres_maintenance_child_checks",
+        "postgres_leader_renewal_child_checks",
+    ),
     "rust/tests/postgres_migrations.rs": (
         "postgres_migrations_case_worker",
         "postgres_migrations_case_cleanup",
@@ -318,6 +326,10 @@ def test_postgres_gates_and_ci_helpers_are_explicit() -> None:
     _assert_ignored_invocation(
         commands,
         "task_supervisor::postgres_maintenance_tests::postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env",
+    )
+    _assert_ignored_invocation(
+        commands,
+        "task_supervisor::postgres_leader_renewal_tests::postgres_leader_renewal_fixture_uses_a_disposable_schema_and_unique_url_env",
     )
     _assert_ignored_invocation(
         commands,

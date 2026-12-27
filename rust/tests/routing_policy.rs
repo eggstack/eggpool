@@ -935,7 +935,7 @@ async fn capacity_policy_migration_upgrades_a_populated_v77_database() {
         .expect("the capacity migration applies");
     assert_eq!(
         state.applied_this_run,
-        vec![78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90]
+        vec![78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91]
     );
     let preserved = database
         .call(|connection| {

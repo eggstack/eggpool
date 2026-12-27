@@ -7,10 +7,12 @@
 
 pub mod contract;
 pub mod delivery;
+pub(crate) mod drain;
 pub(crate) mod funding_source;
 pub mod ledger;
 pub mod payments;
 pub mod settlement;
+pub mod summary;
 pub mod tariff;
 
 use thiserror::Error;
@@ -29,6 +31,10 @@ pub enum BillingError {
     AmountOverflow,
     #[error("billing delivery client could not be constructed from validated configuration")]
     DeliveryClientConfiguration,
+    #[error("billing delivery drain failed because a delivery worker did not complete")]
+    DeliveryDrainWorkerFailed,
+    #[error("billing delivery result recording exceeded the duty deadline")]
+    DeliveryRecordDeadline,
     #[error("billing settlement export serialization failed")]
     ExportSerialization,
     #[error("billing settlement export time range is invalid")]

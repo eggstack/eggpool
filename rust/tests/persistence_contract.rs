@@ -2252,6 +2252,12 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
             );
             append_operation_specs(
                 &mut specs,
+                "billing_diagnostic.",
+                eggpool::db::domains::billing_diagnostic::BillingDiagnosticOperation::ALL,
+                eggpool::db::domains::billing_diagnostic::billing_diagnostic_operation_spec,
+            );
+            append_operation_specs(
+                &mut specs,
                 "personal_upstream.",
                 eggpool::db::domains::personal_upstream::PersonalUpstreamOperation::ALL,
                 eggpool::db::domains::personal_upstream::personal_upstream_operation_spec,
@@ -2292,9 +2298,9 @@ async fn run_case<F: ContractFixture>(fixture: &F, case: ContractCase) -> Result
                 eggpool::db::domains::admission::AdmissionOperation::ALL,
                 eggpool::db::domains::admission::admission_operation_spec,
             );
-            if specs.len() - m004_start != 102 {
+            if specs.len() - m004_start != 113 {
                 return Err(format!(
-                    "M004 operation catalog had {} operations; expected 102",
+                    "M004 operation catalog had {} operations; expected 113",
                     specs.len() - m004_start
                 ));
             }

@@ -512,9 +512,7 @@ pub(super) async fn status_api(State(state): State<AppState>) -> Response {
         .acquire()
         .await
         .is_ok_and(|lease| lease.generation().config().billing.is_deliverable());
-    let counts = crate::billing::delivery::delivery_counts(&state.database)
-        .await
-        .ok();
+    let counts = crate::billing::summary::status_billing_counts(&state.database).await;
     match serde_json::to_value(&snapshot) {
         Ok(mut value) => {
             if let Some(object) = value.as_object_mut() {
@@ -523,7 +521,7 @@ pub(super) async fn status_api(State(state): State<AppState>) -> Response {
                     json!({
                         "configured": configured,
                         "pending": counts.map(|counts| counts.0),
-                        "failed": counts.map(|counts| counts.2),
+                        "failed": counts.map(|counts| counts.1),
                     }),
                 );
             }

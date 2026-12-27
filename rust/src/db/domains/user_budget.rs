@@ -33,6 +33,7 @@ pub enum UserBudgetOperation {
     SetRule,
     RemoveRule,
     Rules,
+    AdminRules,
     Usage,
     CurrentAllowance,
     AdminUsageByWindow,
@@ -52,6 +53,7 @@ impl UserBudgetOperation {
         Self::SetRule,
         Self::RemoveRule,
         Self::Rules,
+        Self::AdminRules,
         Self::Usage,
         Self::CurrentAllowance,
         Self::AdminUsageByWindow,
@@ -95,6 +97,11 @@ pub const fn user_budget_operation_spec(operation: UserBudgetOperation) -> Opera
         },
         Rules => OperationSpec {
             name: "user_budget.rules",
+            kind: OperationKind::Read,
+            concurrency: ConcurrencyRequirement::SnapshotRead,
+        },
+        AdminRules => OperationSpec {
+            name: "user_budget.admin_rules",
             kind: OperationKind::Read,
             concurrency: ConcurrencyRequirement::SnapshotRead,
         },
@@ -441,6 +448,57 @@ impl UserBudgetService {
                         })
                     })?
                     .collect()
+            })
+            .await
+            .map_err(UserBudgetError::Database)
+    }
+
+    /// Every budget rule for the bounded admin roster in one query.
+    pub async fn admin_rules(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<UserBudgetRule>>, UserBudgetError> {
+        self.database
+            .sql_snapshot_by_name("user_budget.admin_rules", |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT user_id, id, model_id, \"window\", max_requests, max_tokens,
+                            max_microdollars, max_concurrent, enforcement, source, version
+                     FROM user_budget_rules
+                     WHERE user_id IN (
+                         SELECT id FROM users ORDER BY LOWER(username), id LIMIT 500
+                     )
+                     ORDER BY user_id, model_id IS NOT NULL, model_id, \"window\"",
+                )?;
+                let rows = statement
+                    .query_map(sql::params![], |row| {
+                        let user_id: String = row.get(0)?;
+                        let window: String = row.get(3)?;
+                        let enforcement: String = row.get(8)?;
+                        let source: String = row.get(9)?;
+                        Ok((
+                            user_id,
+                            UserBudgetRule {
+                                id: row.get(1)?,
+                                model_id: row.get(2)?,
+                                window: parse_window(&window),
+                                max_requests: row.get(4)?,
+                                max_tokens: row.get(5)?,
+                                max_microdollars: row.get(6)?,
+                                max_concurrent: row.get(7)?,
+                                enforcement: BudgetEnforcement::parse(&enforcement)
+                                    .unwrap_or(BudgetEnforcement::Estimated),
+                                source: BudgetRuleSource::parse(&source)
+                                    .unwrap_or(BudgetRuleSource::Adhoc),
+                                version: row.get(10)?,
+                            },
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut grouped: std::collections::BTreeMap<String, Vec<UserBudgetRule>> =
+                    std::collections::BTreeMap::new();
+                for (user_id, rule) in rows {
+                    grouped.entry(user_id).or_default().push(rule);
+                }
+                Ok(grouped)
             })
             .await
             .map_err(UserBudgetError::Database)

@@ -409,7 +409,7 @@ checked entry points enforce `OperationSpec` declarations for calls routed
 through them, not every SQL closure. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
-Migrations (`rust/assets/db/migrations/`, currently v1–v90 with
+Migrations (`rust/assets/db/migrations/`, currently v1–v91 with
 `checksums.json`) are embedded and immutable; commit or ownership ambiguity
 fails closed; startup reconciliation repairs only covered states.
 Repositories accept no unbounded diagnostic content and never store

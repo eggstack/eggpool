@@ -1,6 +1,6 @@
 # Public Production Roadmap
 
-Status: closed
+Status: active
 
 Long-term references:
 
@@ -56,7 +56,12 @@ installations. It owns:
   qualification on SQLite (regression), PostgreSQL, and multi-instance topology;
 - repository-side qualification and closure of the security-hardening, payment-
   boundary, and presentation milestones that were implemented but not yet closed,
-  without pretending upstream-blocked decisions are resolved.
+  without pretending upstream-blocked decisions are resolved;
+- capacity remediation from the current-HEAD audit: shared admission and
+  authentication lock scope, bounded concurrent settlement/top-up delivery
+  drain, bounded global-task leader failover, bounded operator and billing
+  summary reads, financial write-path lock consolidation, and current-HEAD
+  cross-surface capacity qualification (M032–M038).
 
 It consumes, and does not own:
 
@@ -175,6 +180,18 @@ or a new public route, public figure, or disclosure.
 - No rewrite of provider transport, wire codecs, routing selection policy, or
   public presentation design, except the explicit corrective/closure milestones
   already scoped to existing plans.
+- No new cap kind, queue, admission refusal, schema column, configuration leaf,
+  or routing score in the closed `routing-policy-capacity` M003 vocabulary; no
+  semaphore in `providers/client_pool.rs`; no reuse of
+  `routing.inflight_penalty` as a cap or queue.
+- No public provider fan-in, admission default, runtime flavour, or transport
+  ceiling change and no capacity claim without fresh representative-hardware
+  evidence and a separate accepted ADR under ADR-0039/ADR-0040.
+- Diagnostic read models are never authority and never repair state; strict
+  monetary and authorization state stays transactional and is never lease-cached.
+- The new cross-surface qualification mode preserves the existing 51-cell
+  `--run-matrix` contract, historical M009/M020 evidence, and the untouched
+  `scripts/qualification_sbc.py` physical-SBC runner.
 
 ## 4. Current state
 
@@ -250,6 +267,53 @@ Repository baseline for the evidence below is `6f0b158c`.
   `public-deployment` M062, `dashboard` M016, and `on-prem-user-access`
   M025 are implemented but not closed.
 
+### Capacity audit reopening (baseline `a04f3576d75cfb50c44aa8f5e5e6dcfadf8a5979`)
+
+A repository capacity audit at baseline `a04f3576` found that EggPool is not
+currently qualified as a high-capacity/high-concurrency public inference router,
+while its request-convergence and correctness invariants held under the
+existing concurrency tests. The audit did not change closed M001–M031 history;
+it registers capacity remediation M032–M038 and reopens this roadmap.
+
+- **Declared posture and defaults.** `rust/src/deployment.rs` requires a
+  physical provider fan-in of at least 64, enabled-provider pool timeout at most
+  10 s, and at least one positive admission rate; `declared_capacity_scenario`
+  is illustrative, not a measurement. Public defaults remain 120 req/min per
+  principal and 180,000/min global, raw body 512 MiB/process and 64 MiB/principal,
+  database pool 8 (range 1–64), provider `max_connections` 32 (range 1–1024),
+  pool timeout 30 s, request body 10 MiB, billing timeout 10 s, settlement batch
+  32 (max 128), top-up batch 16, delivery/top-up deadline 60 s, billing task
+  interval 15 s, leader lease TTL 300 s with 60 s renewal, and node lease 30 s
+  with 10 s renewal.
+- **Historical evidence is old and not current-HEAD.** On the representative
+  Linux host (Linux `6.8.0-149-generic`, x86_64, 16 logical CPUs, 16 GB,
+  PostgreSQL 16.16, loopback) with binary `5ca69721…`, M009 recorded SQLite
+  single all-200 at 99.853–314.181 rps; PostgreSQL single about 53–70 rps with
+  roughly 5 s pool waits and 500s at 1,024/paced; and multi-instance about
+  11.385–37.856 rps with 500/503 degradation, p99 up to 30,030.267 ms, and max
+  pool wait about 5,044 ms, while all audits passed and pending work converged
+  within about 2.027 s. M020's final binary paced 1,024-client run was all-200 at
+  410.361 rps, 1,025 clients produced `200:1024, none:1`, and leader failover took
+  299.862 s. No current-HEAD matrix exists at `a04f3576`.
+- **Audited bottlenecks owned by M032–M037.** `rust/src/db/domains/coordination.rs`
+  serializes shared fairness and raw-body work behind global advisory locks;
+  `rust/src/identity.rs` caps hash work at a fixed shared concurrency of 2 with
+  a 5 s permit wait and holds permits through blocking Argon2id work;
+  `rust/src/billing/delivery.rs`, `billing/payments.rs`, and the fenced
+  `billing_delivery` task drain settlement/top-up work sequentially and the
+  global-task leader TTL is 300 s; admin/billing reads in
+  `server/dashboard/admin.rs`, `server/dashboard/billing.rs`, and
+  `server/health.rs` contain N+1 or full-aggregate scans; and
+  `db/domains/billing_ledger.rs` / `billing_payments.rs` repeat account/settings/
+  bucket lock statements inside one transaction. Exact same-account money
+  serialization and the shared global bucket's own token-consumption
+  serialization remain legitimate limits.
+- **Current-HEAD surfaces unmeasured.** Admin/operator reads, authentication and
+  registration throttle/hash behavior, payment/top-up delivery and failover,
+  public site pages, and multi-instance soak have no current-HEAD representative
+  host evidence. M038 owns that non-shipping qualification; M032–M037 own only
+  the bounded production changes named in their plans.
+
 ## 5. Target architecture
 
 ```text
@@ -323,6 +387,8 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `routing-policy-capacity` M003 -> `public-production` M018.
 - `public-production` M019 has no hard dependency; it is a functional-only split from `public-production` M009.
 - `public-production` M020, M021, M022, and M023 have no hard dependency; they are correctives over closed milestones (M020 over M008/M006/M007, M021 over M006/M007, M022 over M004/M008/M015, and M023 over M006/M007/M013/M014/M018). `public-production` M023 resolves the coordination defect exposed by `public-production` M009 and its final evidence runs on the corrected binary.
+- `public-production` M032–M037 have no hard dependency beyond closed M001–M031 and the accepted ADRs; each is a bounded production change over existing owners.
+- `public-production` M032–M037 -> `public-production` M038 (hard): the current-HEAD cross-surface qualification measures the corrected implementation after all six production remediation milestones close.
 
 ### Interface dependencies
 
@@ -362,6 +428,22 @@ Repository baseline for the evidence below is `6f0b158c`.
   interface consumed by `public-production` M016 and the one synchronous
   database-clock UTC bound helper consumed by `public-production` M015; neither
   plan creates a second owner.
+- `public-production` M032 and M036 share one internal hashed keyed-lock and
+  narrow namespace-gate helper, with distinct fairness/raw-body and
+  authentication/throttle hash namespaces; both plans must keep the helper
+  private and preserve sorted/deduplicated lock ordering and live lease checks.
+- `public-production` M033, M034, and M035 share the existing task-supervisor and
+  fenced `billing_delivery` callback seam: M033 owns bounded concurrent duty
+  drain and prompt cancellation/lease-loss behavior, M034 owns the one leader
+  TTL/renewal authority and callback renewal/abort, and M035 adds a named
+  diagnostic refresh duty without changing delivery semantics. They must be
+  rebased if they land in a different order.
+- `public-production` M035 only reads ledger/balance-cache state after M037's
+  read-side remains unchanged; M037 has no dependency on M035 and can proceed
+  independently.
+- `public-production` M038 consumes the implemented and closed M032–M037 seams
+  read-only; any exposed correctness defect goes to a separate corrective plan,
+  not into the evidence milestone.
 
 ### Soft dependencies
 
@@ -374,6 +456,10 @@ Repository baseline for the evidence below is `6f0b158c`.
   ignored-test inventory are soft on `public-production` M015's v89 manifest
   and `public-production` M013's explicit PostgreSQL test gating; either order
   lands, and M016 records the head and counts it observes.
+- `public-production` M032 and M036 may proceed in parallel once the shared
+  keyed-lock/namespace-gate helper contract is fixed; M033, M034, and M035 may
+  proceed in parallel after rebasing on the task-callback seam; M037 is
+  independent; M038 is last.
 
 ### Operational dependencies
 
@@ -397,6 +483,13 @@ Repository baseline for the evidence below is `6f0b158c`.
 - `public-production` M012's implementation commits for its four milestones
   were present on the committed tree, and its closure followed the four closure
   records; closure did not precede a committed tree.
+- `public-production` M032–M037 tests run against SQLite and a disposable local
+  PostgreSQL service for shared/persistence/concurrency checks; no
+  representative host is required for their correctness tests.
+- `public-production` M038 requires representative Linux hardware and a real
+  PostgreSQL service. A developer/virtualized host, loopback-only SQLite run,
+  or functional-only smoke cannot close it; the live operator billing run remains
+  a separate external condition.
 
 ## 7. Milestones
 
@@ -1697,6 +1790,118 @@ Deferred work: any schema/index migration, runtime/transport-ceiling change,
 provider fan-in, shared capacity queue, capacity qualification rerun, or new
 HTTP status/route/protocol.
 
+### Milestone 32 — Shared admission coordination lock scope
+
+Class: infrastructure
+
+Objective: replace the single global PostgreSQL advisory locks for shared fairness and raw-body budget operations with sorted, deduplicated, hashed key/row-scoped locks plus a narrow namespace gate for new tracked-key capacity checks, while preserving exact buckets, retry-after, state-capacity refusal, raw-body ceilings/TTLs, live node-lease fencing, and fail-closed behavior.
+
+Dependencies: no hard dependency beyond closed M001–M031 and accepted ADRs; interface dependency on one shared internal keyed-lock/namespace helper with M036.
+
+Deliverable boundary: keyed-lock helper and scoped fairness/raw-body paths in `rust/src/db/domains/coordination.rs`; focused PostgreSQL/loopback contention, exact-limit, lease-loss, cancellation, and residual-lock tests; docs. No schema/migration, config leaf, cap kind, queue, refusal, runtime, transport ceiling, default, or capacity claim.
+
+User or operator value: unrelated admission principals and raw-body reservations no longer serialize behind one coordination lock, without changing any admission outcome or shared safety boundary.
+
+Exit conditions: independent-key progress is demonstrated under a held peer lock; same-key and global-bucket exactness remains; tracked-key capacity insertion is atomic under its narrow gate; lease loss/cancellation fails closed and releases locks; no schema/config/cap/queue/refusal/runtime/ceiling change; gates pass.
+
+Deferred work: current-HEAD representative contention measurement (M038); any capacity/ceiling decision (separate ADR).
+
+### Milestone 33 — Concurrent settlement and top-up delivery drain
+
+Class: infrastructure
+
+Objective: let the existing single fenced `billing_delivery` leader drain due settlement deliveries and top-up requests with bounded concurrency and multiple bounded due batches per tick, while preserving compare-and-set state/attempt transitions, idempotency keys, retry/backoff/max-attempt/age classification, terminal-failure auto-top-up disablement, response bounds, truthful task outcomes, no network I/O inside a database transaction, and reserved fairness shares for plan-period expiry and each delivery duty.
+
+Dependencies: no hard dependency beyond closed M001–M031 and accepted ADRs; interface dependency on the task-callback/cancellation seam with M034 and M035.
+
+Deliverable boundary: code-owned in-flight/max-batch/deadline bounds and bounded concurrent multi-batch drain in `rust/src/billing/delivery.rs`, `rust/src/billing/payments.rs`, `rust/src/db/domains/billing_delivery.rs`, and the existing supervisor callback; deterministic tests with no fixed sleeps; docs. No schema/migration, config leaf, second scheduler, queue, new delivery semantics, runtime/ceiling change, or capacity claim.
+
+User or operator value: settlement and top-up backlogs drain much faster inside the existing leader without duplicate delivery, lost idempotency, or starvation of period expiry.
+
+Exit conditions: bounded parallel batches preserve CAS/idempotency/backoff/auto-topup and result recording; duplicate IDs are not posted in one pass; no network call occurs inside a transaction; cancellation/lease loss stops cleanly; each duty keeps a bounded fairness share; truthful task failure remains; gates pass.
+
+Deferred work: representative failover/backlog measurement (M038); any delivery-policy change (out of scope).
+
+### Milestone 34 — Bounded global task leader failover
+
+Class: infrastructure
+
+Objective: make global-task leadership failover bounded by a short code-owned lease instead of minutes: one 60 s production TTL with renewal derived at TTL/3 (20 s), continuous renewal while a callback is active, callback abort and refusal of further writes on renewal loss, database-time expiry and fencing unchanged, and exactly one new leader after expiry.
+
+Dependencies: no hard dependency beyond closed M001–M031 and accepted ADRs; interface dependency on M033's callback cancellation behavior and M035's named callback duty seam.
+
+Deliverable boundary: one code-owned TTL/renewal authority in `rust/src/coordination/mod.rs` (removing the independent `TASK_LEADER_RENEW_INTERVAL_S`), supervisor callback renewal/abort and lease-loss tests in `rust/src/task_supervisor.rs` and PostgreSQL/multi-instance fixtures, and docs. No schema/migration, config leaf, second scheduler, runtime/ceiling, or task-semantics change.
+
+User or operator value: after a leader node fails, the next leader takes over within the bounded lease window instead of waiting about five minutes.
+
+Exit conditions: production uses the single code-owned 60 s TTL and 20 s renewal cadence; renewal continues during active callbacks; lease loss aborts work and refuses writes; short-TTL fixture takeover allows no duplicate callback; no schema/config/runtime/ceiling change; gates pass.
+
+Deferred work: representative failover timing measurement (M038); operator-tunable lease configuration (not added).
+
+### Milestone 35 — Bounded operator and billing summary reads
+
+Class: infrastructure
+
+Objective: replace per-row and full-aggregate operator/billing reads with bounded batched reads and one additive diagnostic read-model refresh duty owned by the existing fenced `billing_delivery` leader, so `/admin/users`, `/admin/plans`, `/admin/billing`, and `/api/status` use bounded query counts and report complete, stale, in-progress, or unknown facts truthfully (never fabricating zero).
+
+Dependencies: no hard dependency beyond closed M001–M031 and accepted ADRs; interface dependency on the M033/M034 task-callback duty seam; read-only compatibility with M037.
+
+Deliverable boundary: typed batched admin user/plan reads; one additive paired SQLite/PostgreSQL migration after the baseline head (v90 SQLite / v91 PostgreSQL) creating only diagnostic summary/progress/finding storage with manifest/checksums/generated PostgreSQL artifacts; resumable bounded keyset refresh duty in the existing fenced callback; request-path reads from the diagnostic store; exact existing routes/fields (nullable unavailable counts in `/api/status`); non-authoritative read model that never repairs state; tests and docs. No existing ledger/settlement/delivery table change, config leaf, money-policy change, or new route/field.
+
+User or operator value: operator pages and status scale with bounded work independent of user/plan/history size, with explicit freshness/unknown labels instead of misleading zeros or slow scans.
+
+Exit conditions: admin user/plan pages issue constant bounded queries independent of row count; status/billing reads use the diagnostic summary and preserve exact response fields with null unavailable/stale values; migration/parity/checksum/read-compatibility/portability/idempotence guards pass; refresh duty is bounded, resumable, fenced, and stale-aware; request paths do no full scans and never repair; gates pass.
+
+Deferred work: representative large-fixture measurement (M038); any authoritative billing redesign or background queue (out of scope).
+
+### Milestone 36 — Shared authentication throttle and hash worker concurrency
+
+Class: infrastructure
+
+Objective: replace global PostgreSQL advisory locks for login, registration/invitation, and personal-token throttles with sorted, deduplicated, hashed key-scoped locks plus a narrow namespace capacity gate, and replace the fixed shared hash concurrency of 2 with one code-owned CPU-derived bounded Argon2 worker budget and semaphore, preserving exact throttle limits/windows/verdicts/status/Retry-After, CSRF/cookies, enumeration resistance, exact Argon2id parameters and dummy hash, and current-thread responsiveness.
+
+Dependencies: no hard dependency beyond closed M001–M031 and accepted ADRs; interface dependency on M032's shared internal keyed-lock/namespace helper with a distinct authentication/throttle hash namespace.
+
+Deliverable boundary: scoped shared throttle paths in `rust/src/db/domains/coordination.rs` and `rust/src/server/registration.rs` (and callers); one code-owned CPU-derived bounded worker budget in `rust/src/identity.rs` with floor preserving at least two workers when available, documented hard ceiling, bounded wait/refusal, and permit lifetime through blocking work/cancellation; focused concurrency/timing/enumeration/current-thread tests; docs. No schema/migration, config leaf, weaker Argon2 parameters, new auth route/verdict, queue, or runtime/ceiling change.
+
+User or operator value: concurrent sign-in and registration work for unrelated accounts no longer serializes behind global locks, while hash CPU/memory stays bounded and unknown-user timing remains enumeration-resistant.
+
+Exit conditions: unrelated throttle keys progress while same-key behavior remains exact; capacity gate preserves tracked-key bounds; bounded worker budget contains memory/CPU and fails closed with no stuck current-thread; Argon2 parameters/dummy hash and all auth/CSRF/status outcomes unchanged; no schema/config/auth weakening; gates pass.
+
+Deferred work: representative auth burst measurement (M038); operator tuning of hash concurrency (not added).
+
+### Milestone 37 — Financial write-path lock consolidation
+
+Class: infrastructure
+
+Objective: introduce an explicit internal locked-account guard/token discipline so each top-level money transaction locks its account row once and guarded helpers avoid repeated redundant `lock_account`, settings, and balance-cache row-lock statements, while preserving same-account serialization, canonical lock ordering, multi-account deterministic order, and every ledger/idempotency/shortfall/hold/expiry/CAS/auto-topup/payment-replay/balance-cache invariant.
+
+Dependencies: no hard dependency beyond closed M001–M031 and accepted ADRs; independent of M032–M036; M035 only reads the unchanged read side.
+
+Deliverable boundary: private locked-account guard/token discipline and conversion of top-level transactions/helpers in `rust/src/db/domains/billing_ledger.rs` and `billing_payments.rs`; standalone wrappers for existing test/other callers; lock-count/source-guard tests; docs. No schema/migration, config leaf, money policy, isolation-level change, or removal of same-account serialization.
+
+User or operator value: financial write transactions do fewer redundant lock statements under same-account contention without weakening atomicity or changing any monetary outcome.
+
+Exit conditions: each top-level money transaction locks the account once with canonical ordering; guarded helpers never repeat the lock; standalone wrappers remain correct; all financial replay/shortfall/hold/expiry/auto-topup/cache/trigger tests and new lock-count guards pass; no schema/config/policy/isolation change; gates pass.
+
+Deferred work: representative financial-contention measurement (M038); any schema or policy change (out of scope).
+
+### Milestone 38 — Current-HEAD cross-surface capacity qualification
+
+Class: infrastructure
+
+Objective: after M032–M037 close, extend only the non-shipping qualification runner with an additive clearly labelled capacity-audit mode and run the current final HEAD on representative Linux hardware with a real PostgreSQL service through the existing 51-cell matrix and cross-surface scenarios (admission coordination, delivery/top-up drain and failover, operator/billing reads, public site, authentication, financial writes, cancellation/outage/soak), retaining sanitized evidence and correctness audits without changing production behavior or claiming an unmeasured capacity envelope.
+
+Dependencies: hard on M032–M037 closed; operational on representative Linux hardware and a real PostgreSQL service.
+
+Deliverable boundary: additive `--capacity-audit` mode/report schema/sanitizer/tests in `scripts/qualification_public_scale.py` and `tests/tooling/`; cross-surface fixtures/scenarios/audits; retained reports and evidence index under `artifacts/qualification/public-production-m038/`; operator docs; closure record only after execution. Preserves the existing 51-cell `--run-matrix` contract, `--functional-only`, `--m008-reproduction`, historical M009/M020 evidence, and untouched `scripts/qualification_sbc.py`. No production code/schema/migration/config/runtime/ceiling/provider/cap/queue/refusal/route/protocol/public-figure/settlement-policy change.
+
+User or operator value: operators get current-HEAD measured limits and correctness facts across the public service rather than relying on old-binary evidence or inferred defaults.
+
+Exit conditions: M032–M037 are closed; representative current-HEAD matrix and capacity-audit reports are retained and sanitized; every scenario has correctness-audit outcomes and explicit unmeasured surfaces; existing mode/51-cell/historical contracts and tooling tests pass; full gates pass; docs state measured binding limits and no broader capacity guarantee; any needed production/ceiling change is stopped for a separate accepted ADR.
+
+Deferred work: any runtime, transport-ceiling, provider-fan-in, admission/rate/default, cap/queue/refusal, schema, provider, or policy change (separate accepted decision); production defect fixes found during qualification (bounded corrective plan).
+
 ## 8. Cross-cutting requirements
 
 - **Storage and migration:** SQLite v1-v87 migrations remain immutable and
@@ -1738,6 +1943,48 @@ HTTP status/route/protocol.
   overlap), task leader behavior, config/secret replication duty, personal-
   upstream limitation, and capacity evidence boundaries. Architecture deep
   dives change with code.
+- **Capacity remediation boundary:** no new cap kind, queue, admission refusal,
+  schema column, configuration leaf, routing score, or shared queue is added to
+  the closed `routing-policy-capacity` M003 vocabulary; no semaphore is added to
+  `providers/client_pool.rs`, and `routing.inflight_penalty` is never reused as
+  a cap or queue. No provider fan-in, admission default, runtime flavour, or
+  transport ceiling changes, and no capacity claim is made without fresh
+  representative-hardware evidence and a separate accepted ADR under
+  ADR-0039/ADR-0040.
+- **Shared coordination lock scope:** keyed locks hash subject identifiers,
+  remain sorted/deduplicated with reverse unlock, verify live node leases, fail
+  closed, and use narrow namespace gates only for new tracked-key capacity
+  checks. Exact global buckets retain their own serialization point; no raw
+  account/address value appears in lock names.
+- **Diagnostic read model and schema:** only M035 adds a schema change, one
+  additive paired SQLite/PostgreSQL diagnostic migration after baseline v90/v91,
+  with manifest/checksums/generated PostgreSQL artifacts/parity and read
+  compatibility. Request paths issue bounded queries and no full scans; the
+  read model is never authority, never repairs state, exposes explicit
+  freshness/stale/in-progress/unknown facts, and never turns unknown into zero.
+  `/api/status` keeps its exact fields with nullable unavailable counts.
+- **Background duties:** one fenced leader owns each global task. M033 bounds
+  concurrency inside the existing `billing_delivery` callback without a new
+  scheduler or network-in-transaction; M034 makes the one leader TTL/renewal
+  authority short and renews/aborts on lease loss; M035 reserves fairness for
+  expiry/refresh/other duties. Strict monetary and authorization state is never
+  lease-cached.
+- **Auth and financial correctness:** M036 preserves exact throttle
+  limits/windows/verdicts/status/Retry-After, CSRF/cookies, enumeration
+  resistance, current-thread responsiveness, and exact Argon2id parameters and
+  dummy hash while bounding worker CPU/memory; no authentication weakening or
+  configuration leaf is added. M037 preserves same-account serialization,
+  canonical multi-account lock order, ledger/idempotency/shortfall/hold/expiry/
+  CAS/auto-topup/replay/cache invariants, and all money policy; no isolation or
+  schema change.
+- **Qualification evidence:** M038's additive mode preserves the existing
+  51-cell `--run-matrix` contract, existing modes/default outputs, historical
+  M009/M020 evidence, and untouched `scripts/qualification_sbc.py`. Reports are
+  sanitized, bounded, machine-readable, fail closed on sanitization/validation
+  failure, record correctness audits and explicit unmeasured surfaces, and set
+  `qualification_evidence: true` only on representative Linux hardware with a
+  real PostgreSQL service; functional-only/developer runs stay false and never
+  support a capacity claim.
 
 ## 9. Verification strategy
 
@@ -1772,6 +2019,20 @@ HTTP status/route/protocol.
   locked release build and `cargo deny` when dependencies change, ruff,
   pyright, pytest tooling suite, release-doc validator where docs change, and
   `git diff --check`.
+- **Capacity-remediation verification:** M032/M036 add held-peer-lock tests that
+  prove unrelated keys progress while same-key exact limits, tracked-key
+  capacity, lease loss, cancellation, and residual-lock cleanup hold with
+  bounded timeouts and no fixed sleeps; M033/M034/M035 add bounded concurrent
+  drain/CAS/idempotency/duplicate-leader tests synchronized on observed lease
+  state, failover within the 60 s TTL bound, bounded query-count/freshness/
+  unknown-read tests, and paired migration manifest/checksum/parity/read-
+  compatibility/portability/idempotence guards; M037 adds transaction lock-count/
+  source guards plus financial replay/shortfall/hold/expiry/auto-topup/cache/
+  trigger and multi-session PostgreSQL tests. M038 adds runner mode/schema/
+  sanitizer/representative-classification/correctness-gate tests, preserves the
+  existing 51-cell/mode contract tests, and only closes on representative-host
+  matrix plus capacity-audit reports whose correctness audits pass and whose
+  unmeasured surfaces remain explicit; functional-only runs never qualify.
 
 ## 10. Risks and decision points
 
@@ -1837,6 +2098,46 @@ HTTP status/route/protocol.
   representative-hardware requirement.
 - **Payment external condition.** The live operator billing run remains external
   to the repository; tests and procedures reduce risk but cannot substitute.
+- **Exact global bucket remains a serialization point.** M032 narrows unrelated
+  lock coupling but cannot remove serialization of an exact deployment-wide
+  global admission bucket. Do not add a queue, new cap kind, routing score, or
+  semaphore to hide that limit; any policy change needs a separate decision.
+- **Delivery is at-least-once with idempotency, not exactly once.** M033's
+  concurrent drain can duplicate a network delivery attempt under lease/failure
+  ambiguity; CAS state/attempt gates and idempotency keys must keep ledger/state
+  effects single. Tests must assert no duplicate accounting effect, not claim
+  exactly-once transport.
+- **Shorter leader TTL increases renewal writes and overlap risk.** M034 must
+  keep one renewal authority, renew during active callbacks, and abort on lease
+  loss; a paused ex-leader can overlap within expiry, so database-time expiry,
+  fencing epochs, and lease-loss checks remain mandatory. Monetary/auth state
+  never becomes lease-cached.
+- **Diagnostic read-model freshness and migration risk.** M035's summary can be
+  stale, in progress, or unavailable during refresh/failure; it must say so and
+  return null/unavailable rather than zero, must never repair or decide money,
+  and its additive migration must obey immutable SQLite history, generated
+  PostgreSQL artifacts, manifest/checksum/parity guards, and rollback-safe
+  unused-state behavior.
+- **Hash worker budget and current-thread responsiveness.** M036's CPU-derived
+  bounded worker budget controls Argon2 memory/CPU but can refuse or wait under
+  saturation; permits must span blocking work/cancellation without stalling the
+  current-thread runtime, and Argon2 parameters/dummy-hash/enumeration behavior
+  must not be weakened or hidden behind a config leaf.
+- **Financial lock consolidation is correctness-sensitive.** M037 removes only
+  redundant lock statements inside an already locked transaction; it must not
+  weaken same-account serialization, canonical lock ordering, standalone
+  wrappers, or any ledger/payment invariant. A lock-count or ordering failure
+  stops the change rather than waiving the guard.
+- **Current-HEAD qualification needs real hardware.** M038 cannot close on a
+  developer/virtualized host, functional-only smoke, old M009/M020 binary, or
+  local SQLite evidence. Representative Linux hardware and a real PostgreSQL
+  service must execute the final binary; any suggested runtime/ceiling/default/
+  cap/policy change stops for a separate accepted ADR, and historical evidence
+  stays immutable.
+- **Callback/helper rebase interfaces.** M032/M036 share one private helper and
+  M033/M034/M035 share one supervisor callback seam; parallel work must not
+  create duplicate lock/TTL/duty authorities or diverge from the named interface
+  contracts. Rebase and keep one owner per contract.
 
 ## 11. Completion definition
 
@@ -1869,6 +2170,20 @@ This roadmap closes only when:
 - all default/no-default checks, strict Clippy, serial tests, tooling guards,
   dependency policy, release-doc validation where applicable, and closure
   records are complete.
+
+Capacity remediation completion addition: this roadmap also closes only when
+M032–M037 are implemented and closed with closure records; M038 is implemented
+and closed only after representative Linux hardware and a real PostgreSQL
+service execute the final-HEAD 51-cell matrix and cross-surface capacity-audit
+scenarios with sanitized reports, passing correctness audits, and explicit
+unmeasured surfaces; all focused, default/no-default, tooling, and release-doc
+gates pass; no unmeasured capacity guarantee is published; and no runtime,
+transport-ceiling, provider-fan-in, admission/rate/default, cap/queue/refusal,
+route, protocol, money-policy, or schema/configuration change lands beyond
+M035's additive paired diagnostic migration. M001–M031 closed history,
+M009/M020 evidence, closure records, accepted ADRs, and
+`scripts/qualification_sbc.py` remain unchanged; the live operator billing run
+remains a separate external condition.
 
 ## 12. Milestone status
 
@@ -1905,6 +2220,17 @@ This roadmap closes only when:
 | public-production M029 — coordinator cancellation, billing ledger, and public-surface corrective (cycle 3) | closed | [029](implementation/public-production/029-coordinator-cancellation-billing-ledger-and-public-surface-corrective.md) | [029](closure/public-production/029-status.md) | hard M028; corrective over M015/M018–M028 coordinator publication/finalization, billing ledger, public statistics/directory, and ingress-auth surfaces |
 | public-production M030 — streaming handoff, public surface, freshness, and embedded serve corrective (cycle 4) | closed | [030](implementation/public-production/030-streaming-handoff-public-surface-freshness-and-embedded-serve-corrective.md) | [030](closure/public-production/030-status.md) | hard M029; corrective over M015/M018–M029 coordinator publication/finalization, public model page/comparison validators, web-auth ingress, catalog freshness, Markdown, and embedded serve surfaces |
 | public-production M031 — stream usage, comparison validator, conditional ETag, and member billing role corrective (cycle 5) | closed | [031](implementation/public-production/031-stream-usage-comparison-validator-conditional-etag-and-member-billing-role-corrective.md) | [031](closure/public-production/031-status.md) | hard M030; corrective over M015/M018–M030 streaming usage/finalization, public comparison validator, authenticated integration profile, and member billing surfaces |
+| public-production M032 — shared admission coordination lock scope | closed | [032](implementation/public-production/032-shared-admission-coordination-lock-scope.md) | [032](closure/public-production/032-status.md) | — |
+| public-production M033 — concurrent settlement and top-up delivery drain | closed | [033](implementation/public-production/033-concurrent-settlement-and-top-up-delivery-drain.md) | [033](closure/public-production/033-status.md) | — |
+| public-production M034 — bounded global task leader failover | closed | [034](implementation/public-production/034-bounded-global-task-leader-failover.md) | [034](closure/public-production/034-status.md) | — |
+| public-production M035 — bounded operator and billing summary reads | closed | [035](implementation/public-production/035-bounded-operator-and-billing-summary-reads.md) | [035](closure/public-production/035-status.md) | — |
+| public-production M036 — shared authentication throttle and hash worker concurrency | closed | [036](implementation/public-production/036-shared-authentication-throttle-and-hash-worker-concurrency.md) | [036](closure/public-production/036-status.md) | — |
+| public-production M037 — financial write-path lock consolidation | closed | [037](implementation/public-production/037-financial-write-path-lock-consolidation.md) | [037](closure/public-production/037-status.md) | — |
+| public-production M038 — current-HEAD cross-surface capacity qualification | blocked | [038](implementation/public-production/038-current-head-cross-surface-capacity-qualification.md) | — | hard: public-production M032–M037; operational: representative Linux hardware and a real PostgreSQL service |
+
+Capacity remediation M032–M037 closure note (baseline `a04f3576d75cfb50c44aa8f5e5e6dcfadf8a5979`): `public-production` M032–M037 are implemented and closed through `plans/closure/public-production/032-status.md` through `plans/closure/public-production/037-status.md`. M032 scopes shared fairness and raw-body coordination to hashed namespace keys with narrow new-principal gates; M033 replaces sequential delivery with bounded concurrent multi-batch drain and named per-duty shares; M034 sets one code-owned 60-second leader TTL with TTL/3 renewal and abort-on-lease-loss; M035 removes admin N+1 reads, adds one additive paired diagnostic migration (SQLite v91 / PostgreSQL v92) and a bounded fenced summary refresh with explicit unknown/stale/in-progress states; M036 scopes shared authentication throttle locks and derives one CPU-bounded Argon2 worker budget; and M037 consolidates financial write-path locking behind one transaction-scoped locked-account guard while preserving strict same-account serialization. `public-production` M038 remains blocked on representative Linux hardware and a real PostgreSQL service; no representative capacity claim, runtime/transport-ceiling change, cap/queue/refusal change, or accepted-ADR change landed.
+
+Capacity remediation reopening note (baseline `a04f3576d75cfb50c44aa8f5e5e6dcfadf8a5979`): the capacity audit found that the current implementation is not yet qualified as a high-concurrency public inference router and registered seven bounded implementation plans under `plans/implementation/public-production/`. M032–M037 are ready production-remediation plans over existing owners; M038 is the non-shipping current-HEAD cross-surface qualification and remains blocked until M032–M037 close and representative Linux hardware plus a real PostgreSQL service execute the final-HEAD matrix and capacity-audit scenarios. M001–M031 milestone bodies, closure notes, closure records, and historical M009/M020 evidence remain immutable. No runtime, transport-ceiling, provider-fan-in, admission/rate default, cap/queue/refusal, route, protocol, schema, migration, configuration leaf, accepted ADR, or capacity claim is created by this registration; M035 alone plans one additive paired diagnostic migration at implementation time, M038 preserves the existing 51-cell and historical qualification contracts, and `scripts/qualification_sbc.py` remains untouched.
 
 Milestone 013–016 closure note (2026-12-17, baseline `6c6913b8`): M013–M016 are implemented and closed through `plans/closure/public-production/013-status.md` through `plans/closure/public-production/016-status.md`. M013 supplies the shared PostgreSQL validation owner and database UTC helper; M014 closes the leadership, upstream-boundary, and convergence corrective while M008 remains conditionally closed and M009 remains blocked; M015 closes the financial atomicity/replay/hold-expiry corrective and advances the schema head to v89; and M016 closes the persistence-boundary, ignored-count, architecture, and changelog corrective while observing v89. M017 remains blocked after `routing-policy-capacity` M003 closed through `plans/closure/routing-policy-capacity/003-status.md`: the closed M003 cap interface is process-owned and differs from M017's planned shared PostgreSQL permit, node-lease fence, expiry, and cleanup contract, so M017's stop condition applies pending a revised plan or a separate shared-capacity decision.
 

@@ -29,8 +29,138 @@ use crate::{
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TASK_NAME_BYTES: usize = 128;
-/// Renewal cadence while a deployment-wide task callback is running.
-const TASK_LEADER_RENEW_INTERVAL_S: u64 = 60;
+
+/// Total code-owned wall-clock allocation for the billing delivery tick.
+///
+/// The duties run as named sequential phases inside the single fenced
+/// callback. Each phase owns a bounded share, so one duty's backlog cannot
+/// starve the others and no second scheduler is introduced.
+pub(crate) const BILLING_CALLBACK_DUTY_BUDGET: Duration = Duration::from_secs(60);
+const BILLING_PERIOD_EXPIRY_SHARE: Duration = Duration::from_secs(5);
+const BILLING_SETTLEMENT_DELIVERY_SHARE: Duration = Duration::from_secs(25);
+const BILLING_TOPUP_DELIVERY_SHARE: Duration = Duration::from_secs(20);
+const BILLING_DIAGNOSTIC_SUMMARY_SHARE: Duration = Duration::from_secs(10);
+
+const _: () = assert!(
+    BILLING_PERIOD_EXPIRY_SHARE.as_secs()
+        + BILLING_SETTLEMENT_DELIVERY_SHARE.as_secs()
+        + BILLING_TOPUP_DELIVERY_SHARE.as_secs()
+        + BILLING_DIAGNOSTIC_SUMMARY_SHARE.as_secs()
+        <= BILLING_CALLBACK_DUTY_BUDGET.as_secs()
+);
+
+/// Named phases of the single fenced billing delivery callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BillingDuty {
+    PeriodExpiry,
+    SettlementDelivery,
+    TopupDelivery,
+    DiagnosticSummary,
+}
+
+impl BillingDuty {
+    /// The bounded turn this duty receives inside one callback tick.
+    pub(crate) const fn share(self) -> Duration {
+        match self {
+            Self::PeriodExpiry => BILLING_PERIOD_EXPIRY_SHARE,
+            Self::SettlementDelivery => BILLING_SETTLEMENT_DELIVERY_SHARE,
+            Self::TopupDelivery => BILLING_TOPUP_DELIVERY_SHARE,
+            Self::DiagnosticSummary => BILLING_DIAGNOSTIC_SUMMARY_SHARE,
+        }
+    }
+}
+
+/// Per-duty deadline shares used by one billing delivery tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BillingDutyBudgets {
+    pub(crate) period_expiry: Duration,
+    pub(crate) settlement_delivery: Duration,
+    pub(crate) topup_delivery: Duration,
+    pub(crate) diagnostic_summary: Duration,
+}
+
+impl BillingDutyBudgets {
+    pub(crate) const PRODUCTION: Self = Self {
+        period_expiry: BillingDuty::PeriodExpiry.share(),
+        settlement_delivery: BillingDuty::SettlementDelivery.share(),
+        topup_delivery: BillingDuty::TopupDelivery.share(),
+        diagnostic_summary: BillingDuty::DiagnosticSummary.share(),
+    };
+}
+
+/// Execute the named billing duties sequentially under their bounded shares.
+///
+/// Returns whether any enabled duty failed. A slow or failing duty cannot
+/// prevent a later enabled duty from receiving its turn, and the leader fence
+/// around the callback still aborts the whole tick on lease loss or
+/// cancellation.
+async fn run_billing_delivery_duties(
+    database: &Database,
+    accounting: bool,
+    deliver_settlements: bool,
+    billing: Option<&crate::billing::delivery::BillingDeliveryClient>,
+    topup_payments: Option<&crate::config::PaymentsConfig>,
+    budgets: BillingDutyBudgets,
+) -> bool {
+    let mut failed = false;
+    if accounting {
+        // The bounded 256-row expiry batch is the duty's work share and the
+        // timeout keeps a stalled database call from consuming later duties.
+        let expiry = crate::billing::ledger::expire_due_periods(database, 256);
+        if tokio::time::timeout(budgets.period_expiry, expiry)
+            .await
+            .map_or(true, |result| result.is_err())
+        {
+            failed = true;
+        }
+    }
+    if deliver_settlements {
+        match billing {
+            Some(client) => {
+                let pass = crate::billing::delivery::run_pass_within(
+                    database,
+                    client,
+                    budgets.settlement_delivery,
+                );
+                let bound = budgets.settlement_delivery + crate::billing::drain::RECORD_DRAIN_GRACE;
+                if tokio::time::timeout(bound, pass)
+                    .await
+                    .map_or(true, |result| result.is_err())
+                {
+                    failed = true;
+                }
+            }
+            None => failed = true,
+        }
+    }
+    if let Some(payments) = topup_payments {
+        match crate::billing::payments::TopupDeliveryClient::new(payments) {
+            Ok(client) => {
+                let pass = crate::billing::payments::run_topup_pass_within(
+                    database,
+                    &client,
+                    budgets.topup_delivery,
+                );
+                let bound = budgets.topup_delivery + crate::billing::drain::RECORD_DRAIN_GRACE;
+                if tokio::time::timeout(bound, pass)
+                    .await
+                    .map_or(true, |result| result.is_err())
+                {
+                    failed = true;
+                }
+            }
+            Err(_) => failed = true,
+        }
+    }
+    let summary = crate::billing::summary::refresh_bounded(database, budgets.diagnostic_summary);
+    if tokio::time::timeout(budgets.diagnostic_summary, summary)
+        .await
+        .map_or(true, |result| result.is_err())
+    {
+        failed = true;
+    }
+    failed
+}
 
 /// Deployment-wide task kinds: at most one node may execute a tick.
 pub const GLOBAL_TASK_NAMES: [&str; 4] = [
@@ -685,41 +815,23 @@ impl TaskCallbackRegistry {
                         let accounting = config.billing.allowance_accounting;
                         let payments = config.payments.clone();
                         let deliver_settlements = paid && config.billing.is_deliverable();
-                        let mut failed = false;
-                        if accounting
-                            && crate::billing::ledger::expire_due_periods(&database, 256)
-                                .await
-                                .is_err()
+                        let billing = if deliver_settlements {
+                            lease.generation().billing_delivery_client()
+                        } else {
+                            None
+                        };
+                        let topup_payments =
+                            (accounting && payments.topup_configured()).then_some(&payments);
+                        if run_billing_delivery_duties(
+                            &database,
+                            accounting,
+                            deliver_settlements,
+                            billing,
+                            topup_payments,
+                            BillingDutyBudgets::PRODUCTION,
+                        )
+                        .await
                         {
-                            failed = true;
-                        }
-                        if deliver_settlements {
-                            match lease.generation().billing_delivery_client() {
-                                Some(billing) => {
-                                    if crate::billing::delivery::run_pass(&database, billing)
-                                        .await
-                                        .is_err()
-                                    {
-                                        failed = true;
-                                    }
-                                }
-                                None => failed = true,
-                            }
-                        }
-                        if accounting && payments.topup_configured() {
-                            match crate::billing::payments::TopupDeliveryClient::new(&payments) {
-                                Ok(client) => {
-                                    if crate::billing::payments::run_topup_pass(&database, &client)
-                                        .await
-                                        .is_err()
-                                    {
-                                        failed = true;
-                                    }
-                                }
-                                Err(_) => failed = true,
-                            }
-                        }
-                        if failed {
                             Err(TaskCallbackError::Failed)
                         } else {
                             Ok(())
@@ -2002,19 +2114,16 @@ async fn run_callback(
         let lease = lease.clone();
         let lease_lost = Arc::clone(&lease_lost);
         tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(TASK_LEADER_RENEW_INTERVAL_S));
-            interval.tick().await;
+            let cadence = lease.renewal_interval();
+            let ttl_seconds = lease.ttl_seconds();
+            let mut next = tokio::time::Instant::now() + cadence;
             loop {
-                interval.tick().await;
-                if lease
-                    .renew(crate::coordination::LEADER_LEASE_TTL_SECONDS)
-                    .await
-                    .is_err()
-                {
+                tokio::time::sleep_until(next).await;
+                if lease.renew(ttl_seconds).await.is_err() {
                     lease_lost.notify_one();
                     return;
                 }
+                next = tokio::time::Instant::now() + cadence;
             }
         })
     });
@@ -2365,6 +2474,55 @@ mod leader_fence_tests {
             .expect("leader-fence database closes");
     }
 
+    #[test]
+    fn leader_renewal_has_one_cadence_authority_and_aborts_on_every_exit() {
+        let source = include_str!("task_supervisor.rs");
+        assert!(
+            !source.contains(concat!("TASK_LEADER", "_RENEW_INTERVAL_S")),
+            "task supervisor must not keep a second leader-renewal cadence constant"
+        );
+        assert!(
+            source.contains("crate::coordination::LEADER_LEASE_TTL_SECONDS"),
+            "production acquisition must pass the coordination TTL authority"
+        );
+        let renewal_start = source
+            .find("let renewal = leader.as_ref().map(|lease| {")
+            .expect("leader renewal task construction exists");
+        let completion_start = source
+            .find("let completion = async {")
+            .expect("callback completion selection exists");
+        let cancel_task_start = source
+            .find("\nfn cancel_task(")
+            .expect("task cancellation helper exists");
+        assert!(renewal_start < completion_start && completion_start < cancel_task_start);
+        let renewal_section = &source[renewal_start..completion_start];
+        assert!(
+            renewal_section.contains("lease.renewal_interval()"),
+            "renewal task consumes the derived lease cadence"
+        );
+        assert!(
+            renewal_section.contains("lease.renew(ttl_seconds)"),
+            "renewal uses the lease's own code-owned TTL"
+        );
+        assert!(
+            renewal_section.contains("tokio::time::sleep_until(next)"),
+            "the first renewal runs on the derived cadence without a skipped interval"
+        );
+        assert!(
+            !renewal_section.contains("tokio::time::interval"),
+            "the renewal loop does not use an interval with its own first-tick semantics"
+        );
+        let completion_section = &source[completion_start..cancel_task_start];
+        assert!(
+            completion_section.contains("renewal.abort();"),
+            "every callback return path aborts renewal"
+        );
+        assert!(
+            completion_section.contains("let _ = renewal.await;"),
+            "every callback return path awaits renewal cancellation"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn post_callback_verification_cannot_undo_an_unfenced_effect() {
         let (_directory, database) = fenced_database().await;
@@ -2643,5 +2801,775 @@ mod postgres_maintenance_tests {
             stdout.contains("postgres_maintenance_child_checks"),
             "{stdout}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod postgres_leader_renewal_tests {
+    use super::*;
+    use crate::coordination::SharedCoordination;
+    use crate::db::sql;
+    use crate::db::{DatabaseConfig, MigrationRunner};
+    use std::{env, process::Command, sync::atomic::AtomicUsize};
+    use tokio::sync::mpsc;
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(1);
+
+    const ACTIVE_CALLBACK_TTL_SECONDS: f64 = 1.2;
+    const CLEANUP_CALLBACK_TTL_SECONDS: f64 = 0.9;
+
+    struct CallbackDropFlag(Arc<AtomicBool>);
+
+    impl Drop for CallbackDropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CleanupCallbackMode {
+        Normal,
+        Error,
+        Panic,
+        Timeout,
+        Cancel,
+    }
+
+    fn tls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS protocol versions are supported")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_postgres_rustls::MakeRustlsConnect::new(tls)
+    }
+
+    fn url_for_schema(base_url: &str, schema: &str) -> String {
+        let (base, query) = base_url.split_once('?').unwrap_or((base_url, ""));
+        let mut parameters = query
+            .split('&')
+            .filter(|parameter| {
+                !parameter.is_empty() && !parameter.to_ascii_lowercase().starts_with("options=")
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        parameters.push(format!("options=-c%20search_path%3D{schema}%2Cpublic"));
+        format!("{base}?{}", parameters.join("&"))
+    }
+
+    async fn leader_row(database: &Database, task_kind: &str) -> (String, i64, f64, f64) {
+        let task_kind = task_kind.to_owned();
+        database
+            .sql_call(move |connection| {
+                connection.query_row(
+                    "SELECT holder_id, fencing_epoch, expires_at, updated_at FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = ?1",
+                    sql::params![task_kind],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+            })
+            .await
+            .expect("leader row is readable")
+    }
+
+    async fn wait_for_renewal_updates(
+        database: &Database,
+        task_kind: &str,
+        initial_updated_at: f64,
+        required_renewals: usize,
+    ) -> Vec<f64> {
+        let mut updates = vec![initial_updated_at];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let (_, _, _, updated_at) = leader_row(database, task_kind).await;
+            if updated_at > *updates.last().expect("initial update timestamp") {
+                updates.push(updated_at);
+                if updates.len() > required_renewals {
+                    return updates;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {required_renewals} renewals of {task_kind}; observed {}",
+                updates.len() - 1
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn assert_lease_stable_for(
+        database: &Database,
+        task_kind: &str,
+        expected_updated_at: f64,
+        window: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            let (_, _, _, updated_at) = leader_row(database, task_kind).await;
+            assert_eq!(
+                updated_at, expected_updated_at,
+                "a renewal task outlived its callback for {task_kind}"
+            );
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn run_cleanup_case(
+        database: &Database,
+        coordination: &Arc<SharedCoordination>,
+        task_kind: &str,
+        mode: CleanupCallbackMode,
+    ) -> TaskOutcome {
+        let lease = coordination
+            .acquire_leader(task_kind, CLEANUP_CALLBACK_TTL_SECONDS)
+            .await
+            .expect("cleanup-case leader acquire")
+            .expect("cleanup-case leader fits");
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let callback = task_callback(move |_| {
+            let started_tx = started_tx.clone();
+            async move {
+                let _ = started_tx.send(());
+                match mode {
+                    CleanupCallbackMode::Normal => Ok(()),
+                    CleanupCallbackMode::Error => Err(TaskCallbackError::Failed),
+                    CleanupCallbackMode::Panic => panic!("leader renewal cleanup fixture panic"),
+                    CleanupCallbackMode::Timeout | CleanupCallbackMode::Cancel => {
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                }
+            }
+        });
+        let mut task_spec = spec(
+            "catalog_refresh",
+            1.0,
+            None,
+            false,
+            TaskOwnership::Process,
+            "leader renewal cleanup fixture",
+            &[],
+            &[],
+            &[],
+        );
+        task_spec.timeout_s = (mode == CleanupCallbackMode::Timeout).then_some(0.02);
+        let state = TaskState::new(task_spec, callback, None);
+        let context = TaskTickContext::process(Some(lease.fence()));
+        let state_for_task = Arc::clone(&state);
+        let leader = lease.clone();
+        let handle =
+            tokio::spawn(async move { run_callback(&state_for_task, context, Some(leader)).await });
+        if mode == CleanupCallbackMode::Cancel {
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("cancel fixture reaches callback start")
+                .expect("cancel fixture start event arrives");
+            cancel_task(&state);
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("cleanup callback completes within bound")
+            .expect("cleanup callback task joins");
+        let expected = match mode {
+            CleanupCallbackMode::Normal => TaskOutcome::Success,
+            CleanupCallbackMode::Error => TaskOutcome::Error,
+            CleanupCallbackMode::Panic => TaskOutcome::Panicked,
+            CleanupCallbackMode::Timeout => TaskOutcome::TimedOut,
+            CleanupCallbackMode::Cancel => TaskOutcome::Cancelled,
+        };
+        assert_eq!(outcome, expected, "cleanup callback outcome for {mode:?}");
+        let (_, _, _, updated_at) = leader_row(database, task_kind).await;
+        assert_lease_stable_for(
+            database,
+            task_kind,
+            updated_at,
+            lease.renewal_interval() + Duration::from_millis(150),
+        )
+        .await;
+        lease.release().await.expect("cleanup-case lease release");
+        outcome
+    }
+
+    #[test]
+    #[ignore = "requires EGGPOOL_TASK_LEADER_TEST_URL_ENV from the EGGPOOL_TEST_POSTGRES_URL parent"]
+    fn postgres_leader_renewal_child_checks() {
+        let url_env = env::var("EGGPOOL_TASK_LEADER_TEST_URL_ENV").expect(
+            "postgres_leader_renewal_child_checks requires EGGPOOL_TASK_LEADER_TEST_URL_ENV",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("PostgreSQL test runtime builds");
+        runtime.block_on(async move {
+            let database = Database::open(DatabaseConfig {
+                backend: crate::config::DatabaseBackend::Postgres,
+                url_env: Some(url_env),
+                pool_max_connections: 4,
+                ..Default::default()
+            })
+            .await
+            .expect("disposable PostgreSQL schema opens");
+            MigrationRunner::new(&database)
+                .run()
+                .await
+                .expect("PostgreSQL migrations apply");
+            let coordination = SharedCoordination::start(database.clone())
+                .await
+                .expect("first shared coordination node starts");
+            let second = SharedCoordination::start(database.clone())
+                .await
+                .expect("second shared coordination node starts");
+
+            // An active, blocked callback is renewed across multiple derived
+            // intervals while a follower still cannot acquire the live lease.
+            let active_kind = "m034_active_callback";
+            let lease = coordination
+                .acquire_leader(active_kind, ACTIVE_CALLBACK_TTL_SECONDS)
+                .await
+                .expect("active-callback leader acquire")
+                .expect("active-callback leader fits");
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+            let release = Arc::new(Notify::new());
+            let callback_count = Arc::new(AtomicUsize::new(0));
+            let callback = task_callback({
+                let release = Arc::clone(&release);
+                let callback_count = Arc::clone(&callback_count);
+                move |_| {
+                    let release = Arc::clone(&release);
+                    let callback_count = Arc::clone(&callback_count);
+                    let started_tx = started_tx.clone();
+                    async move {
+                        let invocation = callback_count
+                            .fetch_add(1, Ordering::AcqRel)
+                            .saturating_add(1);
+                        assert_eq!(invocation, 1, "a leader callback must not run twice");
+                        let _ = started_tx.send(());
+                        release.notified().await;
+                        Ok(())
+                    }
+                }
+            });
+            let state = TaskState::new(
+                spec(
+                    "catalog_refresh",
+                    1.0,
+                    None,
+                    false,
+                    TaskOwnership::Process,
+                    "leader active renewal fixture",
+                    &[],
+                    &[],
+                    &[],
+                ),
+                callback,
+                None,
+            );
+            let context = TaskTickContext::process(Some(lease.fence()));
+            let state_for_task = Arc::clone(&state);
+            let leader = lease.clone();
+            let handle =
+                tokio::spawn(
+                    async move { run_callback(&state_for_task, context, Some(leader)).await },
+                );
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("active callback reaches its barrier")
+                .expect("active callback start event arrives");
+            let (_, initial_epoch, _, initial_updated_at) =
+                leader_row(&database, active_kind).await;
+            assert_eq!(initial_epoch, lease.epoch());
+            let updates =
+                wait_for_renewal_updates(&database, active_kind, initial_updated_at, 2).await;
+            assert!(
+                updates.len() >= 3,
+                "active callback observes at least two renewals"
+            );
+            assert!(
+                second
+                    .acquire_leader(active_kind, ACTIVE_CALLBACK_TTL_SECONDS)
+                    .await
+                    .expect("follower leader acquire")
+                    .is_none(),
+                "a follower cannot take over a live renewed lease"
+            );
+            release.notify_one();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("active callback completes within bound")
+                .expect("active callback task joins");
+            assert_eq!(outcome, TaskOutcome::Success);
+            assert_eq!(callback_count.load(Ordering::Acquire), 1);
+            let (_, _, _, final_updated_at) = leader_row(&database, active_kind).await;
+            assert_lease_stable_for(
+                &database,
+                active_kind,
+                final_updated_at,
+                lease.renewal_interval() + Duration::from_millis(150),
+            )
+            .await;
+            lease.release().await.expect("active-callback release");
+
+            // Renewal failure aborts the active callback and reports
+            // LeaderUnavailable.
+            let abort_kind = "m034_abort_callback";
+            let abort_lease = coordination
+                .acquire_leader(abort_kind, ACTIVE_CALLBACK_TTL_SECONDS)
+                .await
+                .expect("abort-case leader acquire")
+                .expect("abort-case leader fits");
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let callback = task_callback({
+                let dropped = Arc::clone(&dropped);
+                move |_| {
+                    let dropped = Arc::clone(&dropped);
+                    let started_tx = started_tx.clone();
+                    async move {
+                        let _flag = CallbackDropFlag(dropped);
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                }
+            });
+            let state = TaskState::new(
+                spec(
+                    "catalog_refresh",
+                    1.0,
+                    None,
+                    false,
+                    TaskOwnership::Process,
+                    "leader renewal failure fixture",
+                    &[],
+                    &[],
+                    &[],
+                ),
+                callback,
+                None,
+            );
+            let context = TaskTickContext::process(Some(abort_lease.fence()));
+            let state_for_task = Arc::clone(&state);
+            let leader = abort_lease.clone();
+            let handle =
+                tokio::spawn(
+                    async move { run_callback(&state_for_task, context, Some(leader)).await },
+                );
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("abort fixture reaches callback start")
+                .expect("abort fixture start event arrives");
+            crate::db::domains::coordination::expire_leader_lease_fixture(&database, abort_kind)
+                .await
+                .expect("abort fixture expires the lease in database time");
+            let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("renewal failure aborts the callback within bound")
+                .expect("abort fixture task joins");
+            assert_eq!(outcome, TaskOutcome::LeaderUnavailable);
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "renewal failure drops the active callback future"
+            );
+            abort_lease
+                .release()
+                .await
+                .expect("aborted lease release is harmless");
+
+            // Renewal tasks never survive normal, error, timeout, or external
+            // cancellation completion paths.
+            for (kind, mode) in [
+                ("m034_cleanup_normal", CleanupCallbackMode::Normal),
+                ("m034_cleanup_error", CleanupCallbackMode::Error),
+                ("m034_cleanup_panic", CleanupCallbackMode::Panic),
+                ("m034_cleanup_timeout", CleanupCallbackMode::Timeout),
+                ("m034_cleanup_cancel", CleanupCallbackMode::Cancel),
+            ] {
+                run_cleanup_case(&database, &coordination, kind, mode).await;
+            }
+
+            database.close().await.expect("PostgreSQL fixture closes");
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+    async fn postgres_leader_renewal_fixture_uses_a_disposable_schema_and_unique_url_env() {
+        let base_url = env::var("EGGPOOL_TEST_POSTGRES_URL").expect(
+            "postgres_leader_renewal_fixture_uses_a_disposable_schema_and_unique_url_env requires EGGPOOL_TEST_POSTGRES_URL",
+        );
+        assert!(
+            !base_url.trim().is_empty(),
+            "EGGPOOL_TEST_POSTGRES_URL must not be empty"
+        );
+        let fixture_id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let unique = format!("{}_{}", std::process::id(), fixture_id);
+        let schema = format!("eggpool_m034_test_{unique}");
+        let url_env = format!("EGGPOOL_TEST_POSTGRES_URL_M034_{unique}");
+        let admin_config = base_url
+            .parse::<tokio_postgres::Config>()
+            .expect("test PostgreSQL URL parses");
+        let (admin, connection) = admin_config
+            .connect(tls_connector())
+            .await
+            .expect("test PostgreSQL URL connects");
+        let connection_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        admin
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("disposable PostgreSQL schema is created");
+        let child_result = Command::new(std::env::current_exe().expect("test executable path"))
+            .arg("task_supervisor::postgres_leader_renewal_tests::postgres_leader_renewal_child_checks")
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("EGGPOOL_TASK_LEADER_TEST_URL_ENV", &url_env)
+            .env(&url_env, url_for_schema(&base_url, &schema))
+            .output();
+        let cleanup_result = admin
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await;
+        drop(admin);
+        connection_task.abort();
+        cleanup_result.expect("disposable PostgreSQL schema is dropped");
+        let output = child_result.expect("PostgreSQL leader renewal child process runs");
+        assert!(
+            output.status.success(),
+            "child test failed; stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("postgres_leader_renewal_child_checks"),
+            "{stdout}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod billing_duty_tests {
+    use super::*;
+    use crate::billing::delivery::BillingDeliveryClient;
+    use crate::config::{BillingConfig, PaymentsConfig};
+    use crate::db::{Database, DatabaseConfig, MigrationRunner};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::{mpsc, watch},
+    };
+
+    async fn duty_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary duty directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("billing-duties.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("duty database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("duty schema migrates");
+        database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                     VALUES ('user-1', 'Member One', 'member one', 'member', 'hash');
+                     INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars)
+                     VALUES ('plan-1', 'Team', 0, 0);
+                     INSERT INTO billing_plan_periods
+                     (period_id, account_id, plan_id, grant_microdollars, price_microdollars,
+                      period_start, period_end, state)
+                     VALUES ('period-due', 'user-1', 'plan-1', 0, 0,
+                             '2020-01-01 00:00:00', '2021-01-01 00:00:00', 'open');
+                     INSERT INTO billing_settlements
+                     (settlement_id, request_id, user_id, plan_id, plan_assignment_version,
+                      tariff_revision, input_tokens, output_tokens, cache_read_tokens,
+                      cache_write_tokens, reasoning_tokens, input_price, output_price,
+                      cache_read_price, cache_write_price, amount_microdollars, currency, free, created_at)
+                     VALUES ('duty-settlement-0000000000000000', 'request-duty', 'user-1', NULL, NULL,
+                             1, 10, 20, 0, 0, 0, 1000000, 1000000, 0, 0, 30, 'USD', 0,
+                             '2026-01-03 00:00:00');
+                     INSERT INTO billing_settlement_delivery
+                     (settlement_id, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES ('duty-settlement-0000000000000000', 'pending', 2,
+                             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+                     INSERT INTO billing_topup_requests
+                     (topup_request_id, account_id, posting_id, amount_microdollars,
+                      idempotency_key, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES ('topup-duty-1', 'user-1', 1, 20000000, 'topup-duty-1',
+                             'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);",
+                )
+            })
+            .await
+            .expect("duty fixtures insert");
+        (directory, database)
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> bool {
+        let mut head = Vec::new();
+        loop {
+            let mut byte = [0_u8; 1];
+            if stream.read_exact(&mut byte).await.is_err() {
+                return false;
+            }
+            head.push(byte[0]);
+            if head.len() > 16 * 1024 {
+                return false;
+            }
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let header = String::from_utf8_lossy(&head);
+        let content_length = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = vec![0_u8; content_length];
+        content_length == 0 || stream.read_exact(&mut body).await.is_ok()
+    }
+
+    async fn fast_topup_receiver() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("top-up receiver binds");
+        let address = listener.local_addr().expect("top-up receiver address");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if !read_http_request(&mut stream).await {
+                        return;
+                    }
+                    let response = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (address, task)
+    }
+
+    async fn blocked_settlement_receiver(
+        started: mpsc::UnboundedSender<()>,
+    ) -> (
+        std::net::SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("blocked settlement receiver binds");
+        let address = listener.local_addr().expect("receiver address");
+        let (release, _) = watch::channel(false);
+        let release_loop = release.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let started = started.clone();
+                let mut release_rx = release_loop.subscribe();
+                tokio::spawn(async move {
+                    if !read_http_request(&mut stream).await {
+                        return;
+                    }
+                    let _ = started.send(());
+                    while !*release_rx.borrow() {
+                        if release_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (address, release, task)
+    }
+
+    #[test]
+    fn billing_duty_shares_are_named_and_bounded_by_the_tick_budget() {
+        let duties = [
+            BillingDuty::PeriodExpiry,
+            BillingDuty::SettlementDelivery,
+            BillingDuty::TopupDelivery,
+            BillingDuty::DiagnosticSummary,
+        ];
+        let total = duties
+            .iter()
+            .map(|duty| duty.share().as_secs())
+            .sum::<u64>();
+        assert!(duties.iter().all(|duty| !duty.share().is_zero()));
+        assert!(total <= BILLING_CALLBACK_DUTY_BUDGET.as_secs());
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.period_expiry,
+            BillingDuty::PeriodExpiry.share()
+        );
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.settlement_delivery,
+            BillingDuty::SettlementDelivery.share()
+        );
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.topup_delivery,
+            BillingDuty::TopupDelivery.share()
+        );
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.diagnostic_summary,
+            BillingDuty::DiagnosticSummary.share()
+        );
+        let source = include_str!("task_supervisor.rs");
+        assert!(source.contains("run_billing_delivery_duties("));
+        assert!(source.contains("BillingDutyBudgets::PRODUCTION"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocked_settlement_duty_does_not_starve_expiry_or_topup() {
+        let (_directory, database) = duty_database().await;
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (settlement_address, release, settlement_receiver) =
+            blocked_settlement_receiver(started_tx).await;
+        let (topup_address, topup_receiver) = fast_topup_receiver().await;
+        let billing_config = BillingConfig {
+            endpoint: format!("http://{settlement_address}/settlements"),
+            token: Some("billing-duty-token".into()),
+            ..BillingConfig::default()
+        };
+        let billing = BillingDeliveryClient::new(&billing_config).expect("billing client");
+        let payments = PaymentsConfig {
+            topup_url: format!("http://{topup_address}/topup"),
+            signing_key: Some("duty-signing-key".into()),
+            ..PaymentsConfig::default()
+        };
+        let budgets = BillingDutyBudgets {
+            period_expiry: Duration::from_millis(500),
+            settlement_delivery: Duration::from_millis(250),
+            topup_delivery: Duration::from_secs(1),
+            diagnostic_summary: Duration::from_millis(250),
+        };
+        let duty_database = database.clone();
+        let duty = tokio::spawn(async move {
+            run_billing_delivery_duties(
+                &duty_database,
+                true,
+                true,
+                Some(&billing),
+                Some(&payments),
+                budgets,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("settlement request reaches the blocked receiver")
+            .expect("started channel open");
+        let failed = tokio::time::timeout(Duration::from_secs(3), duty)
+            .await
+            .expect("bounded duty tick completes")
+            .expect("duty task does not panic");
+        assert!(!failed, "a bounded deadline stop is not a duty failure");
+        let period_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_plan_periods WHERE period_id = 'period-due'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("plan period state reads");
+        assert_eq!(period_state, "expired", "expiry duty received its turn");
+        let topup_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_topup_requests
+                     WHERE topup_request_id = 'topup-duty-1'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("topup state reads");
+        assert_eq!(topup_state, "delivered", "top-up duty received its turn");
+        let settlement_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_settlement_delivery
+                     WHERE settlement_id = 'duty-settlement-0000000000000000'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("settlement state reads");
+        assert_eq!(
+            settlement_state, "pending",
+            "the blocked settlement row stays pending for idempotent retry"
+        );
+        let _ = release.send(true);
+        settlement_receiver.abort();
+        topup_receiver.abort();
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn duty_failure_is_truthful_and_does_not_skip_later_enabled_duty() {
+        let (_directory, database) = duty_database().await;
+        let (topup_address, topup_receiver) = fast_topup_receiver().await;
+        let payments = PaymentsConfig {
+            topup_url: format!("http://{topup_address}/topup"),
+            signing_key: Some("duty-signing-key".into()),
+            ..PaymentsConfig::default()
+        };
+        let budgets = BillingDutyBudgets {
+            period_expiry: Duration::from_millis(250),
+            settlement_delivery: Duration::from_millis(250),
+            topup_delivery: Duration::from_secs(1),
+            diagnostic_summary: Duration::from_millis(250),
+        };
+        let failed = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_billing_delivery_duties(&database, false, true, None, Some(&payments), budgets),
+        )
+        .await
+        .expect("duty tick completes");
+        assert!(
+            failed,
+            "a missing settlement client fails the duty truthfully"
+        );
+        let topup_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_topup_requests
+                     WHERE topup_request_id = 'topup-duty-1'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("topup state reads");
+        assert_eq!(
+            topup_state, "delivered",
+            "the later top-up duty still receives its turn"
+        );
+        topup_receiver.abort();
+        let _ = database.close().await;
     }
 }

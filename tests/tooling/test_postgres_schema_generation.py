@@ -19,6 +19,7 @@ COORDINATION = POSTGRES_DIR / "088_coordination_tables.sql"
 EVENT_CODES = POSTGRES_DIR / "089_security_event_payment_codes.sql"
 PAYMENT_REPLAY = POSTGRES_DIR / "090_payment_replay_account_scope.sql"
 CAPACITY = POSTGRES_DIR / "091_capacity_policy.sql"
+DIAGNOSTIC = POSTGRES_DIR / "092_billing_diagnostic.sql"
 CHECKSUMS = POSTGRES_DIR / "checksums.json"
 
 
@@ -42,6 +43,7 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     assert EVENT_CODES.is_file()
     assert PAYMENT_REPLAY.is_file()
     assert CAPACITY.is_file()
+    assert DIAGNOSTIC.is_file()
     assert CHECKSUMS.is_file()
 
     baseline = BASELINE.read_text(encoding="utf-8")
@@ -49,8 +51,9 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     event_codes = EVENT_CODES.read_text(encoding="utf-8")
     payment_replay = PAYMENT_REPLAY.read_text(encoding="utf-8")
     capacity = CAPACITY.read_text(encoding="utf-8")
+    diagnostic = DIAGNOSTIC.read_text(encoding="utf-8")
     manifest = _read_json(MANIFEST)
-    assert manifest["schema_version"] == 90
+    assert manifest["schema_version"] == 91
     ledger = _read_json(CHECKSUMS)
     files = cast("dict[str, str]", ledger["files"])
     assert set(files) == {
@@ -59,6 +62,7 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
         EVENT_CODES.name,
         PAYMENT_REPLAY.name,
         CAPACITY.name,
+        DIAGNOSTIC.name,
     }
     assert files[BASELINE.name] == hashlib.sha256(BASELINE.read_bytes()).hexdigest()
     assert (
@@ -73,6 +77,7 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
         == hashlib.sha256(PAYMENT_REPLAY.read_bytes()).hexdigest()
     )
     assert files[CAPACITY.name] == hashlib.sha256(CAPACITY.read_bytes()).hexdigest()
+    assert files[DIAGNOSTIC.name] == hashlib.sha256(DIAGNOSTIC.read_bytes()).hexdigest()
 
     postgres_migrations = sorted(POSTGRES_DIR.glob("*.sql"))
     assert [path.name for path in postgres_migrations] == [
@@ -81,6 +86,7 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
         EVENT_CODES.name,
         PAYMENT_REPLAY.name,
         CAPACITY.name,
+        DIAGNOSTIC.name,
     ]
     assert "DROP INDEX idx_billing_ledger_postings_source;" in payment_replay
     assert (
@@ -100,11 +106,20 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     coordination_tables = [
         table for table in manifest["tables"] if table["scope"] == "postgre_sql"
     ]
-    assert len(shared_tables) == 84
+    assert len(shared_tables) == 88
     assert len(coordination_tables) == 7
 
+    baseline_excluded_tables = {
+        "capacity_policy",
+        "billing_diagnostic_refresh",
+        "billing_diagnostic_progress",
+        "billing_diagnostic_findings",
+        "billing_diagnostic_snapshot",
+    }
     baseline_tables = [
-        table for table in shared_tables if table["name"] != "capacity_policy"
+        table
+        for table in shared_tables
+        if table["name"] not in baseline_excluded_tables
     ]
     expected_tables = {str(table["name"]) for table in baseline_tables}
     actual_tables = set(
@@ -176,13 +191,20 @@ def test_postgres_baseline_is_generated_and_matches_manifest() -> None:
     assert "capacity_policy_revision_insert" in capacity
     assert "capacity_policy_revision_update" in capacity
     assert "capacity_policy_revision_delete" in capacity
+    assert "CREATE TABLE billing_diagnostic_refresh" in diagnostic
+    assert "CREATE TABLE billing_diagnostic_progress" in diagnostic
+    assert "CREATE TABLE billing_diagnostic_findings" in diagnostic
+    assert "CREATE TABLE billing_diagnostic_snapshot" in diagnostic
+    assert "billing_diagnostic_progress_chk_10" in diagnostic
+    assert "billing_diagnostic_snapshot_chk_9" in diagnostic
+    assert "CREATE TABLE billing_diagnostic" not in baseline
     assert "DROP CONSTRAINT security_events_chk_1" in event_codes
     assert "DROP CONSTRAINT security_events_chk_4" in event_codes
     assert "payment_grant_rejected" in event_codes
     assert "operator_service" in event_codes
     assert "payment_grant_rejected" not in baseline
     assert "operator_service" not in baseline
-    for sql in (baseline, coordination, event_codes, capacity):
+    for sql in (baseline, coordination, event_codes, capacity, diagnostic):
         assert not re.search(r"(?im)^\s*(?:BEGIN|COMMIT)\s*;", sql)
         for marker in ("-----BEGIN", "Bearer ", "sk-"):
             assert marker not in sql

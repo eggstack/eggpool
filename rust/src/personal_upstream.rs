@@ -178,6 +178,48 @@ pub async fn stored_user_grant(
         .unwrap_or(GrantEffect::Inherit))
 }
 
+pub async fn admin_stored_user_grants(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, GrantEffect>, PersonalUpstreamError> {
+    let stored = crate::db::domains::personal_upstream::admin_stored_user_grants(database).await?;
+    Ok(stored
+        .into_iter()
+        .map(|(user_id, effect)| {
+            (
+                user_id,
+                GrantEffect::parse(&effect).unwrap_or(GrantEffect::Inherit),
+            )
+        })
+        .collect())
+}
+
+pub async fn admin_bindings(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, Vec<PersonalBinding>>, PersonalUpstreamError> {
+    let rows = crate::db::domains::personal_upstream::admin_list_bindings(database).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(user_id, records)| {
+            (
+                user_id,
+                records
+                    .into_iter()
+                    .map(|row| {
+                        let env_var = upstream_env_var(&row.provider_id, &row.account_name);
+                        PersonalBinding {
+                            provider_id: row.provider_id,
+                            account_name: row.account_name,
+                            user_id: row.user_id,
+                            state: row.state,
+                            env_var,
+                        }
+                    })
+                    .collect(),
+            )
+        })
+        .collect())
+}
+
 pub async fn set_instance_grant(
     database: &Database,
     actor_id: &str,

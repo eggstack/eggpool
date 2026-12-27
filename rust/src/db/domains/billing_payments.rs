@@ -171,7 +171,8 @@ pub async fn apply_credit_grant(
             let account_id = account_id.clone();
             let reference = reference.clone();
             database.sql_transaction_by_name("billing_payments.apply_credit_grant",move |connection| {
-                    if !ledger::lock_account(connection, &account_id)? {
+                    let guard = ledger::lock_account_guard(connection, &account_id)?;
+                    if !guard.exists() {
                         return Ok(Err(BillingError::UnknownAccountOrPlan));
                     }
                     let existing_query = format!(
@@ -189,9 +190,8 @@ pub async fn apply_credit_grant(
                         }
                         return Ok(Err(BillingError::GrantConflict));
                     }
-                    let posted = ledger::insert_posting(
+                    let posted = guard.insert_posting(
                         connection,
-                        &account_id,
                         Bucket::Prepaid,
                         PostingKind::Topup,
                         amount_microdollars,
@@ -300,6 +300,7 @@ pub async fn record_consent(
     let note = note.trim().to_owned();
     database
         .sql_transaction_by_name("billing_payments.record_consent", move |connection| {
+            let _guard = ledger::lock_account_guard(connection, &account_id)?;
             connection.execute(
                 "INSERT INTO billing_payment_consent(account_id, terms_version, actor, note)
                  VALUES (?1, ?2, ?3, ?4)
@@ -369,8 +370,8 @@ pub async fn set_auto_topup(
     let actor = actor.to_owned();
     database
         .sql_transaction_by_name("billing_payments.set_auto_topup", move |connection| {
-            let _ = ledger::lock_account(connection, &account_id)?;
-            ledger::lock_account_settings(connection, &account_id)?;
+            let guard = ledger::lock_account_guard(connection, &account_id)?;
+            guard.lock_settings(connection)?;
             if enabled && !consent_is_current(connection, &account_id)? {
                 return Ok(Err(BillingError::ConsentRequired));
             }
@@ -391,6 +392,7 @@ pub async fn set_auto_topup(
                     threshold_microdollars
                 ],
             )?;
+            guard.invalidate_settings();
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
                  VALUES (?1, 'billing_auto_topup_update', 'billing_account', ?2, datetime('now'))",
@@ -406,6 +408,7 @@ pub async fn set_auto_topup(
 ///
 /// Runs inside the finalization transaction. The crossing is the posting, so a
 /// repeated settlement cannot enqueue twice.
+#[cfg(test)]
 pub(crate) fn maybe_enqueue_topup(
     connection: &sql::Connection<'_>,
     account_id: &str,
@@ -413,29 +416,47 @@ pub(crate) fn maybe_enqueue_topup(
     default_amount_microdollars: i64,
     default_threshold_microdollars: i64,
 ) -> Result<bool, sql::Error> {
+    let Some(_) = prepaid_posting_id else {
+        return Ok(false);
+    };
+    let guard = ledger::lock_account_guard(connection, account_id)?;
+    maybe_enqueue_topup_guarded(
+        connection,
+        &guard,
+        account_id,
+        prepaid_posting_id,
+        default_amount_microdollars,
+        default_threshold_microdollars,
+    )
+}
+
+/// Guarded enqueue used by finalization: reuses the account lock acquired by
+/// settlement instead of acquiring a second one in the same transaction.
+pub(crate) fn maybe_enqueue_topup_guarded(
+    connection: &sql::Connection<'_>,
+    guard: &ledger::LockedAccount,
+    account_id: &str,
+    prepaid_posting_id: Option<i64>,
+    default_amount_microdollars: i64,
+    default_threshold_microdollars: i64,
+) -> Result<bool, sql::Error> {
+    guard.verify_account(connection, account_id)?;
     let Some(posting_id) = prepaid_posting_id else {
         return Ok(false);
     };
-    let _ = ledger::lock_account(connection, account_id)?;
-    ledger::lock_account_settings(connection, account_id)?;
-    let settings_query = format!(
-        "SELECT auto_topup_enabled, auto_topup_amount_microdollars,
-                auto_topup_threshold_microdollars
-         FROM billing_account_settings WHERE account_id = ?1{}",
-        connection.row_lock_clause()
-    );
-    let settings: Option<(i64, Option<i64>, Option<i64>)> = connection
-        .query_row(&settings_query, [account_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .optional()?;
-    let Some((enabled, amount, threshold)) = settings else {
+    let settings = guard.settings(connection)?;
+    let Some(settings) = settings else {
         return Ok(false);
     };
-    let crossing_enabled = enabled != 0 && consent_is_current(connection, account_id)?;
-    let amount = amount.unwrap_or(default_amount_microdollars);
-    let threshold = threshold.unwrap_or(default_threshold_microdollars);
-    let balance = ledger::bucket_balance(connection, account_id, Bucket::Prepaid)?;
+    let crossing_enabled =
+        settings.auto_topup_enabled != 0 && consent_is_current(connection, account_id)?;
+    let amount = settings
+        .auto_topup_amount_microdollars
+        .unwrap_or(default_amount_microdollars);
+    let threshold = settings
+        .auto_topup_threshold_microdollars
+        .unwrap_or(default_threshold_microdollars);
+    let balance = guard.bucket_balance(connection, Bucket::Prepaid)?;
     if !crossing_enabled || amount <= 0 || balance >= threshold {
         return Ok(false);
     }
@@ -488,16 +509,17 @@ pub(crate) async fn read_due_topups(
 
 fn disable_auto_topup(
     connection: &sql::Connection<'_>,
-    account_id: &str,
+    guard: &ledger::LockedAccount,
 ) -> Result<(), sql::Error> {
-    let _ = ledger::lock_account(connection, account_id)?;
-    ledger::lock_account_settings(connection, account_id)?;
+    guard.lock_settings(connection)?;
+    let account_id = guard.account_id();
     connection.execute(
         "UPDATE billing_account_settings SET auto_topup_enabled = FALSE,
              updated_at = datetime('now')
          WHERE account_id = ?1",
         [account_id],
     )?;
+    guard.invalidate_settings();
     connection.execute(
         "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
          VALUES ('system', 'billing_auto_topup_disabled', 'billing_account', ?1, datetime('now'))",
@@ -514,7 +536,8 @@ pub(crate) async fn record_topup_result(
     let row = row.clone();
     database
         .sql_transaction_by_name("billing_payments.record_topup_result", move |connection| {
-            if !ledger::lock_account(connection, &row.account_id)? {
+            let guard = ledger::lock_account_guard(connection, &row.account_id)?;
+            if !guard.exists() {
                 return Ok(());
             }
             let request_query = format!(
@@ -557,7 +580,7 @@ pub(crate) async fn record_topup_result(
                         params![row.topup_request_id, reason, attempts],
                     )?;
                     if changed == 1 {
-                        disable_auto_topup(connection, &row.account_id)?;
+                        disable_auto_topup(connection, &guard)?;
                     }
                 }
                 TopupClass::Retryable(reason) if terminal_by_attempts => {
@@ -570,7 +593,7 @@ pub(crate) async fn record_topup_result(
                         params![row.topup_request_id, reason, attempts],
                     )?;
                     if changed == 1 {
-                        disable_auto_topup(connection, &row.account_id)?;
+                        disable_auto_topup(connection, &guard)?;
                     }
                 }
                 TopupClass::Retryable(reason) => {
@@ -654,8 +677,8 @@ pub async fn reenable_auto_topup(
     let account_id = account_id.to_owned();
     let actor = actor.to_owned();
     database.sql_transaction_by_name("billing_payments.reenable_auto_topup",move |connection| {
-            let _ = ledger::lock_account(connection, &account_id)?;
-            ledger::lock_account_settings(connection, &account_id)?;
+            let guard = ledger::lock_account_guard(connection, &account_id)?;
+            guard.lock_settings(connection)?;
             if !consent_is_current(connection, &account_id)? {
                 return Ok(Err(BillingError::ConsentRequired));
             }
@@ -665,6 +688,7 @@ pub async fn reenable_auto_topup(
                  WHERE account_id = ?1",
                 [&account_id],
             )?;
+            guard.invalidate_settings();
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
                  VALUES (?1, 'billing_auto_topup_reenable', 'billing_account', ?2, datetime('now'))",

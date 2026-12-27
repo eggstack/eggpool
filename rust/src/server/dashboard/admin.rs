@@ -369,85 +369,101 @@ pub(in crate::server) fn account_page_for_role(
     }
 }
 
-pub(in crate::server) async fn users_page(
-    State(state): State<AppState>,
-    Extension(session): Extension<crate::web_session::Principal>,
-    headers: HeaderMap,
-) -> Response {
-    let csrf = crate::web_session::csrf_cookie_value(&headers)
-        .filter(|token| crate::web_session::verify_csrf(&session, token))
-        .unwrap_or_default();
-    let users = match crate::identity::list_users(&state.database).await {
-        Ok(users) => users,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let policy = crate::model_policy::ModelPolicyService::new(state.database.clone());
-    let profiles = match policy.list_profiles().await {
-        Ok(profiles) => profiles,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let instance_rules =
-        match crate::instance_budget::InstanceBudgetService::new(state.database.clone())
-            .rules()
-            .await
-        {
-            Ok(rules) => rules,
-            Err(_) => return degraded("user administration unavailable"),
-        };
-    let assignments = match policy.list_profile_assignments().await {
-        Ok(assignments) => assignments,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let overrides = match policy.list_user_overrides().await {
-        Ok(overrides) => overrides,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let budgets = crate::user_budget::UserBudgetService::new(state.database.clone());
-    let billing = crate::billing::ledger::BillingService::new(state.database.clone());
-    let mut facts = std::collections::BTreeMap::new();
+pub(in crate::server::dashboard) struct UsersAdminData {
+    pub users: Vec<crate::identity::UserSummary>,
+    pub profiles: Vec<crate::model_policy::PolicyProfileSummary>,
+    pub instance_rules: Vec<crate::instance_budget::InstanceBudgetRule>,
+    pub facts: BTreeMap<String, UserAdminFacts>,
+    pub instance_grant: String,
+}
+
+/// Load the bounded user roster and every per-user admin fact with a
+/// constant number of database operations independent of the row count.
+pub(in crate::server::dashboard) async fn load_users_admin_data(
+    database: &crate::db::Database,
+) -> Result<UsersAdminData, ()> {
+    let users = crate::identity::list_users(database)
+        .await
+        .map_err(|_| ())?;
+    let policy = crate::model_policy::ModelPolicyService::new(database.clone());
+    let profiles = policy.list_profiles().await.map_err(|_| ())?;
+    let instance_rules = crate::instance_budget::InstanceBudgetService::new(database.clone())
+        .rules()
+        .await
+        .map_err(|_| ())?;
+    let assignments = policy.list_profile_assignments().await.map_err(|_| ())?;
+    let overrides = policy.list_user_overrides().await.map_err(|_| ())?;
+    let budgets = crate::user_budget::UserBudgetService::new(database.clone());
+    let billing = crate::billing::ledger::BillingService::new(database.clone());
+    let spend_preferences = billing.admin_spend_preferences().await.map_err(|_| ())?;
+    let rules_by_user = budgets.admin_rules().await.map_err(|_| ())?;
+    let credentials_by_user = crate::identity::admin_user_credentials(database)
+        .await
+        .map_err(|_| ())?;
+    let upstream_grants = crate::personal_upstream::admin_stored_user_grants(database)
+        .await
+        .map_err(|_| ())?;
+    let bindings_by_user = crate::personal_upstream::admin_bindings(database)
+        .await
+        .map_err(|_| ())?;
+    let instance_grant = crate::personal_upstream::instance_grant(database)
+        .await
+        .map_err(|_| ())?;
+    let assignment_map: BTreeMap<&str, &str> = assignments
+        .iter()
+        .map(|(user_id, profile_id)| (user_id.as_str(), profile_id.as_str()))
+        .collect();
+    let mut overrides_map: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    for (user_id, model_id, effect) in &overrides {
+        overrides_map
+            .entry(user_id.as_str())
+            .or_default()
+            .push((model_id.clone(), effect.clone()));
+    }
+    let mut facts = BTreeMap::new();
     for user in &users {
         let spend_preference = if user.role == "member" {
-            match billing.spend_preference(&user.id).await {
-                Ok(preference) => Some(preference),
-                Err(_) => return degraded("user administration unavailable"),
+            match spend_preferences.get(&user.id) {
+                Some(preference) => Some(preference.clone()),
+                None => return Err(()),
             }
         } else {
             None
         };
-        let rules = match budgets.rules(&user.id).await {
-            Ok(rules) => rules,
-            Err(_) => return degraded("user administration unavailable"),
-        };
-        let credentials =
-            match crate::identity::list_user_credentials(&state.database, &user.id).await {
-                Ok(credentials) => credentials,
-                Err(_) => return degraded("user administration unavailable"),
-            };
-        let upstream_grant =
-            match crate::personal_upstream::stored_user_grant(&state.database, &user.id).await {
-                Ok(effect) => effect.as_str().to_owned(),
-                Err(_) => return degraded("user administration unavailable"),
-            };
-        let upstreams =
-            match crate::personal_upstream::list_bindings(&state.database, Some(&user.id)).await {
-                Ok(bindings) => bindings
-                    .into_iter()
-                    .map(|binding| (binding.provider_id, binding.account_name, binding.state))
-                    .collect(),
-                Err(_) => return degraded("user administration unavailable"),
-            };
+        let rules = rules_by_user.get(&user.id).cloned().unwrap_or_default();
+        let credentials = credentials_by_user
+            .get(&user.id)
+            .cloned()
+            .unwrap_or_default();
+        let upstream_grant = upstream_grants
+            .get(&user.id)
+            .map_or("inherit", |effect| effect.as_str())
+            .to_owned();
+        let upstreams = bindings_by_user
+            .get(&user.id)
+            .map(|bindings| {
+                bindings
+                    .iter()
+                    .map(|binding| {
+                        (
+                            binding.provider_id.clone(),
+                            binding.account_name.clone(),
+                            binding.state.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         facts.insert(
             user.id.clone(),
             UserAdminFacts {
-                profile_id: assignments
-                    .iter()
-                    .find(|(user_id, _)| user_id == &user.id)
-                    .map(|(_, profile_id)| profile_id.clone()),
-                overrides: overrides
-                    .iter()
-                    .filter(|(user_id, _, _)| user_id == &user.id)
-                    .map(|(_, model_id, effect)| (model_id.clone(), effect.clone()))
-                    .collect(),
+                profile_id: assignment_map
+                    .get(user.id.as_str())
+                    .map(|profile_id| (*profile_id).to_owned()),
+                overrides: overrides_map
+                    .get(user.id.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
                 rules,
                 credentials,
                 upstream_grant,
@@ -456,21 +472,38 @@ pub(in crate::server) async fn users_page(
             },
         );
     }
-    let instance_grant = match crate::personal_upstream::instance_grant(&state.database).await {
-        Ok(effect) => effect.as_str().to_owned(),
-        Err(_) => return degraded("user administration unavailable"),
+    Ok(UsersAdminData {
+        users,
+        profiles,
+        instance_rules,
+        facts,
+        instance_grant: instance_grant.as_str().to_owned(),
+    })
+}
+
+pub(in crate::server) async fn users_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let data = match load_users_admin_data(&state.database).await {
+        Ok(data) => data,
+        Err(()) => return degraded("user administration unavailable"),
     };
     let providers = crate::provider_profile::bundled_profiles()
         .map(|registry| registry.ids().map(str::to_owned).collect::<Vec<_>>())
         .unwrap_or_default();
     let body = render_users_admin(
-        &users,
-        &profiles,
-        &instance_rules,
-        &facts,
+        &data.users,
+        &data.profiles,
+        &data.instance_rules,
+        &data.facts,
         &providers,
         &csrf,
-        &instance_grant,
+        &data.instance_grant,
     );
     dashboard_page_with_body(
         &state.server.dashboard_theme,
@@ -1668,6 +1701,39 @@ fn parse_optional_limit(value: &str) -> Result<Option<i64>, ()> {
     }
 }
 
+pub(in crate::server::dashboard) struct PlansAdminData {
+    pub details: Vec<crate::commercial_plan::CommercialPlanDetail>,
+    pub assignments: Vec<crate::commercial_plan::PlanAssignment>,
+    pub names: BTreeMap<String, String>,
+    pub listing_flags: Option<BTreeMap<String, bool>>,
+}
+
+/// Load every plan detail, assignment, user name, and listing flag with a
+/// constant number of database operations independent of the plan count.
+pub(in crate::server::dashboard) async fn load_plans_admin_data(
+    database: &crate::db::Database,
+) -> Result<PlansAdminData, ()> {
+    let service = crate::commercial_plan::CommercialPlanService::new(database.clone());
+    let details = service.details().await.map_err(|_| ())?;
+    let assignments = service.assignments().await.map_err(|_| ())?;
+    let users = crate::identity::list_users(database)
+        .await
+        .map_err(|_| ())?;
+    let names: BTreeMap<String, String> = users
+        .into_iter()
+        .map(|user| (user.id, user.username))
+        .collect();
+    let listing_flags = crate::public_site_content::plan_listing_flags(database)
+        .await
+        .ok();
+    Ok(PlansAdminData {
+        details,
+        assignments,
+        names,
+        listing_flags,
+    })
+}
+
 pub(in crate::server) async fn plans_page(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
@@ -1679,39 +1745,16 @@ pub(in crate::server) async fn plans_page(
     let csrf = crate::web_session::csrf_cookie_value(&headers)
         .filter(|token| crate::web_session::verify_csrf(&session, token))
         .unwrap_or_default();
-    let service = crate::commercial_plan::CommercialPlanService::new(state.database.clone());
-    let plans = match service.list().await {
-        Ok(plans) => plans,
-        Err(_) => return degraded("plan administration unavailable"),
+    let data = match load_plans_admin_data(&state.database).await {
+        Ok(data) => data,
+        Err(()) => return degraded("plan administration unavailable"),
     };
-    let mut details = Vec::new();
-    for plan in plans {
-        match service.show(&plan.id).await {
-            Ok(detail) => details.push(detail),
-            Err(_) => return degraded("plan administration unavailable"),
-        }
-    }
-    let assignments = match service.assignments().await {
-        Ok(assignments) => assignments,
-        Err(_) => return degraded("plan administration unavailable"),
-    };
-    let users = match crate::identity::list_users(&state.database).await {
-        Ok(users) => users,
-        Err(_) => return degraded("plan administration unavailable"),
-    };
-    let names: BTreeMap<String, String> = users
-        .into_iter()
-        .map(|user| (user.id, user.username))
-        .collect();
-    let listing_flags = crate::public_site_content::plan_listing_flags(&state.database)
-        .await
-        .ok();
     let body = render_plans_admin(
-        &details,
-        &assignments,
-        &names,
+        &data.details,
+        &data.assignments,
+        &data.names,
         &csrf,
-        listing_flags.as_ref(),
+        data.listing_flags.as_ref(),
     );
     dashboard_page_with_body(
         &state.server.dashboard_theme,

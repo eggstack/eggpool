@@ -11,6 +11,7 @@ use crate::db::domains::{
     admission::{AdmissionOperation, admission_operation_spec},
     backup::{BackupOperation, backup_operation_spec},
     billing_delivery::{BillingDeliveryOperation, billing_delivery_operation_spec},
+    billing_diagnostic::{BillingDiagnosticOperation, billing_diagnostic_operation_spec},
     billing_ledger::{BillingLedgerOperation, billing_ledger_operation_spec},
     billing_payments::{BillingPaymentsOperation, billing_payments_operation_spec},
     billing_tariff::{BillingTariffOperation, billing_tariff_operation_spec},
@@ -79,6 +80,11 @@ pub fn operation_catalog() -> &'static [OperationSpec] {
         collect(
             BillingDeliveryOperation::ALL,
             billing_delivery_operation_spec,
+            &mut catalog,
+        );
+        collect(
+            BillingDiagnosticOperation::ALL,
+            billing_diagnostic_operation_spec,
             &mut catalog,
         );
         collect(

@@ -184,6 +184,26 @@ a one-time token a canonical would either drop or publish, and the favicon fallb
 code-owned digest on the same route as an operator icon because `img-src 'self'` would refuse
 an embedded one.
 
+### Bounded operator reads and billing diagnostic states
+
+`/admin/users` and `/admin/plans` issue a constant number of database operations
+independent of the bounded row count instead of awaiting per-row detail reads.
+User facts are fetched in grouped batch operations (spend preferences, budget
+rules, credentials, stored upstream grants, bindings, and profile assignments)
+through the owning repositories, and plan details are fetched through one
+`CommercialPlanService::details` call; ordering, the 500-user page limit, form
+fields, authorization, and degraded error text are unchanged.
+
+`/admin/billing` replaces request-time full-history aggregates with the bounded
+diagnostic summary read and explicit state labels. An unavailable or
+not-yet-computed summary renders an explicit unknown warning, an active refresh
+renders its completed-scan progress, a stale snapshot renders its completion
+timestamp and is labelled as the last complete snapshot rather than current
+zeros, and a truncated findings list names the total mismatched bucket count.
+The page also keeps its existing bounded 200-row settlements and balances lists.
+No handler in `dashboard/billing.rs` or `health.rs` may call
+`delivery_counts`, `unbillable_request_count`, or `reconciliation`.
+
 ### Plan authoring in the console
 
 `/admin/plans` is the primary authoring surface for a plan. Its create and edit forms post to

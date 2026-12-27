@@ -56,7 +56,7 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v90 immutable +
+  `rust/assets/db/migrations/` v1–v91 immutable +
   `rust/assets/db/postgres/` frozen v87 baseline, the PostgreSQL-only v88
   coordination schema, the paired v89 security-event CHECK migration, the
   paired v90 payment-replay migration, and the paired v91 capacity-policy
@@ -164,7 +164,7 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   paired-migration rule. PostgreSQL is a default-on `postgres` feature behind
   the same contract; `rust/src/db/postgres.rs` owns the bounded pool/TLS/lease
   and `db/sql.rs` the narrow adapter (no SQL transpiler or automatic SQL
-  translation). SQLite v1–v90 and `rust/assets/db/migrations/checksums.json`
+  translation). SQLite v1–v91 and `rust/assets/db/migrations/checksums.json`
   are immutable; the v87 PostgreSQL baseline and
   `rust/assets/db/postgres/checksums.json` are generated only by
   `scripts/generate_postgres_schema.py --write`. SQLite-only maintenance and

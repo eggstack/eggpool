@@ -21,12 +21,39 @@ use crate::db::domains::identity as persistence;
 
 const MAX_PASSWORD_BYTES: usize = 1024;
 const MIN_PASSWORD_BYTES: usize = 12;
-const HASH_CONCURRENCY: usize = 2;
+/// Minimum concurrent Argon2 workers kept available even on a one-core host.
+const HASH_WORKER_FLOOR: usize = 2;
+/// Hard ceiling for concurrent Argon2 workers. Each active worker holds the
+/// fixed ~19 MiB Argon2id working set, so eight workers bound the process
+/// hashing footprint to roughly 152 MiB without exposing a tuning knob.
+const HASH_WORKER_CEILING: usize = 8;
 
 /// Longest a caller waits for a hashing permit before the refusal is typed.
 const HASH_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 static HASH_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Code-owned hash worker budget derived from available CPU parallelism.
+///
+/// Unavailable or zero parallelism falls back to the floor, and both extremes
+/// clamp to `HASH_WORKER_FLOOR..=HASH_WORKER_CEILING`. No configuration leaf or
+/// environment override exists.
+fn hash_worker_budget(available_parallelism: Option<usize>) -> usize {
+    available_parallelism
+        .unwrap_or(HASH_WORKER_FLOOR)
+        .clamp(HASH_WORKER_FLOOR, HASH_WORKER_CEILING)
+}
+
+fn hash_worker_slots() -> Arc<Semaphore> {
+    HASH_SLOTS
+        .get_or_init(|| {
+            let parallelism = std::thread::available_parallelism()
+                .ok()
+                .map(|value| value.get());
+            Arc::new(Semaphore::new(hash_worker_budget(parallelism)))
+        })
+        .clone()
+}
 static FAILED_TOKEN_DIGESTS: OnceLock<Mutex<VecDeque<(String, Instant)>>> = OnceLock::new();
 static DUMMY_PASSWORD_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 const DUMMY_PASSWORD: &str = "eggpool-invalid-login-dummy-password";
@@ -747,6 +774,14 @@ pub async fn list_user_credentials(
         .map_err(IdentityError::Database)
 }
 
+pub async fn admin_user_credentials(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, Vec<CredentialSummary>>, IdentityError> {
+    persistence::admin_user_credentials(database)
+        .await
+        .map_err(IdentityError::Database)
+}
+
 pub async fn revoke_user_credential(
     database: &Database,
     actor_id: &str,
@@ -1103,9 +1138,7 @@ pub async fn verify_password(
     let (password_hash, user) = account
         .map(|(password_hash, user)| (password_hash, Some(user)))
         .unwrap_or((dummy_hash, None));
-    let slots = HASH_SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(HASH_CONCURRENCY)))
-        .clone();
+    let slots = hash_worker_slots();
     let password = password.to_owned();
     let verified = run_hash_worker(slots, move || {
         let parsed = PasswordHash::new(&password_hash).map_err(|_| IdentityError::InvalidHash)?;
@@ -1207,9 +1240,7 @@ pub(crate) async fn hash_password(password: &str) -> Result<String, IdentityErro
     if !(MIN_PASSWORD_BYTES..=MAX_PASSWORD_BYTES).contains(&password.len()) {
         return Err(IdentityError::InvalidPassword);
     }
-    let slots = HASH_SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(HASH_CONCURRENCY)))
-        .clone();
+    let slots = hash_worker_slots();
     let password = password.to_owned();
     run_hash_worker(slots, move || {
         let mut salt = [0_u8; 16];
@@ -1232,9 +1263,21 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    run_hash_worker_waiting(slots, HASH_PERMIT_WAIT, operation).await
+}
+
+async fn run_hash_worker_waiting<T, F>(
+    slots: Arc<Semaphore>,
+    wait: Duration,
+    operation: F,
+) -> Result<T, IdentityError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
     // A saturated pool must refuse within a bounded wait instead of parking an
-    // unauthenticated request indefinitely behind the two sign-in permits.
-    let permit = tokio::time::timeout(HASH_PERMIT_WAIT, slots.acquire_owned())
+    // unauthenticated request indefinitely behind the bounded worker permits.
+    let permit = tokio::time::timeout(wait, slots.acquire_owned())
         .await
         .map_err(|_| IdentityError::HashWorker)?
         .map_err(|_| IdentityError::HashWorker)?;
@@ -1334,5 +1377,96 @@ mod hash_worker_tests {
         .expect("released hash slot admits bounded follow-up work")
         .expect("follow-up hash worker succeeds");
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn derived_hash_worker_budget_is_clamped_code_owned_and_preserves_argon2() {
+        assert_eq!(HASH_WORKER_FLOOR, 2);
+        assert_eq!(HASH_WORKER_CEILING, 8);
+        for (parallelism, expected) in [
+            (None, 2),
+            (Some(0), 2),
+            (Some(1), 2),
+            (Some(2), 2),
+            (Some(3), 3),
+            (Some(8), 8),
+            (Some(9), 8),
+            (Some(64), 8),
+            (Some(usize::MAX), 8),
+        ] {
+            assert_eq!(hash_worker_budget(parallelism), expected, "{parallelism:?}");
+        }
+        assert_eq!(HASH_PERMIT_WAIT, Duration::from_secs(5));
+        let source = include_str!("identity.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod hash_worker_tests")
+            .next()
+            .expect("test module follows production source");
+        assert!(!production.contains("HASH_CONCURRENCY"));
+        assert!(production.contains("fn hash_worker_slots() -> Arc<Semaphore>"));
+        assert!(production.contains("Semaphore::new(hash_worker_budget(parallelism))"));
+        assert!(production.contains("Params::new(19_456, 2, 1, None)"));
+        assert!(production.contains("parsed.algorithm.as_str() != \"argon2id\""));
+        assert!(production.contains("parsed.version != Some(19)"));
+        assert!(production.contains("parsed.params.get_decimal(\"m\") != Some(19_456)"));
+        assert!(production.contains("parsed.params.get_decimal(\"t\") != Some(2)"));
+        assert!(production.contains("parsed.params.get_decimal(\"p\") != Some(1)"));
+        assert!(production.contains(".unwrap_or((dummy_hash, None))"));
+        assert!(production.contains("DUMMY_PASSWORD_HASH"));
+        assert!(!production.contains("env::var"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn saturated_derived_budget_refuses_after_bounded_wait_and_keeps_runtime_responsive() {
+        let parallelism = std::thread::available_parallelism()
+            .ok()
+            .map(|value| value.get());
+        let budget = hash_worker_budget(parallelism);
+        let slots = Arc::new(Semaphore::new(budget));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut releases = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..budget {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            releases.push(release_tx);
+            let started = started_tx.clone();
+            let worker_slots = Arc::clone(&slots);
+            tasks.push(tokio::spawn(async move {
+                run_hash_worker(worker_slots, move || {
+                    let _ = started.send(());
+                    release_rx
+                        .recv()
+                        .expect("test releases the bounded hash worker");
+                })
+                .await
+            }));
+        }
+        for _ in 0..budget {
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("hash worker starts within a bounded interval")
+                .expect("started channel stays open");
+        }
+        assert_eq!(slots.available_permits(), 0);
+        let independent =
+            tokio::time::timeout(Duration::from_secs(1), tokio::spawn(async { 7_u8 }))
+                .await
+                .expect("current-thread runtime services independent work while hashing saturates")
+                .expect("independent task completes");
+        assert_eq!(independent, 7);
+        let refused =
+            run_hash_worker_waiting(Arc::clone(&slots), Duration::from_millis(50), || 0_u8).await;
+        assert!(matches!(refused, Err(IdentityError::HashWorker)));
+        for release in releases {
+            release.send(()).expect("hash worker is waiting");
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("hash worker caller finishes within a bounded interval")
+                .expect("hash worker caller joins")
+                .expect("hash worker succeeds");
+        }
+        assert_eq!(slots.available_permits(), budget);
     }
 }

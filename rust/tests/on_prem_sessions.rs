@@ -1669,3 +1669,46 @@ async fn agent_token_scopes_gate_only_the_documented_agent_surfaces() {
     task.await.unwrap().unwrap();
     database.close().await.unwrap();
 }
+
+#[test]
+fn local_login_throttle_clear_scopes_to_one_account_and_keeps_ip_budgets() {
+    let suffix = std::process::id();
+    let account = format!("m036-clear-a-{suffix}");
+    let other = format!("m036-clear-b-{suffix}");
+    let peer_a = Some("192.0.2.61".parse().unwrap());
+    let peer_b = Some("192.0.2.62".parse().unwrap());
+    for _ in 0..10 {
+        web_session::record_login_failure(&account, peer_a);
+    }
+    assert!(!web_session::login_allowed(&account, peer_a));
+    web_session::clear_login_failures(&account);
+    assert!(
+        web_session::login_allowed(&account, peer_a),
+        "clearing the account removes only that account budget"
+    );
+    for _ in 0..10 {
+        web_session::record_login_failure(&account, peer_a);
+    }
+    for _ in 0..10 {
+        web_session::record_login_failure(&other, peer_b);
+    }
+    web_session::clear_login_failures(&other);
+    assert!(
+        web_session::login_allowed(&other, peer_b),
+        "clearing another account restores that account"
+    );
+    assert!(
+        !web_session::login_allowed(&account, peer_a),
+        "clearing a different account never restores this account"
+    );
+    let token_peer = Some("192.0.2.63".parse().unwrap());
+    for _ in 0..30 {
+        web_session::record_personal_token_failure(token_peer);
+    }
+    assert!(!web_session::personal_token_attempt_allowed(token_peer));
+    web_session::clear_login_failures(&account);
+    assert!(
+        !web_session::personal_token_attempt_allowed(token_peer),
+        "clearing a login account never clears a personal-token peer budget"
+    );
+}

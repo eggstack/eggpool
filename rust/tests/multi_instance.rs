@@ -427,7 +427,7 @@ impl Cluster {
         let admin = self.admin.clone();
         let cap_key = cap_key.to_owned();
         wait_for(
-            Duration::from_secs(30),
+            Duration::from_secs(90), // covers the 60-second maintenance prune interval
             "shared capacity permit rows reach the expected count",
             move || {
                 let admin = admin.clone();
@@ -3305,6 +3305,28 @@ async fn leader_lease_loss_during_callback_fences_the_stale_effect() {
         node_a_lease.fencing_epoch > 0,
         "node A callback has a leader epoch"
     );
+    let ttl_query = format!(
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM {}.coordination_leases
+         WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh'
+           AND holder_id = ?1 AND fencing_epoch = ?2
+           AND expires_at - updated_at BETWEEN 59.0 AND 61.0",
+        cluster.schema
+    );
+    let lease_holder = node_a_id.clone();
+    let lease_epoch = node_a_lease.fencing_epoch;
+    let ttl_rows = cluster
+        .admin
+        .sql_call(move |connection| {
+            connection.query_row(&ttl_query, sql::params![lease_holder, lease_epoch], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .await
+        .expect("production leader lease TTL is readable");
+    assert_eq!(
+        ttl_rows, 1,
+        "the multi-instance leader lease uses the code-owned 60-second TTL"
+    );
 
     let node_b_id = cluster.start_node(1).await;
     assert_ne!(
@@ -4455,4 +4477,271 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn shared_login_throttle_scopes_account_and_ip_across_nodes() {
+    let Some(mut cluster) = Cluster::new(
+        "shared_login_throttle_scopes_account_and_ip_across_nodes",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(2);
+    cluster.start_nodes().await;
+    cluster.bootstrap_admin(0).await;
+    let address_a = cluster.node_addr(0);
+    let origin_a = same_origin(address_a);
+    let page = request(address_a, HttpRequest::get("/site/register"))
+        .await
+        .expect("registration page responds");
+    assert_eq!(page.status, 200, "registration page is public");
+    let csrf = hidden_csrf(&page.text());
+    let public_cookie = page
+        .set_cookie("eggpool_public_csrf")
+        .expect("registration page sets the double-submit cookie");
+    let register_body = form(&[
+        ("username", "seconduser"),
+        ("email", "seconduser@example.test"),
+        ("password", "multi-node-registration-password-0001"),
+        ("csrf", &csrf),
+    ]);
+    let registered = request(
+        address_a,
+        HttpRequest {
+            cookie: Some(&format!("eggpool_public_csrf={public_cookie}")),
+            origin: Some(&origin_a),
+            referer: Some(&format!("{origin_a}/site/register")),
+            ..HttpRequest::form("/site/register", register_body.as_bytes())
+        },
+    )
+    .await
+    .expect("second member registration responds");
+    assert_eq!(registered.status, 303, "second member registers");
+    assert_eq!(registered.header("location"), Some("/login"));
+
+    let admin_body = form(&[("username", "admin"), ("password", "incorrect-password")]);
+    for _ in 0..10 {
+        let response = request(
+            address_a,
+            HttpRequest {
+                origin: Some(&origin_a),
+                referer: Some(&format!("{origin_a}/login")),
+                ..HttpRequest::form("/login", admin_body.as_bytes())
+            },
+        )
+        .await
+        .expect("admin failure response arrives");
+        assert_eq!(
+            response.status, 401,
+            "first ten incorrect passwords are checked"
+        );
+        assert!(response.text().contains("Invalid username or password."));
+    }
+    let address_b = cluster.node_addr(1);
+    let origin_b = same_origin(address_b);
+    let referer_b = format!("{origin_b}/login");
+    let admin_correct = form(&[("username", "admin"), ("password", ADMIN_PASSWORD)]);
+    let throttled = request(
+        address_b,
+        HttpRequest {
+            origin: Some(&origin_b),
+            referer: Some(&referer_b),
+            ..HttpRequest::form("/login", admin_correct.as_bytes())
+        },
+    )
+    .await
+    .expect("cross-node throttled admin login responds");
+    assert_eq!(
+        throttled.status, 429,
+        "the admin account is throttled across nodes"
+    );
+    assert!(
+        throttled
+            .text()
+            .contains("Sign-in failed. Try again later."),
+        "throttle response is neutral"
+    );
+    assert!(
+        throttled.set_cookie("eggpool_session").is_none(),
+        "throttled sign-in creates no session"
+    );
+
+    let second_body = form(&[
+        ("username", "seconduser"),
+        ("password", "multi-node-registration-password-0001"),
+    ]);
+    let independent = request(
+        address_b,
+        HttpRequest {
+            origin: Some(&origin_b),
+            referer: Some(&referer_b),
+            ..HttpRequest::form("/login", second_body.as_bytes())
+        },
+    )
+    .await
+    .expect("independent account login responds");
+    assert_eq!(
+        independent.status, 303,
+        "another account is not blocked by the exhausted admin account budget"
+    );
+    assert!(
+        independent.set_cookie("eggpool_session").is_some(),
+        "independent account sign-in creates a session"
+    );
+    assert!(
+        !independent
+            .text()
+            .contains("Sign-in failed. Try again later.")
+    );
+
+    for index in 0..20 {
+        let username = format!("unknown-{index}");
+        let body = form(&[
+            ("username", username.as_str()),
+            ("password", "incorrect-password"),
+        ]);
+        let response = request(
+            address_a,
+            HttpRequest {
+                origin: Some(&origin_a),
+                referer: Some(&format!("{origin_a}/login")),
+                ..HttpRequest::form("/login", body.as_bytes())
+            },
+        )
+        .await
+        .expect("unknown-account failure response arrives");
+        assert_eq!(
+            response.status, 401,
+            "unknown account failure {index} is checked"
+        );
+    }
+    let ip_query = format!(
+        "SELECT COALESCE(MAX(attempts), 0) FROM {}.coordination_throttles WHERE throttle_kind = 'login-ip' AND expires_at > EXTRACT(EPOCH FROM clock_timestamp())",
+        cluster.schema
+    );
+    let ip_attempts: i64 = cluster
+        .admin
+        .sql_call(move |connection| {
+            connection.query_row(&ip_query, sql::params![], |row| row.get(0))
+        })
+        .await
+        .expect("shared ip throttle attempts query");
+    assert_eq!(
+        ip_attempts, 30,
+        "cross-node login failures clamp exactly to the shared IP limit"
+    );
+    let account_query = format!(
+        "SELECT COALESCE(MAX(attempts), 0) FROM {}.coordination_throttles WHERE throttle_kind = 'login-account' AND expires_at > EXTRACT(EPOCH FROM clock_timestamp())",
+        cluster.schema
+    );
+    let account_attempts: i64 = cluster
+        .admin
+        .sql_call(move |connection| {
+            connection.query_row(&account_query, sql::params![], |row| row.get(0))
+        })
+        .await
+        .expect("shared account throttle attempts query");
+    assert_eq!(
+        account_attempts, 10,
+        "cross-node login failures clamp exactly to the shared account limit"
+    );
+    let second_ip_blocked = request(
+        address_b,
+        HttpRequest {
+            origin: Some(&origin_b),
+            referer: Some(&referer_b),
+            ..HttpRequest::form("/login", second_body.as_bytes())
+        },
+    )
+    .await
+    .expect("IP-throttled second account login responds");
+    assert_eq!(
+        second_ip_blocked.status, 429,
+        "the exhausted shared IP budget refuses another valid account across nodes"
+    );
+    assert!(
+        second_ip_blocked
+            .text()
+            .contains("Sign-in failed. Try again later."),
+        "IP throttle response is neutral"
+    );
+    assert!(
+        second_ip_blocked.set_cookie("eggpool_session").is_none(),
+        "IP-throttled sign-in creates no session"
+    );
+    cluster.shutdown().await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn shared_personal_token_throttle_refuses_other_node() {
+    let Some(mut cluster) = Cluster::new(
+        "shared_personal_token_throttle_refuses_other_node",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(2);
+    cluster.start_nodes().await;
+    let admin_token = cluster.bootstrap_admin(0).await;
+    let body = chat_body("model-a", false);
+    let admitted = request(
+        cluster.node_addr(0),
+        make_inference_request(body.as_bytes(), Some(&admin_token)),
+    )
+    .await
+    .expect("valid personal token inference responds");
+    assert_eq!(
+        admitted.status, 200,
+        "valid personal token is admitted before its failure budget is spent"
+    );
+    assert!(admitted.text().contains("shared-ok"));
+    let arrivals_before = cluster.provider.arrivals();
+    for index in 0..30 {
+        let invalid = format!("epk1_invalid-personal-token-{index:02}");
+        let response = request(
+            cluster.node_addr(0),
+            make_inference_request(body.as_bytes(), Some(&invalid)),
+        )
+        .await
+        .expect("invalid personal token request responds");
+        assert_eq!(
+            response.status, 401,
+            "invalid personal token attempt {index} is refused"
+        );
+        assert!(
+            response
+                .text()
+                .contains("Invalid or missing personal API credential"),
+            "invalid personal token response is stable"
+        );
+    }
+    let throttled = request(
+        cluster.node_addr(1),
+        make_inference_request(body.as_bytes(), Some(&admin_token)),
+    )
+    .await
+    .expect("cross-node personal-token throttle response arrives");
+    assert_eq!(
+        throttled.status, 401,
+        "the shared personal-token throttle refuses the valid credential on the other node"
+    );
+    assert!(
+        throttled
+            .text()
+            .contains("Invalid or missing personal API credential"),
+        "personal-token throttle response is stable"
+    );
+    assert_eq!(
+        cluster.provider.arrivals(),
+        arrivals_before,
+        "throttled personal-token requests never reach the provider"
+    );
+    cluster.shutdown().await;
 }

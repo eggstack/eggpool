@@ -1669,3 +1669,26 @@ async fn recovery_on_a_mail_configured_instance_is_neutral_and_throttled() {
 
     stop_server(handle, task).await;
 }
+
+#[test]
+fn auth_registration_and_personal_token_paths_select_shared_throttles_and_fail_closed() {
+    let registration = include_str!("../src/server/registration.rs");
+    let auth = include_str!("../src/server/auth.rs");
+    let middleware = include_str!("../src/server/middleware.rs");
+    for source in [registration, auth, middleware] {
+        assert!(
+            source.contains("state.coordination.as_ref()"),
+            "server auth paths select shared coordination when present"
+        );
+    }
+    assert!(registration.contains(".check_registration_throttle("));
+    assert!(registration.contains("registration_unavailable(&state).await"));
+    assert!(auth.contains(".login_allowed("));
+    assert!(auth.contains(".record_login_failure("));
+    assert!(auth.contains(".clear_login_failures("));
+    assert!(auth.contains("sign_in_unavailable(&state).await"));
+    assert!(!auth.contains("login_allowed(&form.username, peer_ip).unwrap_or"));
+    assert!(middleware.contains(".personal_token_allowed("));
+    assert!(middleware.contains(".record_personal_token_failure("));
+    assert!(middleware.contains("auth_unavailable()"));
+}

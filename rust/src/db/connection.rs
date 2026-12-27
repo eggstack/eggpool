@@ -100,7 +100,7 @@ impl SessionLockKey {
 /// Sort session locks by key and deduplicate them, with an exclusive entry
 /// dominating a shared entry for the same key. Acquisition uses this order and
 /// release walks it in reverse.
-fn normalize_session_lock_keys(keys: Vec<SessionLockKey>) -> Vec<SessionLockKey> {
+pub(crate) fn normalize_session_lock_keys(keys: Vec<SessionLockKey>) -> Vec<SessionLockKey> {
     let mut sorted = keys;
     sorted.sort_by(|left, right| left.key.cmp(&right.key));
     let mut normalized: Vec<SessionLockKey> = Vec::with_capacity(sorted.len());

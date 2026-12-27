@@ -661,6 +661,203 @@ mod write_path_tests {
         let _ = database.close().await;
     }
 
+    /// Two workers that observed the same delivery attempt advance the row
+    /// once; the stale snapshot cannot apply a second outcome.
+    #[tokio::test(flavor = "current_thread")]
+    async fn settlement_delivery_cas_accepts_one_result_per_observed_attempt() {
+        let (_directory, database) = migrated_database().await;
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "INSERT INTO billing_settlements
+                     (settlement_id, request_id, user_id, plan_id, plan_assignment_version,
+                      tariff_revision, input_tokens, output_tokens, cache_read_tokens,
+                      cache_write_tokens, reasoning_tokens, input_price, output_price,
+                      cache_read_price, cache_write_price, amount_microdollars, currency, free, created_at)
+                     VALUES ('settle-cas-000000000000000000000', 'request-cas', 'user-1', NULL, NULL,
+                             1, 10, 20, 0, 0, 0, 1000000, 1000000, 0, 0, 30, 'USD', 0,
+                             '2026-01-03 00:00:00')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO billing_settlement_delivery
+                     (settlement_id, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES ('settle-cas-000000000000000000000', 'pending', 2,
+                             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("settlement fixture inserts");
+        let rows = crate::db::domains::billing_delivery::read_due(&database, 10)
+            .await
+            .expect("due settlement reads");
+        assert_eq!(rows.len(), 1);
+        let observed = rows[0].clone();
+        crate::db::domains::billing_delivery::record_result(
+            &database,
+            &observed,
+            crate::billing::delivery::DeliveryClass::Delivered(Some("first".into())),
+        )
+        .await
+        .expect("first result records");
+        crate::db::domains::billing_delivery::record_result(
+            &database,
+            &observed,
+            crate::billing::delivery::DeliveryClass::Terminal("stale".into()),
+        )
+        .await
+        .expect("stale result is a no-op");
+        let state: (String, i64, Option<String>, Option<String>) = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state, attempts, last_outcome, reference
+                     FROM billing_settlement_delivery WHERE settlement_id = 'settle-cas-000000000000000000000'",
+                    params![],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+            })
+            .await
+            .expect("settlement delivery state reads");
+        assert_eq!(
+            state,
+            (
+                "delivered".to_owned(),
+                3,
+                Some("delivered".to_owned()),
+                Some("first".to_owned())
+            ),
+            "only the first observed attempt advances the row"
+        );
+        let _ = database.close().await;
+    }
+
+    /// A duplicate top-up snapshot cannot double-advance or double-disable.
+    #[tokio::test(flavor = "current_thread")]
+    async fn topup_delivery_cas_accepts_one_result_per_observed_attempt() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        payment_writes::record_consent(&database, "user-1", "user-1", "on-behalf-of")
+            .await
+            .expect("consent records");
+        payment_writes::set_auto_topup(
+            &database,
+            "user-1",
+            true,
+            Some(20_000_000),
+            Some(5_000_000),
+            50_000_000,
+            "user-1",
+        )
+        .await
+        .expect("the preference stores");
+        cross_the_threshold(&database, "user-1", "2").await;
+        let rows = payment_writes::read_due_topups(&database, 10)
+            .await
+            .expect("due topup reads");
+        assert_eq!(rows.len(), 1);
+        let observed = rows[0].clone();
+        payment_writes::record_topup_result(
+            &database,
+            &observed,
+            crate::billing::payments::TopupClass::Delivered,
+        )
+        .await
+        .expect("first result records");
+        payment_writes::record_topup_result(
+            &database,
+            &observed,
+            crate::billing::payments::TopupClass::Terminal("stale".into()),
+        )
+        .await
+        .expect("stale result is a no-op");
+        let observed_id = observed.topup_request_id.clone();
+        let state: (String, i64, Option<String>) = database
+            .sql_call(move |connection| {
+                connection.query_row(
+                    "SELECT state, attempts, last_outcome FROM billing_topup_requests
+                     WHERE topup_request_id = ?1",
+                    [&observed_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .await
+            .expect("topup state reads");
+        assert_eq!(
+            state,
+            ("delivered".to_owned(), 1, Some("delivered".to_owned())),
+            "only the first observed attempt advances the request"
+        );
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert!(
+            balance.auto_topup_enabled,
+            "a stale terminal snapshot cannot disable auto-top-up"
+        );
+        let _ = database.close().await;
+    }
+
+    /// A terminal failure disables the preference once even if a stale
+    /// snapshot retries the same terminal result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn terminal_topup_failure_disables_auto_topup_once() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        payment_writes::record_consent(&database, "user-1", "user-1", "on-behalf-of")
+            .await
+            .expect("consent records");
+        payment_writes::set_auto_topup(
+            &database,
+            "user-1",
+            true,
+            Some(20_000_000),
+            Some(5_000_000),
+            50_000_000,
+            "user-1",
+        )
+        .await
+        .expect("the preference stores");
+        cross_the_threshold(&database, "user-1", "2").await;
+        let rows = payment_writes::read_due_topups(&database, 10)
+            .await
+            .expect("due topup reads");
+        assert_eq!(rows.len(), 1);
+        let observed = rows[0].clone();
+        payment_writes::record_topup_result(
+            &database,
+            &observed,
+            crate::billing::payments::TopupClass::Terminal("http_status_400".into()),
+        )
+        .await
+        .expect("terminal result records");
+        payment_writes::record_topup_result(
+            &database,
+            &observed,
+            crate::billing::payments::TopupClass::Terminal("http_status_400".into()),
+        )
+        .await
+        .expect("duplicate terminal result is a no-op");
+        let audit_rows: i64 = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit
+                     WHERE action = 'billing_auto_topup_disabled' AND target_id = 'user-1'",
+                    params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("audit count reads");
+        assert_eq!(audit_rows, 1, "the disable audit is written once");
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert!(!balance.auto_topup_enabled);
+        let _ = database.close().await;
+    }
+
     /// With overflow disabled, prepaid funds are invisible to admission.
     #[tokio::test(flavor = "current_thread")]
     async fn overflow_disabled_refuses_even_when_prepaid_could_pay() {
@@ -1289,5 +1486,861 @@ mod write_path_tests {
             "every cache value equals its posting sum: {rows:?}"
         );
         let _ = database.close().await;
+    }
+
+    fn assert_lock_counts(accounts: usize, settings: usize, buckets: usize) {
+        let counts = ledger::financial_lock_counts();
+        assert_eq!(
+            (counts.accounts, counts.settings, counts.buckets),
+            (accounts, settings, buckets),
+            "unexpected financial lock statement counts"
+        );
+    }
+
+    fn function_body<'a>(source: &'a str, marker: &str) -> &'a str {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing function marker: {marker}"));
+        let open = start
+            + source[start..]
+                .find('{')
+                .unwrap_or_else(|| panic!("missing opening brace: {marker}"));
+        let mut depth = 0_usize;
+        for (offset, character) in source[open..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..=open + offset];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unclosed function body: {marker}");
+    }
+
+    fn has_unguarded_call(body: &str, call: &str) -> bool {
+        let mut rest = body;
+        while let Some(index) = rest.find(call) {
+            let prefix = rest[..index].trim_end();
+            let allowed = prefix.ends_with('.') || prefix.ends_with("fn");
+            if !allowed {
+                return true;
+            }
+            rest = &rest[index + call.len()..];
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn guard_locks_once_caches_reads_and_preserves_missing_defaults() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+
+        ledger::reset_financial_lock_counts();
+        let cached = database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                let guard = ledger::lock_account_guard(connection, "user-1")?;
+                let exists = guard.exists();
+                guard.lock_settings(connection)?;
+                guard.lock_settings(connection)?;
+                guard.settings(connection)?;
+                let plan_first = guard.bucket_balance(connection, ledger::Bucket::PlanAllowance)?;
+                let plan_second =
+                    guard.bucket_balance(connection, ledger::Bucket::PlanAllowance)?;
+                let prepaid = guard.bucket_balance(connection, ledger::Bucket::Prepaid)?;
+                let mismatch = guard.verify_account(connection, "user-2").is_err();
+                let account_matches = guard.account_id() == "user-1";
+                Ok((
+                    exists,
+                    plan_first,
+                    plan_second,
+                    prepaid,
+                    mismatch,
+                    account_matches,
+                ))
+            })
+            .await
+            .expect("guarded reads succeed");
+        assert_eq!(cached, (true, 0, 0, 0, true, true));
+        assert_lock_counts(1, 1, 2);
+
+        ledger::reset_financial_lock_counts();
+        let missing = database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                let guard = ledger::lock_account_guard(connection, "missing-user")?;
+                let exists = guard.exists();
+                let settings_default = guard.settings(connection)?.is_none();
+                let balance = guard.bucket_balance(connection, ledger::Bucket::Prepaid)?;
+                let mismatch = guard.verify_account(connection, "user-1").is_err();
+                Ok((exists, settings_default, balance, mismatch))
+            })
+            .await
+            .expect("missing-account reads keep defaults");
+        assert_eq!(missing, (false, true, 0, true));
+        assert_lock_counts(1, 1, 1);
+
+        ledger::reset_financial_lock_counts();
+        let existed = database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                ledger::lock_account(connection, "user-1")
+            })
+            .await
+            .expect("lock_account wrapper runs");
+        assert!(existed);
+        assert_lock_counts(1, 0, 0);
+
+        ledger::reset_financial_lock_counts();
+        database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                ledger::lock_account_settings(connection, "user-1")
+            })
+            .await
+            .expect("lock_account_settings wrapper runs");
+        assert_lock_counts(1, 1, 0);
+
+        ledger::reset_financial_lock_counts();
+        let balance = database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                ledger::bucket_balance(connection, "user-1", ledger::Bucket::Prepaid)
+            })
+            .await
+            .expect("bucket_balance wrapper runs");
+        assert_eq!(balance, 0);
+        assert_lock_counts(1, 0, 1);
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_ledger_command_locks_the_account_once_and_in_deterministic_order() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+
+        ledger::reset_financial_lock_counts();
+        ledger::open_plan_period(
+            &database,
+            ledger::PlanGrantRequest {
+                account_id: "user-1",
+                plan_id: "plan-1",
+                actor: "admin-1",
+                period_start: "2020-01-01 00:00:00",
+                period_end: "2999-01-01 00:00:00",
+                rail_reference: None,
+            },
+        )
+        .await
+        .expect("user-1 plan period opens");
+        assert_lock_counts(1, 0, 1);
+
+        ledger::reset_financial_lock_counts();
+        ledger::apply_adjustment(
+            &database,
+            "user-1",
+            ledger::Bucket::Prepaid,
+            2_000_000,
+            "admin-1",
+            "guarded prepaid credit",
+        )
+        .await
+        .expect("user-1 prepaid adjustment posts");
+        assert_lock_counts(1, 0, 1);
+
+        ledger::reset_financial_lock_counts();
+        ledger::set_overflow(&database, "user-1", true, "user-1")
+            .await
+            .expect("user-1 overflow preference writes");
+        assert_lock_counts(1, 1, 0);
+
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                     VALUES ('user-2', 'Member Two', 'member two', 'member', 'hash')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars)
+                     VALUES ('plan-2', 'Solo', 1000000, 1000000)",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO requests(id, account_id, model_id, status)
+                     VALUES (3, 1, 'model-a', 'pending')",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("second member fixture inserts");
+        ledger::open_plan_period(
+            &database,
+            ledger::PlanGrantRequest {
+                account_id: "user-2",
+                plan_id: "plan-2",
+                actor: "admin-1",
+                period_start: "2020-01-01 00:00:00",
+                period_end: "2999-01-01 00:00:00",
+                rail_reference: None,
+            },
+        )
+        .await
+        .expect("user-2 plan period opens");
+        ledger::apply_adjustment(
+            &database,
+            "user-2",
+            ledger::Bucket::Prepaid,
+            2_000_000,
+            "admin-1",
+            "guarded prepaid credit",
+        )
+        .await
+        .expect("user-2 prepaid adjustment posts");
+
+        ledger::reset_financial_lock_counts();
+        let split = database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                let reservation =
+                    ledger::begin_admission_split(connection, "user-1", 5_000_000, None)?;
+                assert!(reservation.split().funded);
+                assert_eq!(reservation.split().plan_microdollars, 5_000_000);
+                reservation.write_split(connection, 1, "user-1", 900)?;
+                Ok(reservation.into_split())
+            })
+            .await
+            .expect("guarded admission and split write succeed");
+        assert_eq!(
+            (split.plan_microdollars, split.prepaid_microdollars),
+            (5_000_000, 0)
+        );
+        assert_lock_counts(1, 1, 2);
+
+        database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                let reservation =
+                    ledger::begin_admission_split(connection, "user-2", 5_000_000, None)?;
+                let split = reservation.split();
+                assert_eq!(
+                    (
+                        split.plan_microdollars,
+                        split.prepaid_microdollars,
+                        split.funded
+                    ),
+                    (1_000_000, 2_000_000, false)
+                );
+                reservation.write_split(connection, 2, "user-2", 900)?;
+                Ok(())
+            })
+            .await
+            .expect("user-2 split writes");
+        database
+            .sql_transaction_by_name("billing_ledger.write_split", |connection| {
+                let reservation =
+                    ledger::begin_admission_split(connection, "user-1", 1_000_000, None)?;
+                reservation.write_split(connection, 3, "user-1", 900)?;
+                Ok(())
+            })
+            .await
+            .expect("releasable split writes");
+
+        ledger::reset_financial_lock_counts();
+        database
+            .sql_transaction_by_name("billing_ledger.release_split", |connection| {
+                ledger::release_split(connection, 3)
+            })
+            .await
+            .expect("release split runs");
+        assert_lock_counts(1, 0, 0);
+        let released: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_reservation_splits WHERE request_id = 3",
+                    params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("released state reads");
+        assert_eq!(released, "released");
+
+        ledger::reset_financial_lock_counts();
+        let settled = database
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
+                ledger::settle_usage(
+                    connection,
+                    1,
+                    "user-1",
+                    3_000_000,
+                    "request",
+                    "guarded-settle-1",
+                )
+            })
+            .await
+            .expect("user-1 settlement runs")
+            .expect("user-1 split exists");
+        assert_eq!(
+            (
+                settled.plan_microdollars,
+                settled.prepaid_microdollars,
+                settled.shortfall_microdollars,
+                settled.posted
+            ),
+            (3_000_000, 0, 0, true)
+        );
+        assert_lock_counts(1, 0, 1);
+
+        ledger::reset_financial_lock_counts();
+        let settled = database
+            .sql_transaction_by_name("billing_ledger.settle_usage", |connection| {
+                ledger::settle_usage(
+                    connection,
+                    2,
+                    "user-2",
+                    5_000_000,
+                    "request",
+                    "guarded-settle-2",
+                )
+            })
+            .await
+            .expect("user-2 settlement runs")
+            .expect("user-2 split exists");
+        assert_eq!(
+            (
+                settled.plan_microdollars,
+                settled.prepaid_microdollars,
+                settled.shortfall_microdollars,
+                settled.posted
+            ),
+            (1_000_000, 2_000_000, 2_000_000, true)
+        );
+        assert_lock_counts(1, 0, 2);
+
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "UPDATE billing_plan_periods
+                     SET period_end = CASE
+                         WHEN account_id = 'user-2' THEN datetime('now', '-2 minutes')
+                         ELSE datetime('now', '-1 minute')
+                     END
+                     WHERE state = 'open'",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("periods are made due out of account order");
+        ledger::reset_financial_lock_counts();
+        assert_eq!(
+            ledger::expire_due_periods(&database, 10)
+                .await
+                .expect("expiry runs"),
+            2
+        );
+        assert_lock_counts(2, 0, 2);
+        assert_eq!(
+            ledger::financial_account_lock_order(),
+            vec!["user-1".to_owned(), "user-2".to_owned()],
+            "multi-account expiry locks distinct accounts in deterministic id order"
+        );
+
+        ledger::reset_financial_lock_counts();
+        let wrapped = database
+            .sql_transaction_by_name("billing_ledger.insert_posting", |connection| {
+                ledger::insert_posting(
+                    connection,
+                    "user-1",
+                    ledger::Bucket::Prepaid,
+                    ledger::PostingKind::Topup,
+                    1_000_000,
+                    "payment",
+                    "guarded-wrapper-topup",
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .await
+            .expect("standalone safe posting wrapper runs");
+        assert!(wrapped.is_some());
+        assert_lock_counts(1, 0, 1);
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("balance reads");
+        assert_eq!(balance.plan_microdollars, 0);
+        assert_eq!(balance.prepaid_microdollars, 3_000_000);
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_payment_command_locks_the_account_once_and_reuses_the_finalization_guard() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+
+        ledger::reset_financial_lock_counts();
+        payment_writes::record_consent(&database, "user-1", "user-1", "guarded consent")
+            .await
+            .expect("consent records");
+        assert_lock_counts(1, 0, 0);
+
+        ledger::reset_financial_lock_counts();
+        payment_writes::set_auto_topup(
+            &database,
+            "user-1",
+            true,
+            Some(20_000_000),
+            Some(5_000_000),
+            50_000_000,
+            "user-1",
+        )
+        .await
+        .expect("auto top-up sets");
+        assert_lock_counts(1, 1, 0);
+
+        let plan_payload = crate::billing::payments::CreditGrantPayload {
+            reference: "plan-grant-ref-1".to_owned(),
+            account_id: "user-1".to_owned(),
+            amount_microdollars: 20_000_000,
+            purpose: "plan".to_owned(),
+            plan_id: Some("plan-1".to_owned()),
+            period_start: Some("2020-01-01 00:00:00".to_owned()),
+            period_end: Some("2999-01-01 00:00:00".to_owned()),
+        };
+        ledger::reset_financial_lock_counts();
+        let applied =
+            payment_writes::apply_credit_grant(&database, plan_payload.clone(), 50_000_000)
+                .await
+                .expect("plan grant applies");
+        assert_eq!(
+            applied,
+            crate::billing::payments::GrantOutcome::Applied {
+                period_id: Some(
+                    database
+                        .sql_call(|connection| {
+                            connection.query_row(
+                                "SELECT period_id FROM billing_plan_periods WHERE account_id = 'user-1'",
+                                params![],
+                                |row| row.get::<_, String>(0),
+                            )
+                        })
+                        .await
+                        .expect("period id reads")
+                ),
+                credited_microdollars: 40_000_000,
+            }
+        );
+        assert_lock_counts(1, 0, 1);
+
+        ledger::reset_financial_lock_counts();
+        assert_eq!(
+            payment_writes::apply_credit_grant(&database, plan_payload.clone(), 50_000_000)
+                .await
+                .expect("plan replay succeeds"),
+            crate::billing::payments::GrantOutcome::Replayed
+        );
+        assert_lock_counts(1, 0, 0);
+
+        ledger::reset_financial_lock_counts();
+        let mut changed_plan = plan_payload;
+        changed_plan.amount_microdollars = 21_000_000;
+        assert!(matches!(
+            payment_writes::apply_credit_grant(&database, changed_plan, 50_000_000).await,
+            Err(crate::billing::BillingError::GrantConflict)
+        ));
+        assert_lock_counts(1, 0, 0);
+
+        let topup_payload = crate::billing::payments::CreditGrantPayload {
+            reference: "topup-grant-ref-1".to_owned(),
+            account_id: "user-1".to_owned(),
+            amount_microdollars: 10_000_000,
+            purpose: "topup".to_owned(),
+            plan_id: None,
+            period_start: None,
+            period_end: None,
+        };
+        ledger::reset_financial_lock_counts();
+        assert_eq!(
+            payment_writes::apply_credit_grant(&database, topup_payload.clone(), 50_000_000)
+                .await
+                .expect("top-up grant applies"),
+            crate::billing::payments::GrantOutcome::Applied {
+                period_id: None,
+                credited_microdollars: 10_000_000,
+            }
+        );
+        assert_lock_counts(1, 0, 1);
+
+        ledger::reset_financial_lock_counts();
+        assert_eq!(
+            payment_writes::apply_credit_grant(&database, topup_payload.clone(), 50_000_000)
+                .await
+                .expect("top-up replay succeeds"),
+            crate::billing::payments::GrantOutcome::Replayed
+        );
+        assert_lock_counts(1, 0, 0);
+
+        ledger::reset_financial_lock_counts();
+        let mut changed_topup = topup_payload;
+        changed_topup.amount_microdollars = 11_000_000;
+        assert!(matches!(
+            payment_writes::apply_credit_grant(&database, changed_topup, 50_000_000).await,
+            Err(crate::billing::BillingError::GrantConflict)
+        ));
+        assert_lock_counts(1, 0, 0);
+        let grant_audits: i64 = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit WHERE action = 'billing_credit_grant'",
+                    params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("grant audit count reads");
+        assert_eq!(grant_audits, 1, "a conflict writes no audit row");
+
+        ledger::reset_financial_lock_counts();
+        let (enqueued, posting) = database
+            .sql_transaction_by_name("billing_payments.maybe_enqueue_topup", |connection| {
+                let guard = ledger::lock_account_guard(connection, "user-1")?;
+                let posting = guard.insert_posting(
+                    connection,
+                    ledger::Bucket::Prepaid,
+                    ledger::PostingKind::Usage,
+                    -8_000_000,
+                    "request",
+                    "guarded-topup-crossing",
+                    None,
+                    None,
+                    None,
+                )?;
+                let enqueued = payment_writes::maybe_enqueue_topup_guarded(
+                    connection, &guard, "user-1", posting, 20_000_000, 5_000_000,
+                )?;
+                Ok((enqueued, posting))
+            })
+            .await
+            .expect("guarded crossing runs");
+        assert!(enqueued);
+        assert!(posting.is_some());
+        assert_lock_counts(1, 1, 2);
+
+        ledger::reset_financial_lock_counts();
+        let wrapper_enqueued = database
+            .sql_transaction_by_name("billing_payments.maybe_enqueue_topup", move |connection| {
+                payment_writes::maybe_enqueue_topup(
+                    connection, "user-1", posting, 20_000_000, 5_000_000,
+                )
+            })
+            .await
+            .expect("standalone enqueue wrapper runs");
+        assert!(!wrapper_enqueued, "the same crossing cannot enqueue twice");
+        assert_lock_counts(1, 1, 1);
+
+        let due = payment_writes::read_due_topups(&database, 10)
+            .await
+            .expect("due top-ups read");
+        let observed = due.first().cloned().expect("one top-up request");
+        ledger::reset_financial_lock_counts();
+        payment_writes::record_topup_result(
+            &database,
+            &observed,
+            crate::billing::payments::TopupClass::Terminal("guarded-terminal".to_owned()),
+        )
+        .await
+        .expect("terminal top-up result records");
+        assert_lock_counts(1, 1, 0);
+
+        ledger::reset_financial_lock_counts();
+        payment_writes::record_topup_result(
+            &database,
+            &observed,
+            crate::billing::payments::TopupClass::Terminal("guarded-terminal".to_owned()),
+        )
+        .await
+        .expect("stale terminal result is a no-op");
+        assert_lock_counts(1, 0, 0);
+        let disable_audits: i64 = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit
+                     WHERE action = 'billing_auto_topup_disabled'",
+                    params![],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("disable audit count reads");
+        assert_eq!(disable_audits, 1, "auto top-up disables once");
+
+        ledger::reset_financial_lock_counts();
+        payment_writes::reenable_auto_topup(&database, "user-1", "admin-1")
+            .await
+            .expect("auto top-up re-enables");
+        assert_lock_counts(1, 1, 0);
+        let balance = ledger::member_balance(&database, "user-1")
+            .await
+            .expect("member balance reads");
+        assert!(balance.auto_topup_enabled);
+        assert_eq!(balance.prepaid_microdollars, 2_000_000);
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn guard_transactions_roll_back_and_keep_postings_idempotent() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+
+        ledger::reset_financial_lock_counts();
+        let rolled_back = database
+            .sql_transaction_by_name("billing_ledger.insert_posting", |connection| {
+                let guard = ledger::lock_account_guard(connection, "user-1")?;
+                guard.insert_posting(
+                    connection,
+                    ledger::Bucket::Prepaid,
+                    ledger::PostingKind::Topup,
+                    5_000_000,
+                    "payment",
+                    "guarded-rollback",
+                    None,
+                    None,
+                    None,
+                )?;
+                Err::<Option<i64>, sql::Error>(sql::Error::InvalidQuery)
+            })
+            .await;
+        assert!(rolled_back.is_err());
+        assert_lock_counts(1, 0, 1);
+        let after_rollback: (i64, i64) = database
+            .sql_call(|connection| {
+                Ok((
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM billing_ledger_postings
+                         WHERE account_id = 'user-1' AND source_id = 'guarded-rollback'",
+                        params![],
+                        |row| row.get(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT COALESCE(SUM(balance_microdollars), 0)
+                         FROM billing_balance_cache WHERE account_id = 'user-1'",
+                        params![],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("rollback state reads");
+        assert_eq!(after_rollback, (0, 0));
+
+        ledger::reset_financial_lock_counts();
+        let idempotent = database
+            .sql_transaction_by_name("billing_ledger.insert_posting", |connection| {
+                let guard = ledger::lock_account_guard(connection, "user-1")?;
+                let first = guard.insert_posting(
+                    connection,
+                    ledger::Bucket::Prepaid,
+                    ledger::PostingKind::Topup,
+                    5_000_000,
+                    "payment",
+                    "guarded-idempotent",
+                    None,
+                    None,
+                    None,
+                )?;
+                let second = guard.insert_posting(
+                    connection,
+                    ledger::Bucket::Prepaid,
+                    ledger::PostingKind::Topup,
+                    5_000_000,
+                    "payment",
+                    "guarded-idempotent",
+                    None,
+                    None,
+                    None,
+                )?;
+                let changed_amount = guard.insert_posting(
+                    connection,
+                    ledger::Bucket::Prepaid,
+                    ledger::PostingKind::Topup,
+                    6_000_000,
+                    "payment",
+                    "guarded-idempotent",
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok((first.is_some(), second, changed_amount))
+            })
+            .await
+            .expect("idempotent posting runs");
+        assert_eq!(idempotent, (true, None, None));
+        assert_lock_counts(1, 0, 2);
+        let state = database
+            .sql_call(|connection| {
+                Ok((
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM billing_ledger_postings
+                         WHERE account_id = 'user-1' AND source_id = 'guarded-idempotent'",
+                        params![],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    connection.query_row(
+                        "SELECT balance_microdollars FROM billing_balance_cache
+                         WHERE account_id = 'user-1' AND bucket = 'prepaid'",
+                        params![],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("posting state reads");
+        assert_eq!(state, (1, 5_000_000));
+        let _ = database.close().await;
+    }
+
+    #[test]
+    fn guarded_financial_helpers_never_call_unguarded_locks_or_bypass_transactions() {
+        let ledger_source = include_str!("billing_ledger.rs");
+        let ledger_production = ledger_source
+            .split(
+                "#[cfg(test)]
+mod tests {",
+            )
+            .next()
+            .expect("ledger production section");
+        for marker in [
+            "pub(crate) fn begin_admission_split(",
+            "fn write_split_guarded(",
+            "pub(crate) fn settle_usage_guarded(",
+            "pub async fn apply_adjustment(",
+            "pub async fn expire_due_periods(",
+            "pub async fn open_plan_period(",
+        ] {
+            let body = function_body(ledger_production, marker);
+            for call in [
+                "lock_account(",
+                "lock_account_settings(",
+                "bucket_balance(",
+                "insert_posting(",
+            ] {
+                assert!(
+                    !has_unguarded_call(body, call),
+                    "{marker} must not call unguarded {call}"
+                );
+            }
+        }
+        for marker in [
+            "pub async fn open_plan_period(",
+            "pub async fn apply_adjustment(",
+            "pub async fn expire_due_periods(",
+            "async fn persist_spend_preference(",
+        ] {
+            let body = function_body(ledger_production, marker);
+            assert!(
+                body.contains("sql_transaction_by_name("),
+                "{marker} must stay inside its declared strict transaction"
+            );
+        }
+        assert!(
+            !ledger_production.contains("pub fn lock_account_guard(")
+                && !ledger_production.contains("pub struct LockedAccount")
+                && ledger_production.contains("pub(crate) struct LockedAccount")
+                && ledger_production.contains("pub(crate) fn lock_account_guard("),
+            "the lock guard is crate-private"
+        );
+        assert!(
+            ledger_production.contains(
+                "#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_posting("
+            ) || ledger_production.contains(
+                "pub(crate) fn insert_posting(
+    connection: &sql::Connection<'_>,"
+            ),
+            "the standalone safe posting wrapper stays available for tests"
+        );
+
+        let payments_source = include_str!("billing_payments.rs");
+        let payments_production = payments_source
+            .split(
+                "#[cfg(test)]
+mod tests {",
+            )
+            .next()
+            .expect("payments production section");
+        for forbidden in [
+            "ledger::lock_account(",
+            "ledger::lock_account_settings(",
+            "ledger::bucket_balance(",
+            "ledger::insert_posting(",
+        ] {
+            assert!(
+                !payments_production.contains(forbidden),
+                "payments must use the guard discipline, found {forbidden}"
+            );
+        }
+        for marker in [
+            "fn disable_auto_topup(",
+            "pub(crate) fn maybe_enqueue_topup_guarded(",
+        ] {
+            let body = function_body(payments_production, marker);
+            for call in [
+                "lock_account(",
+                "lock_account_settings(",
+                "bucket_balance(",
+                "insert_posting(",
+            ] {
+                assert!(
+                    !has_unguarded_call(body, call),
+                    "{marker} must not call unguarded {call}"
+                );
+            }
+        }
+        for marker in [
+            "pub async fn apply_credit_grant(",
+            "pub async fn record_consent(",
+            "pub async fn set_auto_topup(",
+            "pub(crate) async fn record_topup_result(",
+            "pub async fn reenable_auto_topup(",
+        ] {
+            let body = function_body(payments_production, marker);
+            assert!(
+                body.contains("sql_transaction_by_name("),
+                "{marker} must stay inside its declared strict transaction"
+            );
+        }
+
+        let finalization = include_str!("coordinator_finalization.rs");
+        assert!(finalization.contains("lock_account_guard("));
+        assert!(finalization.contains("settle_usage_guarded("));
+        assert!(finalization.contains("maybe_enqueue_topup_guarded("));
+        assert!(
+            !finalization.contains("billing_ledger::settle_usage(")
+                && !finalization.contains("billing_payments::maybe_enqueue_topup("),
+            "finalization shares one account guard across settlement and enqueue"
+        );
+        let publication = include_str!("coordinator_publication.rs");
+        assert!(publication.contains("begin_admission_split("));
+        assert!(publication.contains(".write_split("));
+        assert!(
+            !publication.contains("billing_ledger::admission_split(")
+                && !publication.contains("billing_ledger::write_split("),
+            "publication reuses the admission guard for its split write"
+        );
+
+        let dashboard_billing = include_str!("../../server/dashboard/billing.rs");
+        for forbidden in [
+            "INSERT INTO billing_",
+            "UPDATE billing_",
+            "DELETE FROM billing_",
+            "lock_account_guard",
+            "lock_account(",
+        ] {
+            assert!(
+                !dashboard_billing.contains(forbidden),
+                "handlers must not bypass the strict billing transaction path: {forbidden}"
+            );
+        }
     }
 }

@@ -16,6 +16,7 @@ pub enum CommercialPlanOperation {
     Create,
     Update,
     List,
+    Details,
     Show,
     Assignment,
     Assignments,
@@ -29,6 +30,7 @@ impl CommercialPlanOperation {
         Self::Create,
         Self::Update,
         Self::List,
+        Self::Details,
         Self::Show,
         Self::Assignment,
         Self::Assignments,
@@ -70,6 +72,11 @@ pub const fn commercial_plan_operation_spec(operation: CommercialPlanOperation) 
         },
         Show => OperationSpec {
             name: "commercial_plan.show",
+            kind: OperationKind::Read,
+            concurrency: ConcurrencyRequirement::SnapshotRead,
+        },
+        Details => OperationSpec {
+            name: "commercial_plan.details",
             kind: OperationKind::Read,
             concurrency: ConcurrencyRequirement::SnapshotRead,
         },
@@ -272,6 +279,80 @@ impl CommercialPlanService {
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()
+            })
+            .await
+            .map_err(CommercialPlanError::Database)
+    }
+
+    /// Every stored plan with its limits, ordered by plan id.
+    pub async fn details(&self) -> Result<Vec<CommercialPlanDetail>, CommercialPlanError> {
+        self.database
+            .sql_snapshot_by_name("commercial_plan.details", |connection| {
+                let plans = {
+                    let mut statement = connection.prepare(
+                        "SELECT id, name, description, policy_profile_id, price_microdollars,
+                                interval, version, created_by, updated_by, created_at, updated_at
+                         FROM commercial_plans ORDER BY id",
+                    )?;
+                    statement
+                        .query_map(sql::params![], |row| {
+                            Ok(CommercialPlan {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                description: row.get(2)?,
+                                policy_profile_id: row.get(3)?,
+                                price_microdollars: row.get(4)?,
+                                interval: row.get(5)?,
+                                version: row.get(6)?,
+                                created_by: row.get(7)?,
+                                updated_by: row.get(8)?,
+                                created_at: row.get(9)?,
+                                updated_at: row.get(10)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let mut limits_by_plan: std::collections::BTreeMap<
+                    String,
+                    Vec<CommercialPlanLimit>,
+                > = std::collections::BTreeMap::new();
+                {
+                    let mut statement = connection.prepare(
+                        "SELECT plan_id, model_id, \"window\", max_requests, max_tokens,
+                                max_microdollars, max_concurrent, enforcement
+                         FROM commercial_plan_limits
+                         ORDER BY plan_id, model_id IS NOT NULL, model_id, \"window\"",
+                    )?;
+                    let rows = statement.query_map(sql::params![], |row| {
+                        let plan_id: String = row.get(0)?;
+                        let window: String = row.get(2)?;
+                        let enforcement: String = row.get(7)?;
+                        Ok((
+                            plan_id,
+                            CommercialPlanLimit {
+                                model_id: row.get(1)?,
+                                window: BudgetWindow::parse(&window).unwrap_or(BudgetWindow::Day),
+                                max_requests: row.get(3)?,
+                                max_tokens: row.get(4)?,
+                                max_microdollars: row.get(5)?,
+                                max_concurrent: row.get(6)?,
+                                enforcement: BudgetEnforcement::parse(&enforcement)
+                                    .unwrap_or(BudgetEnforcement::Estimated),
+                            },
+                        ))
+                    })?;
+                    for row in rows {
+                        let (plan_id, limit) = row?;
+                        limits_by_plan.entry(plan_id).or_default().push(limit);
+                    }
+                }
+                Ok(plans
+                    .into_iter()
+                    .map(|plan| CommercialPlanDetail {
+                        limits: limits_by_plan.remove(&plan.id).unwrap_or_default(),
+                        plan,
+                    })
+                    .collect())
             })
             .await
             .map_err(CommercialPlanError::Database)

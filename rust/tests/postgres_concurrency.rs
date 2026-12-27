@@ -28,7 +28,7 @@ use eggpool::{
         tariff::{self, TariffPrice},
     },
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
-    config::{AccountConfig, DatabaseBackend, ProviderAuthConfig, ProviderConfig},
+    config::{AccountConfig, DatabaseBackend, PaymentsConfig, ProviderAuthConfig, ProviderConfig},
     coordinator::{
         CoordinatorFaultInjector, CrashFaultPoint, CrashReconciler, DurableFinalizer,
         FinalizationData, FinalizationError, FinalizationOutcome, PublicationError,
@@ -43,7 +43,10 @@ use eggpool::{
     routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
     user_budget::{BudgetLimits, BudgetWindow, UserBudgetService},
 };
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 
 const POSTGRES_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL";
 const CASE_INDEX_ENV: &str = "EGGPOOL_TEST_POSTGRES_CASE_INDEX";
@@ -66,6 +69,8 @@ enum ConcurrencyCase {
     TransactionCancellation,
     CheckedLockingPrimitives,
     ConcurrentDuplicatePublication,
+    ConcurrentDiagnosticRefresh,
+    GuardedFinancialTransactions,
 }
 
 impl ConcurrencyCase {
@@ -83,6 +88,8 @@ impl ConcurrencyCase {
         Self::TransactionCancellation,
         Self::CheckedLockingPrimitives,
         Self::ConcurrentDuplicatePublication,
+        Self::ConcurrentDiagnosticRefresh,
+        Self::GuardedFinancialTransactions,
     ];
 
     fn name(self) -> &'static str {
@@ -102,6 +109,8 @@ impl ConcurrencyCase {
                 "checked row, unique, optimistic, and serializable locking"
             }
             Self::ConcurrentDuplicatePublication => "concurrent duplicate publication",
+            Self::ConcurrentDiagnosticRefresh => "concurrent diagnostic summary refresh",
+            Self::GuardedFinancialTransactions => "guarded financial write-path transactions",
         }
     }
 
@@ -271,6 +280,18 @@ async fn postgres_concurrency_duplicate_publication() {
     run_postgres_case(ConcurrencyCase::ConcurrentDuplicatePublication).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrency_concurrent_diagnostic_refresh() {
+    run_postgres_case(ConcurrencyCase::ConcurrentDiagnosticRefresh).await;
+}
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrency_guarded_financial_transactions() {
+    run_postgres_case(ConcurrencyCase::GuardedFinancialTransactions).await;
+}
+
 #[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_concurrency_case_worker() {
@@ -307,6 +328,12 @@ async fn postgres_concurrency_case_worker() {
         ConcurrencyCase::CheckedLockingPrimitives => checked_locking_primitives(&fixture).await,
         ConcurrencyCase::ConcurrentDuplicatePublication => {
             concurrent_duplicate_publication(&fixture).await
+        }
+        ConcurrencyCase::ConcurrentDiagnosticRefresh => {
+            concurrent_diagnostic_refresh(&fixture).await
+        }
+        ConcurrencyCase::GuardedFinancialTransactions => {
+            guarded_financial_transactions(&fixture).await
         }
     }
     fixture
@@ -1954,6 +1981,200 @@ async fn checked_locking_primitives(fixture: &Fixture) {
     assert_eq!(value, 1);
 }
 
+async fn concurrent_diagnostic_refresh(fixture: &Fixture) {
+    use eggpool::billing::summary::{self, RefreshOutcome};
+    use eggpool::db::domains::billing_diagnostic as repository;
+
+    fixture
+        .database
+        .sql_call(|connection| {
+            for index in 0..300 {
+                let settlement_id = format!("{index:032x}");
+                let request_id = format!("diag-settled-request-{index:04}");
+                connection.execute(
+                    "INSERT INTO billing_settlements
+                     (settlement_id, request_id, user_id, plan_id, plan_assignment_version,
+                      tariff_revision, input_tokens, output_tokens, cache_read_tokens,
+                      cache_write_tokens, reasoning_tokens, input_price, output_price,
+                      cache_read_price, cache_write_price, amount_microdollars, currency, free, created_at)
+                     VALUES (?1, ?2, 'concurrency-member', NULL, NULL, 1, 10, 20, 0, 0, 0,
+                             1, 1, 0, 0, 30, 'USD', FALSE, datetime('now'))",
+                    sql::params![settlement_id.as_str(), request_id.as_str()],
+                )?;
+                connection.execute(
+                    "INSERT INTO billing_settlement_delivery
+                     (settlement_id, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES (?1, 'pending', 0, datetime('now'), datetime('now'))",
+                    sql::params![settlement_id.as_str()],
+                )?;
+            }
+            for index in 0..2 {
+                let proxy = format!("diag-unbillable-{index}");
+                connection.execute(
+                    "INSERT INTO requests
+                     (proxy_request_id, account_id, model_id, provider_id, status, started_at,
+                      completed_at, tariff_revision, request_kind)
+                     VALUES (?1, 1, 'model-a', 'provider-a', 'completed',
+                             datetime('now', '-1 hour'), datetime('now', '-1 hour'), 1, 'logical')",
+                    sql::params![proxy.as_str()],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("diagnostic PostgreSQL fixture seeds");
+
+    let first = summary::refresh_bounded(&fixture.database, Duration::from_secs(10))
+        .await
+        .expect("first diagnostic tick");
+    let RefreshOutcome::Progress { pass_id, .. } = first else {
+        panic!("300 delivery rows must span more than one page: {first:?}");
+    };
+
+    let second_database = Database::open(postgres_fixture_config(fixture.url_env.clone()))
+        .await
+        .expect("second PostgreSQL diagnostic pool opens");
+    let barrier = Arc::new(Barrier::new(2));
+    let first_database = fixture.database.clone();
+    let first_barrier = Arc::clone(&barrier);
+    let first_pass = tokio::spawn(async move {
+        first_barrier.wait();
+        summary::refresh_bounded(&first_database, Duration::from_secs(10)).await
+    });
+    let second_barrier = Arc::clone(&barrier);
+    let second_handle = second_database.clone();
+    let second_pass = tokio::spawn(async move {
+        second_barrier.wait();
+        summary::refresh_bounded(&second_handle, Duration::from_secs(10)).await
+    });
+    let first_outcome = timeout(BOUNDED_WAIT, first_pass)
+        .await
+        .expect("first concurrent refresh completes")
+        .expect("first concurrent refresh joins")
+        .expect("first concurrent refresh succeeds");
+    let second_outcome = timeout(BOUNDED_WAIT, second_pass)
+        .await
+        .expect("second concurrent refresh completes")
+        .expect("second concurrent refresh joins")
+        .expect("second concurrent refresh succeeds");
+    let published = [first_outcome, second_outcome]
+        .into_iter()
+        .filter(|outcome| matches!(outcome, RefreshOutcome::Published { .. }))
+        .count();
+    assert_eq!(
+        published, 1,
+        "exactly one concurrent diagnostic refresh publishes the pass: {first_outcome:?} / {second_outcome:?}"
+    );
+    let summary = summary::load_summary(&fixture.database)
+        .await
+        .expect("published diagnostic summary reads");
+    let snapshot = summary
+        .snapshot
+        .as_ref()
+        .expect("a complete snapshot exists");
+    assert_eq!(snapshot.pass_id, pass_id);
+    assert_eq!(snapshot.pending_count, 300);
+    assert_eq!(snapshot.delivered_count, 0);
+    assert_eq!(snapshot.failed_count, 0);
+    assert_eq!(snapshot.unbillable_count, 2);
+    assert!(snapshot.fresh);
+    assert!(summary.refresh.is_none());
+    assert!(
+        fixture
+            .database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT (SELECT COUNT(*) FROM billing_diagnostic_snapshot)
+                            + (SELECT COUNT(*) FROM billing_diagnostic_refresh)
+                            + (SELECT COUNT(*) FROM billing_diagnostic_progress)",
+                    sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .expect("diagnostic row counts read")
+            == 1,
+        "publication leaves one singleton snapshot and no refresh or progress rows"
+    );
+
+    // Resume/failover: an abandoned pass is replaced with a higher pass id and
+    // stale publisher work is fenced out.
+    let started = repository::start_or_resume_pass(&fixture.database, 300.0)
+        .await
+        .expect("next diagnostic pass starts");
+    let page = repository::advance_delivery_page(&fixture.database, started.pass_id, 300.0, 256)
+        .await
+        .expect("first page of the abandoned pass advances");
+    assert_eq!(
+        page,
+        repository::PageAdvance::Advanced {
+            complete: false,
+            rows: 256
+        }
+    );
+    fixture
+        .database
+        .sql_call(|connection| {
+            connection.execute(
+                "UPDATE billing_diagnostic_refresh SET updated_at = datetime('now', '-1 hour')",
+                sql::params![],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("abandoned pass liveness backdates");
+    let replaced = repository::start_or_resume_pass(&fixture.database, 300.0)
+        .await
+        .expect("abandoned pass is replaced");
+    assert!(!replaced.resumed);
+    assert!(replaced.pass_id > started.pass_id);
+    assert_eq!(
+        repository::advance_delivery_page(&fixture.database, started.pass_id, 300.0, 256)
+            .await
+            .expect("stale page is rejected"),
+        repository::PageAdvance::Stale
+    );
+    assert_eq!(
+        repository::publish_snapshot_if_complete(&fixture.database, started.pass_id, 300.0)
+            .await
+            .expect("stale publish is rejected"),
+        repository::PublishOutcome::Stale
+    );
+    let resumed = summary::refresh_bounded(&fixture.database, Duration::from_secs(10))
+        .await
+        .expect("replacement pass advances");
+    assert!(matches!(resumed, RefreshOutcome::Progress { .. }));
+    let finished = summary::refresh_bounded(&fixture.database, Duration::from_secs(10))
+        .await
+        .expect("replacement pass completes");
+    assert!(matches!(finished, RefreshOutcome::Published { .. }));
+    let final_summary = summary::load_summary(&fixture.database)
+        .await
+        .expect("replacement snapshot reads");
+    let final_snapshot = final_summary.snapshot.as_ref().expect("snapshot exists");
+    assert_eq!(final_snapshot.pass_id, replaced.pass_id);
+    assert_eq!(final_snapshot.pending_count, 300);
+    assert_eq!(
+        fixture
+            .database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_diagnostic_snapshot",
+                    sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .expect("snapshot singleton count reads"),
+        1,
+        "replacement publication never creates a second snapshot row"
+    );
+    second_database
+        .close()
+        .await
+        .expect("second PostgreSQL diagnostic pool closes");
+}
+
 async fn transaction_cancellation(fixture: &Fixture) {
     let database = Database::open(DatabaseConfig {
         backend: DatabaseBackend::Postgres,
@@ -2040,4 +2261,604 @@ async fn transaction_cancellation(fixture: &Fixture) {
         .close()
         .await
         .expect("single-connection PostgreSQL pool closes");
+}
+
+async fn guarded_financial_transactions(fixture: &Fixture) {
+    let database = &fixture.database;
+    install_tariff(database).await;
+    let admin = "concurrency-admin";
+
+    // A held account row lock blocks only the same account: a writer for the
+    // independent account proceeds while the same-account writer waits on the
+    // users row lock, observed through pg_stat_activity under a bounded wait.
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    let mut release_guard = ReleaseOnDrop(Some(release_tx));
+    let holder_database = database.clone();
+    let holder = tokio::spawn(async move {
+        holder_database
+            .sql_call(move |connection| {
+                connection.execute_batch("BEGIN")?;
+                connection.query_row(
+                    "SELECT id FROM users WHERE id = 'concurrency-member' FOR UPDATE",
+                    sql::params![],
+                    |row| row.get::<_, String>(0),
+                )?;
+                let _ = acquired_tx.send(());
+                let _ = release_rx.recv();
+                connection.execute_batch("COMMIT")?;
+                Ok(())
+            })
+            .await
+    });
+    timeout(BOUNDED_WAIT, acquired_rx)
+        .await
+        .expect("holder acquires the account row lock")
+        .expect("holder reports the acquired lock");
+
+    let independent = ledger::apply_adjustment(
+        database,
+        "concurrency-member-b",
+        Bucket::Prepaid,
+        1_000,
+        admin,
+        "guarded independent account",
+    );
+    timeout(BOUNDED_WAIT, independent)
+        .await
+        .expect("an independent account writer is not blocked by the held account lock")
+        .expect("the independent account adjustment posts");
+
+    let blocked_database = database.clone();
+    let blocked = tokio::spawn(async move {
+        ledger::apply_adjustment(
+            &blocked_database,
+            "concurrency-member",
+            Bucket::Prepaid,
+            1_000,
+            admin,
+            "guarded same account",
+        )
+        .await
+    });
+    timeout(BOUNDED_WAIT, async {
+        loop {
+            let waiting = database
+                .sql_call(|connection| {
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() \
+                           AND pid <> pg_backend_pid() \
+                           AND state = 'active' \
+                           AND wait_event_type = 'Lock' \
+                           AND query ILIKE '%FROM users WHERE id%'",
+                        sql::params![],
+                        |row| row.get::<_, i64>(0),
+                    )
+                })
+                .await
+                .expect("same-account lock wait is observable");
+            if waiting >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("same-account adjustment waits on the users row lock");
+    let release = release_guard
+        .0
+        .take()
+        .expect("held lock still has a release sender");
+    release
+        .send(())
+        .expect("holder is still parked on its release");
+    timeout(BOUNDED_WAIT, holder)
+        .await
+        .expect("holder transaction finishes")
+        .expect("holder task joins")
+        .expect("holder transaction commits");
+    timeout(BOUNDED_WAIT, blocked)
+        .await
+        .expect("same-account adjustment completes after the holder commits")
+        .expect("same-account adjustment task joins")
+        .expect("same-account adjustment posts");
+    assert_eq!(balance_prepaid(database, "concurrency-member").await, 1_000);
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member-b").await,
+        1_000
+    );
+
+    // Same-account credits serialize on that one account row lock: every
+    // distinct reference applies once, a replay is a no-op, and the cached
+    // balance equals the posted sum.
+    let ceiling = 50_000_000;
+    let grant_payload = |reference: &str| CreditGrantPayload {
+        reference: reference.to_owned(),
+        account_id: "concurrency-member".to_owned(),
+        amount_microdollars: 1_000_000,
+        purpose: "topup".to_owned(),
+        plan_id: None,
+        period_start: None,
+        period_end: None,
+    };
+    let mut grants = tokio::task::JoinSet::new();
+    for index in 0..4 {
+        let database = database.clone();
+        let payload = grant_payload(&format!("rail-guarded-grant-{index}"));
+        grants
+            .spawn(async move { payments::apply_credit_grant(&database, payload, ceiling).await });
+    }
+    let mut applied = 0_usize;
+    while let Some(result) = grants.join_next().await {
+        let outcome = result
+            .expect("credit grant task joins")
+            .expect("concurrent credit grant applies");
+        match outcome {
+            GrantOutcome::Applied {
+                period_id,
+                credited_microdollars,
+            } => {
+                assert!(period_id.is_none());
+                assert_eq!(credited_microdollars, 1_000_000);
+                applied += 1;
+            }
+            other => panic!("unexpected concurrent credit grant outcome: {other:?}"),
+        }
+    }
+    assert_eq!(applied, 4, "four distinct references each apply once");
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member").await,
+        4_001_000
+    );
+    assert_eq!(
+        count_where(
+            database,
+            "billing_ledger_postings",
+            "account_id = 'concurrency-member' AND source_kind = 'payment'"
+        )
+        .await,
+        4
+    );
+    assert_eq!(
+        count_where(
+            database,
+            "user_admin_audit",
+            "action = 'billing_credit_grant' AND target_id LIKE 'rail-guarded-grant-%'"
+        )
+        .await,
+        4
+    );
+    let replay =
+        payments::apply_credit_grant(database, grant_payload("rail-guarded-grant-0"), ceiling)
+            .await
+            .expect("a replayed credit converges");
+    assert_eq!(replay, GrantOutcome::Replayed);
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member").await,
+        4_001_000,
+        "a replayed grant posts nothing"
+    );
+
+    // Concurrent plan expiry of two accounts locks both account rows in a
+    // deterministic sorted order: the due order is B then A (period_end) while
+    // the lock order is A then B, so both passes converge without a deadlock
+    // and each period expires exactly once.
+    for (account_id, period_end, reference) in [
+        (
+            "concurrency-member",
+            "2020-01-02 00:00:00",
+            "rail-guarded-plan-a",
+        ),
+        (
+            "concurrency-member-b",
+            "2020-01-01 00:00:00",
+            "rail-guarded-plan-b",
+        ),
+    ] {
+        ledger::open_plan_period(
+            database,
+            ledger::PlanGrantRequest {
+                account_id,
+                plan_id: "concurrency-plan",
+                actor: admin,
+                period_start: "2019-12-01 00:00:00",
+                period_end,
+                rail_reference: Some(reference),
+            },
+        )
+        .await
+        .expect("plan period opens");
+    }
+    let first = ledger::expire_due_periods(database, 16);
+    let second = ledger::expire_due_periods(database, 16);
+    let (first, second) = timeout(BOUNDED_WAIT, async { tokio::join!(first, second) })
+        .await
+        .expect("concurrent plan expiry completes without deadlock");
+    let expired =
+        first.expect("first expiry pass succeeds") + second.expect("second expiry pass succeeds");
+    assert_eq!(
+        expired, 2,
+        "each due period expires exactly once across concurrent passes"
+    );
+    assert_eq!(
+        ledger::expire_due_periods(database, 16)
+            .await
+            .expect("follow-up expiry pass succeeds"),
+        0,
+        "a repeated expiry pass is idempotent"
+    );
+    assert_eq!(
+        count_where(database, "billing_plan_periods", "state = 'expired'").await,
+        2
+    );
+    let expiry: (i64, i64) = database
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0) \
+                 FROM billing_ledger_postings WHERE kind = 'expiry'",
+                sql::params![],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .expect("expiry posting totals read");
+    assert_eq!(expiry, (2, -10_000_000));
+    assert_eq!(
+        count_where(
+            database,
+            "billing_balance_cache",
+            "bucket = 'plan_allowance' AND balance_microdollars = 0"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member").await,
+        4_001_000
+    );
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member-b").await,
+        1_000
+    );
+    assert_reconciled(database).await;
+
+    // Concurrent same-account settlements serialize on the account lock and
+    // both debit the exact settled amount once.
+    let service = PublicationService::new(database.clone()).with_accounting(true, None);
+    let mut published_requests = Vec::new();
+    for proxy_request_id in ["guarded-settlement-a", "guarded-settlement-b"] {
+        let outcome = service
+            .publish_attributed(
+                claim(fixture).await,
+                PublicationInput::new(proxy_request_id, "openai", "openai", false, 1),
+                Some(attribution("concurrency-member")),
+            )
+            .await
+            .expect("guarded settlement request publishes");
+        let PublicationOutcome::Published(published) = outcome else {
+            panic!("guarded settlement request should publish");
+        };
+        published_requests.push(*published);
+    }
+    let finalizer = DurableFinalizer::new(database.clone())
+        .with_accounting(true, None)
+        .with_settlement_enabled(true);
+    let first = finalizer.finalize_request(
+        &published_requests[0].identity,
+        completed_usage(5),
+        Some(published_requests[0].claim.clone()),
+    );
+    let second = finalizer.finalize_request(
+        &published_requests[1].identity,
+        completed_usage(5),
+        Some(published_requests[1].claim.clone()),
+    );
+    let (first, second) = timeout(BOUNDED_WAIT, async { tokio::join!(first, second) })
+        .await
+        .expect("concurrent same-account settlements complete");
+    assert!(
+        first
+            .expect("first settlement converges")
+            .progress
+            .completed
+    );
+    assert!(
+        second
+            .expect("second settlement converges")
+            .progress
+            .completed
+    );
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member").await,
+        4_000_990,
+        "both settled requests debit five microdollars each once"
+    );
+    let usage: (i64, i64) = database
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0) \
+                 FROM billing_ledger_postings \
+                 WHERE source_kind = 'settlement' AND kind = 'usage'",
+                sql::params![],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .expect("guarded settlement usage reads");
+    assert_eq!(usage, (2, -10));
+    assert_eq!(
+        count_where(database, "billing_reservation_splits", "state = 'settled'").await,
+        2
+    );
+    assert_eq!(
+        count_where(database, "requests", "status = 'completed'").await,
+        2
+    );
+    assert_reconciled(database).await;
+
+    // B reaches the auto-top-up threshold through a settled debit. Consent and
+    // settings writes serialize on B; concurrent delivery passes then race the
+    // terminal result, and exactly one transition disables auto top-up.
+    let (first, second) = tokio::join!(
+        payments::record_consent(
+            database,
+            "concurrency-member-b",
+            "concurrency-member-b",
+            "concurrent consent a",
+        ),
+        payments::record_consent(
+            database,
+            "concurrency-member-b",
+            "concurrency-member-b",
+            "concurrent consent b",
+        ),
+    );
+    first.expect("first concurrent consent records");
+    second.expect("second concurrent consent records");
+    assert!(
+        payments::member_consent(database, "concurrency-member-b")
+            .await
+            .expect("consent reads")
+    );
+    assert_eq!(
+        count_where(
+            database,
+            "billing_payment_consent",
+            "account_id = 'concurrency-member-b'"
+        )
+        .await,
+        1,
+        "concurrent consent writes leave one row"
+    );
+    payments::set_auto_topup(
+        database,
+        "concurrency-member-b",
+        true,
+        Some(20_000_000),
+        Some(1_001_000),
+        50_000_000,
+        "concurrency-member-b",
+    )
+    .await
+    .expect("auto top-up enables with current consent");
+    assert!(
+        ledger::member_balance(database, "concurrency-member-b")
+            .await
+            .expect("member balance reads")
+            .auto_topup_enabled
+    );
+    let b_grant = payments::apply_credit_grant(
+        database,
+        CreditGrantPayload {
+            reference: "rail-guarded-b-topup".to_owned(),
+            account_id: "concurrency-member-b".to_owned(),
+            amount_microdollars: 1_000_000,
+            purpose: "topup".to_owned(),
+            plan_id: None,
+            period_start: None,
+            period_end: None,
+        },
+        ceiling,
+    )
+    .await
+    .expect("B credit grant applies");
+    assert!(matches!(
+        b_grant,
+        GrantOutcome::Applied {
+            period_id: None,
+            credited_microdollars: 1_000_000
+        }
+    ));
+    let outcome = service
+        .publish_attributed(
+            claim(fixture).await,
+            PublicationInput::new("guarded-auto-topup", "openai", "openai", false, 1),
+            Some(attribution("concurrency-member-b")),
+        )
+        .await
+        .expect("auto-top-up trigger request publishes");
+    let PublicationOutcome::Published(published) = outcome else {
+        panic!("auto-top-up trigger request should publish");
+    };
+    let topup_finalizer = DurableFinalizer::new(database.clone())
+        .with_accounting(true, Some((20_000_000, 1_001_000)))
+        .with_settlement_enabled(true);
+    let settled = topup_finalizer
+        .finalize_request(
+            &published.identity,
+            completed_usage(600_000),
+            Some(published.claim),
+        )
+        .await
+        .expect("auto-top-up trigger request settles");
+    assert!(settled.progress.completed);
+    let settled_balance = balance_prepaid(database, "concurrency-member-b").await;
+    assert!(
+        settled_balance < 1_001_000,
+        "the settled debit leaves B below the configured top-up threshold"
+    );
+    let b_usage: (i64, i64) = database
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0) \
+                 FROM billing_ledger_postings \
+                 WHERE account_id = 'concurrency-member-b' AND kind = 'usage'",
+                sql::params![],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .expect("B usage posting reads");
+    assert_eq!(b_usage.0, 1);
+    assert!(b_usage.1 < 0, "the usage posting debits B");
+    assert_eq!(
+        settled_balance,
+        1_001_000 + b_usage.1,
+        "the cached balance equals the posted debit"
+    );
+    let topup_id: String = database
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT topup_request_id FROM billing_topup_requests \
+                 WHERE account_id = 'concurrency-member-b' AND state = 'pending'",
+                sql::params![],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("threshold crossing enqueues one pending top-up");
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("top-up receiver binds");
+    let address = listener.local_addr().expect("top-up receiver address");
+    let receiver = tokio::spawn(async move {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut handlers = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("top-up receiver accepts");
+            let barrier = Arc::clone(&barrier);
+            handlers.push(tokio::spawn(async move {
+                let mut head = Vec::new();
+                loop {
+                    let mut byte = [0_u8; 1];
+                    stream
+                        .read_exact(&mut byte)
+                        .await
+                        .expect("top-up request header byte");
+                    head.push(byte[0]);
+                    assert!(head.len() <= 16 * 1024, "bounded request headers");
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let header = String::from_utf8(head).expect("HTTP headers are UTF-8");
+                let content_length = header
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().expect("content length"))
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0_u8; content_length];
+                if content_length > 0 {
+                    stream
+                        .read_exact(&mut body)
+                        .await
+                        .expect("top-up request body");
+                }
+                barrier.wait().await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .expect("top-up response writes");
+                stream.flush().await.expect("top-up response flushes");
+            }));
+        }
+        for handler in handlers {
+            handler.await.expect("top-up handler joins");
+        }
+    });
+    let config = PaymentsConfig {
+        topup_url: format!("http://{address}/topup"),
+        signing_key: Some("test-signing-key".into()),
+        ..PaymentsConfig::default()
+    };
+    let first_client = payments::TopupDeliveryClient::new(&config).expect("first top-up client");
+    let second_client = payments::TopupDeliveryClient::new(&config).expect("second top-up client");
+    let first_database = database.clone();
+    let second_database = database.clone();
+    let first_pass = tokio::spawn(async move {
+        payments::run_topup_pass_within(&first_database, &first_client, Duration::from_secs(5))
+            .await
+    });
+    let second_pass = tokio::spawn(async move {
+        payments::run_topup_pass_within(&second_database, &second_client, Duration::from_secs(5))
+            .await
+    });
+    timeout(BOUNDED_WAIT, async {
+        first_pass
+            .await
+            .expect("first top-up pass joins")
+            .expect("first top-up pass succeeds");
+        second_pass
+            .await
+            .expect("second top-up pass joins")
+            .expect("second top-up pass succeeds");
+        receiver.await.expect("top-up receiver joins");
+    })
+    .await
+    .expect("both concurrent top-up passes complete within their bounds");
+    let state: (String, i64, Option<String>) = database
+        .sql_call(move |connection| {
+            connection.query_row(
+                "SELECT state, attempts, last_outcome FROM billing_topup_requests \
+                 WHERE topup_request_id = ?1",
+                sql::params![topup_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .await
+        .expect("terminal top-up state reads");
+    assert_eq!(state.0, "failed");
+    assert_eq!(state.1, 1, "only one concurrent pass records the attempt");
+    assert_eq!(state.2.as_deref(), Some("http_status_400"));
+    assert_eq!(
+        count_where(
+            database,
+            "billing_account_settings",
+            "account_id = 'concurrency-member-b' AND auto_topup_enabled = FALSE"
+        )
+        .await,
+        1,
+        "auto top-up is disabled once"
+    );
+    assert_eq!(
+        count_where(
+            database,
+            "user_admin_audit",
+            "action = 'billing_auto_topup_disabled' AND target_id = 'concurrency-member-b'"
+        )
+        .await,
+        1,
+        "one concurrent winner writes the disable audit"
+    );
+    assert_eq!(
+        balance_prepaid(database, "concurrency-member-b").await,
+        settled_balance,
+        "a failed top-up moves no balance"
+    );
+    assert_reconciled(database).await;
 }
