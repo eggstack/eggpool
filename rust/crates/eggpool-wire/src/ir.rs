@@ -78,6 +78,14 @@ impl TryFrom<&str> for ClientSurface {
     }
 }
 
+impl std::str::FromStr for ClientSurface {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalRole {
     System,

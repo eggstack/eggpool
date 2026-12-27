@@ -66,6 +66,14 @@ impl TryFrom<&str> for WireSurface {
     }
 }
 
+impl std::str::FromStr for WireSurface {
+    type Err = WireRegistryError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 /// One built-in profile definition from `_wire_profiles.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

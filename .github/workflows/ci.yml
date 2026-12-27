@@ -79,18 +79,33 @@ jobs:
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
+        # The runtime permits sslmode=disable only on a Unix socket (TCP
+        # requires TLS chaining to bundled WebPKI roots), so publish the
+        # service socket into the runner temp directory and connect there.
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+          --volume /tmp/eggpool-pg-socket:/run/postgresql
     env:
-      EGGPOOL_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      EGGPOOL_TEST_POSTGRES_URL: postgresql://postgres:postgres@%2Ftmp%2Feggpool-pg-socket/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Wait for PostgreSQL listener
+        run: |
+          for attempt in $(seq 1 60); do
+            if (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
+              exec 3>&-
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL service did not become ready within 60 seconds" >&2
+          exit 1
       - run: test -n "$EGGPOOL_TEST_POSTGRES_URL" || { echo "EGGPOOL_TEST_POSTGRES_URL is required for PostgreSQL CI" >&2; exit 1; }
       - run: cargo test --manifest-path rust/Cargo.toml --test persistence_contract -- --ignored --test-threads=1 --skip postgres_contract_case_worker
       - run: cargo test --manifest-path rust/Cargo.toml --test postgres_read_compatibility -- --ignored --test-threads=1 --skip postgres_read_compat_case_worker
