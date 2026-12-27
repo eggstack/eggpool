@@ -2841,6 +2841,7 @@ async fn a_rate_tier_does_not_widen_the_instance_concurrency_ceiling_for_either_
                     period_start: "2020-01-01 00:00:00",
                     period_end: "2999-01-01 00:00:00",
                     rail_reference: None,
+                    rail_amount_microdollars: None,
                 },
             )
             .await

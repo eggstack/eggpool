@@ -802,3 +802,175 @@ fn quarantine_sync_replaces_stale_entries_and_drops_healthy_rows() {
     quarantine.replace_entries(BTreeMap::new(), 100.0);
     assert!(!quarantine.is_model_quarantined(&durable_key, 100.0));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn backoff_hydration_and_sync_read_beyond_the_inspection_limit() {
+    let directory = tempfile::tempdir().expect("temporary health database");
+    let database = Database::open(DatabaseConfig {
+        path: directory
+            .path()
+            .join("health-backoffs.sqlite3")
+            .to_string_lossy()
+            .into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations run");
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (id,name,api_key_env,enabled,weight,provider_id) \
+                 VALUES (1,'account-a','KEY',1,1.0,'provider-a')",
+                [],
+            )
+        })
+        .await
+        .expect("account row");
+    let mut insert = String::from(
+        "INSERT INTO account_backoffs (account_id, model_id, reason, status_code, error_class, consecutive_failures, backoff_until, last_failure_at, updated_at) VALUES ",
+    );
+    for index in 0..5_001 {
+        if index > 0 {
+            insert.push(',');
+        }
+        insert.push_str(&format!(
+            "(1,'model-{index:05}','rate_limited',429,NULL,1,'1300','1000','1000')"
+        ));
+    }
+    database
+        .call(move |connection| connection.execute_batch(&insert))
+        .await
+        .expect("5,001 durable backoff rows insert");
+    let repository = AccountBackoffRepository::new(&database);
+    assert_eq!(
+        repository
+            .list_all(5_000)
+            .await
+            .expect("bounded listing")
+            .len(),
+        5_000,
+        "the bounded inspection API keeps its documented limit"
+    );
+    let account_names = BTreeMap::from([(1_i64, "account-a".to_owned())]);
+    let hydrated_manager = HealthManager::with_clock(|| 1000.0);
+    hydrated_manager.register_account(1, "account-a");
+    let (hydrated, skipped) = repository
+        .hydrate_into(&hydrated_manager, &account_names, 1000.0)
+        .await
+        .expect("complete hydration succeeds");
+    assert_eq!(hydrated, 5_001, "every durable backoff row hydrates");
+    assert_eq!(skipped, 0);
+    let snapshot = hydrated_manager
+        .snapshot("account-a")
+        .expect("hydrated account health");
+    assert_eq!(
+        snapshot.disabled_models.len(),
+        5_001,
+        "no durable backoff row is dropped or cleared by truncation"
+    );
+    assert!(snapshot.disabled_models.contains_key("model-00000"));
+    assert!(snapshot.disabled_models.contains_key("model-05000"));
+
+    let synced_manager = HealthManager::with_clock(|| 1000.0);
+    synced_manager.register_account(1, "account-a");
+    repository
+        .sync_into(&synced_manager, &account_names, 1000.0)
+        .await
+        .expect("complete sync succeeds");
+    let synced = synced_manager
+        .snapshot("account-a")
+        .expect("synced account health");
+    assert_eq!(
+        synced.disabled_models.len(),
+        5_001,
+        "visibility sync sees the complete durable table"
+    );
+    database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn quarantine_sync_reads_active_rows_beyond_the_inspection_limit() {
+    let directory = tempfile::tempdir().expect("temporary health database");
+    let database = Database::open(DatabaseConfig {
+        path: directory
+            .path()
+            .join("health-quarantine.sqlite3")
+            .to_string_lossy()
+            .into_owned(),
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations run");
+    let mut insert = String::from(
+        "INSERT INTO model_quarantine (provider_id, account_id, canonical_model_id, upstream_model_id, upstream_protocol, state, evidence_provenance, reason, first_observed, last_observed, observation_count, expiry) VALUES ",
+    );
+    for index in 0..4_001 {
+        if index > 0 {
+            insert.push(',');
+        }
+        // The oldest active row sorts last under the old last_observed DESC
+        // bounded read, so the old LIMIT dropped it first.
+        let last_observed = if index == 0 {
+            "2000-01-01 00:00:00"
+        } else {
+            "2020-01-01 00:00:00"
+        };
+        insert.push_str(&format!(
+            "('provider-a','account-a','active-{index:05}',NULL,'openai','quarantined','runtime_http','upstream_server_error','{last_observed}','{last_observed}',2,'2999-01-01 00:00:00')"
+        ));
+    }
+    for index in 0..1_001 {
+        insert.push(',');
+        insert.push_str(&format!(
+            "('provider-a','account-a','healthy-{index:05}',NULL,'openai','healthy','runtime_http','cleared','2030-01-01 00:00:00','2030-01-01 00:00:00',1,NULL)"
+        ));
+    }
+    database
+        .call(move |connection| connection.execute_batch(&insert))
+        .await
+        .expect("4,001 active and 1,001 healthy quarantine rows insert");
+    let repository = ModelQuarantineRepository::new(&database);
+    assert_eq!(
+        repository
+            .list_all(5_000)
+            .await
+            .expect("bounded listing")
+            .len(),
+        5_000,
+        "the bounded inspection API keeps its documented limit"
+    );
+    let quarantine = ModelQuarantine::default();
+    let active = repository
+        .sync_into(&quarantine, 1000.0)
+        .await
+        .expect("complete quarantine sync succeeds");
+    assert_eq!(
+        active, 4_001,
+        "every active durable quarantine row is restored"
+    );
+    let oldest = quarantine.key("provider-a", "account-a", "active-00000", None, "openai");
+    let newest = quarantine.key("provider-a", "account-a", "active-04000", None, "openai");
+    let healthy = quarantine.key("provider-a", "account-a", "healthy-00000", None, "openai");
+    assert!(
+        quarantine.is_model_quarantined(&oldest, 1000.0),
+        "the oldest active row survives the complete visibility read"
+    );
+    assert!(quarantine.is_model_quarantined(&newest, 1000.0));
+    assert!(
+        !quarantine.is_model_quarantined(&healthy, 1000.0),
+        "healthy rows remain audit rows and do not gate routing"
+    );
+    assert!(
+        quarantine.get_entry(&healthy).is_none(),
+        "healthy rows are not retained in the in-memory quarantine map"
+    );
+    database.close().await.expect("database closes");
+}

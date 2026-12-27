@@ -229,7 +229,7 @@ where
             let lock = connection.row_lock_clause();
             let mut created = 0;
             let mut updated = 0;
-            for row in rows {
+            for row in &rows {
                 let canonical_query = format!(
                     "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id = ?1{lock}"
                 );
@@ -252,7 +252,7 @@ where
                     )
                     .optional()?
                     .flatten();
-                let write = merge(row, existing, database_display_name);
+                let write = merge(row.clone(), existing, database_display_name);
                 connection.execute(
                     "INSERT INTO model_info_canonical (model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at) VALUES (?1,'fresh',?2,?3,?4,'{}',0,datetime('now'),datetime('now'),datetime('now'),datetime('now','+1 day')) ON CONFLICT(model_id) DO UPDATE SET status='fresh',summary=excluded.summary,detail_json=excluded.detail_json,provenance_json=excluded.provenance_json,last_seen_at=excluded.last_seen_at,last_refreshed_at=excluded.last_refreshed_at,next_refresh_at=excluded.next_refresh_at",
                     params![write.model_id, write.summary, write.detail_json, write.provenance_json],
@@ -457,7 +457,7 @@ pub(crate) async fn seed_configured_aliases(
 ) -> Result<usize, DatabaseError> {
     database.sql_transaction_by_name("operator.seed_configured_aliases",move |connection| {
             let mut count = 0;
-            for alias in aliases {
+            for alias in &aliases {
                 let changed = connection.execute(
                     "INSERT INTO model_info_aliases (model_id,provider_id,alias,source,confidence,active,notes) VALUES (?1,?2,?3,?4,1.0,1,?5) ON CONFLICT(provider_id,alias,source) DO UPDATE SET model_id=excluded.model_id,confidence=excluded.confidence,active=1,last_seen_at=datetime('now'),notes=excluded.notes",
                     params![alias.model_id, alias.provider_id, alias.alias, alias.source, alias.notes],
@@ -716,7 +716,7 @@ pub(crate) async fn apply_recomputed_costs(
 ) -> Result<(), DatabaseError> {
     database
         .sql_transaction_by_name("operator.apply_recomputed_costs", move |connection| {
-            for update in updates {
+            for update in &updates {
                 connection.execute(
                     "UPDATE requests SET cost_microdollars=?1,exactness=?2 WHERE id=?3",
                     params![update.cost, update.exactness, update.id],
@@ -745,7 +745,7 @@ pub(crate) async fn apply_cost_repairs(
 ) -> Result<(), DatabaseError> {
     database.sql_transaction_by_name("operator.apply_cost_repairs",move |connection| {
             let lock = connection.row_lock_clause();
-            for update in updates {
+            for update in &updates {
                 let query = format!(
                     "SELECT COALESCE(cost_microdollars, 0), COALESCE(exactness, 'unknown') FROM requests WHERE id = ?1{lock}"
                 );

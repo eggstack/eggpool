@@ -1443,6 +1443,12 @@ pub struct PlanGrantRequest<'a> {
     pub period_start: &'a str,
     pub period_end: &'a str,
     pub rail_reference: Option<&'a str>,
+    /// The amount the payment rail actually charged. When a rail opens the
+    /// period, this is frozen as the period price so the payment boundary's
+    /// replay identity compares against the charged amount, not a plan price
+    /// edited before the first confirmation. A non-rail grant passes `None`
+    /// and freezes the plan's catalog price.
+    pub rail_amount_microdollars: Option<i64>,
 }
 
 fn valid_period(start: &str, end: &str) -> bool {
@@ -1509,11 +1515,13 @@ fn random_id() -> Result<String, BillingError> {
 /// Open one plan period and post its grant, or report the period that already
 /// holds the operator's reference.
 ///
-/// The amount is resolved once and frozen into the period row and its grant
-/// posting, so editing the plan afterwards never changes money already
-/// granted. A rail reference that already posted is answered from that frozen
-/// posting before the current plan is read, so a replay still converges after
-/// the plan is edited or removed.
+/// The grant amount is resolved once and frozen into the period row and its
+/// grant posting, so editing the plan afterwards never changes money already
+/// granted. When a rail opens the period, its charged amount is frozen as the
+/// period price and the payment boundary's replay identity compares against
+/// that amount. A rail reference that already posted is answered from that
+/// frozen posting before the current plan is read, so a replay still converges
+/// after the plan is edited or removed.
 pub async fn open_plan_period(
     database: &Database,
     request: PlanGrantRequest<'_>,
@@ -1525,6 +1533,7 @@ pub async fn open_plan_period(
         period_start,
         period_end,
         rail_reference,
+        rail_amount_microdollars,
     } = request;
     if account_id.trim().is_empty()
         || plan_id.trim().is_empty()
@@ -1535,6 +1544,12 @@ pub async fn open_plan_period(
         return Err(BillingError::InvalidPeriod);
     }
     if rail_reference.is_some_and(|value| !valid_source("payment", value)) {
+        return Err(BillingError::InvalidPeriod);
+    }
+    if rail_amount_microdollars.is_some_and(|amount| amount <= 0) {
+        return Err(BillingError::InvalidAmount);
+    }
+    if rail_amount_microdollars.is_some() && rail_reference.is_none() {
         return Err(BillingError::InvalidPeriod);
     }
     let account_id = account_id.to_owned();
@@ -1588,6 +1603,10 @@ pub async fn open_plan_period(
                 Ok(grant) => grant,
                 Err(error) => return Ok(Err(error)),
             };
+            // A rail-opened period freezes the charged amount as its price:
+            // replay identity must match what the customer actually paid even
+            // when the catalog price was edited before the first confirmation.
+            let period_price = rail_amount_microdollars.unwrap_or(price);
             let open: Option<String> = connection
                 .query_row(
                     "SELECT period_id FROM billing_plan_periods
@@ -1614,7 +1633,7 @@ pub async fn open_plan_period(
                     account_id,
                     plan_id,
                     grant,
-                    price,
+                    period_price,
                     multiplier,
                     period_start,
                     period_end,
@@ -1734,7 +1753,11 @@ pub async fn apply_adjustment(
                 period_id.as_deref(),
                 Some(&actor),
             )?;
-            let note = if reason.is_empty() { source_id } else { reason };
+            let note = if reason.is_empty() {
+                source_id
+            } else {
+                reason.clone()
+            };
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id, created_at)
                  VALUES (?1, 'billing_ledger_adjustment', 'billing_account', ?2, datetime('now'))",

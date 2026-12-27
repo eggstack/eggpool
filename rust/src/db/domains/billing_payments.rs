@@ -244,6 +244,7 @@ pub async fn apply_credit_grant(
                     period_start: &period_start,
                     period_end: &period_end,
                     rail_reference: Some(&reference),
+                    rail_amount_microdollars: Some(amount_microdollars),
                 },
             )
             .await?;
@@ -559,7 +560,7 @@ pub(crate) async fn record_topup_result(
             let next_attempt = attempts.saturating_add(1);
             let terminal_by_attempts =
                 next_attempt >= crate::billing::delivery::DELIVERY_MAX_ATTEMPTS;
-            match result {
+            match result.clone() {
                 TopupClass::Delivered => {
                     connection.execute(
                         "UPDATE billing_topup_requests

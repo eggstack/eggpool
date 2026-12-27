@@ -33,6 +33,7 @@ POSTGRES_GATE_TESTS = {
         "postgres_concurrency_duplicate_publication",
         "postgres_concurrency_concurrent_diagnostic_refresh",
         "postgres_concurrency_guarded_financial_transactions",
+        "postgres_concurrency_serialized_command_retry",
     ),
     "rust/tests/multi_instance.rs": (
         "two_nodes_serve_inference_and_sse_over_one_postgres_schema",
@@ -52,6 +53,7 @@ POSTGRES_GATE_TESTS = {
         "shared_registration_throttle_refuses_other_node",
         "shared_login_throttle_scopes_account_and_ip_across_nodes",
         "shared_personal_token_throttle_refuses_other_node",
+        "shared_key_auth_skips_personal_token_throttle_without_a_live_node_lease",
         "db_outage_fails_closed_and_recovers_without_sqlite_fallback",
         "node_kill_expires_node_lease_reclaims_quota_and_fails_over_leader",
         "leader_lease_loss_during_callback_fences_the_stale_effect",

@@ -1455,6 +1455,7 @@ async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
             period_start: "2020-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await

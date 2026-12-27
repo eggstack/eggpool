@@ -387,8 +387,10 @@ real timeline.
 
 A rail-reference replay is answered from the frozen grant posting before the
 current plan row is read, so editing the plan after the sale never turns a
-confirmed payment into a conflict. The payment boundary still compares the rail
-amount with the frozen period price.
+confirmed payment into a conflict. A rail-opened period freezes the amount the
+rail charged as its period price, so the payment boundary compares the rail
+amount with the frozen period price and replay identity stays exact even when
+the plan price changed before the first confirmation.
 
 A plan-allowance adjustment posted while an open unexpired period exists is
 tagged with that period and counts in expiry accounting; an adjustment outside

@@ -727,6 +727,15 @@ async fn close_runtime_resources_until(
     if forced {
         inner.body_tasks.abort_all();
     }
+    // Body tasks drain after the first flush and can record late streaming
+    // usage into the coalescer buffer. Flush once more within the same
+    // shutdown deadline, before the runtime and database close, so that late
+    // buffered usage is persisted rather than stranded in process memory.
+    let _ = tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        inner.process.flush_metrics(),
+    )
+    .await;
     let manager_report = inner
         .manager
         .close_for_shutdown(
@@ -2583,5 +2592,128 @@ mod tests {
             "serve_listener_with_inference should reject only after successful migration: {result:?}"
         );
         assert_fresh_database_migrated(&inference_path).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_flushes_metrics_that_draining_body_tasks_record_late() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("shutdown-metrics.sqlite3");
+        let path_string = path.to_string_lossy().into_owned();
+        let database = db::Database::open(db::DatabaseConfig {
+            path: path_string.clone(),
+            ..db::DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        db::MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("migrations run");
+        let mut config = Config::default();
+        config.server.api_key = Some("test-key-transport".into());
+        config.models.startup_refresh = false;
+        let process = ProcessRuntime::new(database.clone()).expect("process runtime builds");
+        let candidate = RuntimeGenerationFactory::prepare(
+            &process,
+            config.clone(),
+            "shutdown-metrics".to_owned(),
+            1,
+        )
+        .await
+        .expect("initial generation prepares");
+        let manager = Arc::new(RuntimeManager::new(
+            candidate.transfer().expect("generation transfers"),
+        ));
+        process
+            .install_initial_tasks((*manager).clone(), &config)
+            .await
+            .expect("initial tasks install");
+        let runtime = ServerRuntime::new(process.clone(), manager, config)
+            .with_shutdown_timeout(Duration::from_secs(5));
+        let metrics = process.metrics_coalescer();
+        // A marker buffered before shutdown makes the early shutdown flush
+        // observable from outside the close path.
+        assert!(
+            metrics.record_usage(crate::operations::metrics::UsageMetricEvent::now(
+                "shutdown-marker",
+                "marker-model",
+                1,
+                "openai",
+                "ok",
+            )),
+            "the marker event buffers"
+        );
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let late_metrics = process.metrics_coalescer();
+        runtime.inner.body_tasks.spawn(async move {
+            let _ = release_rx.await;
+            let _ = late_metrics
+                .record_usage_async(crate::operations::metrics::UsageMetricEvent::now(
+                    "shutdown-late",
+                    "late-model",
+                    1,
+                    "openai",
+                    "ok",
+                ))
+                .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let close = tokio::spawn(close_runtime_resources_until(
+            Arc::clone(&runtime.inner),
+            false,
+            deadline,
+        ));
+        let early_flushed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let count = database
+                    .sql_call(|connection| {
+                        connection.query_row(
+                            "SELECT COUNT(*) FROM usage_rollups WHERE provider_id = 'shutdown-marker'",
+                            crate::db::sql::params![],
+                            |row| row.get::<_, i64>(0),
+                        )
+                    })
+                    .await
+                    .unwrap_or(0);
+                if count > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            early_flushed.is_ok(),
+            "the early shutdown flush persisted the marker before body drain"
+        );
+        release_tx.send(()).expect("release the draining body task");
+        let report = tokio::time::timeout(Duration::from_secs(5), close)
+            .await
+            .expect("shutdown is bounded")
+            .expect("shutdown task joins");
+        assert!(!report.forced, "the body task drained within the deadline");
+        assert_eq!(report.body_tasks_at_deadline, 0);
+        assert!(report.database_closed);
+        let reopened = db::Database::open(db::DatabaseConfig {
+            path: path_string,
+            ..db::DatabaseConfig::default()
+        })
+        .await
+        .expect("database reopens");
+        let late_rows = reopened
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM usage_rollups WHERE provider_id = 'shutdown-late'",
+                    crate::db::sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .expect("late rollup count reads");
+        assert_eq!(
+            late_rows, 1,
+            "usage recorded by a draining body task survives shutdown"
+        );
+        let _ = reopened.close().await;
     }
 }

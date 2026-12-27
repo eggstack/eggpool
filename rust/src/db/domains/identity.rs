@@ -671,8 +671,8 @@ pub(crate) async fn create_member_with_fence(
                 )?;
             }
             Ok(IdentityMutation::Done(UserSummary {
-                id,
-                username,
+                id: id.clone(),
+                username: username.clone(),
                 role: "member".to_owned(),
                 state: "active".to_owned(),
                 must_change_password: true,

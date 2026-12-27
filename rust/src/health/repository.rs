@@ -154,6 +154,9 @@ impl AccountBackoffRepository {
         self
     }
 
+    /// Bounded inspection listing, capped at 5,000 rows. Hydration and
+    /// visibility sync use the complete read instead so active durable
+    /// effects can never be dropped by the inspection limit.
     pub async fn list_all(
         &self,
         limit: u32,
@@ -161,18 +164,29 @@ impl AccountBackoffRepository {
         let limit = i64::from(limit.min(5_000));
         let mut rows = health_db::read_backoffs(&self.database, limit + 1).await?;
         // Truncate instead of failing closed: one noisy account must not
-        // black out health hydration. Overflow is bounded and observable via
-        // truncation.
+        // black out a bounded inspection. Overflow is bounded and observable
+        // via truncation.
         let limit_usize = usize::try_from(limit).unwrap_or(5_000);
         if rows.len() > limit_usize {
             tracing::warn!(
                 limit,
                 rows = rows.len(),
-                "account backoff hydration truncated: limit exceeded"
+                "account backoff listing truncated: limit exceeded"
             );
             rows.truncate(limit_usize);
         }
         rows.into_iter().map(parse_backoff).collect()
+    }
+
+    /// Read the complete durable backoff table for hydration or sync.
+    async fn list_complete(
+        &self,
+    ) -> Result<Vec<AccountBackoffRecord>, AccountBackoffRepositoryError> {
+        health_db::read_all_backoffs(&self.database)
+            .await?
+            .into_iter()
+            .map(parse_backoff)
+            .collect()
     }
 
     /// Restore the durable backoff rows into one generation's health state.
@@ -186,7 +200,7 @@ impl AccountBackoffRepository {
         account_names: &BTreeMap<i64, String>,
         wall_now: f64,
     ) -> Result<(usize, usize), AccountBackoffRepositoryError> {
-        let records = self.list_all(5_000).await?;
+        let records = self.list_complete().await?;
         manager
             .hydrate_backoffs(&records, account_names, wall_now)
             .map_err(|error| AccountBackoffRepositoryError::Invalid(error.to_string()))
@@ -203,7 +217,7 @@ impl AccountBackoffRepository {
         account_names: &BTreeMap<i64, String>,
         wall_now: f64,
     ) -> Result<usize, AccountBackoffRepositoryError> {
-        let records = self.list_all(5_000).await?;
+        let records = self.list_complete().await?;
         manager
             .sync_backoffs(&records, account_names, wall_now)
             .map_err(|error| AccountBackoffRepositoryError::Invalid(error.to_string()))
@@ -315,6 +329,9 @@ impl ModelQuarantineRepository {
         self
     }
 
+    /// Bounded inspection listing, capped at 5,000 rows. Hydration and
+    /// visibility sync use the complete read instead so active durable
+    /// quarantine entries can never be dropped by the inspection limit.
     pub async fn list_all(
         &self,
         limit: u32,
@@ -327,11 +344,22 @@ impl ModelQuarantineRepository {
             tracing::warn!(
                 limit,
                 rows = rows.len(),
-                "model quarantine hydration truncated: limit exceeded"
+                "model quarantine listing truncated: limit exceeded"
             );
             rows.truncate(usize::try_from(limit).unwrap_or(5_000));
         }
         rows.into_iter().map(parse_quarantine).collect()
+    }
+
+    /// Read the complete durable quarantine table for hydration or sync.
+    async fn list_complete(
+        &self,
+    ) -> Result<Vec<ModelQuarantineRecord>, ModelQuarantineRepositoryError> {
+        health_db::read_all_quarantines(&self.database)
+            .await?
+            .into_iter()
+            .map(parse_quarantine)
+            .collect()
     }
 
     pub async fn hydrate_into(
@@ -339,7 +367,7 @@ impl ModelQuarantineRepository {
         quarantine: &ModelQuarantine,
         wall_now: f64,
     ) -> Result<usize, ModelQuarantineRepositoryError> {
-        let records = self.list_all(5_000).await?;
+        let records = self.list_complete().await?;
         let mut count = 0;
         for record in records {
             let entry = entry_from_row(&record).map_err(ModelQuarantineRepositoryError::Invalid)?;
@@ -355,7 +383,7 @@ impl ModelQuarantineRepository {
         quarantine: &ModelQuarantine,
         wall_now: f64,
     ) -> Result<usize, ModelQuarantineRepositoryError> {
-        let records = self.list_all(5_000).await?;
+        let records = self.list_complete().await?;
         let mut entries = BTreeMap::new();
         for record in records {
             let entry = entry_from_row(&record).map_err(ModelQuarantineRepositoryError::Invalid)?;

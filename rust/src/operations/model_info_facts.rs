@@ -132,7 +132,7 @@ pub async fn set_benchmark(
                     limit: MAX_BENCHMARKS_PER_MODEL,
                 });
             }
-            rows.push(row);
+            rows.push(row.clone());
             detail.insert("benchmarks".into(), Value::Array(rows));
             mark_operator_provenance(&mut provenance, "benchmarks", &updated_at, false);
             Ok((

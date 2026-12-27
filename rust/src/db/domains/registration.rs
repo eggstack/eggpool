@@ -640,8 +640,8 @@ pub(crate) async fn accept_invitation(
                 params![REGISTRATION_ACTOR, &stored_invitation_id],
             )?;
             Ok(InvitationAcceptOutcome::Accepted(UserSummary {
-                id: user_id,
-                username,
+                id: user_id.clone(),
+                username: username.clone(),
                 role: "member".to_owned(),
                 state: "active".to_owned(),
                 must_change_password: false,
@@ -706,16 +706,16 @@ pub(crate) async fn register(
                     format!("+{PENDING_TTL_HOURS} hours"),
                 ),
             )?;
-            if let Some((token_id, selector, digest)) = token_row {
+            if let Some((token_id, selector, digest)) = token_row.as_ref() {
                 connection.execute(
                     "INSERT INTO email_tokens(id, selector, digest, purpose, \
                      pending_registration_id, created_at, expires_at) \
                      VALUES (?1, ?2, ?3, 'verify', ?4, datetime('now'), \
                              datetime('now', ?5))",
                     (
-                        &token_id,
-                        &selector,
-                        &digest,
+                        token_id,
+                        selector,
+                        digest,
                         &insert_id,
                         format!("+{PENDING_TTL_HOURS} hours"),
                     ),

@@ -814,6 +814,7 @@ async fn a_plan_rate_tier_does_not_widen_a_tighter_member_rule_for_either_fundin
                     period_start: "2020-01-01 00:00:00",
                     period_end: "2999-01-01 00:00:00",
                     rail_reference: None,
+                    rail_amount_microdollars: None,
                 },
             )
             .await

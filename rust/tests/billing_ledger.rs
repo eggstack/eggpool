@@ -73,6 +73,7 @@ async fn open_period(database: &Database, reference: Option<&str>) -> ledger::Pl
             period_start: "2020-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: reference,
+            rail_amount_microdollars: None,
         },
     )
     .await
@@ -102,6 +103,7 @@ async fn a_grant_posts_once_and_a_replayed_reference_posts_nothing() {
             period_start: "2020-02-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await;

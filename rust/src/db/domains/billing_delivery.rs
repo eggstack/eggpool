@@ -158,7 +158,7 @@ pub(crate) async fn record_result(
             let next_attempt = attempts.saturating_add(1);
             let terminal_by_attempts = next_attempt >= DELIVERY_MAX_ATTEMPTS;
             let cycle_expired = cycle_expired != 0;
-            match result {
+            match result.clone() {
                 DeliveryClass::Delivered(reference) => {
                     connection.execute(
                         "UPDATE billing_settlement_delivery SET state = 'delivered', attempts = ?2,

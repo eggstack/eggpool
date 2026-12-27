@@ -68,7 +68,7 @@ pub(crate) async fn flush(
                     "LOCK TABLE security_events IN SHARE ROW EXCLUSIVE MODE",
                 )?;
             }
-            for aggregate in aggregates {
+            for aggregate in &aggregates {
                 connection.execute(
                     "INSERT INTO security_events \
                      (window_start, event_code, outcome, principal_kind, user_id, event_count) \
@@ -82,7 +82,7 @@ pub(crate) async fn flush(
                         aggregate.code.as_str(),
                         aggregate.outcome.as_str(),
                         aggregate.principal_kind.as_str(),
-                        aggregate.user_id,
+                        aggregate.user_id.as_deref(),
                         aggregate.event_count,
                         SQLITE_MAX,
                     ),

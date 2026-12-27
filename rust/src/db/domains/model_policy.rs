@@ -826,10 +826,10 @@ pub(crate) async fn set_profile_preference<F>(
     model_id: Option<String>,
     actor_id: String,
     fence: Option<SessionFence>,
-    is_allowed: F,
+    mut is_allowed: F,
 ) -> Result<ProfilePreferenceOutcome, DatabaseError>
 where
-    F: FnOnce(&str, Option<&str>, bool) -> bool + Send + 'static,
+    F: FnMut(&str, Option<&str>, bool) -> bool + Send + 'static,
 {
     let result = database
         .sql_transaction_by_name("model_policy.set_profile_preference", move |connection| {
@@ -867,7 +867,7 @@ where
                 "UPDATE policy_profiles SET preferred_model_id = ?2, \
                  version = version + 1, updated_by = ?3, updated_at = datetime('now') \
                  WHERE id = ?1",
-                (&profile_id, model_id, &actor_id),
+                (&profile_id, &model_id, &actor_id),
             )?;
             connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \

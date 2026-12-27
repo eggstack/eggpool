@@ -1102,25 +1102,31 @@ impl RoutingRouter {
         // the policy ignores it and derives the duration from its own base
         // delay and the escalation rung.
         let policy = self.policy_backoff(health, claim, reason, backoff_until, quarantine_model);
+        // Apply every in-memory penalty before the first durable await: a
+        // cancelled failure path must not lose the model or account health
+        // update while its durable mirror is still pending.
         if quarantine_model {
             health.disable_model(
                 claim.account_name(),
                 claim.canonical_model_id(),
                 policy.delay.map(|value| value.as_secs_f64()),
             );
+        }
+        if apply_account_penalty {
+            if let Some(delay) = policy.delay {
+                health.record_cooldown(claim.account_name(), reason, delay.as_secs_f64());
+            } else if circuit_penalty {
+                health.record_failure(claim.account_name(), reason);
+            }
+        }
+        if quarantine_model {
             self.persist_model_quarantine(claim, reason, policy.delay, policy.model_rung)
                 .await;
         }
-        if !apply_account_penalty {
-            return;
+        if apply_account_penalty {
+            self.persist_account_backoff(claim, reason, policy.delay, policy.account_rung)
+                .await;
         }
-        if let Some(delay) = policy.delay {
-            health.record_cooldown(claim.account_name(), reason, delay.as_secs_f64());
-        } else if circuit_penalty {
-            health.record_failure(claim.account_name(), reason);
-        }
-        self.persist_account_backoff(claim, reason, policy.delay, policy.account_rung)
-            .await;
     }
 
     /// Resolve the health reason a failure effect carries.

@@ -348,6 +348,7 @@ pub(in crate::server) async fn grant_account_allowance(
             period_start: &period_start,
             period_end: &period_end,
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await

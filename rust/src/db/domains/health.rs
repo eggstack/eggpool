@@ -116,30 +116,49 @@ pub struct QuarantineWrite {
     pub last_error_class: Option<String>,
 }
 
+fn raw_backoff_from_row(row: &sql::Row<'_>) -> sql::Result<RawBackoff> {
+    Ok(RawBackoff {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        model_id: row.get(2)?,
+        reason: row.get(3)?,
+        status_code: row.get(4)?,
+        error_class: row.get(5)?,
+        consecutive_failures: row.get(6)?,
+        backoff_until: row.get(7)?,
+        last_failure_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
 pub(crate) async fn read_backoffs(
     database: &Database,
     query_limit: i64,
 ) -> Result<Vec<RawBackoff>, DatabaseError> {
     database.sql_call(move |connection| {
+        let mut statement = connection.prepare(
+            "SELECT id,account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at FROM account_backoffs ORDER BY account_id,model_id NULLS FIRST,reason,id LIMIT ?1",
+        )?;
+        statement
+            .query_map([query_limit], raw_backoff_from_row)?
+            .collect()
+    })
+    .await
+}
+
+/// Read every durable backoff row, in a deterministic order, with no limit.
+///
+/// Visibility hydration and sync must see the complete table: a bounded
+/// inspection limit cannot be allowed to drop active durable effects.
+pub(crate) async fn read_all_backoffs(
+    database: &Database,
+) -> Result<Vec<RawBackoff>, DatabaseError> {
+    database
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id,account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at FROM account_backoffs ORDER BY account_id,model_id NULLS FIRST,reason LIMIT ?1",
+                "SELECT id,account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at FROM account_backoffs ORDER BY account_id,model_id NULLS FIRST,reason,id",
             )?;
-            statement
-                .query_map([query_limit], |row| {
-                    Ok(RawBackoff {
-                        id: row.get(0)?,
-                        account_id: row.get(1)?,
-                        model_id: row.get(2)?,
-                        reason: row.get(3)?,
-                        status_code: row.get(4)?,
-                        error_class: row.get(5)?,
-                        consecutive_failures: row.get(6)?,
-                        backoff_until: row.get(7)?,
-                        last_failure_at: row.get(8)?,
-                        updated_at: row.get(9)?,
-                    })
-                })?
-                .collect()
+            statement.query_map(params![], raw_backoff_from_row)?.collect()
         })
         .await
 }
@@ -197,9 +216,9 @@ pub async fn clear_backoffs(
         .sql_transaction_by_name("health.clear_backoffs", move |connection| {
             let mut sql = String::from("DELETE FROM account_backoffs WHERE account_id = ?1");
             let mut values: Vec<Box<dyn sql::ToSql>> = vec![Box::new(account_id)];
-            let reason_start = if let Some(model_id) = model_id {
+            let reason_start = if let Some(model_id) = model_id.as_deref() {
                 sql.push_str(" AND (model_id IS NULL OR model_id = ?2)");
-                values.push(Box::new(model_id));
+                values.push(Box::new(model_id.to_owned()));
                 3
             } else {
                 sql.push_str(" AND model_id IS NULL");
@@ -214,8 +233,8 @@ pub async fn clear_backoffs(
                         .join(","),
                 );
                 sql.push(')');
-                for reason in reason_names {
-                    values.push(Box::new(reason));
+                for reason in &reason_names {
+                    values.push(Box::new(reason.clone()));
                 }
             }
             let refs: Vec<&dyn sql::ToSql> = values.iter().map(|value| value.as_ref()).collect();
@@ -248,7 +267,7 @@ pub async fn expire_backoffs(database: &Database, now: String) -> Result<usize, 
     database.sql_transaction_by_name("health.expire_backoffs",move |connection| {
             connection.execute(
                 "DELETE FROM account_backoffs WHERE backoff_until IS NOT NULL AND backoff_until <= ?1",
-                [now],
+                [&now],
             )
         })
         .await
@@ -259,12 +278,29 @@ pub(crate) async fn read_quarantines(
     query_limit: i64,
 ) -> Result<Vec<RawQuarantine>, DatabaseError> {
     database.sql_call(move |connection| {
+        let mut statement = connection.prepare(
+            "SELECT id,provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class FROM model_quarantine ORDER BY last_observed DESC,id DESC LIMIT ?1",
+        )?;
+        statement
+            .query_map([query_limit], raw_quarantine_from_row)?
+            .collect()
+    })
+    .await
+}
+
+/// Read every durable quarantine row, in a deterministic order, with no limit.
+///
+/// Visibility hydration and sync must see the complete table: a bounded
+/// inspection limit cannot be allowed to drop active durable effects.
+pub(crate) async fn read_all_quarantines(
+    database: &Database,
+) -> Result<Vec<RawQuarantine>, DatabaseError> {
+    database
+        .sql_call(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id,provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class FROM model_quarantine ORDER BY last_observed DESC LIMIT ?1",
+                "SELECT id,provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class FROM model_quarantine ORDER BY last_observed DESC,id DESC",
             )?;
-            statement
-                .query_map([query_limit], raw_quarantine_from_row)?
-                .collect()
+            statement.query_map(params![], raw_quarantine_from_row)?.collect()
         })
         .await
 }
@@ -363,7 +399,7 @@ pub async fn expire_quarantines(database: &Database, now: String) -> Result<usiz
     database.sql_transaction_by_name("health.expire_quarantines",move |connection| {
             connection.execute(
                 "DELETE FROM model_quarantine WHERE expiry IS NOT NULL AND expiry <= ?1 AND state IN ('suspected','quarantined')",
-                [now],
+                [&now],
             )
         })
         .await

@@ -1591,6 +1591,7 @@ async fn funding_split_selects_concurrency_tier_without_changing_authorization()
             period_start: "2020-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await
@@ -1789,6 +1790,7 @@ async fn mixed_source_admissions_share_one_pool_and_enforce_the_funding_source_t
             period_start: "2020-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await

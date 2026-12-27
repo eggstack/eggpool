@@ -21,7 +21,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use eggpool::health::HealthManager;
+use eggpool::health::{
+    AccountBackoffRepository, HealthManager, ModelQuarantine, ModelQuarantineRepository,
+};
 use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
@@ -41,7 +43,7 @@ use eggpool::{
     providers::ProviderClientPool,
     quota::{AccountQuota, QuotaEstimator, QuotaWindowName},
     request::StaticRoutingFacts,
-    routing::{EligibilityPolicy, RoutingRouter},
+    routing::{DurableHealth, EligibilityPolicy, RoutingRouter},
     wire::{
         ConfiguredWireProfile, WireCodecId, WireProfileDefinition, WireRuntime, WireSurface,
         ir::ClientSurface,
@@ -595,6 +597,7 @@ impl Default for StreamOptions {
 struct Fixture {
     database: Database,
     router: RoutingRouter,
+    health: HealthManager,
     estimator: QuotaEstimator,
     coordinator: StreamingCoordinator,
     supervisor: FinalizationSupervisor,
@@ -605,6 +608,25 @@ async fn build_fixture(
     specs: &[ProviderSpec],
     retry_policy: RetryPolicy,
     stream: &StreamOptions,
+) -> Fixture {
+    build_fixture_inner(client_protocol, specs, retry_policy, stream, false).await
+}
+
+async fn build_fixture_with_durable_health(
+    client_protocol: &str,
+    specs: &[ProviderSpec],
+    retry_policy: RetryPolicy,
+    stream: &StreamOptions,
+) -> Fixture {
+    build_fixture_inner(client_protocol, specs, retry_policy, stream, true).await
+}
+
+async fn build_fixture_inner(
+    client_protocol: &str,
+    specs: &[ProviderSpec],
+    retry_policy: RetryPolicy,
+    stream: &StreamOptions,
+    durable_health: bool,
 ) -> Fixture {
     let database = Database::open(DatabaseConfig::default())
         .await
@@ -708,13 +730,21 @@ async fn build_fixture(
     for account in registry.all() {
         health.register_account(account.account_id, &account.account_name);
     }
-    let router = RoutingRouter::new(
+    let mut router = RoutingRouter::new(
         registry,
         catalog,
         estimator.clone(),
-        Some(health),
+        Some(health.clone()),
         EligibilityPolicy::default(),
     );
+    if durable_health {
+        router = router
+            .with_quarantine(ModelQuarantine::default())
+            .with_durable_health(DurableHealth::new(
+                AccountBackoffRepository::new(&database),
+                ModelQuarantineRepository::new(&database),
+            ));
+    }
     let clients = ProviderClientPool::from_config(&config).expect("client pool");
     let wire = WireRuntime::embedded().expect("wire runtime");
     let attempts = AttemptBuilder::new(clients, wire.clone());
@@ -739,6 +769,7 @@ async fn build_fixture(
     Fixture {
         database,
         router,
+        health,
         estimator,
         coordinator,
         supervisor,
@@ -908,6 +939,27 @@ async fn settle(database: &Database, supervisor: &FinalizationSupervisor) {
     .await
     .expect("streaming finalization converges");
     supervisor.drain().await;
+}
+
+/// Hold the serialized SQLite gate until the returned sender is released.
+async fn hold_database_gate(
+    database: &Database,
+) -> (tokio::task::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let database = database.clone();
+    let holder = tokio::spawn(async move {
+        database
+            .call(move |connection| {
+                let _ = started_tx.send(());
+                release_rx.recv().expect("test releases the database gate");
+                connection.execute_batch("SELECT 1")
+            })
+            .await
+            .expect("held database gate completes");
+    });
+    started_rx.await.expect("database worker holds the gate");
+    (holder, release_tx)
 }
 
 // ---------------------------------------------------------------------------
@@ -2187,6 +2239,110 @@ async fn stream_midstream_transport_error_never_retries() {
     fixture.database.close().await.expect("database closes");
 }
 
+#[tokio::test]
+async fn midstream_transport_terminal_survives_cancellation_during_durable_effects() {
+    let failing = StreamingProvider::start(vec![SseScript {
+        header_delay: Duration::ZERO,
+        extra_headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        framing: Framing::Chunked,
+        chunks: vec![(
+            Duration::ZERO,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_vec(),
+        )],
+        finish: Finish::Abort,
+    }]);
+    let fixture = build_fixture_with_durable_health(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: failing.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-midstream-durable-cancel";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::ChatCompletions, proxy_id))
+        .await
+        .expect("failing stream executes");
+    execution.mark_started();
+    let first = execution
+        .next_chunk()
+        .await
+        .expect("first chunk arrives")
+        .expect("first chunk decodes");
+    assert!(!first.is_empty());
+
+    let (holder, release) = hold_database_gate(&fixture.database).await;
+    let mut next = Box::pin(execution.next_chunk());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        loop {
+            match std::future::Future::poll(next.as_mut(), &mut context) {
+                std::task::Poll::Ready(result) => {
+                    panic!("next_chunk returned before its durable effect was held: {result:?}");
+                }
+                std::task::Poll::Pending => {
+                    if fixture
+                        .health
+                        .snapshot("account-a")
+                        .is_some_and(|snapshot| snapshot.health_state == "connection_failure")
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("midstream failure applies its in-memory cooldown before the durable await");
+    let snapshot = fixture
+        .health
+        .snapshot("account-a")
+        .expect("account health is registered");
+    assert_eq!(snapshot.health_state, "connection_failure");
+    assert!(snapshot.consecutive_cooldowns >= 1);
+
+    drop(next);
+    release.send(()).expect("database gate holder is waiting");
+    holder.await.expect("database gate holder joins");
+
+    let result = execution
+        .complete(DownstreamResult::Cancelled)
+        .await
+        .expect("cancelled completion converges");
+    assert!(result.progress.completed);
+    settle(&fixture.database, &fixture.supervisor).await;
+
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_UPSTREAM_MIDSTREAM_ERROR),
+        1
+    );
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_CLIENT_CANCELLED),
+        0,
+        "a midstream transport terminal must survive cancellation during effects"
+    );
+    let (status, _, _, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "error");
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
+    failing.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
 // ---------------------------------------------------------------------------
 // Pre-handoff error statuses: finite terminal, retry only before handoff
 // ---------------------------------------------------------------------------
@@ -2507,6 +2663,99 @@ async fn stream_cancellation_after_forwarded_terminal_preserves_completed_outcom
     assert_eq!(terminal_attempts, 1);
     assert_eq!(active, 0);
     assert_eq!(fixture.router.active_request_count("account-a"), 0);
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn forwarded_terminal_success_survives_cancellation_during_durable_success() {
+    let server = StreamingProvider::start(vec![SseScript::sse(responses_completed_stream())]);
+    let fixture = build_fixture_with_durable_health(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiResponses],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-forwarded-terminal-durable-cancel";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Responses, proxy_id))
+        .await
+        .expect("stream executes");
+    execution.mark_started();
+    let first = execution
+        .next_chunk()
+        .await
+        .expect("the terminal chunk arrives")
+        .expect("the terminal chunk decodes");
+    assert!(!first.is_empty());
+    assert_eq!(execution.phase(), StreamPhase::TerminalEvidence);
+
+    // A live model disable proves the synchronous in-memory success ran
+    // before the durable clear is allowed to proceed.
+    fixture.health.disable_model("account-a", MODEL, Some(30.0));
+    let (holder, release) = hold_database_gate(&fixture.database).await;
+    let mut completion = Box::pin(execution.complete(DownstreamResult::Cancelled));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        loop {
+            match std::future::Future::poll(completion.as_mut(), &mut context) {
+                std::task::Poll::Ready(result) => {
+                    panic!("complete returned before its durable success was held: {result:?}");
+                }
+                std::task::Poll::Pending => {
+                    let snapshot = fixture
+                        .health
+                        .snapshot("account-a")
+                        .expect("account health is registered");
+                    if !snapshot.disabled_models.contains_key(MODEL) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("forwarded success clears in-memory health before the durable await");
+    let snapshot = fixture
+        .health
+        .snapshot("account-a")
+        .expect("account health is registered");
+    assert!(!snapshot.disabled_models.contains_key(MODEL));
+
+    drop(completion);
+    release.send(()).expect("database gate holder is waiting");
+    holder.await.expect("database gate holder joins");
+    settle(&fixture.database, &fixture.supervisor).await;
+
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_COMPLETED_CANONICAL),
+        1
+    );
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_CLIENT_CANCELLED),
+        0,
+        "a forwarded provider success must survive cancellation during durable success"
+    );
+    let (status, input, output, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!((input, output), (Some(10), Some(4)));
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
     server.join().await;
     fixture.database.close().await.expect("database closes");
 }

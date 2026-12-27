@@ -113,12 +113,16 @@ pub(super) async fn authenticate(
         );
         return unauthorized("Invalid or missing API key");
     }
-    let personal_token_allowed = match state.coordination.as_ref() {
-        Some(coordination) => match coordination.personal_token_allowed(token_peer).await {
-            Ok(allowed) => allowed,
-            Err(_) => return auth_unavailable(),
-        },
-        None => crate::web_session::personal_token_attempt_allowed(token_peer),
+    let personal_token_allowed = if token_candidate.is_some() {
+        match state.coordination.as_ref() {
+            Some(coordination) => match coordination.personal_token_allowed(token_peer).await {
+                Ok(allowed) => allowed,
+                Err(_) => return auth_unavailable(),
+            },
+            None => crate::web_session::personal_token_attempt_allowed(token_peer),
+        }
+    } else {
+        true
     };
     if token_candidate.is_some() && !personal_token_allowed {
         state.record_security_event(

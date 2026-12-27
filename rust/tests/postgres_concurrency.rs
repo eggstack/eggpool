@@ -71,6 +71,7 @@ enum ConcurrencyCase {
     ConcurrentDuplicatePublication,
     ConcurrentDiagnosticRefresh,
     GuardedFinancialTransactions,
+    SerializedCommandRetry,
 }
 
 impl ConcurrencyCase {
@@ -90,6 +91,7 @@ impl ConcurrencyCase {
         Self::ConcurrentDuplicatePublication,
         Self::ConcurrentDiagnosticRefresh,
         Self::GuardedFinancialTransactions,
+        Self::SerializedCommandRetry,
     ];
 
     fn name(self) -> &'static str {
@@ -111,6 +113,7 @@ impl ConcurrencyCase {
             Self::ConcurrentDuplicatePublication => "concurrent duplicate publication",
             Self::ConcurrentDiagnosticRefresh => "concurrent diagnostic summary refresh",
             Self::GuardedFinancialTransactions => "guarded financial write-path transactions",
+            Self::SerializedCommandRetry => "serialized command serialization-failure replay",
         }
     }
 
@@ -292,6 +295,12 @@ async fn postgres_concurrency_guarded_financial_transactions() {
     run_postgres_case(ConcurrencyCase::GuardedFinancialTransactions).await;
 }
 
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_concurrency_serialized_command_retry() {
+    run_postgres_case(ConcurrencyCase::SerializedCommandRetry).await;
+}
+
 #[ignore = "subprocess helper requires EGGPOOL_TEST_POSTGRES_URL"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_concurrency_case_worker() {
@@ -335,6 +344,7 @@ async fn postgres_concurrency_case_worker() {
         ConcurrencyCase::GuardedFinancialTransactions => {
             guarded_financial_transactions(&fixture).await
         }
+        ConcurrencyCase::SerializedCommandRetry => serialized_command_retry(&fixture).await,
     }
     fixture
         .database
@@ -1245,6 +1255,7 @@ async fn plan_period_uniqueness(fixture: &Fixture) {
             period_start: "2026-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: Some("rail-plan-a"),
+            rail_amount_microdollars: None,
         },
     );
     let second = ledger::open_plan_period(
@@ -1256,6 +1267,7 @@ async fn plan_period_uniqueness(fixture: &Fixture) {
             period_start: "2026-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: Some("rail-plan-b"),
+            rail_amount_microdollars: None,
         },
     );
     let (first, second) = tokio::join!(first, second);
@@ -1306,6 +1318,7 @@ async fn plan_period_uniqueness(fixture: &Fixture) {
             period_start: "2026-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: Some("rail-plan-same"),
+            rail_amount_microdollars: None,
         },
     );
     let second = ledger::open_plan_period(
@@ -1317,6 +1330,7 @@ async fn plan_period_uniqueness(fixture: &Fixture) {
             period_start: "2026-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: Some("rail-plan-same"),
+            rail_amount_microdollars: None,
         },
     );
     let (first, second) = tokio::join!(first, second);
@@ -2187,13 +2201,20 @@ async fn transaction_cancellation(fixture: &Fixture) {
     let barrier = Arc::new(Barrier::new(2));
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<String>();
     let operation_barrier = Arc::clone(&barrier);
+    let mut entered_tx = Some(entered_tx);
+    let mut first_attempt = true;
     let operation = move |connection: &mut sql::Connection<'_>| -> Result<(), sql::Error> {
         let xid: String =
             connection.query_row("SELECT pg_current_xact_id()::text", sql::params![], |row| {
                 row.get(0)
             })?;
-        let _ = entered_tx.send(xid);
-        let _ = operation_barrier.wait();
+        if let Some(entered_tx) = entered_tx.take() {
+            let _ = entered_tx.send(xid);
+        }
+        if first_attempt {
+            first_attempt = false;
+            let _ = operation_barrier.wait();
+        }
         Ok(())
     };
     let task_database = database.clone();
@@ -2261,6 +2282,56 @@ async fn transaction_cancellation(fixture: &Fixture) {
         .close()
         .await
         .expect("single-connection PostgreSQL pool closes");
+}
+
+async fn serialized_command_retry(fixture: &Fixture) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempt_counter = Arc::clone(&attempts);
+    let attempt = fixture
+        .database
+        .sql_transaction_by_name("ping.record", move |connection| {
+            let attempt = attempt_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            connection.execute(
+                "INSERT INTO provider_pings(provider_id, account_name, latency_ms, status_code, error, model_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                sql::params![
+                    "provider-a",
+                    format!("serialized-retry-{attempt}"),
+                    1_i64,
+                    200_i64,
+                    Option::<String>::None,
+                    1_i64
+                ],
+            )?;
+            if attempt == 1 {
+                connection.execute_batch(
+                    "DO $$ BEGIN RAISE EXCEPTION 'forced serialization retry' USING ERRCODE = '40001'; END $$",
+                )?;
+            }
+            Ok(attempt)
+        })
+        .await
+        .expect("serialized command replays after SQLSTATE 40001");
+    assert_eq!(attempt, 2, "the serialized closure replays once on 40001");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the bounded replay attempts the closure exactly twice"
+    );
+    let rows: i64 = fixture
+        .database
+        .sql_call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM provider_pings WHERE account_name LIKE 'serialized-retry-%'",
+                sql::params![],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("serialized retry ping count reads");
+    assert_eq!(
+        rows, 1,
+        "the failed attempt's insert rolled back before replay"
+    );
 }
 
 async fn guarded_financial_transactions(fixture: &Fixture) {
@@ -2473,6 +2544,7 @@ async fn guarded_financial_transactions(fixture: &Fixture) {
                 period_start: "2019-12-01 00:00:00",
                 period_end,
                 rail_reference: Some(reference),
+                rail_amount_microdollars: None,
             },
         )
         .await

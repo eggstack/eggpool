@@ -27,6 +27,7 @@ BOOLEAN_LITERAL = re.compile(r"\b(?:TRUE|FALSE)\b", re.IGNORECASE)
 STRING_LITERAL = re.compile(r"'(?:''|[^'])*'")
 IDENTIFIER = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\b")
 NULLABLE_PARAMETER = re.compile(r"\?\d+\s+IS\s+(?:NOT\s+)?NULL", re.IGNORECASE)
+SCALAR_MIN_MAX_CALL = re.compile(r"\b(?:MIN|MAX)\s*\(")
 CREATE_TABLE = re.compile(
     r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[A-Za-z0-9_]+\s*\((.*?)\n\);",
     re.IGNORECASE | re.DOTALL,
@@ -167,6 +168,50 @@ def _boolean_sum_violations(text: str, boolean_columns: frozenset[str]) -> list[
     return violations
 
 
+def _scalar_min_max_violations(text: str) -> list[str]:
+    violations: list[str] = []
+    for match in SCALAR_MIN_MAX_CALL.finditer(text):
+        depth = 1
+        index = match.end()
+        comma_at: int | None = None
+        while index < len(text) and depth:
+            character = text[index]
+            if character in {"'", '"'}:
+                quote = character
+                index += 1
+                while index < len(text):
+                    if text[index] == quote:
+                        index += 1
+                        if index < len(text) and text[index] == quote:
+                            index += 1
+                        else:
+                            break
+                    else:
+                        index += 1
+                continue
+            if text.startswith("--", index):
+                newline = text.find("\n", index)
+                index = len(text) if newline == -1 else newline + 1
+                continue
+            if text.startswith("/*", index):
+                close = text.find("*/", index + 2)
+                index = len(text) if close == -1 else close + 2
+                continue
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+            elif character == "," and depth == 1 and comma_at is None:
+                comma_at = index
+            index += 1
+        if depth or comma_at is None:
+            continue
+        line = text.count("\n", 0, match.start()) + 1
+        call = text[match.start() : index]
+        violations.append(f"line {line}: scalar min/max call {call}")
+    return violations
+
+
 def _nullable_parameter_violations(text: str) -> list[str]:
     violations: list[str] = []
     for match in NULLABLE_PARAMETER.finditer(text):
@@ -192,11 +237,13 @@ def test_repository_shared_sql_has_no_postgres_incompatible_forms() -> None:
             violations.append(f"{relative}:{violation}")
         for violation in _nullable_parameter_violations(text):
             violations.append(f"{relative}:{violation}")
+        for violation in _scalar_min_max_violations(text):
+            violations.append(f"{relative}:{violation}")
 
     assert not violations, (
         "PostgreSQL-incompatible shared SQL found; use SUM(CASE WHEN ... THEN 1 "
-        "ELSE 0 END) and CAST(?N AS TEXT) for nullable string parameters:\n"
-        + "\n".join(violations)
+        "ELSE 0 END), CASE instead of scalar MIN(a, b)/MAX(a, b), and "
+        "CAST(?N AS TEXT) for nullable string parameters:\n" + "\n".join(violations)
     )
 
 
@@ -278,6 +325,34 @@ def test_guard_accepts_cast_nullable_parameter_predicates() -> None:
         "WHERE (CAST(?1 AS TEXT) IS NULL OR user_id = CAST(?1 AS TEXT))"
     )
     assert not _nullable_parameter_violations(expression)
+
+
+def test_guard_rejects_scalar_min_max_calls() -> None:
+    for expression in (
+        "cost_microdollars=MIN(?37,cost_microdollars+excluded.cost_microdollars)",
+        "latency_ms_max=MAX(latency_ms_max,excluded.latency_ms_max)",
+        "SELECT MIN(a, b), MAX(c, d) FROM t",
+        "SELECT MIN(CASE WHEN a > 0 THEN a ELSE 0 END, b) FROM t",
+    ):
+        assert _scalar_min_max_violations(expression), expression
+
+
+def test_guard_accepts_aggregate_min_max_calls() -> None:
+    for expression in (
+        "SELECT MIN(a) FROM t",
+        "SELECT MAX(CASE WHEN x > 1 THEN x ELSE 1 END) FROM t",
+        "SELECT COALESCE(MIN(a), 0) FROM t",
+        "SELECT MAX(x) FILTER (WHERE x > 0) FROM t",
+        "SELECT MIN(a), MAX(b) FROM t",
+        "SELECT MAX(CASE WHEN note = 'x,y' THEN a ELSE b END) FROM t",
+    ):
+        assert not _scalar_min_max_violations(expression), expression
+
+
+def test_guard_scalar_min_max_reports_line_numbers() -> None:
+    assert _scalar_min_max_violations("SELECT 1\n, MAX(a, b)\nFROM t\n") == [
+        "line 2: scalar min/max call MAX(a, b)"
+    ]
 
 
 def test_guard_scanner_reports_source_line_numbers() -> None:

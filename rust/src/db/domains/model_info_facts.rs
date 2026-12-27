@@ -66,12 +66,12 @@ pub async fn mutate<T, E, F>(
     model_id: String,
     actor_id: String,
     read_canonical: bool,
-    transform: F,
+    mut transform: F,
 ) -> Result<Result<T, E>, DatabaseError>
 where
     T: Send + 'static,
     E: Send + 'static,
-    F: FnOnce(
+    F: FnMut(
             bool,
             Option<CanonicalFactsRow>,
             String,

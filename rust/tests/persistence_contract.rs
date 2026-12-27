@@ -1706,6 +1706,7 @@ impl ContractFixture for ContractDatabaseFixture {
                     period_start: "2020-01-01 00:00:00",
                     period_end: "2999-01-01 00:00:00",
                     rail_reference: None,
+                    rail_amount_microdollars: None,
                 },
             )
             .await
@@ -1719,6 +1720,7 @@ impl ContractFixture for ContractDatabaseFixture {
                     period_start: "2020-02-01 00:00:00",
                     period_end: "2999-01-01 00:00:00",
                     rail_reference: None,
+                    rail_amount_microdollars: None,
                 },
             )
             .await;

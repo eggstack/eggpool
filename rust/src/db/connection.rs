@@ -1577,13 +1577,20 @@ impl Database {
     }
 
     /// Resolve a stable domain operation id and execute its checked command.
+    ///
+    /// A serialized atomic command gets the same bounded PostgreSQL
+    /// serialization-failure replay as the coordination path: SQLSTATE 40001
+    /// or 40P01 from a concurrent write must replay the whole transaction on a
+    /// fresh snapshot rather than surface as a failed domain command. Every
+    /// other declaration stays single-attempt, and SQLite keeps its single
+    /// serialized gate.
     pub async fn sql_transaction_by_name<F, R>(
         &self,
         operation_name: &'static str,
         operation: F,
     ) -> Result<R, DatabaseError>
     where
-        F: FnOnce(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
+        F: FnMut(&mut sql::Connection<'_>) -> Result<R, sql::Error> + Send + 'static,
         R: Send + 'static,
     {
         let spec =
@@ -1593,7 +1600,35 @@ impl Database {
                     reason: "operation id is absent from the domain catalog",
                 }
             })?;
-        self.sql_transaction(spec, operation).await
+        if spec.kind == OperationKind::Command
+            && matches!(
+                spec.concurrency,
+                ConcurrencyRequirement::AtomicCommand {
+                    locking: LockingRequirement::SerializedTransaction,
+                    ..
+                }
+            )
+        {
+            validate_operation_spec(spec)?;
+            let fence = current_leader_fence();
+            return self
+                .sql_with_checked_transaction_retry(
+                    TransactionKind::Other,
+                    Some(spec),
+                    fence,
+                    Vec::new(),
+                    operation,
+                    SERIALIZATION_RETRY_ATTEMPTS,
+                )
+                .await;
+        }
+        let mut operation = Some(operation);
+        self.sql_transaction(spec, move |connection| {
+            operation
+                .take()
+                .expect("single-attempt transaction operation runs once")(connection)
+        })
+        .await
     }
 
     /// Resolve a stable coordination operation id and execute its checked

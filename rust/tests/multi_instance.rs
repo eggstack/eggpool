@@ -4745,3 +4745,66 @@ async fn shared_personal_token_throttle_refuses_other_node() {
     );
     cluster.shutdown().await;
 }
+
+#[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+#[tokio::test]
+async fn shared_key_auth_skips_personal_token_throttle_without_a_live_node_lease() {
+    let Some(mut cluster) = Cluster::new(
+        "shared_key_auth_skips_personal_token_throttle_without_a_live_node_lease",
+        ConfigOptions::default(),
+    )
+    .await
+    else {
+        return;
+    };
+    cluster.prepare_nodes(2);
+    let ids = cluster.start_nodes().await;
+    let dead_node = ids[0].clone();
+    let query = format!(
+        "UPDATE {}.coordination_leases
+         SET holder_id = 'lease-unavailable-holder'
+         WHERE lease_kind = 'node' AND lease_key = ?1",
+        cluster.schema
+    );
+    let updated = cluster
+        .admin
+        .sql_call(move |connection| connection.execute(&query, sql::params![dead_node]))
+        .await
+        .expect("node lease holder is made foreign");
+    assert_eq!(updated, 1, "the node lease row is invalidated");
+
+    let shared = request(
+        cluster.node_addr(0),
+        HttpRequest {
+            bearer: Some(SERVER_KEY),
+            ..HttpRequest::get("/v1/models")
+        },
+    )
+    .await
+    .expect("shared-key model listing responds");
+    assert_eq!(
+        shared.status,
+        200,
+        "a shared-key request skips the personal-token throttle and keeps serving: {}",
+        shared.text()
+    );
+    assert!(
+        shared.text().contains("model-a"),
+        "the shared-key request still reaches its handler"
+    );
+
+    let token = request(
+        cluster.node_addr(0),
+        HttpRequest {
+            bearer: Some("epk1_invalid-personal-token"),
+            ..HttpRequest::get("/v1/models")
+        },
+    )
+    .await
+    .expect("token-candidate request responds");
+    assert_eq!(
+        token.status, 503,
+        "a token candidate still fails closed when the shared throttle cannot verify the lease"
+    );
+    cluster.shutdown().await;
+}

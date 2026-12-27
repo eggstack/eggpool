@@ -288,10 +288,10 @@ pub async fn refresh_last_used(database: &Database, selector: String) -> Result<
 pub async fn revoke_session<F>(
     database: &Database,
     selector: String,
-    verify: F,
+    mut verify: F,
 ) -> Result<(), DatabaseError>
 where
-    F: FnOnce(&str) -> bool + Send + 'static,
+    F: FnMut(&str) -> bool + Send + 'static,
 {
     database.sql_transaction_by_name("web_sessions.revoke",move |connection| {
             let lock = connection.row_lock_clause();
@@ -301,7 +301,7 @@ where
             let stored: Option<String> = connection
                 .query_row(&query, [&selector], |row| row.get(0))
                 .optional()?;
-            if stored.as_deref().is_some_and(verify) {
+            if stored.as_deref().is_some_and(&mut verify) {
                 connection.execute(
                     "UPDATE web_sessions SET revoked_at = datetime('now') WHERE selector = ?1 AND revoked_at IS NULL",
                     [&selector],

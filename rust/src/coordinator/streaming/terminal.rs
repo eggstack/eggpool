@@ -209,11 +209,9 @@ pub(crate) async fn store_idle_timeout(
             );
         }
     };
-    if first {
-        apply_effects(router, parts.claim.clone(), &effects).await;
-    }
     // One terminal event, one outcome counter: an idle timeout is not also an
-    // upstream midstream transport error.
+    // upstream midstream transport error. Install the terminal state before the
+    // effects await so cancellation cannot rewrite the provider outcome.
     parts.diagnostics_record(
         OUTCOME_IDLE_TIMEOUT,
         facts.attempt_number,
@@ -222,7 +220,11 @@ pub(crate) async fn store_idle_timeout(
     );
     let mut data = effects_midstream_data(parts, facts, &effects, "StreamIdleTimeout");
     data.error_detail = Some(OUTCOME_IDLE_TIMEOUT.to_owned());
-    store_terminal(parts, data, StreamChunkError::IdleTimeout)
+    let terminal = store_terminal(parts, data, StreamChunkError::IdleTimeout);
+    if first {
+        apply_effects(router, parts.claim.clone(), &effects).await;
+    }
+    terminal
 }
 
 pub(crate) async fn store_midstream_transport(
@@ -244,9 +246,6 @@ pub(crate) async fn store_midstream_transport(
             );
         }
     };
-    if first {
-        apply_effects(router, parts.claim.clone(), &effects).await;
-    }
     parts.diagnostics_record(
         OUTCOME_UPSTREAM_MIDSTREAM_ERROR,
         facts.attempt_number,
@@ -254,7 +253,11 @@ pub(crate) async fn store_midstream_transport(
         parts.elapsed(),
     );
     let data = effects_midstream_data(parts, facts, &effects, "UpstreamTransport");
-    store_terminal(parts, data, StreamChunkError::UpstreamTransport)
+    let terminal = store_terminal(parts, data, StreamChunkError::UpstreamTransport);
+    if first {
+        apply_effects(router, parts.claim.clone(), &effects).await;
+    }
+    terminal
 }
 
 pub(crate) async fn store_translation_error(
@@ -298,9 +301,6 @@ pub(crate) async fn store_translation_error(
             );
         }
     };
-    if first {
-        apply_effects(router, parts.claim.clone(), &effects).await;
-    }
     parts.diagnostics_record(
         OUTCOME_UPSTREAM_MIDSTREAM_ERROR,
         facts.attempt_number,
@@ -308,7 +308,11 @@ pub(crate) async fn store_translation_error(
         parts.elapsed(),
     );
     let data = effects_midstream_data(parts, facts, &effects, "StreamTranslation");
-    store_terminal(parts, data, StreamChunkError::Translation)
+    let terminal = store_terminal(parts, data, StreamChunkError::Translation);
+    if first {
+        apply_effects(router, parts.claim.clone(), &effects).await;
+    }
+    terminal
 }
 
 fn store_local_midstream(
@@ -361,9 +365,9 @@ pub(crate) async fn store_forwarded_terminal(
                 facts.wire_surface,
                 Instant::now(),
             );
-            if let Some(claim) = parts.claim.as_ref() {
+            let claim = parts.claim.clone();
+            if let Some(claim) = claim.as_ref() {
                 router.record_success(claim);
-                router.record_durable_success(claim).await;
                 if let Some(usage) = usage.as_ref() {
                     router.record_usage(claim, usage);
                 }
@@ -380,6 +384,9 @@ pub(crate) async fn store_forwarded_terminal(
             parts.terminal_stored = true;
             parts.data = data;
             parts.exhausted = true;
+            if let Some(claim) = claim.as_ref() {
+                router.record_durable_success(claim).await;
+            }
             terminator.map(Ok)
         }
         ForwardedTerminal::Incomplete | ForwardedTerminal::Failed => {
@@ -518,9 +525,9 @@ pub(crate) async fn store_eof(
                 facts.wire_surface,
                 Instant::now(),
             );
-            if let Some(claim) = parts.claim.as_ref() {
+            let claim = parts.claim.clone();
+            if let Some(claim) = claim.as_ref() {
                 router.record_success(claim);
-                router.record_durable_success(claim).await;
                 if let Some(usage) = tail_usage.as_ref() {
                     router.record_usage(claim, usage);
                 }
@@ -541,12 +548,16 @@ pub(crate) async fn store_eof(
             parts.release_transport();
             parts.terminal_stored = true;
             parts.data = data;
-            if !tail_bytes.is_empty() {
-                parts.exhausted = true;
-                return Some(Ok(Bytes::from(tail_bytes)));
-            }
             parts.exhausted = true;
-            None
+            let result = if !tail_bytes.is_empty() {
+                Some(Ok(Bytes::from(tail_bytes)))
+            } else {
+                None
+            };
+            if let Some(claim) = claim.as_ref() {
+                router.record_durable_success(claim).await;
+            }
+            result
         }
         StreamEofClass::TerminalFailure | StreamEofClass::TerminalIncomplete => {
             let failed = matches!(classification, StreamEofClass::TerminalFailure);
