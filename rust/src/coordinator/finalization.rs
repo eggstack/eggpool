@@ -2080,7 +2080,7 @@ mod supervisor_busy_tests {
         assert_eq!(snapshot.failed_jobs, 1);
         assert_eq!(snapshot.active_jobs, 1);
 
-        let mut drain = Box::pin(supervisor.drain_with_timeout(Duration::from_secs(5)));
+        let mut drain = std::pin::pin!(supervisor.drain_with_timeout(Duration::from_secs(5)));
         tokio::select! {
             biased;
             result = drain.as_mut() => {
@@ -2138,7 +2138,7 @@ mod supervisor_busy_tests {
         .await
         .expect("terminal job paused before completion bookkeeping");
 
-        let mut drain = Box::pin(supervisor.drain_with_timeout(Duration::from_secs(5)));
+        let mut drain = std::pin::pin!(supervisor.drain_with_timeout(Duration::from_secs(5)));
         tokio::select! {
             biased;
             result = drain.as_mut() => {

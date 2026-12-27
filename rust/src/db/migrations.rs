@@ -250,7 +250,7 @@ impl MigrationRunner {
             let map = |error: sql::Error| DatabaseError::MigrationFailed {
                 detail: error.to_string(),
             };
-            let mut lock_timeout = MigrationLockTimeout::unbounded(&session).map_err(&map)?;
+            let mut lock_timeout = MigrationLockTimeout::unbounded(&session).map_err(map)?;
             let mut advisory = match MigrationAdvisoryLock::acquire(&session, ADVISORY_LOCK_KEY) {
                 Ok(advisory) => advisory,
                 Err(error) => {
@@ -272,7 +272,7 @@ impl MigrationRunner {
                         params![],
                         |row| row.get::<_, Option<String>>(0),
                     )
-                    .map_err(&map)?
+                    .map_err(map)?
                     .into_iter()
                     .next()
                     .flatten()
@@ -286,7 +286,7 @@ impl MigrationRunner {
                             params![],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
-                        .map_err(&map)?
+                        .map_err(map)?
                 } else {
                     Vec::new()
                 };
@@ -320,7 +320,7 @@ impl MigrationRunner {
                         return Err(DatabaseError::WorkerClosed);
                     }
                     let mut transaction =
-                        MigrationTransaction::begin(&session, &mut lease).map_err(&map)?;
+                        MigrationTransaction::begin(&session, &mut lease).map_err(map)?;
                     let step = (|| -> Result<(), sql::Error> {
                         session.batch_execute_raw(migration.sql)?;
                         session.execute_sql(
@@ -335,10 +335,10 @@ impl MigrationRunner {
                         return Err(map(error));
                     }
                     if cancelled.load(Ordering::Acquire) {
-                        transaction.rollback().map_err(&map)?;
+                        transaction.rollback().map_err(map)?;
                         return Err(DatabaseError::WorkerClosed);
                     }
-                    transaction.commit().map_err(&map)?;
+                    transaction.commit().map_err(map)?;
                 }
                 let mut applied_versions: Vec<u32> =
                     applied.into_iter().map(|(version, _)| version as u32).collect();
