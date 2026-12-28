@@ -1304,10 +1304,11 @@ fn digest(value: &str) -> String {
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    let mut difference = (left.len() ^ right.len()) as u8;
+    let mut difference = left.len() ^ right.len();
     for index in 0..left.len().max(right.len()) {
-        difference |=
-            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0);
+        difference |= usize::from(
+            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0),
+        );
     }
     difference == 0
 }
@@ -1377,6 +1378,16 @@ mod hash_worker_tests {
         .expect("released hash slot admits bounded follow-up work")
         .expect("follow-up hash worker succeeds");
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn constant_time_equality_rejects_different_lengths_beyond_u8() {
+        assert!(constant_time_equal(b"digest", b"digest"));
+        assert!(!constant_time_equal(b"digest", b"digesT"));
+        let mut padded = b"digest".to_vec();
+        padded.resize(262, 0);
+        // 262 ^ 6 == 256, which used to truncate to zero as u8.
+        assert!(!constant_time_equal(b"digest", &padded));
     }
 
     #[test]

@@ -340,12 +340,17 @@ fn store_local_midstream(
 /// stream closes here instead of waiting for transport EOF. A provider that
 /// holds the socket open after its terminal must never turn a complete
 /// delivery into a midstream failure or a health penalty.
+///
+/// `terminator_delivered` says whether the caller forwards the returned
+/// terminator bytes downstream. The cancellation caller discards the return
+/// value, so a terminator it never delivers must not count as emitted.
 pub(crate) async fn store_forwarded_terminal(
     parts: &mut PendingStreamFinalizationParts,
     facts: &AttemptStreamFacts,
     router: &RoutingRouter,
     wire_resolver: &WireResolver,
     terminal: ForwardedTerminal,
+    terminator_delivered: bool,
 ) -> Option<Result<Bytes, StreamChunkError>> {
     let usage = parts
         .stream
@@ -356,6 +361,12 @@ pub(crate) async fn store_forwarded_terminal(
     // terminator the encoder still holds back belongs to this ending rather
     // than to transport EOF, which this path never reaches.
     let terminator = flush_client_terminator(parts);
+    if terminator_delivered
+        && let Some(bytes) = terminator.as_ref()
+        && let Some(stream) = parts.stream.as_mut()
+    {
+        stream.client_bytes = stream.client_bytes.saturating_add(bytes.len());
+    }
     match terminal {
         ForwardedTerminal::Completed => {
             wire_resolver.accept(
@@ -431,6 +442,15 @@ fn flush_client_terminator(
         .filter(|bytes| !bytes.is_empty())
 }
 
+/// Count EOF tail bytes only on the branches that return them downstream.
+fn add_delivered_tail_bytes(parts: &mut PendingStreamFinalizationParts, tail_bytes: &[u8]) {
+    if !tail_bytes.is_empty()
+        && let Some(stream) = parts.stream.as_mut()
+    {
+        stream.client_bytes = stream.client_bytes.saturating_add(tail_bytes.len());
+    }
+}
+
 pub(crate) async fn store_eof(
     parts: &mut PendingStreamFinalizationParts,
     facts: &AttemptStreamFacts,
@@ -472,9 +492,6 @@ pub(crate) async fn store_eof(
                     {
                         tail_bytes.extend_from_slice(&bytes);
                     }
-                    if !tail_bytes.is_empty() {
-                        stream.client_bytes = stream.client_bytes.saturating_add(tail_bytes.len());
-                    }
                     Some(finalization.terminal.clone())
                 }
                 Err(_) => None,
@@ -515,8 +532,12 @@ pub(crate) async fn store_eof(
         (other, _) => other.clone(),
     };
     let downstream_started = parts.handoff.started();
+    // Tail bytes are delivered only on the success and terminal branches
+    // below. The EOF-failure branch drops them with the error, so they must
+    // not be counted as emitted there.
     match classification {
         StreamEofClass::Complete | StreamEofClass::Compatibility => {
+            add_delivered_tail_bytes(parts, &tail_bytes);
             let compat = matches!(classification, StreamEofClass::Compatibility);
             wire_resolver.accept(
                 &parts.identity.provider_id,
@@ -560,6 +581,7 @@ pub(crate) async fn store_eof(
             result
         }
         StreamEofClass::TerminalFailure | StreamEofClass::TerminalIncomplete => {
+            add_delivered_tail_bytes(parts, &tail_bytes);
             let failed = matches!(classification, StreamEofClass::TerminalFailure);
             parts.diagnostics_record(
                 if failed {

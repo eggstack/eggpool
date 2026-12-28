@@ -358,10 +358,11 @@ fn digest(value: &str) -> String {
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    let mut difference = (left.len() ^ right.len()) as u8;
+    let mut difference = left.len() ^ right.len();
     for index in 0..left.len().max(right.len()) {
-        difference |=
-            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0);
+        difference |= usize::from(
+            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0),
+        );
     }
     difference == 0
 }
@@ -387,6 +388,16 @@ mod tests {
 
     fn peer(address: &str) -> Option<IpAddr> {
         Some(address.parse().expect("peer address"))
+    }
+
+    #[test]
+    fn constant_time_equality_rejects_different_lengths_beyond_u8() {
+        assert!(super::constant_time_equal(b"token", b"token"));
+        assert!(!super::constant_time_equal(b"token", b"tokeN"));
+        let mut padded = b"token".to_vec();
+        padded.resize(261, 0);
+        // 261 ^ 5 == 256, which used to truncate to zero as u8.
+        assert!(!super::constant_time_equal(b"token", &padded));
     }
 
     #[tokio::test(flavor = "current_thread")]

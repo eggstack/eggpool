@@ -271,8 +271,15 @@ impl StreamingExecution {
             // classification is what reports it, and a forwarded terminal must
             // never upgrade a poisoned stream into a success.
             if let Some(terminal) = pending_forwarded_terminal(parts) {
-                return store_forwarded_terminal(parts, facts, router, wire_resolver, terminal)
-                    .await;
+                return store_forwarded_terminal(
+                    parts,
+                    facts,
+                    router,
+                    wire_resolver,
+                    terminal,
+                    true,
+                )
+                .await;
             }
             // Pull one raw provider chunk. The borrow of the stream ends
             // before any terminal helper runs, so terminal ownership can
@@ -515,7 +522,8 @@ impl StreamingExecution {
             && let Some(terminal) = pending_forwarded_terminal(parts)
         {
             let _ =
-                store_forwarded_terminal(parts, &facts, &router, &wire_resolver, terminal).await;
+                store_forwarded_terminal(parts, &facts, &router, &wire_resolver, terminal, false)
+                    .await;
         }
         completion.complete(downstream).await
     }

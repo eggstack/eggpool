@@ -1157,6 +1157,132 @@ async fn stream_translated_chat_bills_usage_sent_after_finish_reason() {
     fixture.database.close().await.expect("database closes");
 }
 
+#[tokio::test]
+async fn stream_forwarded_terminal_counts_deferred_terminator_bytes() {
+    // OpenAI chat reports its stop in a `finish_reason` chunk and then sends
+    // `[DONE]`. A Messages client holds its `message_delta`/`message_stop`
+    // pair until the encoder knows no usage frame will follow. When the
+    // forwarded terminal path releases that pair, the bytes it hands to the
+    // caller must count as emitted.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let server = StreamingProvider::start(vec![SseScript::sse(body)]);
+    let fixture = build_fixture(
+        ClientSurface::Messages.protocol(),
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-forwarded-terminator-bytes";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Messages, proxy_id))
+        .await
+        .expect("translated stream executes");
+    execution.mark_started();
+    let (chunks, error) = drain_stream(&mut execution).await;
+    assert_eq!(error, None, "the forwarded terminal ends cleanly");
+    let emitted: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    let joined: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+    let text = String::from_utf8_lossy(&joined);
+    assert!(text.contains("message_stop"), "missing terminator: {text}");
+    assert!(text.contains("message_delta"), "missing stop block: {text}");
+    assert_eq!(
+        execution.client_bytes_emitted(),
+        emitted,
+        "client byte accounting includes the flushed terminator"
+    );
+    let result = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("completion converges");
+    assert!(result.progress.completed);
+    let (status, _, _, _, bytes_emitted) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!(
+        bytes_emitted,
+        i64::try_from(emitted).expect("emitted bytes fit i64"),
+        "persisted bytes_emitted matches the bytes returned to the client"
+    );
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn stream_premature_eof_failure_does_not_count_dropped_tail_bytes() {
+    // Translate an OpenAI chat stream that reports `finish_reason` and then
+    // closes without `[DONE]`. The Messages encoder holds the closing pair
+    // until EOF finalization flushes it into the tail; classification is
+    // still PrematureEof, so the failure path drops those bytes. Bytes the
+    // client never received must not be recorded as emitted.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let server = StreamingProvider::start(vec![SseScript::sse(body)]);
+    let fixture = build_fixture(
+        ClientSurface::Messages.protocol(),
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-premature-eof-tail-bytes";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Messages, proxy_id))
+        .await
+        .expect("translated stream executes");
+    execution.mark_started();
+    let (chunks, error) = drain_stream(&mut execution).await;
+    assert_eq!(
+        error,
+        Some(StreamChunkError::PrematureEof),
+        "EOF without terminal evidence is premature"
+    );
+    let emitted: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    assert!(emitted > 0, "content was forwarded before EOF");
+    assert_eq!(
+        execution.client_bytes_emitted(),
+        emitted,
+        "dropped tail bytes are not counted as emitted"
+    );
+    let result = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("completion converges");
+    assert!(result.progress.completed);
+    let (status, _, _, _, bytes_emitted) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "error");
+    assert_eq!(
+        bytes_emitted,
+        i64::try_from(emitted).expect("emitted bytes fit i64"),
+        "persisted bytes_emitted excludes the dropped tail"
+    );
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
 // ---------------------------------------------------------------------------
 // Response-header timeout: retryable before handoff, terminal when exhausted
 // ---------------------------------------------------------------------------

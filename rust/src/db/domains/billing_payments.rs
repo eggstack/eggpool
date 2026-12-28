@@ -877,6 +877,12 @@ mod tests {
         assert!(credential_matches(&config, Some("  test-grant-token ")));
         assert!(!credential_matches(&config, Some("test-grant-token2")));
         assert!(!credential_matches(&config, Some("test-grant-toke")));
+        let mut padded = "test-grant-token".to_owned();
+        padded.push_str(&"\0".repeat(256));
+        assert!(
+            !credential_matches(&config, Some(&padded)),
+            "a length difference that truncates to zero as u8 must still refuse"
+        );
         assert!(!credential_matches(&config, Some("")));
         assert!(!credential_matches(&config, Some("   ")));
         assert!(!credential_matches(&config, None));
