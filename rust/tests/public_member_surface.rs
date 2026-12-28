@@ -1365,6 +1365,85 @@ async fn the_request_log_pages_twenty_five_rows_with_the_same_cursor_at_both_end
 }
 
 #[tokio::test]
+async fn the_console_request_log_reaches_older_rows_through_the_same_cursor() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let _member = register_member(&database).await;
+    seed_catalog_model(&database).await;
+    for index in 0..26 {
+        seed_request_row(&database, &admin.id, &format!("admin-request-{index}")).await;
+    }
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (admin_cookies, _csrf, _location) =
+        sign_in(address, "admin", &ADMIN_PASSWORD.replace(' ', "+")).await;
+
+    let first_page = http_request(
+        address,
+        "GET",
+        "/my-account/requests",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&first_page), 200, "{first_page}");
+    let first_body = response_body(&first_page);
+    assert!(
+        first_body.contains("/static/dashboard.css"),
+        "an administrator keeps the console: {first_body}"
+    );
+    assert_eq!(
+        first_body.matches("<tr>").count(),
+        26,
+        "the console page carries one header and twenty-five request rows"
+    );
+    assert_eq!(first_body.matches("Older requests").count(), 2);
+    assert!(
+        !first_body.contains("admin-request-0"),
+        "the oldest row waits on the next page: {first_body}"
+    );
+    let older = first_body
+        .find("Older requests")
+        .expect("cursor link renders");
+    let href_start = first_body[..older].rfind("href=\"").expect("cursor href") + 6;
+    let href_end = first_body[href_start..]
+        .find('"')
+        .expect("cursor href closes")
+        + href_start;
+    let next_path = first_body[href_start..href_end].replace("&amp;", "&");
+    let next_page = http_request(
+        address,
+        "GET",
+        &next_path,
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&next_page), 200, "{next_page}");
+    let next_body = response_body(&next_page);
+    assert_eq!(
+        next_body.matches("<tr>").count(),
+        2,
+        "the existing cursor carries the twenty-sixth row on the next page"
+    );
+    assert!(
+        next_body.contains("admin-request-0"),
+        "the oldest row is reachable from the console: {next_body}"
+    );
+    assert!(
+        !next_body.contains("Older requests"),
+        "the final page has no cursor"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
 async fn an_administrator_keeps_the_console_on_the_milestone_pages() {
     let (_directory, database) = database().await;
     let admin = bootstrap_admin(&database).await;

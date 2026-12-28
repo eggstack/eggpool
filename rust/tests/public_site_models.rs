@@ -526,7 +526,8 @@ async fn the_sitemap_lists_the_directory_and_the_published_pages() {
     public_offering::add_model(&database, "operator", MODEL_A)
         .await
         .expect("the offering accepts a known model");
-    publish_statistics(&database).await;
+    // The default statistics switch is off. The model family is the offering,
+    // not the statistics page, so the sitemap still lists the published page.
     let app = build_router(app_state(public_config(), database).await);
 
     let (status, body) = get(&app, "/site/sitemap.xml").await;
@@ -534,6 +535,80 @@ async fn the_sitemap_lists_the_directory_and_the_published_pages() {
     assert!(body.contains("/site/models"), "{body}");
     assert!(body.contains("/site/models/model-a"), "{body}");
     assert!(!body.contains("/site/models/model-b"), "{body}");
+    assert!(
+        !body.contains("/site/models/compare"),
+        "one published model has no comparison page: {body}"
+    );
+}
+
+#[tokio::test]
+async fn the_sitemap_lists_the_comparison_when_two_models_are_published_without_statistics() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    for model_id in [MODEL_A, MODEL_B] {
+        public_offering::add_model(&database, "operator", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    let app = build_router(app_state(public_config(), database).await);
+
+    let (status, body) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("/site/models/model-a"), "{body}");
+    assert!(body.contains("/site/models/model-b"), "{body}");
+    assert!(body.contains("/site/models/compare"), "{body}");
+}
+
+#[tokio::test]
+async fn a_published_model_named_compare_keeps_its_page_beside_the_comparison() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &["compare", MODEL_A]).await;
+    for model_id in ["compare", MODEL_A] {
+        public_offering::add_model(&database, "operator", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    let mut config = public_config();
+    config
+        .providers
+        .get_mut(PROVIDER)
+        .expect("provider exists")
+        .static_models
+        .push(ProviderStaticModelConfig {
+            id: "compare".to_owned(),
+            display_name: Some("Compare Model".to_owned()),
+            protocol: Some("openai".to_owned()),
+            max_context_tokens: Some(131_072),
+            max_output_tokens: Some(16_000),
+            ..ProviderStaticModelConfig::default()
+        });
+    let app = build_router(app_state(config, database).await);
+
+    let (status, directory) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{directory}");
+    assert!(
+        directory.contains("/site/models/%63ompare"),
+        "the directory links the model's own encoded page: {directory}"
+    );
+
+    let (status, model) = get(&app, "/site/models/%63ompare").await;
+    assert_eq!(status, 200, "{model}");
+    assert!(
+        model.contains("compare — model statistics"),
+        "the encoded segment resolves the model page: {model}"
+    );
+
+    let (status, comparison) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{comparison}");
+    assert!(
+        comparison.contains("<title>Model comparison</title>"),
+        "the fixed comparison route stays the comparison page: {comparison}"
+    );
+
+    let (status, sitemap) = get(&app, "/site/sitemap.xml").await;
+    assert_eq!(status, 200, "{sitemap}");
+    assert!(sitemap.contains("/site/models/%63ompare"), "{sitemap}");
+    assert!(sitemap.contains("/site/models/compare"), "{sitemap}");
 }
 
 #[tokio::test]

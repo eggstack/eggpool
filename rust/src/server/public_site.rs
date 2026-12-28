@@ -782,26 +782,26 @@ pub(in crate::server) async fn site_sitemap(
         .state
         .as_ref()
         .is_some_and(|stored| stored.stats_enabled)
+        && !public_stats_read_admitted(&state, &headers, peer.as_ref())
     {
-        if !public_stats_read_admitted(&state, &headers, peer.as_ref()) {
-            let mut response = discovery_response(
-                "application/xml; charset=utf-8",
-                render_sitemap(&site, origin, &model_ids, include_comparison),
-            );
-            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-            return response;
+        let mut response = discovery_response(
+            "application/xml; charset=utf-8",
+            render_sitemap(&site, origin, &model_ids, include_comparison),
+        );
+        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        return response;
+    }
+    // The model family comes from the offering, not from the statistics
+    // switch: an instance whose operator withholds traffic figures still
+    // publishes its model pages, and the sitemap describes what is served.
+    match published_models(&state, site.currency_label(), PublishedRead::Sitemap).await {
+        Some(page) => {
+            let published = page.models;
+            include_comparison = published.published_model_ids.len() >= 2;
+            model_ids = published.published_model_ids;
         }
-        match published_models(&state, site.currency_label(), PublishedRead::Sitemap).await {
-            Some(page) => {
-                let published = page.models;
-                include_comparison = published.published_model_ids.len() >= 2;
-                model_ids = published.published_model_ids;
-            }
-            None => {
-                tracing::warn!(
-                    "public model offering read failed; model sitemap entries are omitted"
-                );
-            }
+        None => {
+            tracing::warn!("public model offering read failed; model sitemap entries are omitted");
         }
     }
     discovery_response(
@@ -1304,15 +1304,24 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 /// Build a model route from a trusted published identifier, encoding its
 /// UTF-8 bytes once as one path segment.
 fn model_page_path(model_id: &str) -> String {
-    let mut path = String::from(MODEL_DIRECTORY_PATH);
-    path.push('/');
+    let mut segment = String::new();
     for byte in model_id.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            path.push(char::from(byte));
+            segment.push(char::from(byte));
         } else {
-            path.push_str(&format!("%{byte:02X}"));
+            segment.push_str(&format!("%{byte:02X}"));
         }
     }
+    // The fixed comparison page owns the literal `compare` segment, so a
+    // published model with that identifier encodes its first byte. The router
+    // matches the raw segment and `Path` decodes it once back to the
+    // identifier, so the model page and the comparison page stay distinct.
+    if segment == "compare" {
+        segment.replace_range(..1, "%63");
+    }
+    let mut path = String::from(MODEL_DIRECTORY_PATH);
+    path.push('/');
+    path.push_str(&segment);
     path
 }
 
