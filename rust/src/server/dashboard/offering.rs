@@ -32,6 +32,7 @@ const OFFERING_EDITOR_MODEL_LIMIT: usize = 500;
 /// The console's view of the declaration and the servable projection.
 struct OfferingView {
     declared: Vec<String>,
+    published: Vec<String>,
     models: Vec<OfferingModel>,
     disagreements: Vec<String>,
     servable_total: usize,
@@ -59,11 +60,6 @@ async fn offering_view(state: &AppState) -> Option<OfferingView> {
         .iter()
         .map(String::as_str)
         .collect::<std::collections::BTreeSet<_>>();
-    let published = offering
-        .published_model_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>();
     let models = servable
         .iter()
         .take(OFFERING_EDITOR_MODEL_LIMIT)
@@ -75,11 +71,11 @@ async fn offering_view(state: &AppState) -> Option<OfferingView> {
                 .flatten()
                 .unwrap_or_default(),
             declared: declared.contains(model_id.as_str()),
-            published: published.contains(model_id.as_str()),
         })
         .collect();
     Some(OfferingView {
         declared: offering.declared_model_ids,
+        published: offering.published_model_ids,
         models,
         disagreements: offering.disagreements,
         servable_total: servable.len(),
@@ -103,6 +99,7 @@ pub(in crate::server) async fn offering_page(
     };
     let body = render_offering_admin(
         &view.declared,
+        &view.published,
         &view.models,
         &view.disagreements,
         view.servable_total,

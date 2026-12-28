@@ -267,6 +267,20 @@ pub fn dollars_to_microdollars(dollars: i64) -> Result<i64, BillingError> {
         .ok_or(BillingError::InvalidAmount)
 }
 
+/// Non-negative whole dollars to microdollars for an automatic top-up
+/// threshold.
+///
+/// Zero is a valid threshold, unlike a top-up amount: the configuration and
+/// the account setting both allow it, so the form parser must accept it too.
+pub fn threshold_dollars_to_microdollars(dollars: i64) -> Result<i64, BillingError> {
+    if !(0..=MAX_GRANT_MICRODOLLARS / MICRODOLLARS_PER_DOLLAR).contains(&dollars) {
+        return Err(BillingError::InvalidAmount);
+    }
+    dollars
+        .checked_mul(MICRODOLLARS_PER_DOLLAR)
+        .ok_or(BillingError::InvalidAmount)
+}
+
 /// Signed whole dollars to microdollars for an operator adjustment.
 ///
 /// A negative amount debits the bucket; zero or a magnitude outside the

@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 use crate::db::Database;
 use crate::db::domains::identity as persistence;
 
-const MAX_PASSWORD_BYTES: usize = 1024;
+pub(crate) const MAX_PASSWORD_BYTES: usize = 1024;
 const MIN_PASSWORD_BYTES: usize = 12;
 /// Minimum concurrent Argon2 workers kept available even on a one-core host.
 const HASH_WORKER_FLOOR: usize = 2;

@@ -1063,6 +1063,27 @@ fn adjustment_dollars_cover_signed_bounds_and_refuse_overflow() {
     }
 }
 
+#[test]
+fn threshold_dollars_allow_zero_and_refuse_negative_or_overflow() {
+    assert_eq!(
+        ledger::threshold_dollars_to_microdollars(0).expect("a zero threshold converts"),
+        0
+    );
+    assert_eq!(
+        ledger::threshold_dollars_to_microdollars(100_000).expect("the upper bound converts"),
+        100_000_000_000
+    );
+    for invalid in [-1, 100_001, i64::MIN, i64::MAX] {
+        assert!(
+            matches!(
+                ledger::threshold_dollars_to_microdollars(invalid),
+                Err(BillingError::InvalidAmount)
+            ),
+            "{invalid} must be refused"
+        );
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn an_adjustment_rejects_i64_min_without_overflowing() {
     let directory = tempdir().expect("temporary directory");

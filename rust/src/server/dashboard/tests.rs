@@ -2611,3 +2611,69 @@ fn admin_handlers_do_not_await_per_user_or_per_plan_reads() {
     assert!(source.contains("personal_upstream::admin_stored_user_grants(database)"));
     assert!(source.contains("personal_upstream::admin_bindings(database)"));
 }
+
+#[test]
+fn the_model_facts_form_clears_all_benchmarks_without_duplicating_benchmark_name() {
+    let html = super::render::render_model_facts_form(
+        "model-a",
+        &serde_json::json!({"detail": {}}),
+        "csrf",
+    );
+    assert!(
+        html.contains(
+            r#"<button type="submit" name="clear_all" value="1">Clear every benchmark</button>"#
+        ),
+        "{html}"
+    );
+    assert!(!html.contains(r#"name="benchmark_name" value=""#), "{html}");
+    assert!(
+        html.contains(r#"<select name="hidden"><option value="">Unchanged</option>"#),
+        "{html}"
+    );
+}
+
+#[test]
+fn the_offering_editor_reads_declared_state_from_the_full_published_set() {
+    let declared = vec![
+        "model-a".to_owned(),
+        "model-b".to_owned(),
+        "model-z".to_owned(),
+    ];
+    let published = vec!["model-a".to_owned(), "model-z".to_owned()];
+    let models = vec![
+        super::render::OfferingModel {
+            model_id: "model-a".to_owned(),
+            display_name: "Model A".to_owned(),
+            declared: true,
+        },
+        super::render::OfferingModel {
+            model_id: "model-b".to_owned(),
+            display_name: "Model B".to_owned(),
+            declared: true,
+        },
+    ];
+    let html = super::render::render_offering_admin(
+        &declared,
+        &published,
+        &models,
+        &["model-b".to_owned()],
+        501,
+        "csrf",
+    );
+    assert!(
+        html.contains("3 declared, 2 published, 1 withheld."),
+        "{html}"
+    );
+    assert!(
+        html.contains("<code>model-z</code></td><td>Published</td>"),
+        "a declared model past the display cap is still published: {html}"
+    );
+    assert!(
+        html.contains("<code>model-b</code></td><td>Withheld</td>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("This instance serves 501 models; the list below names the first 2."),
+        "{html}"
+    );
+}

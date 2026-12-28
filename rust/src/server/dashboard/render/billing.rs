@@ -39,6 +39,7 @@ pub(in crate::server::dashboard) struct PaymentsAdminFacts {
     pub(in crate::server::dashboard) topup: bool,
     pub(in crate::server::dashboard) default_amount_microdollars: i64,
     pub(in crate::server::dashboard) max_amount_microdollars: i64,
+    pub(in crate::server::dashboard) auto_topup_threshold_microdollars: i64,
     pub(in crate::server::dashboard) checkout_host: String,
     pub(in crate::server::dashboard) topup_host: String,
 }
@@ -438,7 +439,7 @@ pub(in crate::server::dashboard) fn render_member_billing(
         / 1_000_000;
     let auto_threshold = balance
         .auto_topup_threshold_microdollars
-        .unwrap_or_default()
+        .unwrap_or(payments.auto_topup_threshold_microdollars)
         / 1_000_000;
     let auto_checked = if balance.auto_topup_enabled {
         " checked"
@@ -630,6 +631,61 @@ mod tests {
         assert!(html.contains("Plan allowance first (burst ended)"));
         assert!(html.contains("The prepaid-first burst ended at 2025-12-31 23:59:59"));
         assert!(!html.contains("Prepaid-first is active until"));
+    }
+
+    #[test]
+    fn an_unset_auto_topup_threshold_renders_the_configured_default() {
+        let preference = SpendPreferenceState {
+            preference: SpendPreference::Auto,
+            until: None,
+            acknowledged_at: None,
+            effective_order: SpendOrder::PlanFirst,
+        };
+        let payments = PaymentsAdminFacts {
+            configured: true,
+            default_amount_microdollars: 20_000_000,
+            max_amount_microdollars: 50_000_000,
+            auto_topup_threshold_microdollars: 7_000_000,
+            ..PaymentsAdminFacts::default()
+        };
+        let render_with_threshold = |threshold: Option<i64>| {
+            let balance = crate::billing::ledger::MemberBalance {
+                account_id: "member-1".to_owned(),
+                plan_microdollars: 0,
+                prepaid_microdollars: 0,
+                period_end: None,
+                overflow_enabled: false,
+                auto_topup_enabled: false,
+                auto_topup_amount_microdollars: None,
+                auto_topup_threshold_microdollars: threshold,
+            };
+            render_member_billing(
+                MemberBillingInputs {
+                    balance: &balance,
+                    preference: &preference,
+                    consent_current: true,
+                    history: &[],
+                    plans: &[],
+                    payments: &payments,
+                    csrf: "csrf",
+                },
+                MemberVocabulary::Console,
+            )
+        };
+        let inherited = render_with_threshold(None);
+        assert!(
+            inherited.contains(
+                r#"name="threshold_dollars" type="number" min="0" max="50" step="1" value="7""#
+            ),
+            "{inherited}"
+        );
+        let stored = render_with_threshold(Some(0));
+        assert!(
+            stored.contains(
+                r#"name="threshold_dollars" type="number" min="0" max="50" step="1" value="0""#
+            ),
+            "{stored}"
+        );
     }
 
     #[test]

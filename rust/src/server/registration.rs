@@ -20,13 +20,12 @@ use axum::{
 };
 use serde::Deserialize;
 
+use crate::identity::MAX_PASSWORD_BYTES;
 use crate::registration::{RegisterOutcome, RegistrationError, ThrottleAction, ThrottleVerdict};
 use crate::security_events::{SecurityEventCode, SecurityEventOutcome, SecurityPrincipalKind};
 
 /// The sessionless double-submit cookie.
 const PUBLIC_CSRF_COOKIE: &str = "eggpool_public_csrf";
-/// Longest accepted password, matching the identity module's own bound.
-const MAX_PASSWORD_BYTES: usize = 512;
 /// Longest accepted username or address this layer passes on.
 const MAX_FIELD_BYTES: usize = 320;
 

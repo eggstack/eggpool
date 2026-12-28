@@ -8,8 +8,6 @@ pub(in crate::server::dashboard) struct OfferingModel {
     pub display_name: String,
     /// True when the operator already declared this model.
     pub declared: bool,
-    /// True when the declared model is currently servable, so it is published.
-    pub published: bool,
 }
 
 /// The console's view of the declared public model offering.
@@ -20,12 +18,13 @@ pub(in crate::server::dashboard) struct OfferingModel {
 /// the instance cannot currently serve, and offers the bounded bootstrap.
 pub(in crate::server::dashboard) fn render_offering_admin(
     declared: &[String],
+    published: &[String],
     models: &[OfferingModel],
     disagreements: &[String],
     servable_total: usize,
     csrf: &str,
 ) -> String {
-    let published_count = models.iter().filter(|model| model.published).count();
+    let published_count = published.len();
     let withheld = declared.len().saturating_sub(published_count);
     let truncation = if servable_total > models.len() {
         format!(
@@ -39,10 +38,12 @@ pub(in crate::server::dashboard) fn render_offering_admin(
 
     let mut rows = String::new();
     for (index, model_id) in declared.iter().enumerate() {
-        let published = models
-            .iter()
-            .any(|model| model.model_id == *model_id && model.published);
-        let state = if published { "Published" } else { "Withheld" };
+        let is_published = published.iter().any(|id| id == model_id);
+        let state = if is_published {
+            "Published"
+        } else {
+            "Withheld"
+        };
         rows.push_str(&format!(
             r#"<tr><td>{index}</td><td><code>{model_id}</code></td><td>{state}</td><td><form method="post" action="/admin/site/offering"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="remove"><input type="hidden" name="model_id" value="{model_id}"><button type="submit">Remove</button></form></td></tr>"#,
             index = index + 1,

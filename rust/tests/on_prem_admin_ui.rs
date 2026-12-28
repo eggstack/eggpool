@@ -3238,3 +3238,127 @@ async fn the_profiles_page_states_the_declared_public_admission_ceiling() {
     shutdown(handle, task).await;
     database.close().await.unwrap();
 }
+
+/// The console's model facts form writes through the shared service: the
+/// default "Unchanged" visibility, blank optional facts, and the clear-all
+/// benchmark submit must all reach the handler instead of failing form parsing.
+#[tokio::test]
+async fn the_administrator_model_facts_form_saves_sparse_facts_and_clears_benchmarks() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, display_name, protocol, capabilities, source_metadata) \
+                 VALUES ('m051-console', 'm051-console', 'openai', '{}', '{}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let origin = format!("http://{address}");
+    let (_session, csrf, admin_cookies) = administrator_session(address).await;
+    let referer = format!("{origin}/models/m051-console");
+
+    // Default "Unchanged" visibility plus empty optional inputs must save the
+    // one supplied fact and leave the other facts absent.
+    let saved = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m051-console&family=Console+family&license=&display_name=&operator_note=&hidden=&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    assert_eq!(
+        response_header(&saved, "location").as_deref(),
+        Some("/models")
+    );
+    let detail_json: String = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT detail_json FROM model_info_canonical WHERE model_id='m051-console'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+    assert_eq!(detail["family"], "Console family");
+    assert!(detail.get("license").is_none(), "{detail}");
+    assert!(detail.get("display_name").is_none(), "{detail}");
+    assert!(detail.get("operator_note").is_none(), "{detail}");
+
+    // A visibility-only save with every fact input blank must not be refused
+    // as an empty fact update.
+    let hidden = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m051-console&family=&license=&display_name=&operator_note=&hidden=1&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(hidden.starts_with("HTTP/1.1 303"), "{hidden}");
+    let hide_benchmark_sources: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT hide_benchmark_sources FROM model_info_overrides WHERE model_id='m051-console'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(hide_benchmark_sources, 1);
+
+    // Adding a benchmark and then clearing every benchmark both work through
+    // the console.
+    let added = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=benchmark&model_id=m051-console&benchmark_name=mmlu&benchmark_score=0.82&benchmark_source=vendor-a&benchmark_observed_at=2026-01-01T00%3A00%3A00Z&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(added.starts_with("HTTP/1.1 303"), "{added}");
+    let cleared = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=clear-benchmark&model_id=m051-console&benchmark_name=&benchmark_source=&clear_all=1&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(cleared.starts_with("HTTP/1.1 303"), "{cleared}");
+    let detail_json: String = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT detail_json FROM model_info_canonical WHERE model_id='m051-console'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+    assert!(detail.get("benchmarks").is_none(), "{detail}");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}

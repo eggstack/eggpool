@@ -119,6 +119,7 @@ fn payments_facts(config: &crate::config::PaymentsConfig) -> render::PaymentsAdm
         topup: config.topup_configured(),
         default_amount_microdollars: config.default_amount_microdollars,
         max_amount_microdollars: config.max_amount_microdollars,
+        auto_topup_threshold_microdollars: config.auto_topup_threshold_microdollars,
         checkout_host: endpoint_host(&config.checkout_base_url),
         topup_host: endpoint_host(&config.topup_url),
     }
@@ -132,6 +133,14 @@ fn payments_facts(config: &crate::config::PaymentsConfig) -> render::PaymentsAdm
 fn parse_dollars(value: &str) -> Option<i64> {
     let dollars = value.trim().parse::<i64>().ok()?;
     crate::billing::ledger::dollars_to_microdollars(dollars).ok()
+}
+
+/// Parse one non-negative whole-dollar threshold typed by a member.
+///
+/// Zero is accepted because the account setting and configuration allow it.
+fn parse_threshold_dollars(value: &str) -> Option<i64> {
+    let dollars = value.trim().parse::<i64>().ok()?;
+    crate::billing::ledger::threshold_dollars_to_microdollars(dollars).ok()
 }
 
 /// Parse one signed whole-dollar adjustment typed by an operator.
@@ -737,7 +746,7 @@ pub(in crate::server) async fn member_auto_topup(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(value) => match parse_dollars(value) {
+        Some(value) => match parse_threshold_dollars(value) {
             Some(microdollars) => Some(microdollars),
             None => return bad_form("The threshold must be a whole dollar figure."),
         },

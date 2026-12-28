@@ -23,11 +23,17 @@ pub(in crate::server) struct ModelFactsForm {
     display_name: Option<String>,
     operator_note: Option<String>,
     hidden: Option<String>,
+    clear_all: Option<String>,
     benchmark_name: Option<String>,
     benchmark_score: Option<String>,
     benchmark_source: Option<String>,
     benchmark_observed_at: Option<String>,
     csrf: String,
+}
+
+/// A trimmed form text field; a blank input means "leave unchanged".
+fn non_empty_field(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 /// POST /admin/models/facts
@@ -49,17 +55,17 @@ pub(in crate::server) async fn set_model_facts(
     }
     let outcome = match form.action.as_str() {
         "facts" => {
-            let hidden = match form.hidden.as_deref() {
+            let hidden = match non_empty_field(form.hidden.as_deref()) {
                 Some("1") => Some(true),
                 Some("0") => Some(false),
                 Some(_) => return super::admin::bad_request("Unknown visibility setting."),
                 None => None,
             };
             let update = crate::operations::model_info_facts::ModelFactsUpdate {
-                family: form.family.clone(),
-                license: form.license.clone(),
-                display_name: form.display_name.clone(),
-                operator_note: form.operator_note.clone(),
+                family: non_empty_field(form.family.as_deref()).map(str::to_owned),
+                license: non_empty_field(form.license.as_deref()).map(str::to_owned),
+                display_name: non_empty_field(form.display_name.as_deref()).map(str::to_owned),
+                operator_note: non_empty_field(form.operator_note.as_deref()).map(str::to_owned),
                 hide_benchmark_sources: hidden,
             };
             crate::operations::model_info_facts::set_facts(
@@ -117,16 +123,17 @@ pub(in crate::server) async fn set_model_facts(
             .await
         }
         "clear-benchmark" => {
-            let name = form
-                .benchmark_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
-            let source = form
-                .benchmark_source
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
+            let clear_all = non_empty_field(form.clear_all.as_deref()).is_some();
+            let name = if clear_all {
+                None
+            } else {
+                non_empty_field(form.benchmark_name.as_deref())
+            };
+            let source = if clear_all {
+                None
+            } else {
+                non_empty_field(form.benchmark_source.as_deref())
+            };
             crate::operations::model_info_facts::clear_benchmarks(
                 &state.database,
                 &session.user_id,

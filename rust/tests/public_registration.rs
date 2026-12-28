@@ -1492,6 +1492,35 @@ async fn recovery_is_cooldown_limited_per_member() {
 }
 
 #[tokio::test]
+async fn a_password_up_to_the_identity_bound_is_accepted_over_the_public_route() {
+    let (_directory, database) = database().await;
+    seed_runtime_account(&database).await;
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let origin = format!("http://{address}");
+    let register_page = http_request(address, "GET", "/site/register", "", None, None, None).await;
+    assert_eq!(response_status(&register_page), 200);
+    let public_csrf = set_cookie(&register_page, "eggpool_public_csrf");
+    let hidden = hidden_csrf(response_body(&register_page));
+    let long_password = format!("M006-long-password-{}", "a".repeat(600));
+    assert!(long_password.len() > 512 && long_password.len() <= 1024);
+    let registered = http_request(
+        address,
+        "POST",
+        "/site/register",
+        &format!(
+            "username=long-password&email=long-password%40example.test&password={long_password}&csrf={hidden}"
+        ),
+        Some(&format!("eggpool_public_csrf={public_csrf}")),
+        Some(&origin),
+        Some(&format!("{origin}/site/register")),
+    )
+    .await;
+    assert_eq!(response_status(&registered), 303, "{registered}");
+    assert_eq!(user_count(&database, "long-password").await, 1);
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
 async fn the_resend_form_is_reachable_and_announced_from_the_pending_page() {
     let (_directory, database) = database().await;
     seed_runtime_account(&database).await;

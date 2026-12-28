@@ -1387,6 +1387,38 @@ async fn administrator_account_page_and_member_money_writes_enforce_the_member_r
     stop_member_server(fixture).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn member_auto_topup_accepts_a_zero_threshold() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = member_login(&fixture, "member-one").await;
+    payments::record_consent(
+        &fixture.database,
+        &fixture.first_member_id,
+        &fixture.first_member_id,
+        "accepted",
+    )
+    .await
+    .expect("consent records");
+    let saved = browser_form_post(
+        fixture.address,
+        "/account/billing/auto-topup",
+        &format!("enabled=on&amount_dollars=5&threshold_dollars=0&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&saved), 303, "{saved}");
+    let balance = ledger::member_balance(&fixture.database, &fixture.first_member_id)
+        .await
+        .expect("balance reads");
+    assert!(balance.auto_topup_enabled);
+    assert_eq!(balance.auto_topup_amount_microdollars, Some(5_000_000));
+    assert_eq!(balance.auto_topup_threshold_microdollars, Some(0));
+    stop_member_server(fixture).await;
+}
+
 fn topup_response(status: u16) -> String {
     format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
