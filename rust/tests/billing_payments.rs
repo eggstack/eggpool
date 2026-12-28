@@ -1857,3 +1857,88 @@ async fn topup_terminal_retry_limit_disables_auto_topup_once() {
     assert_eq!(audit_after, 1);
     let _ = database.close().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn administrator_adjustment_form_accepts_signed_whole_dollars() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = admin_login(&fixture).await;
+    ledger::apply_adjustment(
+        &fixture.database,
+        &fixture.first_member_id,
+        ledger::Bucket::Prepaid,
+        7_000_000,
+        "admin",
+        "opening credit",
+    )
+    .await
+    .expect("opening credit posts");
+
+    let referer = format!("{origin}/admin/billing");
+    let debit = browser_form_post(
+        fixture.address,
+        "/admin/billing/adjustment",
+        &format!(
+            "account_id={}&bucket=prepaid&amount_dollars=-2&reason=debit&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&debit), 303, "{debit}");
+    assert_eq!(
+        ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads")
+            .prepaid_microdollars,
+        5_000_000,
+        "the negative adjustment debits the bucket"
+    );
+
+    let credit = browser_form_post(
+        fixture.address,
+        "/admin/billing/adjustment",
+        &format!(
+            "account_id={}&bucket=prepaid&amount_dollars=3&reason=credit&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&credit), 303, "{credit}");
+    assert_eq!(
+        ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads")
+            .prepaid_microdollars,
+        8_000_000,
+        "the positive adjustment still credits the bucket"
+    );
+
+    let zero = browser_form_post(
+        fixture.address,
+        "/admin/billing/adjustment",
+        &format!(
+            "account_id={}&bucket=prepaid&amount_dollars=0&reason=zero&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&zero), 400, "{zero}");
+    assert_eq!(
+        ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads")
+            .prepaid_microdollars,
+        8_000_000,
+        "a refused zero adjustment posts nothing"
+    );
+    stop_member_server(fixture).await;
+}

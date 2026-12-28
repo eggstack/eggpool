@@ -385,29 +385,14 @@ pub fn validate_responses_stateless(payload: &Map<String, Value>) -> Option<Stri
 
 /// Parse `model/provider` into `(model_id, provider_id)`.
 ///
-/// Splits on the final `/`. The suffix is a provider only when it matches a
-/// known provider; otherwise the input is returned unchanged so routing can
-/// produce a proper no-eligible outcome with the original model string.
+/// Legacy qualifier-only helper retained for callers and tests. Production
+/// request resolution uses `RoutingRouter::resolve_model_reference`, which
+/// gives an exact catalog id precedence over this final-slash qualifier rule.
 pub fn parse_provider_qualified_model(
     model: &str,
     known_providers: &BTreeSet<String>,
 ) -> (String, Option<String>) {
-    let normalized = model.trim().to_owned();
-    if !normalized.contains('/') {
-        return (normalized, None);
-    }
-    let Some((base, candidate)) = normalized.rsplit_once('/') else {
-        return (normalized, None);
-    };
-    let base = base.trim();
-    let candidate = candidate.trim();
-    if base.is_empty() || candidate.is_empty() {
-        return (normalized, None);
-    }
-    if !known_providers.contains(candidate) {
-        return (normalized, None);
-    }
-    (base.to_owned(), Some(candidate.to_owned()))
+    ModelCatalogCache::parse_model_provider(model, known_providers)
 }
 
 /// Shared inference dependencies for one immutable generation.

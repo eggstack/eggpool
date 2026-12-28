@@ -1037,3 +1037,47 @@ async fn the_machine_readable_tariff_listing_keeps_priced_free_and_unpriced_dist
     );
     let _ = database.close().await;
 }
+
+#[test]
+fn adjustment_dollars_cover_signed_bounds_and_refuse_overflow() {
+    assert_eq!(
+        ledger::adjustment_dollars_to_microdollars(-2).expect("negative debit converts"),
+        -2_000_000
+    );
+    assert_eq!(
+        ledger::adjustment_dollars_to_microdollars(10_000).expect("positive bound converts"),
+        10_000_000_000
+    );
+    assert_eq!(
+        ledger::adjustment_dollars_to_microdollars(-10_000).expect("negative bound converts"),
+        -10_000_000_000
+    );
+    for invalid in [0, 10_001, -10_001, i64::MIN] {
+        assert!(
+            matches!(
+                ledger::adjustment_dollars_to_microdollars(invalid),
+                Err(BillingError::InvalidAmount)
+            ),
+            "{invalid} must be refused"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_adjustment_rejects_i64_min_without_overflowing() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("ledger.sqlite3")).await;
+    seed(&database).await;
+
+    let result = ledger::apply_adjustment(
+        &database,
+        "user-1",
+        ledger::Bucket::Prepaid,
+        i64::MIN,
+        "admin-1",
+        "overflow probe",
+    )
+    .await;
+    assert!(matches!(result, Err(BillingError::InvalidAmount)));
+    let _ = database.close().await;
+}

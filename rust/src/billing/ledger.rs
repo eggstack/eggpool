@@ -267,6 +267,25 @@ pub fn dollars_to_microdollars(dollars: i64) -> Result<i64, BillingError> {
         .ok_or(BillingError::InvalidAmount)
 }
 
+/// Signed whole dollars to microdollars for an operator adjustment.
+///
+/// A negative amount debits the bucket; zero or a magnitude outside the
+/// adjustment bound is refused instead of rounded.
+pub fn adjustment_dollars_to_microdollars(dollars: i64) -> Result<i64, BillingError> {
+    let magnitude = dollars.checked_abs().ok_or(BillingError::InvalidAmount)?;
+    if !(1..=MAX_ADJUSTMENT_MICRODOLLARS / MICRODOLLARS_PER_DOLLAR).contains(&magnitude) {
+        return Err(BillingError::InvalidAmount);
+    }
+    let microdollars = magnitude
+        .checked_mul(MICRODOLLARS_PER_DOLLAR)
+        .ok_or(BillingError::InvalidAmount)?;
+    Ok(if dollars < 0 {
+        -microdollars
+    } else {
+        microdollars
+    })
+}
+
 pub(crate) fn valid_source(kind: &str, id: &str) -> bool {
     !kind.trim().is_empty()
         && kind.len() <= 32

@@ -167,8 +167,13 @@ there is no shared queue or adaptive cap learning.
 `eligibility.rs::build_eligible_candidates` is the read-only gate. `EligibilityPolicy::from_config`
 derives it from `RoutingConfig` (`local_quota_mode`, `fairness_mode`, `fairness_epsilon`,
 `fairness_scope`, `near_tie_epsilon`) plus `TranscoderPolicy` (`prefer_native`,
-`capability_policy`). `RoutingRequestFacts::from_model_id` splits an optional
-`provider/model` suffix with `ModelCatalogCache::parse_model_provider`.
+`capability_policy`). Concrete request resolution uses
+`RoutingRouter::resolve_model_reference`: an exact catalog id wins over an
+optional `provider/model` suffix, and otherwise `ModelCatalogCache::parse_model_provider`
+splits the final-slash qualifier into a provider pin. Production admission
+stores that resolved canonical id and pin in `RoutingRequestFacts`;
+`RoutingRequestFacts::from_model_id` remains a compatibility constructor using
+the same qualifier parser.
 
 Before that per-account scoring, a generation snapshot of personal upstream
 bindings drops an account that is withdrawn, ambiguously owned, or bound to

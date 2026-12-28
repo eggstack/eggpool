@@ -134,6 +134,12 @@ fn parse_dollars(value: &str) -> Option<i64> {
     crate::billing::ledger::dollars_to_microdollars(dollars).ok()
 }
 
+/// Parse one signed whole-dollar adjustment typed by an operator.
+fn parse_adjustment_dollars(value: &str) -> Option<i64> {
+    let dollars = value.trim().parse::<i64>().ok()?;
+    crate::billing::ledger::adjustment_dollars_to_microdollars(dollars).ok()
+}
+
 fn bad_form(message: &'static str) -> Response {
     (StatusCode::BAD_REQUEST, message).into_response()
 }
@@ -377,12 +383,9 @@ pub(in crate::server) async fn adjust_account_balance(
         "plan_allowance" => crate::billing::ledger::Bucket::PlanAllowance,
         _ => return bad_form("Unknown bucket."),
     };
-    let Some(amount) = parse_dollars(&form.amount_dollars) else {
-        return bad_form("The amount must be a whole dollar figure.");
+    let Some(amount) = parse_adjustment_dollars(&form.amount_dollars) else {
+        return bad_form("The amount must be a nonzero whole dollar figure.");
     };
-    if amount == 0 {
-        return bad_form("The amount must not be zero.");
-    }
     let reason = form.reason.as_deref().unwrap_or_default();
     match crate::billing::ledger::apply_adjustment(
         &state.database,

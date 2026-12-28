@@ -84,14 +84,18 @@ adapts the response, and converges durable state.
   (`admit_resolved` wrapping `admit_parsed_request`), and constructs
   `FiniteRequest::from_admitted` or `StreamRequest::from_admitted`. Canonical
   `stream` must match the flag or the request is rejected.
-- Model resolution mutates the one parsed tree: `parse_provider_qualified_model`
-  strips a known `model/provider` qualifier (native no-rewrite path clones only
-  the ingress `Bytes` handle via refcount; provider-qualified rewrite
-  re-encodes only on an actual model-id change); virtual aliases resolve through
-  `SemanticSelector` over the same `FiniteCoordinator` with recursion refusal
-  and affinity commit in the endpoints layer only. The typed principal is
-  passed through virtual selection too; selector dispatches persist as
-  `internal_selector` children linked to the parent proxy request ID, so
+- Model resolution mutates the one parsed tree: `resolve_concrete` resolves
+  the reference through `RoutingRouter::resolve_model_reference`, where an
+  exact catalog id wins over a `model/provider` qualifier and otherwise the
+  final-slash qualifier supplies a provider pin. A model change rewrites only
+  the `model` field; the native no-rewrite path clones only the ingress `Bytes`
+  handle via refcount and a qualified rewrite re-encodes only on an actual
+  model-id change. Virtual aliases resolve through `SemanticSelector` over the
+  same `FiniteCoordinator` with recursion refusal and affinity commit in the
+  endpoints layer only; the selector resolves its own model through the same
+  exact-catalog rule and keeps that canonical id in its routing facts. The typed
+  principal is passed through virtual selection too; selector dispatches persist
+  as `internal_selector` children linked to the parent proxy request ID, so
   they remain attributable without counting as another logical user request.
 - `EndpointError::status` maps admission errors; `endpoint_error_body` shapes
   OpenAI vs Messages envelopes truncated to 512 bytes. PostgreSQL

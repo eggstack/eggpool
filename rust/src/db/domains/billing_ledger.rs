@@ -1707,7 +1707,7 @@ pub async fn apply_adjustment(
         || actor.len() > 256
         || reason.len() > 128
         || amount_microdollars == 0
-        || amount_microdollars.abs() > MAX_ADJUSTMENT_MICRODOLLARS
+        || amount_microdollars.unsigned_abs() > MAX_ADJUSTMENT_MICRODOLLARS.unsigned_abs()
     {
         return Err(BillingError::InvalidAmount);
     }

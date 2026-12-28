@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     task::Poll,
@@ -1020,6 +1020,7 @@ async fn a_member_without_a_policy_profile_keeps_its_own_status_and_body() {
 struct Upstream {
     base_url: String,
     requests: Arc<AtomicUsize>,
+    models: Arc<Mutex<Vec<String>>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -1032,6 +1033,8 @@ impl Upstream {
         let address = listener.local_addr().expect("fixture upstream address");
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&requests);
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&models);
         let (shutdown, mut stop) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             loop {
@@ -1044,6 +1047,7 @@ impl Upstream {
                     break;
                 };
                 let counter = Arc::clone(&counter);
+                let recorded = Arc::clone(&recorded);
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0_u8; 2048];
@@ -1088,6 +1092,10 @@ impl Upstream {
                                     .map(str::to_owned)
                             })
                             .unwrap_or_else(|| MODEL_ID.to_owned());
+                    recorded
+                        .lock()
+                        .expect("upstream model log is not poisoned")
+                        .push(requested_model.clone());
                     let body = serde_json::to_vec(&json!({
                         "id": "chatcmpl-fused",
                         "object": "chat.completion",
@@ -1112,6 +1120,7 @@ impl Upstream {
         Self {
             base_url: format!("http://{address}/v1"),
             requests,
+            models,
             shutdown: Some(shutdown),
             task: Some(task),
         }
@@ -1123,6 +1132,13 @@ impl Upstream {
 
     fn count(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
+    }
+
+    fn recorded_models(&self) -> Vec<String> {
+        self.models
+            .lock()
+            .expect("upstream model log is not poisoned")
+            .clone()
     }
 
     async fn stop(mut self) {
@@ -1408,6 +1424,95 @@ fn virtual_route_policy_accepts_a_qualified_only_target_allowance() {
             "a rule allowing only the qualified route target admits the route"
         );
         assert!(upstream.count() >= 1);
+        fixture.database.close().await.expect("database closes");
+        upstream.stop().await;
+    });
+}
+
+#[test]
+fn virtual_route_selector_keeps_an_exact_catalog_id_ending_in_a_provider_name() {
+    with_virtual_stack(async {
+        let upstream = Upstream::start().await;
+        let selector = "selector-model/fused-provider";
+        let fixture = fixture_with_setup(
+            "managed",
+            None,
+            None,
+            upstream.base_url(),
+            &[MODEL_ID, "selector-model", selector],
+            single_route_router(selector, MODEL_ID),
+        )
+        .await;
+        restrict_member(
+            &fixture,
+            "selector-exact-profile",
+            &["virtual-route", selector, MODEL_ID],
+            &[],
+        )
+        .await;
+
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(inference_request_for(
+                &fixture.member_token,
+                "virtual-route",
+            ))
+            .await
+            .expect("virtual request completes");
+        assert_eq!(response.status(), StatusCode::OK);
+        let models = upstream.recorded_models();
+        assert_eq!(
+            models.first().map(String::as_str),
+            Some(selector),
+            "the selector dispatch keeps the exact catalog id: {models:?}"
+        );
+        fixture.database.close().await.expect("database closes");
+        upstream.stop().await;
+    });
+}
+
+#[test]
+fn virtual_route_selector_policy_disable_uses_the_exact_catalog_pair() {
+    with_virtual_stack(async {
+        let upstream = Upstream::start().await;
+        let selector = "selector-model/fused-provider";
+        let fixture = fixture_with_setup(
+            "managed",
+            None,
+            None,
+            upstream.base_url(),
+            &[MODEL_ID, "selector-model", selector],
+            single_route_router(selector, MODEL_ID),
+        )
+        .await;
+        restrict_member(
+            &fixture,
+            "selector-policy-profile",
+            &["virtual-route", selector, MODEL_ID],
+            &[],
+        )
+        .await;
+        RoutingPolicyService::new(fixture.database.clone())
+            .set_model_policy(PROVIDER_ID, selector, false, ADMIN_ID)
+            .await
+            .expect("exact selector pair disable saves");
+
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(inference_request_for(
+                &fixture.member_token,
+                "virtual-route",
+            ))
+            .await
+            .expect("virtual request completes");
+        assert_eq!(response.status(), StatusCode::OK);
+        let models = upstream.recorded_models();
+        assert!(
+            !models.iter().any(|model| model == "selector-model"),
+            "the disabled exact pair must not dispatch the bare model: {models:?}"
+        );
         fixture.database.close().await.expect("database closes");
         upstream.stop().await;
     });

@@ -252,18 +252,18 @@ pub async fn explain_accounts(
         return Err("operator generation unavailable".into());
     };
     let known_providers: BTreeSet<String> = config.providers.keys().cloned().collect();
-    let mut facts = RoutingRequestFacts::from_model_id(model_id, &known_providers);
-    facts.provider_id = provider_id.map(str::to_owned).or(facts.provider_id);
+    let router = generation.inference().router_handle();
+    let (canonical_model_id, resolved_provider) =
+        router.resolve_model_reference(model_id, &known_providers);
+    let mut facts = RoutingRequestFacts::new(canonical_model_id);
+    facts.provider_id = provider_id.map(str::to_owned).or(resolved_provider);
     facts.requested_protocol = protocol.map(str::to_owned);
     facts.client_protocol = protocol.map(str::to_owned);
     facts.now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .map_err(|_| "system clock is before Unix epoch".to_owned())?;
-    let plan = generation
-        .inference()
-        .router_handle()
-        .build_routing_plan(&facts);
+    let plan = router.build_routing_plan(&facts);
     let eligible = plan
         .candidates
         .iter()

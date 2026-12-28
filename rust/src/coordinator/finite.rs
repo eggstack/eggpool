@@ -632,6 +632,12 @@ impl FiniteCoordinator {
         self.wire_resolver.clone()
     }
 
+    /// Read-only access to the generation's routing authority for model
+    /// reference resolution.
+    pub(crate) fn routing_router(&self) -> &RoutingRouter {
+        &self.router
+    }
+
     /// Execute the finite upstream lifecycle.  Only pre-handoff failures enter
     /// this loop; terminal results carry a retained completion owner back to
     /// the caller.

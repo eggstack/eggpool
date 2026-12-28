@@ -719,17 +719,14 @@ impl SemanticSelector {
         if (self.is_virtual)(supplied.as_str()) {
             return Err(SelectorDispatchError::Recursive);
         }
-        // Strip a provider qualifier for dispatch: the upstream does not
-        // understand EggPool's namespace. The qualifier survives as a routing
-        // pin, matching the Python `provider_id` context field.
-        let (dispatch_model, provider_pin) =
-            crate::catalog::ModelCatalogCache::parse_model_provider(
-                &supplied,
-                &self.known_providers,
-            );
-        // An operator disable wins over the compiled selector pin: refuse the
-        // internal call so the selection follows its bounded fallback instead
-        // of dispatching to a disabled pair.
+        // Resolve the selector model with the same exact-catalog precedence as
+        // the concrete request path: an exact catalog id ending in a provider
+        // name is never re-split into a different model, and a qualified
+        // non-catalog reference survives as a routing pin.
+        let (dispatch_model, provider_pin) = self
+            .coordinator
+            .routing_router()
+            .resolve_model_reference(&supplied, &self.known_providers);
         // An operator disable wins over the compiled selector pin: refuse the
         // internal call so the selection follows its bounded fallback instead
         // of dispatching to a disabled pair.
@@ -767,7 +764,7 @@ impl SemanticSelector {
             },
         )
         .map_err(|error| SelectorDispatchError::Admission(error.to_string()))?;
-        let routing_facts = admitted.routing_facts(&StaticRoutingFacts {
+        let mut routing_facts = admitted.routing_facts(&StaticRoutingFacts {
             known_provider_ids: self.known_providers.clone(),
             requested_protocol: Some("openai".into()),
             transcode_protocols: Vec::new(),
@@ -775,6 +772,11 @@ impl SemanticSelector {
             capability_policy: BTreeMap::new(),
             now: 0,
         });
+        // The admitted body already carries the resolved dispatch model, so the
+        // facts must carry the same canonical id instead of re-parsing the id
+        // a second time. The qualifier pin rides along unchanged.
+        routing_facts.canonical_model_id = dispatch_model;
+        routing_facts.provider_id = provider_pin;
         let mut request = FiniteRequest::from_admitted(
             next_selector_request_id(&router.virtual_model),
             raw_body,
@@ -784,7 +786,6 @@ impl SemanticSelector {
             routing_facts,
         )
         .map_err(|error| SelectorDispatchError::Admission(error.to_string()))?;
-        request.routing_facts.provider_id = provider_pin;
         request.routing_facts.routing_policy = self.routing_policy.clone();
         let execution = match self.attribution.clone() {
             Some(attribution) => {
