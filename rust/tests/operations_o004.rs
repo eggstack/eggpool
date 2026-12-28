@@ -869,3 +869,54 @@ fixed = false
         "the generateContent surface stays declarable"
     );
 }
+
+#[test]
+fn trailing_comments_on_table_headers_keep_mutations_in_their_own_section() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("config.toml");
+    let body = "# commented headers\n[server] # primary listener\nhost = \"127.0.0.1\"\nport = 11300\n\n[dashboard] # console visibility\npublic = true\n\n[database]\npath = \"usage.sqlite3\"\n";
+    fs::write(&path, body).expect("config");
+
+    let key = config_mutation::generate_key().expect("key");
+    assert!(config_mutation::write_server_key(&path, &key).expect("write key"));
+    let text = fs::read_to_string(&path).expect("config");
+    let server_header = text.find("[server]").expect("server header");
+    let dashboard_header = text.find("[dashboard]").expect("dashboard header");
+    let key_position = text
+        .find(&format!("api_key = \"{key}\""))
+        .expect("api key assignment");
+    assert!(
+        server_header < key_position && key_position < dashboard_header,
+        "{text}"
+    );
+    assert_eq!(
+        config_mutation::read_server_key(&path).expect("read key"),
+        Some(key)
+    );
+    Config::from_toml(&path).expect("commented server header still parses");
+
+    config_mutation::set_dashboard_public(&path, Some(false)).expect("dashboard edit");
+    assert!(!config_mutation::read_dashboard_public(&path).expect("dashboard value"));
+    Config::from_toml(&path).expect("commented dashboard header still parses");
+
+    let accounts_path = directory.path().join("accounts.toml");
+    fs::write(
+        &accounts_path,
+        concat!(
+            "[providers.example] # upstream\n",
+            "id = \"example\"\n",
+            "base_url = \"https://example.invalid/v1\"\n",
+            "protocols = [\"openai\"]\n",
+            "[[providers.example.accounts]] # first account\n",
+            "name = \"account-one\"\n",
+            "api_key_env = \"EXAMPLE_KEY\"\n"
+        ),
+    )
+    .expect("accounts config");
+    let matches =
+        config_mutation::matching_accounts(&accounts_path, Some("account-one")).expect("matches");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].provider_id, "example");
+    assert_eq!(matches[0].name, "account-one");
+    assert_eq!(matches[0].api_key_env, "EXAMPLE_KEY");
+}

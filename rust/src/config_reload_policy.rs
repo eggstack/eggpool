@@ -418,7 +418,16 @@ fn is_secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "api_key" | "api_key_env" | "proxy_url" | "proxy_url_env"
+        "api_key"
+            | "api_key_env"
+            | "proxy_url"
+            | "proxy_url_env"
+            | "signing_key"
+            | "signing_key_env"
+            // A provider's static header collection carries credentials
+            // through `ProviderStaticHeaderConfig.value`; hide the whole
+            // collection rather than exposing individual header values.
+            | "headers"
     ) || name.contains("token")
         || name.contains("password")
         || name.contains("secret")

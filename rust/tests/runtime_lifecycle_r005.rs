@@ -4,7 +4,9 @@ use std::{collections::BTreeMap, fs};
 
 use eggpool::{
     Config,
-    config::{AccountConfig, ProviderConfig},
+    config::{
+        AccountConfig, ProviderConfig, ProviderStaticHeaderConfig, ProviderWireSurfaceConfig,
+    },
     config_reload_policy::{
         ConfigDiff, ReloadDisposition, classify_transition, compute_diff, disposition_for,
         dynamic_rules, field_dispositions, sanitize_text_for_audit, schema_paths, semantic_digest,
@@ -415,6 +417,89 @@ fn secret_values_are_absent_from_all_change_projections() {
     assert!(account_change.secret);
     assert_eq!(account_change.old_display, "<changed>");
     assert_eq!(account_change.new_display, "<changed>");
+}
+
+#[test]
+fn payment_signing_key_and_provider_header_values_are_absent_from_change_projections() {
+    const PAYMENT_SECRET: &str = "payments-cycle7-old-sentinel";
+    const PAYMENT_ROTATED: &str = "payments-cycle7-new-sentinel";
+    const HEADER_SECRET: &str = "provider-header-cycle7-old-sentinel";
+    const HEADER_ROTATED: &str = "provider-header-cycle7-new-sentinel";
+    const SURFACE_SECRET: &str = "surface-header-cycle7-old-sentinel";
+    const SURFACE_ROTATED: &str = "surface-header-cycle7-new-sentinel";
+
+    let header = |value: &str| ProviderStaticHeaderConfig {
+        name: "x-provider-credential".to_owned(),
+        value: Some(value.into()),
+        value_env: None,
+    };
+
+    let mut old = Config::default();
+    old.payments.signing_key = Some(PAYMENT_SECRET.into());
+    let mut old_provider = provider("provider", None);
+    old_provider.headers = vec![header(HEADER_SECRET)];
+    old_provider.wire_surfaces.insert(
+        "chat".to_owned(),
+        ProviderWireSurfaceConfig {
+            headers: vec![header(SURFACE_SECRET)],
+            ..ProviderWireSurfaceConfig::default()
+        },
+    );
+    old.providers.insert("provider".to_owned(), old_provider);
+
+    let mut new = old.clone();
+    new.payments.signing_key = Some(PAYMENT_ROTATED.into());
+    let new_provider = new.providers.get_mut("provider").expect("provider");
+    new_provider.headers = vec![header(HEADER_ROTATED)];
+    new_provider
+        .wire_surfaces
+        .get_mut("chat")
+        .expect("surface")
+        .headers = vec![header(SURFACE_ROTATED)];
+
+    let changes = diff(&old, &new);
+    let debug = format!("{changes:?}");
+    let json = serde_json::to_string(&changes.changes).expect("change JSON");
+    let diff_json = serde_json::to_string(&changes).expect("diff JSON");
+    let display = changes
+        .changes
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    for sentinel in [
+        PAYMENT_SECRET,
+        PAYMENT_ROTATED,
+        HEADER_SECRET,
+        HEADER_ROTATED,
+        SURFACE_SECRET,
+        SURFACE_ROTATED,
+    ] {
+        assert!(!debug.contains(sentinel), "debug leaked {sentinel}");
+        assert!(!json.contains(sentinel), "json leaked {sentinel}");
+        assert!(!diff_json.contains(sentinel), "diff JSON leaked {sentinel}");
+        assert!(!display.contains(sentinel), "display leaked {sentinel}");
+    }
+    for path in ["payments.signing_key", "providers.provider.headers"] {
+        let change = changes
+            .changes
+            .iter()
+            .find(|change| change.path == path)
+            .unwrap_or_else(|| panic!("missing change for {path}"));
+        assert!(change.secret, "{path} is a secret");
+        assert_eq!(change.old_display, "<changed>", "{path} old display");
+        assert_eq!(change.new_display, "<changed>", "{path} new display");
+    }
+    let surface = changes
+        .changes
+        .iter()
+        .find(|change| change.path == "providers.provider.wire_surfaces")
+        .expect("wire surface change");
+    assert!(
+        surface.new_display.contains("headers=<changed>"),
+        "{}",
+        surface.new_display
+    );
 }
 
 #[test]

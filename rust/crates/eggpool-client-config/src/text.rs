@@ -4,9 +4,41 @@
 //! converging only EggPool-owned fields. They operate on strings and never
 //! touch the filesystem, subprocesses, or EggPool runtime state.
 
+/// Strip a trailing TOML comment that begins at an unquoted `#`.
+///
+/// A double-quoted key may escape a quote with a backslash; a single-quoted
+/// literal key has no escapes. A `#` inside either quote is part of the key,
+/// not the start of a comment.
+pub fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if let Some(active) = quote {
+            if active == b'"' && escaped {
+                escaped = false;
+            } else if active == b'"' && byte == b'\\' {
+                escaped = true;
+            } else if byte == active {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'#' => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
 /// Parse a TOML table header (`[table]` or `[[table]]`) from one line.
+///
+/// A trailing comment after the closing bracket is trivia, so the header is
+/// still recognized when a user writes `[table] # note`.
 pub fn toml_line_header(line: &str) -> Option<String> {
-    let trimmed = line.trim();
+    let trimmed = strip_toml_comment(line).trim();
     if let Some(value) = trimmed
         .strip_prefix("[[")
         .and_then(|value| value.strip_suffix("]]"))
@@ -182,6 +214,44 @@ mod tests {
         let provider_pos = text.find("model_provider").expect("provider");
         let table_pos = text.find("[other_table]").expect("table");
         assert!(provider_pos < table_pos);
+    }
+
+    #[test]
+    fn strip_toml_comment_stops_at_unquoted_hashes() {
+        assert_eq!(strip_toml_comment("[server] # note"), "[server] ");
+        assert_eq!(strip_toml_comment("# whole line"), "");
+        assert_eq!(
+            strip_toml_comment("[providers.\"a#b\"] # comment"),
+            "[providers.\"a#b\"] "
+        );
+        assert_eq!(
+            strip_toml_comment("[providers.'a#b'] # comment"),
+            "[providers.'a#b'] "
+        );
+    }
+
+    #[test]
+    fn toml_headers_with_trailing_comments_are_recognized() {
+        assert_eq!(
+            toml_line_header("[server] # primary listener"),
+            Some("server".to_owned())
+        );
+        assert_eq!(
+            toml_line_header("[[providers.example.accounts]] # first account"),
+            Some("providers.example.accounts".to_owned())
+        );
+        assert_eq!(
+            toml_line_header("[providers.\"a#b\"] # still a comment"),
+            Some("providers.\"a#b\"".to_owned())
+        );
+        let lines = vec![
+            "[server] # primary listener".to_owned(),
+            "host = \"127.0.0.1\"".to_owned(),
+        ];
+        assert_eq!(
+            table_value(&lines, "server", "host"),
+            Some("127.0.0.1".to_owned())
+        );
     }
 
     #[test]

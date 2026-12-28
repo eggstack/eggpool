@@ -332,7 +332,7 @@ where
 }
 
 fn line_header(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
+    let trimmed = eggpool_client_config::text::strip_toml_comment(line).trim();
     if let Some(value) = trimmed
         .strip_prefix("[[")
         .and_then(|value| value.strip_suffix("]]"))
@@ -1607,6 +1607,9 @@ pub fn install_personal_account_files(
     let env_text = String::from_utf8(previous_env.clone().unwrap_or_default())
         .map_err(|_| MutationError::Invalid("environment file is not valid UTF-8".into()))?;
     let updated_env = upsert_env(&env_text, api_key_env, secret)?;
+    // Validate the config target before touching the env file: a rejected
+    // config path must not leave a new secret assignment behind.
+    let config_mode = existing_mode(config_path)?;
     #[cfg(unix)]
     let env_mode = Some(fs::Permissions::from_mode(0o600));
     #[cfg(not(unix))]
@@ -1616,8 +1619,7 @@ pub fn install_personal_account_files(
         restore_env(env_path, previous_env.as_deref(), env_mode)?;
         return Err(error.into());
     }
-    if let Err(error) = atomic_replace(config_path, updated.as_bytes(), existing_mode(config_path)?)
-    {
+    if let Err(error) = atomic_replace(config_path, updated.as_bytes(), config_mode) {
         let _ = restore_env(env_path, previous_env.as_deref(), env_mode);
         return Err(error);
     }

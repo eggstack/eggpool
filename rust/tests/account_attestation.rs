@@ -508,3 +508,51 @@ fn a_refusal_never_echoes_a_credential_or_an_account_name() {
     assert!(!message.contains(SENTINEL_SECRET), "{message}");
     assert!(!message.contains("account-a"), "{message}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_rejected_config_path_leaves_the_personal_env_file_untouched() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempdir().expect("temporary directory");
+    let real = directory.path().join("config.toml");
+    fs::write(
+        &real,
+        r#"[deployment]
+profile = "public-invited"
+
+[registration]
+enabled = true
+base_url = "https://pool.example.test"
+verification_required = false
+
+[providers.provider-a]
+id = "provider-a"
+base_url = "https://provider-a.invalid/v1"
+protocols = ["openai"]
+
+[providers.provider-a.auth]
+mode = "none"
+
+[[providers.provider-a.accounts]]
+name = "existing"
+"#,
+    )
+    .expect("config written");
+    let linked = directory.path().join("linked.toml");
+    symlink(&real, &linked).expect("config symlink");
+    let env_path = directory.path().join("profile.env");
+    let result = install_personal_account_files(
+        &linked,
+        &env_path,
+        "opencode-go",
+        "member-account",
+        "EGGPOOL_PERSONAL_TEST_KEY",
+        "personal-secret-value",
+    );
+    assert!(result.is_err(), "the symlinked config path is rejected");
+    assert!(
+        !env_path.exists(),
+        "a rejected config path must not leave an env file behind"
+    );
+}
