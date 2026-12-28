@@ -140,7 +140,7 @@ pub(super) async fn integration_profile(
             if virtual_ids.contains(&model.public_id) {
                 snapshot.allows(&model.public_id, None)
             } else {
-                snapshot.allows_catalog_id(&model.public_id)
+                inference.policy_allows_reference(&snapshot, &model.public_id)
             }
         });
         profile = match eggpool_client_config::AgentIntegrationProfileV1::new(

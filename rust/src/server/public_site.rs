@@ -1257,19 +1257,23 @@ fn percent_encode(value: &str) -> String {
 }
 
 /// Decode one percent-encoded query value.
+///
+/// Operates on bytes only: a query value is caller-controlled arbitrary UTF-8,
+/// so a multibyte character beside a `%` escape must never make a string slice
+/// fall inside a character.
 fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'%' if index + 3 <= bytes.len() => {
-                match u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                    Ok(byte) => {
-                        decoded.push(byte);
+            b'%' if index + 2 < bytes.len() => {
+                match (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2])) {
+                    (Some(high), Some(low)) => {
+                        decoded.push((high << 4) | low);
                         index += 3;
                     }
-                    Err(_) => {
+                    _ => {
                         decoded.push(bytes[index]);
                         index += 1;
                     }
@@ -1286,6 +1290,15 @@ fn percent_decode(value: &str) -> String {
         }
     }
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Build a model route from a trusted published identifier, encoding its
@@ -5578,9 +5591,26 @@ mod tests {
 
     use super::{
         PageValidator, PublishedRead, benchmark_scalar, catalog_rows_to_parse, group_digits,
-        parse_published_facts, plan_limit_phrase, render_model_methodology,
+        parse_published_facts, percent_decode, plan_limit_phrase, render_model_methodology,
         render_stats_methodology,
     };
+
+    #[test]
+    fn percent_decoding_handles_arbitrary_query_values_without_panicking() {
+        assert_eq!(percent_decode("model-a"), "model-a");
+        assert_eq!(percent_decode("model-a%2Fprovider-a"), "model-a/provider-a");
+        assert_eq!(percent_decode("%2f%2F"), "//");
+        assert_eq!(percent_decode("a+b"), "a b");
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("%éa"), "%éa");
+        assert_eq!(percent_decode("%41%"), "A%");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        assert_eq!(percent_decode("%FF"), "\u{fffd}");
+        assert_eq!(percent_decode("a%2"), "a%2");
+    }
 
     fn catalog_row(
         model_id: &str,

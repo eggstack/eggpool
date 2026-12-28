@@ -1483,3 +1483,109 @@ async fn an_instance_without_a_declared_origin_refuses_the_client_configuration(
 
     stop_server(handle, task).await;
 }
+
+#[tokio::test]
+async fn the_member_surface_follows_separate_exposure_and_pair_policy() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    let routing = eggpool::routing_policy::RoutingPolicyService::new(database.clone());
+    routing
+        .set_exposure_mode(
+            eggpool::db::routing_policy::ExposureMode::Separate,
+            &admin.id,
+        )
+        .await
+        .expect("separate exposure saves");
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let models_page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&models_page), 200, "{models_page}");
+    let models_body = response_body(&models_page);
+    assert!(
+        models_body.contains("model-a/provider-a"),
+        "separate exposure advertises qualified ids on the member page: {models_body}"
+    );
+    let clients_page = http_request(
+        address,
+        "GET",
+        "/my-account/clients",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&clients_page), 200, "{clients_page}");
+    let clients_body = response_body(&clients_page);
+    assert!(
+        clients_body.contains("model-a/provider-a"),
+        "the copied client configuration uses the qualified id: {clients_body}"
+    );
+    let landing = http_request(
+        address,
+        "GET",
+        "/account/landing",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&landing), 200, "{landing}");
+    assert!(
+        response_body(&landing).contains("<dt>Models</dt><dd>1</dd>"),
+        "the overview counts the exposed model"
+    );
+    routing
+        .set_model_policy("provider-a", "model-a", false, &admin.id)
+        .await
+        .expect("pair disable saves");
+    let models_page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&models_page), 200, "{models_page}");
+    let models_body = response_body(&models_page);
+    assert!(
+        !models_body.contains("model-a/provider-a"),
+        "a disabled pair is absent from the member projection: {models_body}"
+    );
+    let landing = http_request(
+        address,
+        "GET",
+        "/account/landing",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&landing), 200, "{landing}");
+    assert!(
+        response_body(&landing).contains("<dt>Models</dt><dd>0</dd>"),
+        "the overview counts no pair after the disable"
+    );
+    stop_server(handle, task).await;
+}

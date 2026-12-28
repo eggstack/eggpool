@@ -331,7 +331,12 @@ async fn member_model_count(state: &AppState, user_id: &str) -> Option<usize> {
     let inference = lease.generation().inference();
     let policy = inference.model_policy_service()?;
     let snapshot = policy.snapshot(user_id).await.ok()?;
-    Some(inference.authorized_discovery_model_ids(&snapshot).len())
+    let routing_policy = inference.routing_policy_snapshot().await.ok()?;
+    Some(
+        inference
+            .authorized_discovery_model_ids_with(&routing_policy, &snapshot)
+            .len(),
+    )
 }
 
 /// The member surface's error document.

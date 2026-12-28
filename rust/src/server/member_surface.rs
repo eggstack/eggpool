@@ -1164,7 +1164,11 @@ async fn member_authorized_models(
         .snapshot(&session.user_id)
         .await
         .map_err(|_| unavailable.clone())?;
-    Ok(inference.authorized_discovery_model_ids(&snapshot))
+    let routing_policy = inference
+        .routing_policy_snapshot()
+        .await
+        .map_err(|_| unavailable.clone())?;
+    Ok(inference.authorized_discovery_model_ids_with(&routing_policy, &snapshot))
 }
 
 /// The member's own client-snippet context, or the reason it has none.

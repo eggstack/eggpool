@@ -669,6 +669,7 @@ fn add_forwarded_headers(
         .flat_map(|value| value.split(','))
         .map(|value| value.trim().to_ascii_lowercase())
         .collect::<std::collections::BTreeSet<_>>();
+    let mut replaced: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (name, value) in incoming {
         let lower = name.as_str().to_ascii_lowercase();
         if HOP_BY_HOP_HEADERS.contains(&lower.as_str())
@@ -677,7 +678,14 @@ fn add_forwarded_headers(
         {
             continue;
         }
-        headers.insert(name.clone(), value.clone());
+        // The first forwarded value for a name replaces any locally seeded
+        // default; later values for the same name are distinct header lines
+        // and must be preserved in order.
+        if replaced.insert(lower) {
+            headers.insert(name.clone(), value.clone());
+        } else {
+            headers.append(name.clone(), value.clone());
+        }
     }
     Ok(())
 }
@@ -1010,6 +1018,51 @@ mod tests {
         assert_eq!(
             outgoing.get("x-allowed").expect("allowed header"),
             "forwarded"
+        );
+    }
+
+    #[test]
+    fn forwarded_headers_replace_defaults_once_and_preserve_repeated_values() {
+        let mut incoming = HeaderMap::new();
+        incoming.append(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        incoming.append(
+            http::header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        incoming.append("anthropic-beta", HeaderValue::from_static("first"));
+        incoming.append("anthropic-beta", HeaderValue::from_static("second"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        add_forwarded_headers(&mut headers, &incoming).expect("forwarded headers");
+
+        let accept: Vec<&str> = headers
+            .get_all(http::header::ACCEPT)
+            .iter()
+            .map(|value| value.to_str().expect("header text"))
+            .collect();
+        assert_eq!(accept, vec!["application/json", "text/event-stream"]);
+        let beta: Vec<&str> = headers
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|value| value.to_str().expect("header text"))
+            .collect();
+        assert_eq!(beta, vec!["first", "second"]);
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .expect("default content type"),
+            "application/json"
         );
     }
 }

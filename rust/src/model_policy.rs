@@ -323,21 +323,6 @@ impl ModelPolicySnapshot {
             Effect::Deny
         }) == Effect::Allow
     }
-
-    pub fn filter_models(&self, model_ids: impl IntoIterator<Item = String>) -> Vec<String> {
-        model_ids
-            .into_iter()
-            .filter(|model_id| self.allows_catalog_id(model_id))
-            .collect()
-    }
-
-    /// Catalog and integration identifiers append the provider as a suffix.
-    pub fn allows_catalog_id(&self, public_id: &str) -> bool {
-        match public_id.rsplit_once('/') {
-            Some((model_id, provider_id)) => self.allows(model_id, Some(provider_id)),
-            None => self.allows(public_id, None),
-        }
-    }
 }
 
 fn exact_effect<'a>(

@@ -480,6 +480,32 @@ pub fn runtime_task_inventory() -> Vec<RuntimeTaskSpec> {
     ]
 }
 
+/// The billing duties one generation's leased delivery loop owns.
+///
+/// The schedule gate and the callback both derive from this one plan, so a
+/// configured duty is never scheduled with its delivery input withheld.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BillingDutyPlan {
+    pub(crate) expire_periods: bool,
+    pub(crate) deliver_settlements: bool,
+    pub(crate) deliver_topups: bool,
+}
+
+impl BillingDutyPlan {
+    pub(crate) fn from_config(config: &crate::Config) -> Self {
+        let paid = config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
+        Self {
+            expire_periods: config.billing.allowance_accounting,
+            deliver_settlements: paid && config.billing.is_deliverable(),
+            deliver_topups: config.payments.topup_configured(),
+        }
+    }
+
+    pub(crate) const fn enabled(self) -> bool {
+        self.expire_periods || self.deliver_settlements || self.deliver_topups
+    }
+}
+
 /// Resolve the inventory against the config values that R001 identifies as
 /// task schedule gates.  Disabled rows remain in the inventory so a staged
 /// diff can report the transition deterministically, but own no loop.
@@ -520,11 +546,7 @@ pub fn runtime_task_specs_for_config(
                 // The same leased loop expires plan periods and delivers
                 // top-up requests, so it is enabled by any of the three
                 // duties rather than by the paid profile alone.
-                let paid =
-                    config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
-                task.enabled = (paid && config.billing.is_deliverable())
-                    || config.billing.allowance_accounting
-                    || config.payments.topup_configured();
+                task.enabled = BillingDutyPlan::from_config(config).enabled();
             }
             _ => {}
         }
@@ -808,24 +830,22 @@ impl TaskCallbackRegistry {
                         // One leased loop, three duties. Settlement delivery is
                         // still paid-profile-only; plan-period expiry follows
                         // accounting; top-up requests follow the payment
-                        // boundary. No second scheduler exists for money.
-                        let paid = lease.generation().deployment_profile()
-                            == crate::deployment::DeploymentProfile::PublicPaid;
+                        // boundary independently of accounting. The plan is
+                        // shared with the schedule gate above. No second
+                        // scheduler exists for money.
                         let config = lease.generation().config();
-                        let accounting = config.billing.allowance_accounting;
                         let payments = config.payments.clone();
-                        let deliver_settlements = paid && config.billing.is_deliverable();
-                        let billing = if deliver_settlements {
+                        let plan = BillingDutyPlan::from_config(config);
+                        let billing = if plan.deliver_settlements {
                             lease.generation().billing_delivery_client()
                         } else {
                             None
                         };
-                        let topup_payments =
-                            (accounting && payments.topup_configured()).then_some(&payments);
+                        let topup_payments = plan.deliver_topups.then_some(&payments);
                         if run_billing_delivery_duties(
                             &database,
-                            accounting,
-                            deliver_settlements,
+                            plan.expire_periods,
+                            plan.deliver_settlements,
                             billing,
                             topup_payments,
                             BillingDutyBudgets::PRODUCTION,
@@ -3571,5 +3591,27 @@ mod billing_duty_tests {
         );
         topup_receiver.abort();
         let _ = database.close().await;
+    }
+
+    #[test]
+    fn topup_delivery_is_scheduled_and_enabled_without_allowance_accounting() {
+        let mut config = crate::Config::default();
+        config.billing.allowance_accounting = false;
+        config.payments.topup_url = "https://payments.example.test/topup".to_owned();
+        config.payments.signing_key = Some("duty-signing-key".into());
+        assert!(config.payments.topup_configured());
+        let plan = BillingDutyPlan::from_config(&config);
+        assert!(plan.enabled(), "a configured top-up duty enables the loop");
+        assert!(plan.deliver_topups);
+        assert!(!plan.expire_periods);
+        let specs = runtime_task_specs_for_config(&config, false);
+        let task = specs
+            .iter()
+            .find(|task| task.name == "billing_delivery")
+            .expect("billing delivery remains in the inventory");
+        assert!(
+            task.enabled,
+            "the scheduled loop delivers top-ups with accounting off"
+        );
     }
 }

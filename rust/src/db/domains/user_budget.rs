@@ -560,12 +560,14 @@ impl UserBudgetService {
         self.database
             .sql_call(move |connection| {
                 let now = database_utc_now(connection)?.unix_seconds();
-                let (day_start, month_start): (String, String) = connection.query_row(
-                    "SELECT strftime('%Y-%m-%d', datetime(?1, 'unixepoch')),
-                            strftime('%Y-%m-01', datetime(?1, 'unixepoch'))",
-                    params![now],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
+                let (day_start, month_start, now_text): (String, String, String) = connection
+                    .query_row(
+                        "SELECT strftime('%Y-%m-%d', datetime(?1, 'unixepoch')),
+                                strftime('%Y-%m-01', datetime(?1, 'unixepoch')),
+                                datetime(?1, 'unixepoch')",
+                        params![now],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
                 let mut statement = connection.prepare(
                     "SELECT model_id, \"window\", max_requests, max_tokens,
                             max_microdollars, max_concurrent, source
@@ -602,15 +604,17 @@ impl UserBudgetService {
                     let window_start = match window {
                         BudgetWindow::Day => day_start.clone(),
                         BudgetWindow::Month => month_start.clone(),
-                        // An anchored rule that never admitted a request has no
-                        // period yet: show that, never a fabricated date.
-                        BudgetWindow::FiveHour | BudgetWindow::Week => {
-                            stored_period(connection, PeriodScope::User(&user_id), window)?
-                                .map_or_else(
-                                    || PERIOD_NOT_STARTED.to_owned(),
-                                    |period| period.start,
-                                )
-                        }
+                        // An anchored rule with no current period — one that
+                        // never admitted a request, or whose stored period has
+                        // ended and awaits the next admission — reports the
+                        // documented marker and zero usage, never a fabricated
+                        // date or an expired period's stale totals.
+                        BudgetWindow::FiveHour | BudgetWindow::Week => current_anchored_start(
+                            connection,
+                            PeriodScope::User(&user_id),
+                            window,
+                            &now_text,
+                        )?,
                     };
                     let (settled_requests, settled_tokens, settled_cost) = settled_window(
                         connection,
@@ -717,6 +721,23 @@ pub(crate) fn claimed_start(
     } else {
         Ok(Some(now.to_owned()))
     }
+}
+
+/// The start of the anchored period currently in force for one scope.
+///
+/// A stored period is current only while the clock is strictly before its
+/// end; the next admission after the end opens a new one. Reads never persist
+/// or fabricate a period, so an expired one appears as not started.
+fn current_anchored_start(
+    connection: &sql::Connection<'_>,
+    scope: PeriodScope<'_>,
+    window: BudgetWindow,
+    now_text: &str,
+) -> Result<String, sql::Error> {
+    Ok(match stored_period(connection, scope, window)? {
+        Some(period) if now_text < period.end.as_str() => period.start,
+        _ => PERIOD_NOT_STARTED.to_owned(),
+    })
 }
 
 fn stored_period(

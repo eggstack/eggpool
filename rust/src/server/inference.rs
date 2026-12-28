@@ -206,7 +206,7 @@ pub(super) async fn handle_finite_compact(
             let status = execution.response.status;
             let mut outgoing = HeaderMap::new();
             for (name, value) in &execution.response.headers {
-                outgoing.insert(name.clone(), value.clone());
+                outgoing.append(name.clone(), value.clone());
             }
             insert_proxy_request_id_header(&mut outgoing, &response_request_id);
             let body = execution.response.body.clone();
@@ -624,7 +624,7 @@ pub(crate) fn filtered_incoming_headers(headers: &HeaderMap) -> HeaderMap {
         if BLOCKED.contains(&name.as_str()) {
             continue;
         }
-        outgoing.insert(name.clone(), value.clone());
+        outgoing.append(name.clone(), value.clone());
     }
     outgoing
 }
@@ -682,6 +682,22 @@ mod tests {
             outgoing.get("x-allowed").expect("allowed header"),
             "forwarded"
         );
+    }
+
+    #[test]
+    fn prefilter_preserves_repeated_forwarded_header_values() {
+        let mut incoming = http::HeaderMap::new();
+        incoming.append("anthropic-beta", http::HeaderValue::from_static("first"));
+        incoming.append("anthropic-beta", http::HeaderValue::from_static("second"));
+
+        let outgoing = filtered_incoming_headers(&incoming);
+
+        let values: Vec<&str> = outgoing
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|value| value.to_str().expect("header text"))
+            .collect();
+        assert_eq!(values, vec!["first", "second"]);
     }
 
     #[test]

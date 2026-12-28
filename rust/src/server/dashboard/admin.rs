@@ -1219,9 +1219,17 @@ pub(in crate::server) async fn my_models_page(
         Ok(snapshot) => snapshot,
         Err(_) => return degraded("model list unavailable"),
     };
-    let available_models = inference.authorized_discovery_model_ids(&snapshot);
+    let routing_policy = match inference.routing_policy_snapshot().await {
+        Ok(policy) => policy,
+        Err(_) => return degraded("model list unavailable"),
+    };
+    let available_models =
+        inference.authorized_discovery_model_ids_with(&routing_policy, &snapshot);
     let explanation = if available_models.is_empty() {
-        if inference.discovery_model_ids().is_empty() {
+        if inference
+            .discovery_model_ids_with(&routing_policy)
+            .is_empty()
+        {
             "No models are currently available on this instance; contact the admin about provider setup."
         } else if !snapshot.has_profile() {
             "You have no member model profile; ask an admin to assign a profile."

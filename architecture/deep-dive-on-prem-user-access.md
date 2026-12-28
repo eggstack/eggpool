@@ -641,9 +641,10 @@ digests only, plus the environment file when the backup includes it.
 - An anchored budget period starts only from an admitted request: a denial
   leaves no period, a retry reuses its request's periods, a request keeps
   counting against the period it was admitted in, and a period never moves
-  backwards. Usage rows are keyed by `window_start`, so one period is shared
-  per user and window (and per window at instance scope) rather than per rule
-  scope.
+  backwards. Reads never persist or fabricate a period; an expired stored period
+  reads as `(not started)` until the next admission opens a new one. Usage rows
+  are keyed by `window_start`, so one period is shared per user and window (and
+  per window at instance scope) rather than per rule scope.
 - A personal upstream account is selectable only by its owner. No binding
   means the account stays shared. The instance grant defaults to deny and
   does not change routing. Disabling a user withdraws that user's active

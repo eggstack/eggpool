@@ -545,6 +545,21 @@ impl InferenceState {
         }
     }
 
+    /// Evaluate a policy snapshot against a model reference exactly as
+    /// admission resolves it: an exact catalog id wins over the
+    /// `model/provider` qualifier, and a final segment naming a configured
+    /// provider never re-splits an exact catalog id.
+    pub fn policy_allows_reference(
+        &self,
+        policy: &crate::model_policy::ModelPolicySnapshot,
+        reference: &str,
+    ) -> bool {
+        let (model_id, provider_id) = self
+            .router
+            .resolve_model_reference(reference, &self.known_providers);
+        policy.allows(&model_id, provider_id.as_deref())
+    }
+
     pub fn registry(&self) -> &ModelRouterRegistry {
         &self.registry
     }
@@ -604,7 +619,7 @@ impl InferenceState {
         let mut models = self
             .catalog_model_ids()
             .into_iter()
-            .filter(|model_id| policy.allows_catalog_id(model_id))
+            .filter(|model_id| self.policy_allows_reference(policy, model_id))
             .collect::<Vec<_>>();
         models.extend(self.authorized_virtual_model_ids(policy));
         models.sort();
@@ -623,14 +638,11 @@ impl InferenceState {
                     return false;
                 };
                 policy.allows(model_id, None)
-                    && policy_allows_model_reference(
-                        policy,
-                        &router.selector_model,
-                        &self.known_providers,
-                    )
-                    && router.routes.iter().any(|route| {
-                        policy_allows_model_reference(policy, &route.model, &self.known_providers)
-                    })
+                    && self.policy_allows_reference(policy, &router.selector_model)
+                    && router
+                        .routes
+                        .iter()
+                        .any(|route| self.policy_allows_reference(policy, &route.model))
             })
             .map(str::to_owned)
             .collect()
@@ -989,20 +1001,17 @@ async fn resolve_concrete(
             None => None,
         },
     };
-    // An exact catalog id wins over the `model/provider` qualifier, so a model
-    // whose own id ends in a configured provider id is not silently
-    // reinterpreted as a different model on that provider.
-    let (requested_model, requested_provider) = state
-        .router
-        .resolve_model_reference(&model_value, &state.known_providers);
-    ensure_model_allowed(
-        policy.as_deref(),
-        &requested_model,
-        requested_provider.as_deref(),
-    )?;
-    // Exact virtual-alias match comes before concrete provider parsing.
+    // Exact virtual-alias match comes before concrete provider parsing. A
+    // virtual alias is not provider-owned, so its rule is the exact alias,
+    // matching discovery's `authorized_virtual_model_ids`.
     let Some(router) = state.registry.get(model_value.trim()) else {
-        let (model_id, provider_id) = (requested_model, requested_provider);
+        // An exact catalog id wins over the `model/provider` qualifier, so a
+        // model whose own id ends in a configured provider id is not silently
+        // reinterpreted as a different model on that provider.
+        let (model_id, provider_id) = state
+            .router
+            .resolve_model_reference(&model_value, &state.known_providers);
+        ensure_model_allowed(policy.as_deref(), &model_id, provider_id.as_deref())?;
         // Strip any provider qualifier for the dispatched body: the upstream
         // does not understand EggPool's namespace. The qualifier survives as
         // a routing pin, matching the Python `provider_id` context field.
@@ -1038,6 +1047,7 @@ async fn resolve_concrete(
                 .unwrap_or_default(),
         });
     };
+    ensure_model_allowed(policy.as_deref(), model_value.trim(), None)?;
     let mut resolved = resolve_virtual(
         state,
         surface,
@@ -1073,22 +1083,15 @@ fn ensure_model_allowed(
     Ok(())
 }
 
-fn ensure_concrete_model_allowed(
+fn ensure_policy_reference(
+    state: &InferenceState,
     policy: Option<&crate::model_policy::ModelPolicySnapshot>,
-    model_name: &str,
-    known_providers: &BTreeSet<String>,
+    reference: &str,
 ) -> Result<(), EndpointError> {
-    let (model_id, provider_id) = parse_provider_qualified_model(model_name, known_providers);
-    ensure_model_allowed(policy, &model_id, provider_id.as_deref())
-}
-
-fn policy_allows_model_reference(
-    policy: &crate::model_policy::ModelPolicySnapshot,
-    model_name: &str,
-    known_providers: &BTreeSet<String>,
-) -> bool {
-    let (model_id, provider_id) = parse_provider_qualified_model(model_name, known_providers);
-    policy.allows(&model_id, provider_id.as_deref())
+    if policy.is_some_and(|policy| !state.policy_allows_reference(policy, reference)) {
+        return Err(EndpointError::ModelForbidden);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // Keeps immutable request, identity, and policy facts explicit.
@@ -1123,7 +1126,7 @@ async fn resolve_virtual(
             context.for_user_id(attribution.and_then(|principal| principal.user_id.as_deref()))
         }))
         .with_routing_policy(Arc::clone(routing_policy));
-    ensure_concrete_model_allowed(policy, &router.selector_model, &state.known_providers)?;
+    ensure_policy_reference(state, policy, &router.selector_model)?;
     if router.sticky
         && let Some(identity) = identity
     {
@@ -1155,7 +1158,11 @@ async fn resolve_virtual(
             resolution.cache_hit,
             resolution.decision.selector_attempts_for_metrics(),
         )?;
-        ensure_concrete_model_allowed(policy, &resolved.concrete_model, &state.known_providers)?;
+        ensure_model_allowed(
+            policy,
+            &resolved.concrete_model,
+            resolved.provider_id.as_deref(),
+        )?;
         return Ok(resolved);
     }
     // Non-sticky, no session identity, or sticky=false bypass: direct select.
@@ -1172,7 +1179,11 @@ async fn resolve_virtual(
         false,
         selection.selector_attempts,
     )?;
-    ensure_concrete_model_allowed(policy, &resolved.concrete_model, &state.known_providers)?;
+    ensure_model_allowed(
+        policy,
+        &resolved.concrete_model,
+        resolved.provider_id.as_deref(),
+    )?;
     let mut resolved = resolved;
     resolved.selector_latency_ms = selection.selector_latency_ms;
     Ok(resolved)
@@ -1221,11 +1232,13 @@ fn finish_virtual_resolution(
     if route.label != route_label || route.model != concrete_model {
         return Err(EndpointError::Admission);
     }
-    let (_, provider_id) = parse_provider_qualified_model(&concrete_model, &state.known_providers);
-    // Strip any provider qualifier from the dispatched model: the upstream
-    // does not understand EggPool's namespace.
-    let (dispatch_model, _) =
-        parse_provider_qualified_model(&concrete_model, &state.known_providers);
+    // Resolve the route target with the same exact-catalog precedence as
+    // admission: an exact catalog id ending in a configured provider name is
+    // never re-split. The provider pin survives on `provider_id`; the upstream
+    // does not understand EggPool's namespace, so dispatch uses the model id.
+    let (dispatch_model, provider_id) = state
+        .router
+        .resolve_model_reference(&concrete_model, &state.known_providers);
     parsed
         .object_mut()?
         .insert("model".into(), Value::String(dispatch_model.clone()));
@@ -2143,7 +2156,7 @@ pub fn build_stream_response_headers(
 ) -> HeaderMap {
     let mut outgoing = HeaderMap::new();
     for (name, value) in headers {
-        outgoing.insert(name.clone(), value.clone());
+        outgoing.append(name.clone(), value.clone());
     }
     if let Ok(value) = HeaderValue::try_from(proxy_request_id) {
         outgoing.insert("x-proxy-request-id", value);
@@ -2299,6 +2312,28 @@ mod routing_policy_projection_tests {
             vec!["model-a/provider-a".to_owned()],
             "the helper is projection-only; mode selection happens in the caller"
         );
+    }
+
+    #[test]
+    fn stream_response_headers_preserve_repeated_upstream_values() {
+        let headers = vec![
+            (
+                http::HeaderName::from_static("anthropic-beta"),
+                http::HeaderValue::from_static("first"),
+            ),
+            (
+                http::HeaderName::from_static("anthropic-beta"),
+                http::HeaderValue::from_static("second"),
+            ),
+        ];
+        let outgoing = build_stream_response_headers(http::StatusCode::OK, &headers, "req-1", 1);
+        let values: Vec<&str> = outgoing
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|value| value.to_str().expect("header text"))
+            .collect();
+        assert_eq!(values, vec!["first", "second"]);
+        assert_eq!(outgoing.get("x-proxy-request-id").expect("id"), "req-1");
     }
 }
 

@@ -2358,6 +2358,175 @@ async fn unused_anchored_rule_reports_no_period_start() {
     fixture.database.close().await.unwrap();
 }
 
+async fn assert_expired_anchored_period_reports_not_started(
+    window: BudgetWindow,
+    start_sql: &str,
+    proxy_prefix: &str,
+) {
+    let fixture = fixture().await;
+    let budgets = UserBudgetService::new(fixture.database.clone());
+    hard_rule_in(
+        &budgets,
+        None,
+        window,
+        BudgetLimits {
+            requests: Some(2),
+            enforcement: BudgetEnforcement::Estimated,
+            ..Default::default()
+        },
+    )
+    .await;
+    let service = PublicationService::new(fixture.database.clone());
+    let opened = service
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input(&format!("{proxy_prefix}-1"), 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("anchored admission publishes");
+    let PublicationOutcome::Published(opened) = opened else {
+        panic!("anchored admission should publish");
+    };
+    let aged_start = sql_timestamp(&fixture.database, start_sql, None).await;
+    let aged_end = sql_timestamp(
+        &fixture.database,
+        "SELECT datetime('now', '-1 second')",
+        None,
+    )
+    .await;
+    let anchor_column = match window {
+        BudgetWindow::FiveHour => "five_hour_start",
+        BudgetWindow::Week => "week_start",
+        _ => panic!("test covers anchored windows"),
+    };
+    let request_id = opened.identity.db_request_id;
+    let moved_start = aged_start.clone();
+    fixture
+        .database
+        .call(move |connection| {
+            connection.execute(
+                &format!(
+                    "UPDATE user_budget_reservations SET {anchor_column} = ?1 WHERE request_id = ?2"
+                ),
+                [moved_start.as_str(), &request_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("reservation anchor moves to the aged period");
+    aged_period(&fixture.database, window, &aged_start, &aged_end).await;
+    DurableFinalizer::new(fixture.database.clone())
+        .finalize_request(
+            &opened.identity,
+            FinalizationData {
+                outcome: FinalizationOutcome::Completed,
+                ..FinalizationData::default()
+            },
+            Some(opened.claim),
+        )
+        .await
+        .expect("settlement succeeds");
+    assert_eq!(
+        settled_usage_requests(&fixture.database, window, &aged_start).await,
+        1,
+        "the settled request is stored in the aged period"
+    );
+    let stored_before = stored_user_period(&fixture.database, "budget-member", window).await;
+    assert_eq!(
+        stored_before,
+        Some((aged_start.clone(), aged_end.clone())),
+        "the expired stored period is present before the read"
+    );
+
+    let allowance = budgets
+        .current_allowance("budget-member")
+        .await
+        .expect("allowance reads");
+    let row = allowance
+        .iter()
+        .find(|row| row.window == window)
+        .expect("anchored rule is listed");
+    assert_eq!(
+        row.window_start, PERIOD_NOT_STARTED,
+        "an expired period reads as not started"
+    );
+    assert_eq!(row.requests.settled, 0, "expired usage is not reported");
+    assert_eq!(row.requests.held, 0, "expired holds are not reported");
+    assert_eq!(
+        row.requests.remaining,
+        Some(2),
+        "remaining allowance is the full ceiling"
+    );
+    assert_eq!(
+        stored_user_period(&fixture.database, "budget-member", window).await,
+        stored_before,
+        "a read neither persists nor fabricates a period"
+    );
+    assert_eq!(
+        settled_usage_requests(&fixture.database, window, &aged_start).await,
+        1,
+        "the settled row remains in the period it was admitted in"
+    );
+
+    let next = service
+        .publish_attributed(
+            claim(&fixture).await,
+            hard_input(&format!("{proxy_prefix}-2"), 1, 100, Some(50), None),
+            Some(attribution()),
+        )
+        .await
+        .expect("the next admission publishes");
+    let PublicationOutcome::Published(next) = next else {
+        panic!("the next admission should publish");
+    };
+    let (next_five_hour, next_week) =
+        reservation_anchors(&fixture.database, next.identity.db_request_id).await;
+    let next_start = match window {
+        BudgetWindow::FiveHour => next_five_hour.expect("next five-hour start"),
+        BudgetWindow::Week => next_week.expect("next weekly start"),
+        _ => unreachable!(),
+    };
+    assert_ne!(
+        next_start, aged_start,
+        "the next admission opens a fresh period"
+    );
+    let after = budgets
+        .current_allowance("budget-member")
+        .await
+        .expect("allowance reads after the new admission");
+    let after_row = after
+        .iter()
+        .find(|row| row.window == window)
+        .expect("anchored rule remains listed");
+    assert_eq!(after_row.window_start, next_start);
+    assert_eq!(
+        after_row.requests.settled, 0,
+        "the freshly opened period starts empty"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_five_hour_period_reads_not_started_until_next_admission() {
+    assert_expired_anchored_period_reports_not_started(
+        BudgetWindow::FiveHour,
+        "SELECT datetime('now', '-2 hours')",
+        "expired-read-five-hour",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn expired_weekly_period_reads_not_started_until_next_admission() {
+    assert_expired_anchored_period_reports_not_started(
+        BudgetWindow::Week,
+        "SELECT datetime('now', '-8 days')",
+        "expired-read-week",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn five_hour_period_holds_until_its_end_and_rolls_at_it() {
     let fixture = fixture().await;
