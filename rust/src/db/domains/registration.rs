@@ -364,6 +364,11 @@ pub(crate) async fn issue_invitation(
     } = command;
     database
         .sql_transaction_by_name("registration.issue_invitation", move |connection| {
+            connection.execute(
+                "DELETE FROM pending_registrations WHERE consumed_at IS NULL \
+                 AND expires_at <= datetime('now') AND normalized_email = ?1",
+                [&normalized_address],
+            )?;
             let address_taken: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
                 [&normalized_address],
@@ -565,6 +570,12 @@ pub(crate) async fn accept_invitation(
             {
                 return Ok(InvitationAcceptOutcome::Invalid);
             }
+            connection.execute(
+                "DELETE FROM pending_registrations WHERE consumed_at IS NULL \
+                 AND expires_at <= datetime('now') \
+                 AND (normalized_email = ?1 OR normalized_username = ?2)",
+                params![&normalized_address, &normalized_username],
+            )?;
             let address_taken: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?1)",
                 [&normalized_address],
@@ -670,6 +681,12 @@ pub(crate) async fn register(
     } = command;
     database
         .sql_transaction_by_name("registration.register", move |connection| {
+            connection.execute(
+                "DELETE FROM pending_registrations WHERE consumed_at IS NULL \
+                 AND expires_at <= datetime('now') \
+                 AND (normalized_email = ?1 OR normalized_username = ?2)",
+                params![&normalized_email, &normalized_username],
+            )?;
             let username_taken: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1) \
                  OR EXISTS(SELECT 1 FROM pending_registrations \
@@ -760,9 +777,12 @@ pub(crate) async fn taken(
                 "SELECT CASE
                     WHEN EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1)
                       OR EXISTS(SELECT 1 FROM pending_registrations
-                                WHERE normalized_username = ?1 AND consumed_at IS NULL)
+                                WHERE normalized_username = ?1 AND consumed_at IS NULL
+                                  AND expires_at > datetime('now'))
                     THEN 1
-                    WHEN EXISTS(SELECT 1 FROM pending_registrations WHERE normalized_email = ?2)
+                    WHEN EXISTS(SELECT 1 FROM pending_registrations
+                                WHERE normalized_email = ?2
+                                  AND (consumed_at IS NOT NULL OR expires_at > datetime('now')))
                     THEN 2
                     ELSE 0 END",
                 (&normalized_username, &normalized_email),
@@ -880,6 +900,12 @@ pub(crate) async fn resend(
             if recent {
                 return Ok(None);
             }
+            let expiry = format!("+{PENDING_TTL_HOURS} hours");
+            connection.execute(
+                "UPDATE pending_registrations SET expires_at = datetime('now', ?1) \
+                 WHERE id = ?2 AND consumed_at IS NULL",
+                (&expiry, &pending_id),
+            )?;
             connection.execute(
                 "UPDATE email_tokens SET consumed_at = datetime('now') \
                  WHERE pending_registration_id = ?1 AND purpose = 'verify' \
@@ -895,7 +921,7 @@ pub(crate) async fn resend(
                     &token_selector,
                     &token_digest,
                     &pending_id,
-                    format!("+{PENDING_TTL_HOURS} hours"),
+                    &expiry,
                 ),
             )?;
             Ok(Some(stored_email))
@@ -985,22 +1011,20 @@ pub(crate) async fn complete_recovery(
 ) -> Result<bool, DatabaseError> {
     database
         .sql_transaction_by_name("registration.complete_recovery", move |connection| {
-            let consumed = connection.execute(
-                "UPDATE email_tokens SET consumed_at = datetime('now') \
+            // Resolve the live token and its account before spending anything:
+            // an account that cannot accept the reset must not burn the link.
+            let lock = connection.row_lock_clause();
+            let token_query = format!(
+                "SELECT user_id FROM email_tokens \
                  WHERE selector = ?1 AND digest = ?2 AND purpose = 'recover' \
-                   AND consumed_at IS NULL AND expires_at > datetime('now')",
-                (&selector, &digest),
-            )?;
-            if consumed != 1 {
-                return Ok(false);
-            }
+                   AND consumed_at IS NULL AND expires_at > datetime('now'){lock}"
+            );
             let user_id: Option<String> = connection
-                .query_row(
-                    "SELECT user_id FROM email_tokens WHERE selector = ?1",
-                    [&selector],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .unwrap_or(None);
+                .query_row(&token_query, (&selector, &digest), |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()?
+                .flatten();
             let Some(user_id) = user_id else {
                 return Ok(false);
             };
@@ -1012,6 +1036,17 @@ pub(crate) async fn complete_recovery(
             )?;
             if updated != 1 {
                 return Ok(false);
+            }
+            let consumed = connection.execute(
+                "UPDATE email_tokens SET consumed_at = datetime('now') \
+                 WHERE selector = ?1 AND digest = ?2 AND purpose = 'recover' \
+                   AND consumed_at IS NULL AND expires_at > datetime('now')",
+                (&selector, &digest),
+            )?;
+            if consumed != 1 {
+                // Roll back the user update rather than commit a spent account
+                // change whose token stayed live.
+                return Err(sql::Error::QueryReturnedNoRows);
             }
             connection.execute(
                 "UPDATE user_credentials SET revoked_at = datetime('now') \

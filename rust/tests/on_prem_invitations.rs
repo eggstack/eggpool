@@ -451,6 +451,77 @@ async fn revoked_and_expired_invitations_refuse_without_creating_members() {
 }
 
 #[tokio::test]
+async fn expired_unconsumed_registration_frees_an_address_for_invitation_issue() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    let (service, mut mail) = recording_service(&database);
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO pending_registrations(id, username, normalized_username, email, \
+                 normalized_email, password_hash, created_at, expires_at) \
+                 VALUES ('expired-pending', 'expired-pending', 'expired-pending', \
+                 'expired-address@example.test', 'expired-address@example.test', 'unused', \
+                 datetime('now', '-2 days'), datetime('now', '-1 day'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("an expired unconsumed registration is seeded");
+    let (invitation_id, token) = issue_token(
+        &service,
+        &mut mail,
+        &admin.id,
+        "expired-address@example.test",
+        None,
+    )
+    .await;
+    assert!(!invitation_id.is_empty());
+    let member = service
+        .accept(&token, "expired-address-member", MEMBER_PASSWORD)
+        .await
+        .expect("the invitation is accepted after the expired row is reclaimed");
+    assert_eq!(member.username, "expired-address-member");
+}
+
+#[tokio::test]
+async fn expired_unconsumed_registrations_do_not_block_invitation_acceptance() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    let (service, mut mail) = recording_service(&database);
+    let (_invitation_id, token) =
+        issue_token(&service, &mut mail, &admin.id, "invitee@example.test", None).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO pending_registrations(id, username, normalized_username, email, \
+                 normalized_email, password_hash, created_at, expires_at) \
+                 VALUES ('expired-email', 'expired-email', 'expired-email', \
+                 'invitee@example.test', 'invitee@example.test', 'unused', \
+                 datetime('now', '-2 days'), datetime('now', '-1 day'))",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO pending_registrations(id, username, normalized_username, email, \
+                 normalized_email, password_hash, created_at, expires_at) \
+                 VALUES ('expired-username', 'wanted-name', 'wanted-name', \
+                 'expired-username@example.test', 'expired-username@example.test', 'unused', \
+                 datetime('now', '-2 days'), datetime('now', '-1 day'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("expired rows conflicting on address and username are seeded");
+    let member = service
+        .accept(&token, "wanted-name", MEMBER_PASSWORD)
+        .await
+        .expect("expired rows do not block acceptance");
+    assert_eq!(member.username, "wanted-name");
+}
+
+#[tokio::test]
 async fn failed_delivery_compensates_by_removing_the_undelivered_invitation() {
     let (_directory, database) = database().await;
     let admin = bootstrap_admin(&database).await;

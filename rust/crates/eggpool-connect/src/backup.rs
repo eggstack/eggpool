@@ -354,6 +354,39 @@ pub fn read_artifact_snapshot(
     }
 }
 
+/// Read one snapshotted artifact and verify it against its manifest record.
+///
+/// A record that was absent at backup time restores as absence; a present
+/// record must have a recorded hash and byte-exact snapshot. Corrupt or
+/// missing snapshots fail closed so restore never writes unverified bytes.
+pub fn read_verified_artifact_snapshot(
+    backup_dir: &Path,
+    record: &ArtifactRecord,
+) -> Result<Option<Vec<u8>>, ConnectError> {
+    if !record.existed {
+        return Ok(None);
+    }
+    let expected = record
+        .sha256
+        .as_deref()
+        .ok_or_else(|| ConnectError::Backup {
+            detail: format!("backup artifact {} has no recorded hash", record.name),
+        })?;
+    let bytes =
+        read_artifact_snapshot(backup_dir, &record.name)?.ok_or_else(|| ConnectError::Backup {
+            detail: format!("backup artifact {} is missing", record.name),
+        })?;
+    if sha256_hex(&bytes) != expected {
+        return Err(ConnectError::Backup {
+            detail: format!(
+                "backup artifact {} hash mismatch; refusing to restore",
+                record.name
+            ),
+        });
+    }
+    Ok(Some(bytes))
+}
+
 fn safe_artifact_name(name: &str) -> Result<String, ConnectError> {
     if name.is_empty() || name.len() > 128 {
         return Err(ConnectError::Backup {

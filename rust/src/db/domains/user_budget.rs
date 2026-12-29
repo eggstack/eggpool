@@ -26,7 +26,7 @@ const PERSIST_INSTANCE_PERIOD: &str =
                      period_end = excluded.period_end
                  WHERE excluded.period_start > instance_budget_periods.period_start";
 const NEXT_WEEK_BOUNDARY: &str =
-    "SELECT datetime(?1, '+' || ((((unixepoch(?2) - unixepoch(?1)) / ?3) + 1) * ?3) || ' seconds')";
+    "SELECT datetime(?1, '+' || (((unixepoch(?2) - unixepoch(?1)) / ?3) * ?3) || ' seconds')";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserBudgetOperation {

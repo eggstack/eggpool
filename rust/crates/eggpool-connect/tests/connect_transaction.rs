@@ -701,3 +701,177 @@ fn backup_listing_never_prints_contents_or_secrets() {
     assert!(rendered.contains(&record.id));
     assert!(!rendered.contains(API_KEY));
 }
+
+#[tokio::test]
+async fn restore_round_trips_the_generated_codex_catalog_with_pre_restore_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("state");
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "# keep\n").expect("write");
+    let connection = connection(vec![ClientTarget::Codex]);
+    let remote = remote("https://pool.example/v1");
+    let detection = codex_detection(&config);
+    let runner = fake_runner();
+    let fetcher = FakeProfileFetcher::ok(remote.clone());
+
+    let outcome = eggpool_connect::install::install(
+        &runner,
+        &fetcher,
+        &connection,
+        Some(remote),
+        &detection,
+        &state,
+        API_KEY,
+        false,
+        false,
+        FailureInjector::default(),
+    )
+    .await
+    .expect("install");
+    let backup_id = outcome.backup_id.expect("install backup");
+    let catalog = eggpool_connect::paths::helper_codex_catalog_path_for(&state);
+    assert!(catalog.exists(), "install writes the generated catalog");
+    let installed_config = std::fs::read(&config).expect("read installed config");
+    let drifted_config = {
+        let mut bytes = installed_config.clone();
+        bytes.extend_from_slice(b"# drift\n");
+        bytes
+    };
+    std::fs::write(&config, &drifted_config).expect("drift config");
+    std::fs::write(&catalog, b"{\"drifted\":true}\n").expect("drift catalog");
+
+    let pre = restore_backup(&state, &backup_id, "").expect("restore install backup");
+    assert_eq!(
+        std::fs::read(&config).expect("read restored config"),
+        b"# keep\n",
+        "config returns to its pre-install bytes"
+    );
+    assert!(
+        !catalog.exists(),
+        "the install backup recorded the catalog absent"
+    );
+    assert!(
+        pre.manifest
+            .generated_artifacts
+            .iter()
+            .any(|artifact| artifact.name == "codex-catalog.json"
+                && artifact.existed
+                && artifact.sha256.is_some()),
+        "the pre-restore backup captures the drifted catalog"
+    );
+
+    restore_backup(&state, &pre.id, "").expect("restore pre-restore backup");
+    assert_eq!(
+        std::fs::read(&config).expect("read drifted config"),
+        drifted_config,
+        "restoring the pre-restore backup is reversible"
+    );
+    assert_eq!(
+        std::fs::read(&catalog).expect("read restored catalog"),
+        b"{\"drifted\":true}\n",
+        "the drifted catalog is restored byte-exactly"
+    );
+}
+
+#[test]
+fn restore_rejects_a_corrupted_generated_catalog_snapshot_before_mutating() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("state");
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "model_provider = \"old\"\n").expect("write");
+    let catalog = eggpool_connect::paths::helper_codex_catalog_path_for(&state);
+    std::fs::create_dir_all(catalog.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&catalog, b"{\"old\":true}\n").expect("write catalog");
+    let record = eggpool_connect::backup::create_backup(eggpool_connect::backup::BackupInput {
+        state_root: &state,
+        target: ClientTarget::Codex,
+        config_path: &config,
+        profile_fingerprint: &"c".repeat(64),
+        client_version: None,
+        schema_variant: "codex-toml",
+        artifacts: &[("codex-catalog.json".to_owned(), catalog.clone())],
+        previous_values: Default::default(),
+    })
+    .expect("backup");
+    std::fs::write(&config, "model_provider = \"new\"\n").expect("rewrite config");
+    std::fs::write(&catalog, b"{\"new\":true}\n").expect("rewrite catalog");
+    std::fs::write(
+        record
+            .dir
+            .join("generated-artifacts")
+            .join("codex-catalog.json"),
+        b"{\"corrupt\":true}\n",
+    )
+    .expect("corrupt snapshot");
+
+    let error = restore_backup(&state, &record.id, "").expect_err("corrupt snapshot is refused");
+    let rendered = error.to_string();
+    assert!(rendered.contains("hash mismatch"), "{rendered}");
+    assert_eq!(
+        std::fs::read(&config).expect("read config"),
+        b"model_provider = \"new\"\n",
+        "config is untouched when the artifact snapshot is corrupt"
+    );
+    assert_eq!(
+        std::fs::read(&catalog).expect("read catalog"),
+        b"{\"new\":true}\n",
+        "catalog is untouched when the artifact snapshot is corrupt"
+    );
+}
+
+#[tokio::test]
+async fn remove_deletes_the_generated_codex_catalog_and_backup_restores_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("state");
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "# keep\n").expect("write");
+    let connection = connection(vec![ClientTarget::Codex]);
+    let remote = remote("https://pool.example/v1");
+    let detection = codex_detection(&config);
+    let runner = fake_runner();
+    let fetcher = FakeProfileFetcher::ok(remote.clone());
+    eggpool_connect::install::install(
+        &runner,
+        &fetcher,
+        &connection,
+        Some(remote),
+        &detection,
+        &state,
+        API_KEY,
+        false,
+        false,
+        FailureInjector::default(),
+    )
+    .await
+    .expect("install");
+    let catalog = eggpool_connect::paths::helper_codex_catalog_path_for(&state);
+    let installed_config = std::fs::read(&config).expect("read installed config");
+    let installed_catalog = std::fs::read(&catalog).expect("read installed catalog");
+
+    let record = eggpool_connect::install::remove_owned(&detection, &state, false).expect("remove");
+    let removed = std::fs::read_to_string(&config).expect("read removed config");
+    assert!(removed.contains("# keep"));
+    assert!(!removed.contains("[model_providers.eggpool]"));
+    assert!(
+        !catalog.exists(),
+        "remove deletes the helper-owned generated catalog"
+    );
+    let artifact = record
+        .manifest
+        .generated_artifacts
+        .iter()
+        .find(|artifact| artifact.name == "codex-catalog.json")
+        .expect("the remove backup records the catalog");
+    assert!(artifact.existed);
+    assert!(artifact.sha256.is_some());
+
+    restore_backup(&state, &record.id, "").expect("restore the remove backup");
+    assert_eq!(
+        std::fs::read(&config).expect("read restored config"),
+        installed_config
+    );
+    assert_eq!(
+        std::fs::read(&catalog).expect("read restored catalog"),
+        installed_catalog
+    );
+}

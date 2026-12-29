@@ -49,7 +49,7 @@ pub(crate) const HOT_STATEMENTS: &[&str] = &[
     "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),\n                        coalesce(sum(cost_microdollars), 0)\n                 FROM user_budget_usage WHERE user_id = ?1 AND model_id = ?2\n                   AND \"window\" = ?3 AND window_start = ?4",
     "SELECT coalesce(sum(request_count), 0), coalesce(sum(token_count), 0),\n                        coalesce(sum(cost_microdollars), 0)\n                 FROM user_budget_usage WHERE user_id = ?1 AND \"window\" = ?2 AND window_start = ?3",
     "SELECT completed_at FROM request_attempts WHERE id = ?1",
-    "SELECT datetime(?1, '+' || ((((unixepoch(?2) - unixepoch(?1)) / ?3) + 1) * ?3) || ' seconds')",
+    "SELECT datetime(?1, '+' || (((unixepoch(?2) - unixepoch(?1)) / ?3) * ?3) || ' seconds')",
     "SELECT id, account_id, model_id, provider_id, protocol, streamed, status,\nuser_id, credential_id, auth_epoch, principal_kind, request_kind, parent_proxy_request_id\nFROM requests WHERE proxy_request_id = ?1",
     "SELECT model_id, day_start, month_start, held_tokens,\n                    held_microdollars, status, five_hour_start, week_start\n             FROM instance_budget_reservations WHERE request_id = ?1",
     "SELECT model_id, policy_version, day_start, month_start,\n                    five_hour_start, week_start\n             FROM instance_budget_reservations WHERE request_id = ?1 AND status = 'active'",

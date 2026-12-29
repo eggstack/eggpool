@@ -697,6 +697,208 @@ async fn resend_obeys_cooldown_invalidates_old_links_and_suppresses_address_enum
 }
 
 #[tokio::test]
+async fn resend_extends_the_pending_registration_to_match_the_new_link_lifetime() {
+    let (_directory, database) = database().await;
+    let (mailer, mut mail) = recording_mailer();
+    let service = registration_service(&database, Some(mailer), true);
+    let old_token = register_pending(
+        &service,
+        &mut mail,
+        "resend-expiry-member",
+        "resend-expiry@example.test",
+    )
+    .await;
+    let old_selector = old_token[..16].to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE pending_registrations SET expires_at = datetime('now', '+5 minutes') \
+                 WHERE normalized_email = 'resend-expiry@example.test'",
+                [],
+            )?;
+            connection.execute(
+                "UPDATE email_tokens SET created_at = datetime('now', '-61 seconds') \
+                 WHERE selector = ?1",
+                [old_selector],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the pending lifetime is nearly spent and the cooldown has passed");
+
+    service
+        .resend("resend-expiry@example.test")
+        .await
+        .expect("resend after the cooldown is accepted");
+    let new_token = token_from_message(&next_mail(&mut mail).await);
+    let new_selector = new_token[..16].to_owned();
+    let (pending_expiry, token_expiry): (String, String) = database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT p.expires_at, t.expires_at FROM pending_registrations p \
+                 JOIN email_tokens t ON t.pending_registration_id = p.id \
+                 WHERE p.normalized_email = 'resend-expiry@example.test' \
+                   AND t.selector = ?1 AND t.purpose = 'verify'",
+                [new_selector],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .expect("the resend rows are readable");
+    assert_eq!(
+        pending_expiry, token_expiry,
+        "the pending registration and its refreshed link share one expiry"
+    );
+    let remaining_hours: f64 = database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT (julianday(?1) - julianday('now')) * 24.0",
+                [&pending_expiry],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("the refreshed expiry is measurable");
+    assert!(
+        remaining_hours > 23.0,
+        "resend must extend the pending lifetime, {remaining_hours} hours remain"
+    );
+    let member = service
+        .verify(&new_token)
+        .await
+        .expect("the replacement link verifies");
+    assert_eq!(member.username, "resend-expiry-member");
+}
+
+#[tokio::test]
+async fn expired_unconsumed_registration_frees_its_username_and_email_without_retention() {
+    let (_directory, database) = database().await;
+    let (mailer, mut mail) = recording_mailer();
+    let service = registration_service(&database, Some(mailer), true);
+    let _first = register_pending(
+        &service,
+        &mut mail,
+        "reused-username",
+        "reused-username-old@example.test",
+    )
+    .await;
+    let _second = register_pending(
+        &service,
+        &mut mail,
+        "old-address",
+        "reused-address@example.test",
+    )
+    .await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE pending_registrations SET expires_at = datetime('now', '-1 hour') \
+                 WHERE normalized_email IN (\
+                     'reused-username-old@example.test', 'reused-address@example.test')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the abandoned registrations expire");
+
+    // Same username, new address: the expired row must not keep the name.
+    let username_token = register_pending(
+        &service,
+        &mut mail,
+        "reused-username",
+        "reused-username-new@example.test",
+    )
+    .await;
+    // Same address, new username: the expired row must not keep the address.
+    let address_token = register_pending(
+        &service,
+        &mut mail,
+        "new-address",
+        "reused-address@example.test",
+    )
+    .await;
+    assert_eq!(
+        scalar_i64(
+            &database,
+            "SELECT COUNT(*) FROM pending_registrations WHERE consumed_at IS NULL"
+        )
+        .await,
+        2,
+        "the expired rows are removed when their conflicts are claimed"
+    );
+    let username_member = service
+        .verify(&username_token)
+        .await
+        .expect("the reused username verifies");
+    assert_eq!(username_member.username, "reused-username");
+    let address_member = service
+        .verify(&address_token)
+        .await
+        .expect("the reused address verifies");
+    assert_eq!(address_member.username, "new-address");
+    assert_eq!(user_count(&database, "reused-username").await, 1);
+    assert_eq!(user_count(&database, "new-address").await, 1);
+}
+
+#[tokio::test]
+async fn recovery_token_survives_a_temporarily_disabled_account() {
+    let (_directory, database) = database().await;
+    let (mailer, mut mail) = recording_mailer();
+    let service = registration_service(&database, Some(mailer), false);
+    let member = match service
+        .register(
+            "recovery-disabled",
+            "recovery-disabled@example.test",
+            REGISTRATION_PASSWORD,
+        )
+        .await
+        .expect("the member registers")
+    {
+        RegisterOutcome::Created(user) => user,
+        RegisterOutcome::Pending => panic!("verification is disabled for this service"),
+    };
+    service
+        .recover("recovery-disabled@example.test")
+        .await
+        .expect("recovery request is accepted");
+    let token = token_from_message(&next_mail(&mut mail).await);
+    let user_id = member.id.clone();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE users SET state = 'disabled' WHERE id = ?1",
+                [&user_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the member is temporarily disabled");
+    let refused = service.complete_recovery(&token, RECOVERY_PASSWORD).await;
+    assert!(matches!(refused, Err(RegistrationError::TokenInvalid)));
+    assert!(
+        !token_is_consumed(&database, &token).await,
+        "a refused recovery must not spend the link"
+    );
+    let user_id = member.id.clone();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE users SET state = 'active' WHERE id = ?1",
+                [&user_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the member is enabled again");
+    service
+        .complete_recovery(&token, RECOVERY_PASSWORD)
+        .await
+        .expect("the preserved recovery link still works");
+    assert!(token_is_consumed(&database, &token).await);
+}
+
+#[tokio::test]
 async fn recovery_revokes_sessions_and_credentials_bumps_epoch_and_stays_owner_bound() {
     let (_directory, database) = database().await;
     let admin = bootstrap_admin(&database).await;

@@ -23,6 +23,9 @@ use crate::process::ProcessRunner;
 use crate::transaction::{Phase, Transaction};
 use crate::verify::{validate_local, validate_native};
 
+/// Helper-relative artifact name for the generated Codex catalog.
+const CODEX_CATALOG_ARTIFACT: &str = "codex-catalog.json";
+
 /// Failure injection for deterministic rollback tests (never used in
 /// production paths).
 #[derive(Debug, Clone, Copy, Default)]
@@ -563,7 +566,7 @@ where
     );
     let mut artifacts: Vec<(String, PathBuf)> = Vec::new();
     if let Some(catalog_path) = &planned.catalog_path {
-        artifacts.push(("codex-catalog.json".to_owned(), catalog_path.clone()));
+        artifacts.push((CODEX_CATALOG_ARTIFACT.to_owned(), catalog_path.clone()));
     }
     let record = create_backup(BackupInput {
         state_root,
@@ -754,9 +757,17 @@ async fn rollback(
         });
     }
     if let (Some(catalog_path), Some(_)) = (&planned.catalog_path, &planned.proposed_catalog) {
-        // Restore the pre-write catalog bytes (or absent).
-        let pre_catalog = crate::backup::read_artifact_snapshot(backup_dir, "codex-catalog.json")
-            .map_err(|error| ConnectError::Rollback {
+        // Restore the pre-write catalog bytes (or absent), verifying the
+        // recorded hash when the manifest carries an artifact record.
+        let pre_catalog = match manifest
+            .generated_artifacts
+            .iter()
+            .find(|record| record.name.as_str() == CODEX_CATALOG_ARTIFACT)
+        {
+            Some(record) => crate::backup::read_verified_artifact_snapshot(backup_dir, record),
+            None => crate::backup::read_artifact_snapshot(backup_dir, CODEX_CATALOG_ARTIFACT),
+        }
+        .map_err(|error| ConnectError::Rollback {
             backup_id: manifest.backup_id.clone(),
             backup_path: backup_dir.display().to_string(),
             detail: format!("{original}; cannot read catalog snapshot: {error}"),
@@ -813,11 +824,9 @@ pub fn restore_backup(
 ) -> Result<BackupRecord, ConnectError> {
     let (manifest, dir) = load_backup(state_root, backup_id)?;
     // Pre-restore backup makes restore itself reversible.
-    let current_text =
-        read_existing(&manifest.config_path).map_err(|error| ConnectError::Backup {
-            detail: error.to_string(),
-        })?;
-    let _ = current_text;
+    let _ = read_existing(&manifest.config_path).map_err(|error| ConnectError::Backup {
+        detail: error.to_string(),
+    })?;
     let target = if manifest.target == "codex" {
         ClientTarget::Codex
     } else {
@@ -832,7 +841,7 @@ pub fn restore_backup(
     };
     let mut pre_artifacts: Vec<(String, PathBuf)> = Vec::new();
     if let Some(path) = &catalog_path {
-        pre_artifacts.push(("codex-catalog.json".to_owned(), path.clone()));
+        pre_artifacts.push((CODEX_CATALOG_ARTIFACT.to_owned(), path.clone()));
     }
     let pre = create_backup(BackupInput {
         state_root,
@@ -845,6 +854,21 @@ pub fn restore_backup(
         previous_values: BTreeMap::new(),
     })?;
     let snapshot = read_snapshot(&dir, &manifest)?;
+    // Resolve the selected backup's generated catalog before writing: a
+    // corrupt or missing artifact snapshot must fail before the config changes.
+    let catalog_restore = match (
+        &catalog_path,
+        manifest
+            .generated_artifacts
+            .iter()
+            .find(|record| record.name.as_str() == CODEX_CATALOG_ARTIFACT),
+    ) {
+        (Some(path), Some(record)) => Some((
+            path.clone(),
+            crate::backup::read_verified_artifact_snapshot(&dir, record)?,
+        )),
+        _ => None,
+    };
     atomic_restore(&manifest.config_path, snapshot.as_deref()).map_err(|error| {
         ConnectError::Mutation {
             detail: format!(
@@ -853,6 +877,14 @@ pub fn restore_backup(
             ),
         }
     })?;
+    if let Some((path, bytes)) = &catalog_restore {
+        atomic_restore(path, bytes.as_deref()).map_err(|error| ConnectError::Mutation {
+            detail: format!(
+                "catalog restore failed; pre-restore backup {} retained: {error}",
+                pre.id
+            ),
+        })?;
+    }
     // Validate restored bytes/hash.
     let restored =
         read_existing(&manifest.config_path).map_err(|error| ConnectError::Mutation {
@@ -867,6 +899,22 @@ pub fn restore_backup(
                 pre.id
             ),
         });
+    }
+    if let Some((path, expected)) = &catalog_restore {
+        let restored_catalog = read_existing(path).map_err(|error| ConnectError::Mutation {
+            detail: format!(
+                "cannot verify restored catalog: {error}; pre-restore backup {} retained",
+                pre.id
+            ),
+        })?;
+        if restored_catalog.as_deref() != expected.as_deref() {
+            return Err(ConnectError::Mutation {
+                detail: format!(
+                    "restored catalog does not match backup {backup_id}; pre-restore backup {} retained",
+                    pre.id
+                ),
+            });
+        }
     }
     // Best-effort parse validation when the file exists.
     if let Some(bytes) = &restored {
@@ -1019,7 +1067,17 @@ pub fn remove_owned(
         }
     };
 
-    // Backup before removal, then atomic replace.
+    // Backup before removal, then atomic replace. The generated Codex catalog
+    // is a helper-owned artifact, so snapshot it with the config and remove it
+    // alongside the owned fields.
+    let catalog_path = match detection.target {
+        ClientTarget::Codex => Some(helper_codex_catalog_path_for(state_root)),
+        ClientTarget::Opencode => None,
+    };
+    let mut artifacts: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(path) = &catalog_path {
+        artifacts.push((CODEX_CATALOG_ARTIFACT.to_owned(), path.clone()));
+    }
     let record = create_backup(BackupInput {
         state_root,
         target: detection.target,
@@ -1031,7 +1089,7 @@ pub fn remove_owned(
             eggpool_client_config::ClientSchemaVariant::OpencodeV1 => "opencode-v1",
             eggpool_client_config::ClientSchemaVariant::OpencodeV2 => "opencode-v2",
         },
-        artifacts: &[],
+        artifacts: &artifacts,
         previous_values: BTreeMap::new(),
     })?;
     atomic_write(&detection.config_path, removed_text.as_bytes()).map_err(|error| {
@@ -1039,6 +1097,31 @@ pub fn remove_owned(
             detail: format!("remove failed after backup {}: {error}", record.id),
         }
     })?;
+    if let Some(path) = &catalog_path
+        && let Err(error) = atomic_restore(path, None)
+    {
+        let config_rollback = atomic_restore(&detection.config_path, existing.as_deref());
+        let catalog_rollback = match record
+            .manifest
+            .generated_artifacts
+            .iter()
+            .find(|artifact| artifact.name.as_str() == CODEX_CATALOG_ARTIFACT)
+        {
+            Some(artifact) => crate::backup::read_verified_artifact_snapshot(&record.dir, artifact)
+                .and_then(|snapshot| atomic_restore(path, snapshot.as_deref())),
+            None => Ok(()),
+        };
+        let rollback = match (config_rollback, catalog_rollback) {
+            (Ok(()), Ok(())) => format!("rolled back to backup {}", record.id),
+            _ => format!("rollback incomplete; backup {} retained", record.id),
+        };
+        return Err(ConnectError::Mutation {
+            detail: format!(
+                "remove failed after backup {}: {error}; {rollback}",
+                record.id
+            ),
+        });
+    }
     Ok(record)
 }
 

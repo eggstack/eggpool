@@ -2273,9 +2273,10 @@ async fn weekly_period_advances_on_the_stored_phase() {
         reservation_anchors(&fixture.database, first.identity.db_request_id).await;
     assert_eq!(five_hour, None, "a weekly rule claims no five-hour period");
     let opened = opened.expect("weekly start");
-    // Eight days in, the second week has elapsed, so the next period is the
-    // third week of the same phase: exactly fourteen days after the first
-    // start, never "now plus seven" which would drift the reset instant.
+    // Eight days in, the first week has elapsed and the second week is one
+    // day underway, so the next period is the second week of the same phase:
+    // exactly seven days after the first start, never "now plus seven" which
+    // would drift the reset instant.
     let aged_start =
         sql_timestamp(&fixture.database, "SELECT datetime('now', '-8 days')", None).await;
     let aged_end = sql_timestamp(&fixture.database, "SELECT datetime('now', '-1 day')", None).await;
@@ -2288,7 +2289,7 @@ async fn weekly_period_advances_on_the_stored_phase() {
     .await;
     let expected = sql_timestamp(
         &fixture.database,
-        "SELECT datetime(?1, '+14 days')",
+        "SELECT datetime(?1, '+7 days')",
         Some(&aged_start),
     )
     .await;
@@ -2313,6 +2314,12 @@ async fn weekly_period_advances_on_the_stored_phase() {
         .await
         .expect("the advanced week is persisted");
     assert_eq!(period.0, expected);
+    let now = sql_timestamp(&fixture.database, "SELECT datetime('now')", None).await;
+    assert!(
+        period.0 <= now,
+        "the rolled week starts in its active phase, got {} for {now}",
+        period.0
+    );
     assert_ne!(period.0, opened);
     fixture.database.close().await.unwrap();
 }
@@ -2598,7 +2605,7 @@ async fn weekly_period_skips_a_long_idle_gap() {
     let opened = publish_week(&fixture, "budget-idle-1").await;
     assert!(!opened.is_empty());
     // Twenty-two days idle is more than three whole weeks, so the next period
-    // is the fourth week of the same phase: exactly twenty-eight days after the
+    // is the fourth week of the same phase: exactly twenty-one days after the
     // stored start, never "now plus seven".
     let aged_start = sql_timestamp(
         &fixture.database,
@@ -2621,7 +2628,7 @@ async fn weekly_period_skips_a_long_idle_gap() {
     .await;
     let expected = sql_timestamp(
         &fixture.database,
-        "SELECT datetime(?1, '+28 days')",
+        "SELECT datetime(?1, '+21 days')",
         Some(&aged_start),
     )
     .await;
@@ -2629,6 +2636,11 @@ async fn weekly_period_skips_a_long_idle_gap() {
     assert_eq!(
         advanced, expected,
         "a long idle gap still lands on the stored phase"
+    );
+    let now = sql_timestamp(&fixture.database, "SELECT datetime('now')", None).await;
+    assert!(
+        advanced <= now,
+        "the rolled week starts in its active phase, got {advanced} for {now}"
     );
     assert_eq!(period_row_count(&fixture.database).await, 1);
     fixture.database.close().await.unwrap();
