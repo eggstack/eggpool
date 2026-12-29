@@ -133,12 +133,25 @@ pub const CLOSED_TAGS: [&str; 24] = [
 
 /// Parse the subset into its blocks.
 pub fn parse(source: &str) -> Vec<Block> {
+    parse_nested(source, 0)
+}
+
+/// Parse the subset at the given block-quotation depth.
+fn parse_nested(source: &str, quote_depth: usize) -> Vec<Block> {
     let mut parser = Parser {
         lines: source.lines().collect(),
         index: 0,
+        quote_depth,
     };
     parser.blocks()
 }
+
+/// The deepest block quotation the parser will nest.
+///
+/// A body is bounded only by its stored size, and one `>` marker opens one
+/// level, so an unbounded parser would recurse once per marker on a line of
+/// them. Past this ceiling the remaining markers stay escaped text.
+const MAX_QUOTE_DEPTH: usize = 16;
 
 /// Render parsed blocks as HTML.
 pub fn render(blocks: &[Block]) -> String {
@@ -324,6 +337,8 @@ struct Parser<'a> {
     lines: Vec<&'a str>,
     /// The line the parser is on.
     index: usize,
+    /// How many block quotations already wrap these lines.
+    quote_depth: usize,
 }
 
 impl Parser<'_> {
@@ -349,7 +364,7 @@ impl Parser<'_> {
                 self.index += 1;
                 continue;
             }
-            if trimmed.starts_with('>') {
+            if trimmed.starts_with('>') && self.quote_depth < MAX_QUOTE_DEPTH {
                 blocks.push(self.quote());
                 continue;
             }
@@ -412,6 +427,9 @@ impl Parser<'_> {
     }
 
     /// A block quotation.
+    ///
+    /// One marker opens one level. The nested parse carries the depth, so a
+    /// line of markers stops nesting at the ceiling and the rest stay text.
     fn quote(&mut self) -> Block {
         let mut inner: Vec<String> = Vec::new();
         while self.index < self.lines.len() {
@@ -423,7 +441,7 @@ impl Parser<'_> {
             inner.push(content.to_string());
             self.index += 1;
         }
-        Block::Quote(parse(&inner.join("\n")))
+        Block::Quote(parse_nested(&inner.join("\n"), self.quote_depth + 1))
     }
 
     /// A flat list.
@@ -1259,6 +1277,35 @@ mod tests {
             html,
             "<blockquote class=\"site-quote\"><p>quoted</p></blockquote>"
         );
+    }
+
+    #[test]
+    fn nested_block_quotes_still_nest() {
+        let html = render_markdown("> > nested");
+        assert_eq!(
+            html,
+            "<blockquote class=\"site-quote\"><blockquote class=\"site-quote\"><p>nested</p></blockquote></blockquote>"
+        );
+    }
+
+    #[test]
+    fn block_quote_nesting_is_bounded_and_the_excess_is_text() {
+        let html = render_markdown(&">".repeat(MAX_QUOTE_DEPTH + 5));
+        assert_eq!(html.matches("<blockquote").count(), MAX_QUOTE_DEPTH);
+        assert_eq!(html.matches("</blockquote>").count(), MAX_QUOTE_DEPTH);
+        assert!(
+            html.contains(&format!("<p>{}</p>", "&gt;".repeat(5))),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_body_of_block_quote_markers_renders_with_bounded_nesting() {
+        let source = ">".repeat(crate::public_site_content::MARKDOWN_PAGE_BODY_MAX);
+        let html = render_markdown_body(&source);
+        assert_eq!(html.matches("<blockquote").count(), MAX_QUOTE_DEPTH);
+        let remaining = crate::public_site_content::MARKDOWN_PAGE_BODY_MAX - MAX_QUOTE_DEPTH;
+        assert_eq!(html.matches("&gt;").count(), remaining);
     }
 
     #[test]
