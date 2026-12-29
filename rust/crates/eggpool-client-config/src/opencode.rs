@@ -343,7 +343,7 @@ pub fn select_opencode_variant(
     existing: &str,
     version_raw: Option<&str>,
 ) -> Result<ClientSchemaVariant, ClientConfigError> {
-    if existing.trim().is_empty() {
+    if jsonc::is_trivia_only(existing).map_err(ClientConfigError::from)? {
         return Ok(default_variant_for_version(version_raw));
     }
     let value = jsonc::parse_value(existing).map_err(|error| ClientConfigError::UnsafeRewrite {
@@ -438,23 +438,23 @@ pub fn apply_opencode_document(
     variant: ClientSchemaVariant,
     expected: &Value,
 ) -> Result<OpencodeMutation, ClientConfigError> {
-    if existing.trim().is_empty() {
-        if crate::text::has_jsonc_comments(existing) {
-            let mut preserved = existing.to_owned();
-            if !preserved.ends_with('\n') {
-                preserved.push('\n');
-            }
-            let full = full_document_for(variant, expected)?;
-            preserved.push_str(&full);
-            jsonc::parse_value(&preserved).map_err(ClientConfigError::from)?;
+    if jsonc::is_trivia_only(existing).map_err(ClientConfigError::from)? {
+        if existing.trim().is_empty() {
             return Ok(OpencodeMutation {
-                text: preserved,
+                text: full_document_for(variant, expected)?,
                 previous_raw: None,
                 variant,
             });
         }
+        let mut preserved = existing.to_owned();
+        if !preserved.ends_with('\n') {
+            preserved.push('\n');
+        }
+        let full = full_document_for(variant, expected)?;
+        preserved.push_str(&full);
+        jsonc::parse_value(&preserved).map_err(ClientConfigError::from)?;
         return Ok(OpencodeMutation {
-            text: full_document_for(variant, expected)?,
+            text: preserved,
             previous_raw: None,
             variant,
         });
@@ -825,7 +825,7 @@ pub fn capture_owned_raw(
     existing: &str,
     variant: ClientSchemaVariant,
 ) -> Result<Option<(String, String)>, ClientConfigError> {
-    if existing.trim().is_empty() {
+    if jsonc::is_trivia_only(existing).map_err(ClientConfigError::from)? {
         return Ok(None);
     }
     let doc = Doc::parse(existing).map_err(ClientConfigError::from)?;
@@ -1150,5 +1150,52 @@ mod tests {
         )
         .expect_err("must fail");
         assert!(error.to_string().contains("line"));
+    }
+
+    #[test]
+    fn comment_only_configs_fall_back_and_preserve_trivia() {
+        assert_eq!(
+            select_opencode_variant("// my config\n", None).expect("comment only"),
+            ClientSchemaVariant::OpencodeV1
+        );
+        assert_eq!(
+            select_opencode_variant("/* header */\n", Some("2.4.0")).expect("comment only v2"),
+            ClientSchemaVariant::OpencodeV2
+        );
+        let expected = expected_opencode_provider_v1("https://pool.example/v1", &projections())
+            .expect("expected v1");
+        let mutation =
+            apply_opencode_document("// my config\n", ClientSchemaVariant::OpencodeV1, &expected)
+                .expect("apply comment only");
+        assert!(mutation.text.starts_with("// my config\n"));
+        let value: Value = jsonc::parse_value(&mutation.text).expect("parses");
+        assert_eq!(
+            value
+                .get("provider")
+                .and_then(|provider| provider.get("eggpool")),
+            Some(&expected)
+        );
+        assert!(
+            capture_owned_raw("// my config\n", ClientSchemaVariant::OpencodeV1)
+                .expect("capture")
+                .is_none()
+        );
+
+        let expected_v2 = expected_opencode_provider_v2("https://pool.example/v1", &projections())
+            .expect("expected v2");
+        let mutation_v2 = apply_opencode_document(
+            "/* header */",
+            ClientSchemaVariant::OpencodeV2,
+            &expected_v2,
+        )
+        .expect("apply v2 comment only");
+        assert!(mutation_v2.text.starts_with("/* header */\n"));
+        let value_v2: Value = jsonc::parse_value(&mutation_v2.text).expect("parses v2");
+        assert_eq!(
+            value_v2
+                .get("providers")
+                .and_then(|providers| providers.get("eggpool")),
+            Some(&expected_v2)
+        );
     }
 }

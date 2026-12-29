@@ -674,10 +674,7 @@ async fn probe_endpoint(host: &str, port: u16, path: &str) -> HealthProbe {
     }
     #[cfg(unix)]
     {
-        let host = match host {
-            "0.0.0.0" | "::" => "127.0.0.1",
-            value => value,
-        };
+        let host = normalized_probe_host(host);
         let addresses = match host.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
             Err(_) => match tokio::net::lookup_host((host, port)).await {
@@ -696,6 +693,24 @@ async fn probe_endpoint(host: &str, port: u16, path: &str) -> HealthProbe {
             }
             _ => HealthProbe::Unreachable,
         }
+    }
+}
+
+/// Normalize a configured listener host for probing.
+///
+/// Bracketed IPv6 literals are stripped (they are URL syntax, not hostname
+/// syntax), wildcard binds probe their matching loopback address, and
+/// hostnames pass through for resolver lookup.
+fn normalized_probe_host(host: &str) -> &str {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match unbracketed {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        value => value,
     }
 }
 
@@ -790,5 +805,45 @@ fn safe_pid_file(path: &Path) -> bool {
     {
         let _ = path;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalized_probe_host;
+
+    #[test]
+    fn probe_host_normalization_unwraps_ipv6_and_maps_wildcards() {
+        assert_eq!(normalized_probe_host("[::1]"), "::1");
+        assert_eq!(normalized_probe_host("[::]"), "::1");
+        assert_eq!(normalized_probe_host("::1"), "::1");
+        assert_eq!(normalized_probe_host("::"), "::1");
+        assert_eq!(normalized_probe_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(normalized_probe_host("pool.example"), "pool.example");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_health_reaches_bracketed_ipv6_loopback() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let Ok(address) = listener.local_addr() else {
+            return;
+        };
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut request = [0_u8; 512];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let host = format!("[{}]", address.ip());
+        let probe = super::probe_health(&host, address.port()).await;
+        let _ = server.await;
+        assert_eq!(probe, super::HealthProbe::Healthy);
     }
 }

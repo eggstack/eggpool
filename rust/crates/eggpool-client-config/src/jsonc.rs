@@ -319,6 +319,16 @@ pub fn parse_value(text: &str) -> Result<Value, JsoncError> {
     })
 }
 
+/// True when `text` contains only whitespace and JSONC comments.
+///
+/// A comment-only document has no value tokens, so callers that treat an
+/// empty config as "no configured shape" can preserve its trivia instead of
+/// handing it to `parse_value`, which requires a JSON value. Unterminated
+/// comments still return a bounded `JsoncError` so callers fail closed.
+pub fn is_trivia_only(text: &str) -> Result<bool, JsoncError> {
+    Ok(tokenize(text)?.iter().all(|token| token.is_comment()))
+}
+
 impl JsoncError {
     fn with_serde_location(mut self, line: usize, column: usize) -> Self {
         self.line = line.max(1);
@@ -751,5 +761,15 @@ mod tests {
     fn unterminated_comment_fails_closed() {
         let text = "{\"a\": 1} /* never ends";
         assert!(tokenize(text).is_err());
+    }
+
+    #[test]
+    fn trivia_only_detection_distinguishes_comments_and_values() {
+        assert!(is_trivia_only("").expect("empty"));
+        assert!(is_trivia_only(" \n\t").expect("whitespace"));
+        assert!(is_trivia_only("// header\n/* block */\n").expect("comments"));
+        assert!(!is_trivia_only("{\"provider\": {}}").expect("object"));
+        assert!(!is_trivia_only("null").expect("scalar"));
+        assert!(is_trivia_only("{ /* never ends").is_err());
     }
 }

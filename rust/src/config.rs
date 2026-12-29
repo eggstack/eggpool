@@ -2269,6 +2269,24 @@ pub fn is_loopback_host(host: &str) -> bool {
     is_dotted_quad_first_octet(&lower, 127)
 }
 
+/// Render a configured host for use as an HTTP URL authority host.
+///
+/// IPv6 literals are bracketed exactly once; an already bracketed host is
+/// normalized to one bracket pair. IPv4 addresses and hostnames are returned
+/// unchanged. Surrounding whitespace is trimmed.
+pub fn http_authority_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.contains(':') {
+        format!("[{unbracketed}]")
+    } else {
+        unbracketed.to_owned()
+    }
+}
+
 /// Whether `host` is exactly four decimal octets whose first octet is
 /// `expected`. Anything else (a hostname, a different label count, a
 /// non-numeric or out-of-range octet) is not a dotted quad.
@@ -4223,6 +4241,17 @@ mod tests {
             invalid.admission_fairness.max_tracked_principals = limit;
             assert!(invalid.validate().is_err());
         }
+    }
+
+    #[test]
+    fn http_authority_host_brackets_ipv6_literals_once() {
+        assert_eq!(http_authority_host("::"), "[::]");
+        assert_eq!(http_authority_host("[::]"), "[::]");
+        assert_eq!(http_authority_host("::1"), "[::1]");
+        assert_eq!(http_authority_host("[::1]"), "[::1]");
+        assert_eq!(http_authority_host(" 2001:db8::1 "), "[2001:db8::1]");
+        assert_eq!(http_authority_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(http_authority_host("pool.example"), "pool.example");
     }
 
     #[test]

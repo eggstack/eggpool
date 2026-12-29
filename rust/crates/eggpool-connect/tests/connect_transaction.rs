@@ -552,6 +552,63 @@ async fn opencode_jsonc_install_preserves_comments_end_to_end() {
 }
 
 #[tokio::test]
+async fn opencode_comment_only_install_preserves_trivia_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("state");
+    let config = dir.path().join("opencode.json");
+    std::fs::write(&config, "// operator header\n").expect("write");
+
+    let connection = connection(vec![ClientTarget::Opencode]);
+    let remote = remote("https://pool.example/v1");
+    let detection = opencode_detection(&config);
+    let runner = fake_runner();
+    let fetcher = FakeProfileFetcher::ok(remote.clone());
+
+    let planned = build_mutation(&remote, &detection, &state).expect("plan");
+    assert!(!planned.no_op);
+    assert!(
+        planned
+            .diff_summary
+            .iter()
+            .any(|line| line.starts_with("create OpenCode eggpool provider")),
+        "comment-only config is treated as a fresh create: {:?}",
+        planned.diff_summary
+    );
+
+    let outcome = eggpool_connect::install::install(
+        &runner,
+        &fetcher,
+        &connection,
+        Some(remote),
+        &detection,
+        &state,
+        API_KEY,
+        false,
+        false,
+        FailureInjector::default(),
+    )
+    .await
+    .expect("install");
+    assert!(!outcome.no_op);
+    let installed = std::fs::read_to_string(&config).expect("read");
+    let body = installed
+        .strip_prefix("// operator header\n")
+        .expect("comment header preserved");
+    assert!(body.contains("\"eggpool\""));
+    serde_json::from_str::<serde_json::Value>(body).expect("generated body is JSON");
+
+    // Comment-only means nothing is owned to remove; remove reports the
+    // documented drift message instead of a JSONC parse error.
+    std::fs::write(&config, "// operator header\n").expect("trivia");
+    let error = eggpool_connect::install::remove_owned(&detection, &state, false)
+        .expect_err("nothing to remove");
+    assert!(
+        error.to_string().contains("nothing to remove"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn opencode_v2_install_and_remove_restore_previous() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state = dir.path().join("state");

@@ -4634,7 +4634,11 @@ fn local_base_url(config: &config::Config) -> String {
         "::" => "::1",
         value => value,
     };
-    format!("http://{host}:{}", config.server.port)
+    format!(
+        "http://{}:{}",
+        config::http_authority_host(host),
+        config.server.port
+    )
 }
 
 fn display_base_url(raw: &str, config: &config::Config) -> String {
@@ -4981,9 +4985,10 @@ mod tests {
     use super::{
         EXIT_VALIDATION, OnboardingKeyAction, PUBLIC_LISTENER_WARNING, apply_onboarding_server_key,
         format_compact_duration, format_duration, inherited_capacity_notice, lifecycle_timeout,
-        listener_bind_scope, listener_summary, mutation_error, onboarding_credential_guidance,
-        retired_configuration_check_line, retired_configuration_notice,
-        should_generate_legacy_server_key, should_warn_public_listener, whole_seconds,
+        listener_bind_scope, listener_summary, local_base_url, mutation_error,
+        onboarding_credential_guidance, retired_configuration_check_line,
+        retired_configuration_notice, should_generate_legacy_server_key,
+        should_warn_public_listener, whole_seconds,
     };
     use crate::{
         deployment::{CapacityPosture, DeploymentProfile, capacity_inherit_value},
@@ -5038,6 +5043,22 @@ mod tests {
             super::model_info_sources_check_line(&config),
             "No inert external model-info sources enabled."
         );
+    }
+
+    #[test]
+    fn local_base_url_brackets_ipv6_hosts_and_maps_wildcards() {
+        let mut config = crate::config::Config::default();
+        config.server.port = 11300;
+        for (host, expected) in [
+            ("0.0.0.0", "http://127.0.0.1:11300"),
+            ("::", "http://[::1]:11300"),
+            ("[::]", "http://[::]:11300"),
+            ("::1", "http://[::1]:11300"),
+            ("[::1]", "http://[::1]:11300"),
+        ] {
+            config.server.host = host.to_owned();
+            assert_eq!(local_base_url(&config), expected, "host={host}");
+        }
     }
 
     #[test]

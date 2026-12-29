@@ -196,7 +196,9 @@ pub fn build_mutation(
             let mut diff_summary = Vec::new();
             if no_op {
                 diff_summary.push("no changes required".to_owned());
-            } else if existing_text.trim().is_empty() {
+            } else if existing_text.trim().is_empty()
+                || eggpool_client_config::jsonc::is_trivia_only(&existing_text).unwrap_or(false)
+            {
                 diff_summary.push(format!(
                     "create OpenCode eggpool provider at {} ({} models, revision {})",
                     config_path.display(),
@@ -244,7 +246,9 @@ pub fn check_drift(
         .as_ref()
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .unwrap_or_default();
-    if existing.trim().is_empty() {
+    if existing.trim().is_empty()
+        || eggpool_client_config::jsonc::is_trivia_only(&existing).unwrap_or(false)
+    {
         return Ok(());
     }
     let revision_only = match planned.target {
@@ -954,7 +958,9 @@ pub fn remove_owned(
         .as_ref()
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .unwrap_or_default();
-    if existing_text.trim().is_empty() {
+    if existing_text.trim().is_empty()
+        || eggpool_client_config::jsonc::is_trivia_only(&existing_text).unwrap_or(false)
+    {
         return Err(ConnectError::Drift {
             detail: "nothing to remove: client config is absent or empty".to_owned(),
         });

@@ -531,6 +531,12 @@ pub(super) async fn status_api(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Format the status snapshot's HTTP base URL for a configured listener
+/// host (IPv6 literals bracketed exactly once).
+fn status_base_url(host: &str, port: u16) -> String {
+    format!("http://{}:{port}", crate::config::http_authority_host(host))
+}
+
 pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::ProxyStatusSnapshot {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -574,7 +580,7 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
     let generation = lease.generation();
     let config = generation.config();
     let router = generation.inference().router_handle();
-    let base_url = format!("http://{}:{}", config.server.host, config.server.port);
+    let base_url = status_base_url(&config.server.host, config.server.port);
     let stale_after = status_service::stale_after_secs(config.models.stale_after_s);
 
     let health_manager = router.health_manager();
@@ -837,4 +843,17 @@ pub(super) fn has_loaded_credentials(config: &Config) -> bool {
                     || std::env::var(&account.api_key_env).is_ok_and(|key| !key.is_empty()))
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn status_base_url_brackets_ipv6_hosts() {
+        assert_eq!(super::status_base_url("::", 11300), "http://[::]:11300");
+        assert_eq!(super::status_base_url("[::1]", 11300), "http://[::1]:11300");
+        assert_eq!(
+            super::status_base_url("127.0.0.1", 11300),
+            "http://127.0.0.1:11300"
+        );
+    }
 }
