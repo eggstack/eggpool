@@ -459,10 +459,11 @@ pub(in crate::server) async fn site_model(
     )
 }
 
-/// The fixed public comparison of the two busiest eligible week models.
+/// The fixed public comparison of two published models.
 ///
-/// The request has no pair extractor: query strings and fragments cannot
-/// select or alter either model.
+/// The only caller-controlled input is the bounded pair drawn from the
+/// published vocabulary; an absent, unknown, or repeated identifier falls
+/// back to the server's default pair and the pair is never reflected.
 pub(in crate::server) async fn site_model_compare(
     State(state): State<AppState>,
     uri: Uri,
@@ -1227,6 +1228,7 @@ fn parse_published_facts(
 /// unknown, or repeated falls back to the server's default pair.
 fn requested_comparison_pair(uri: &Uri) -> [Option<String>; 2] {
     let mut requested: [Option<String>; 2] = [None, None];
+    let mut seen = [false; 2];
     let Some(query) = uri.query() else {
         return requested;
     };
@@ -1234,10 +1236,16 @@ fn requested_comparison_pair(uri: &Uri) -> [Option<String>; 2] {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        match key {
-            "model_a" => requested[0] = Some(percent_decode(value)),
-            "model_b" => requested[1] = Some(percent_decode(value)),
-            _ => {}
+        let index = match key {
+            "model_a" => 0,
+            "model_b" => 1,
+            _ => continue,
+        };
+        if seen[index] {
+            requested[index] = None;
+        } else {
+            seen[index] = true;
+            requested[index] = Some(percent_decode(value));
         }
     }
     requested

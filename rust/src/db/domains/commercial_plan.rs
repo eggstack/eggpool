@@ -61,7 +61,7 @@ pub const fn commercial_plan_operation_spec(operation: CommercialPlanOperation) 
                 locking: LockingRequirement::RowLock,
                 constraints: &[
                     "plan row locked by id",
-                    "metadata, limit replacement, and audit row in same transaction",
+                    "metadata, limit replacement, assigned member materialization, and audit row in same transaction",
                 ],
             },
         },
@@ -208,14 +208,9 @@ impl CommercialPlanService {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
                 let lock = connection.row_lock_clause();
-                let plan_query = format!("SELECT id FROM commercial_plans WHERE id = ?1{lock}");
-                if connection
-                    .query_row(&plan_query, [&plan_id], |row| row.get::<_, String>(0))
-                    .optional()?
-                    .is_none()
-                {
+                let Some(previous_plan) = read_plan_for_update(connection, &plan_id)? else {
                     return Ok(PlanMutation::UnknownPlan(plan_id.clone()));
-                }
+                };
                 if let Some(profile) = definition.policy_profile_id.as_deref()
                     && !profile_exists(connection, profile)?
                 {
@@ -245,6 +240,72 @@ impl CommercialPlanService {
                     params![plan_id],
                 )?;
                 write_limits(connection, &plan_id, &definition.limits)?;
+                let assignment_query = format!(
+                    "SELECT user_id, displaced_profile_id FROM user_plan_assignments
+                     WHERE plan_id = ?1 ORDER BY user_id{lock}"
+                );
+                let assignments: Vec<(String, Option<String>)> = {
+                    let mut statement = connection.prepare(&assignment_query)?;
+                    statement
+                        .query_map([&plan_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let profile_changed = previous_plan.policy_profile_id.as_deref()
+                    != definition.policy_profile_id.as_deref();
+                for (user_id, displaced_profile_id) in assignments {
+                    materialize_user_rules(
+                        connection,
+                        &user_id,
+                        &plan_id,
+                        &actor_id,
+                        &definition.limits,
+                    )?;
+                    let profile_query = format!(
+                        "SELECT profile_id FROM user_profile_assignments WHERE user_id = ?1{lock}"
+                    );
+                    let current_profile: Option<String> = connection
+                        .query_row(&profile_query, [&user_id], |row| row.get(0))
+                        .optional()?;
+                    let own_profile = if previous_plan.policy_profile_id.is_some() {
+                        displaced_profile_id.clone()
+                    } else {
+                        current_profile.clone()
+                    };
+                    if profile_changed {
+                        match definition.policy_profile_id.as_deref() {
+                            Some(profile) => {
+                                if current_profile.as_deref() != Some(profile) {
+                                    write_user_profile(
+                                        connection,
+                                        &user_id,
+                                        Some(profile),
+                                        &actor_id,
+                                    )?;
+                                }
+                            }
+                            None => {
+                                if current_profile != own_profile {
+                                    write_user_profile(
+                                        connection,
+                                        &user_id,
+                                        own_profile.as_deref(),
+                                        &actor_id,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    if displaced_profile_id != own_profile {
+                        connection.execute(
+                            "UPDATE user_plan_assignments
+                             SET displaced_profile_id = ?2, updated_at = datetime('now')
+                             WHERE user_id = ?1",
+                            params![user_id, own_profile],
+                        )?;
+                    }
+                }
                 audit(connection, &actor_id, "plan.update", &plan_id)?;
                 Ok(PlanMutation::Done)
             })
@@ -459,75 +520,39 @@ impl CommercialPlanService {
                 {
                     return Ok(PlanMutation::Conflict);
                 }
-                // The displaced profile is the operator's own ad-hoc
-                // assignment that the plan overwrites. Once recorded it is
-                // kept across re-assignments, so clearing the plan restores
-                // the operator's original profile rather than the plan's.
+                // The member's own profile is the operator's assignment
+                // before the plan applies. It is kept across re-assignments,
+                // so clearing or replacing the plan restores the operator's
+                // own profile rather than another plan's. A profile-less plan
+                // records the same own profile and leaves it in place.
                 let profile_query = format!(
                     "SELECT profile_id FROM user_profile_assignments WHERE user_id = ?1{lock}"
                 );
                 let current_profile: Option<String> = connection
                     .query_row(&profile_query, [&user_id], |row| row.get(0))
                     .optional()?;
-                let displaced = previous
-                    .as_ref()
-                    .and_then(|row| row.displaced_profile_id.clone())
-                    .or(current_profile.clone());
-                let displaced = match plan.policy_profile_id.as_deref() {
-                    Some(profile) if current_profile.as_deref() != Some(profile) => displaced,
-                    Some(_) => previous
-                        .as_ref()
-                        .and_then(|row| row.displaced_profile_id.clone()),
-                    None => None,
+                let previous_plan_has_profile = match previous.as_ref() {
+                    Some(row) => read_plan(connection, &row.plan_id)?
+                        .and_then(|plan| plan.policy_profile_id)
+                        .is_some(),
+                    None => false,
                 };
-                // Only the rows this plan created are removed. The operator's
-                // own ad-hoc rules are never touched.
-                connection.execute(
-                    "DELETE FROM user_budget_rules WHERE user_id = ?1 AND source = 'plan'",
-                    params![user_id],
-                )?;
-                for limit in &limits {
-                    connection.execute(
-                        "INSERT INTO user_budget_rules(
-                            user_id, model_id, \"window\", max_requests, max_tokens,
-                            max_microdollars, max_concurrent, enforcement, updated_by,
-                            source, plan_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'plan', ?10)
-                         ON CONFLICT(user_id, ifnull(model_id, ''), \"window\", source)
-                         DO UPDATE SET
-                            max_requests = excluded.max_requests,
-                            max_tokens = excluded.max_tokens,
-                            max_microdollars = excluded.max_microdollars,
-                            max_concurrent = excluded.max_concurrent,
-                            enforcement = excluded.enforcement,
-                            version = user_budget_rules.version + 1,
-                            updated_by = excluded.updated_by,
-                            updated_at = datetime('now')",
-                        params![
-                            user_id,
-                            limit.model_id,
-                            limit.window.as_str(),
-                            limit.max_requests,
-                            limit.max_tokens,
-                            limit.max_microdollars,
-                            limit.max_concurrent,
-                            limit.enforcement.as_str(),
-                            actor_id,
-                            plan_id,
-                        ],
-                    )?;
-                }
+                let own_profile = match previous.as_ref() {
+                    Some(row)
+                        if row.displaced_profile_id.is_some() || previous_plan_has_profile =>
+                    {
+                        row.displaced_profile_id.clone()
+                    }
+                    Some(_) => current_profile.clone(),
+                    None => current_profile.clone(),
+                };
+                materialize_user_rules(connection, &user_id, &plan_id, &actor_id, &limits)?;
                 if let Some(profile) = plan.policy_profile_id.as_deref() {
-                    connection.execute(
-                        "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(user_id) DO UPDATE SET
-                            profile_id = excluded.profile_id,
-                            version = user_profile_assignments.version + 1,
-                            assigned_by = excluded.assigned_by,
-                            updated_at = datetime('now')",
-                        params![user_id, profile, actor_id],
-                    )?;
+                    if current_profile.as_deref() != Some(profile) {
+                        write_user_profile(connection, &user_id, Some(profile), &actor_id)?;
+                    }
+                } else if current_profile != own_profile {
+                    write_user_profile(connection, &user_id, own_profile.as_deref(), &actor_id)?;
                 }
                 connection.execute(
                     "INSERT INTO user_plan_assignments(
@@ -539,7 +564,7 @@ impl CommercialPlanService {
                         assigned_by = excluded.assigned_by,
                         displaced_profile_id = excluded.displaced_profile_id,
                         updated_at = datetime('now')",
-                    params![user_id, plan_id, actor_id, displaced],
+                    params![user_id, plan_id, actor_id, own_profile],
                 )?;
                 audit(connection, &actor_id, "plan.assign", &plan_id)?;
                 Ok(PlanMutation::Done)
@@ -558,7 +583,8 @@ impl CommercialPlanService {
         let user_id = user_id.to_owned();
         let browser_admin_session = self.browser_admin_session.clone();
         let outcome = self
-            .database.sql_transaction_by_name("commercial_plan.unassign",move |connection| {
+            .database
+            .sql_transaction_by_name("commercial_plan.unassign", move |connection| {
                 if !is_admin(connection, &actor_id, browser_admin_session.as_ref())? {
                     return Ok(PlanMutation::ActorNotAdmin);
                 }
@@ -567,10 +593,13 @@ impl CommercialPlanService {
                 let _target_user: Option<String> = connection
                     .query_row(&user_query, [&user_id], |row| row.get(0))
                     .optional()?;
-                let Some(assignment) = read_assignment_for_update(connection, &user_id)? else {
+                let Some(probe) = read_assignment(connection, &user_id)? else {
                     return Ok(PlanMutation::UnknownPlan(String::new()));
                 };
-                let plan = read_plan_for_update(connection, &assignment.plan_id)?;
+                let plan = read_plan_for_update(connection, &probe.plan_id)?;
+                let Some(assignment) = read_assignment_for_update(connection, &user_id)? else {
+                    return Ok(PlanMutation::Conflict);
+                };
                 let removed = connection.execute(
                     "DELETE FROM user_plan_assignments WHERE user_id = ?1 AND version = ?2",
                     params![user_id, assignment.version],
@@ -582,27 +611,25 @@ impl CommercialPlanService {
                     "DELETE FROM user_budget_rules WHERE user_id = ?1 AND source = 'plan'",
                     params![user_id],
                 )?;
-                if let Some(plan) = plan
-                    && plan.policy_profile_id.is_some()
-                {
-                    match assignment.displaced_profile_id.as_deref() {
-                        Some(profile) => {
-                            connection.execute(
-                                "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by)
-                                 VALUES (?1, ?2, ?3)
-                                 ON CONFLICT(user_id) DO UPDATE SET
-                                    profile_id = excluded.profile_id,
-                                    version = user_profile_assignments.version + 1,
-                                    assigned_by = excluded.assigned_by,
-                                    updated_at = datetime('now')",
-                                params![user_id, profile, actor_id],
-                            )?;
+                let profile_query = format!(
+                    "SELECT profile_id FROM user_profile_assignments WHERE user_id = ?1{lock}"
+                );
+                let current_profile: Option<String> = connection
+                    .query_row(&profile_query, [&user_id], |row| row.get(0))
+                    .optional()?;
+                match assignment.displaced_profile_id.as_deref() {
+                    Some(profile) => {
+                        if current_profile.as_deref() != Some(profile) {
+                            write_user_profile(connection, &user_id, Some(profile), &actor_id)?;
                         }
-                        None => {
-                            connection.execute(
-                                "DELETE FROM user_profile_assignments WHERE user_id = ?1",
-                                params![user_id],
-                            )?;
+                    }
+                    None => {
+                        if current_profile.is_some()
+                            && plan
+                                .as_ref()
+                                .is_some_and(|plan| plan.policy_profile_id.is_some())
+                        {
+                            write_user_profile(connection, &user_id, None, &actor_id)?;
                         }
                     }
                 }
@@ -682,6 +709,85 @@ fn profile_exists(connection: &sql::Connection<'_>, profile_id: &str) -> Result<
         [profile_id],
         |row| row.get(0),
     )
+}
+
+/// Write one user's profile assignment, or clear it when no profile is owned.
+fn write_user_profile(
+    connection: &sql::Connection<'_>,
+    user_id: &str,
+    profile_id: Option<&str>,
+    actor_id: &str,
+) -> Result<(), sql::Error> {
+    match profile_id {
+        Some(profile) => {
+            connection.execute(
+                "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                    profile_id = excluded.profile_id,
+                    version = user_profile_assignments.version + 1,
+                    assigned_by = excluded.assigned_by,
+                    updated_at = datetime('now')",
+                params![user_id, profile, actor_id],
+            )?;
+        }
+        None => {
+            connection.execute(
+                "DELETE FROM user_profile_assignments WHERE user_id = ?1",
+                params![user_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace one user's plan-sourced budget rules with the plan's current limits.
+///
+/// Only `source = 'plan'` rows are removed; the operator's ad-hoc rules are
+/// never touched.
+fn materialize_user_rules(
+    connection: &sql::Connection<'_>,
+    user_id: &str,
+    plan_id: &str,
+    actor_id: &str,
+    limits: &[CommercialPlanLimit],
+) -> Result<(), sql::Error> {
+    connection.execute(
+        "DELETE FROM user_budget_rules WHERE user_id = ?1 AND source = 'plan'",
+        params![user_id],
+    )?;
+    for limit in limits {
+        connection.execute(
+            "INSERT INTO user_budget_rules(
+                user_id, model_id, \"window\", max_requests, max_tokens,
+                max_microdollars, max_concurrent, enforcement, updated_by,
+                source, plan_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'plan', ?10)
+             ON CONFLICT(user_id, ifnull(model_id, ''), \"window\", source)
+             DO UPDATE SET
+                max_requests = excluded.max_requests,
+                max_tokens = excluded.max_tokens,
+                max_microdollars = excluded.max_microdollars,
+                max_concurrent = excluded.max_concurrent,
+                enforcement = excluded.enforcement,
+                version = user_budget_rules.version + 1,
+                updated_by = excluded.updated_by,
+                updated_at = datetime('now')",
+            params![
+                user_id,
+                limit.model_id,
+                limit.window.as_str(),
+                limit.max_requests,
+                limit.max_tokens,
+                limit.max_microdollars,
+                limit.max_concurrent,
+                limit.enforcement.as_str(),
+                actor_id,
+                plan_id,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn write_limits(

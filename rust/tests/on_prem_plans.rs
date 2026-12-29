@@ -20,6 +20,7 @@ use eggpool::{
     db::{Account, Database, DatabaseConfig, MigrationRunner},
     health::HealthManager,
     instance_budget::InstanceBudgetService,
+    model_policy::{ModelPolicyService, ProfileRateTier},
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
     user_budget::{
@@ -925,4 +926,436 @@ async fn a_plan_rate_tier_does_not_widen_a_tighter_member_rule_for_either_fundin
         );
         fixture.database.close().await.unwrap();
     }
+}
+
+async fn assigned_profile(database: &Database, user_id: &str) -> Option<String> {
+    let user_id = user_id.to_owned();
+    let mut rows = database
+        .call(move |connection| {
+            let mut statement = connection
+                .prepare("SELECT profile_id FROM user_profile_assignments WHERE user_id = ?1")?;
+            let rows = statement
+                .query_map([&user_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .expect("profile reader succeeds");
+    rows.pop()
+}
+
+async fn insert_policy_profile(database: &Database, id: &str, effect: &str) {
+    let id = id.to_owned();
+    let effect = effect.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO policy_profiles(id, name, default_effect) VALUES (?1, ?1, ?2)",
+                [id.as_str(), effect.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("policy profile inserts");
+}
+
+async fn assign_operator_profile(database: &Database, profile_id: &str) {
+    let profile_id = profile_id.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by)
+                 VALUES ('plan-member', ?1, 'plan-admin')",
+                [profile_id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("operator profile assignment inserts");
+}
+
+#[tokio::test]
+async fn reassigning_to_a_profileless_plan_restores_the_operator_profile() {
+    let fixture = fixture().await;
+    insert_policy_profile(&fixture.database, "operator-profile", "deny").await;
+    insert_policy_profile(&fixture.database, "plan-profile", "allow").await;
+    assign_operator_profile(&fixture.database, "operator-profile").await;
+    let plans = CommercialPlanService::new(fixture.database.clone());
+    let mut profiled = plan_definition("profiled", 2);
+    profiled.policy_profile_id = Some("plan-profile".to_owned());
+    plans
+        .create("plan-admin", &profiled)
+        .await
+        .expect("profiled plan created");
+    plans
+        .create("plan-admin", &plan_definition("profileless", 2))
+        .await
+        .expect("profileless plan created");
+
+    plans
+        .assign("plan-admin", "plan-member", "profiled", None)
+        .await
+        .expect("profiled plan assigned");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("plan-profile")
+    );
+
+    plans
+        .assign("plan-admin", "plan-member", "profileless", None)
+        .await
+        .expect("profileless plan assigned");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("operator-profile"),
+        "reassignment removes the previous plan's profile"
+    );
+    let assignment = plans
+        .assignment("plan-member")
+        .await
+        .expect("assignment read")
+        .expect("an assignment exists");
+    assert_eq!(assignment.plan_id, "profileless");
+    assert_eq!(
+        assignment.displaced_profile_id.as_deref(),
+        Some("operator-profile"),
+        "the operator's own profile stays recorded across reassignment"
+    );
+
+    plans
+        .unassign("plan-admin", "plan-member")
+        .await
+        .expect("plan cleared");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("operator-profile"),
+        "clearing the profile-less plan leaves the operator's own profile"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unassign_restores_a_plan_profile_that_matched_the_operator_profile() {
+    let fixture = fixture().await;
+    insert_policy_profile(&fixture.database, "shared-profile", "allow").await;
+    assign_operator_profile(&fixture.database, "shared-profile").await;
+    let plans = CommercialPlanService::new(fixture.database.clone());
+    let mut definition = plan_definition("shared", 2);
+    definition.policy_profile_id = Some("shared-profile".to_owned());
+    plans
+        .create("plan-admin", &definition)
+        .await
+        .expect("plan created");
+    plans
+        .assign("plan-admin", "plan-member", "shared", None)
+        .await
+        .expect("plan assigned");
+    let assignment = plans
+        .assignment("plan-member")
+        .await
+        .expect("assignment read")
+        .expect("an assignment exists");
+    assert_eq!(
+        assignment.displaced_profile_id.as_deref(),
+        Some("shared-profile"),
+        "the pre-existing operator profile is displaced even when it matches"
+    );
+    plans
+        .unassign("plan-admin", "plan-member")
+        .await
+        .expect("plan cleared");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("shared-profile"),
+        "clearing the plan restores the operator's own profile"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_profileless_plan_keeps_the_members_own_profile_for_rate_tiers() {
+    let fixture = fixture().await;
+    let policy = ModelPolicyService::new(fixture.database.clone());
+    let own_tier = ProfileRateTier {
+        max_concurrent: Some(7),
+        ..Default::default()
+    };
+    policy
+        .create_profile("own-tier", "Own tier", "allow", own_tier, "plan-admin")
+        .await
+        .expect("own profile created");
+    policy
+        .assign_profile("plan-member", "own-tier", "plan-admin")
+        .await
+        .expect("own profile assigned");
+    let plans = CommercialPlanService::new(fixture.database.clone());
+    plans
+        .create("plan-admin", &plan_definition("profileless", 2))
+        .await
+        .expect("plan created");
+    plans
+        .assign("plan-admin", "plan-member", "profileless", None)
+        .await
+        .expect("plan assigned");
+    let assignment = plans
+        .assignment("plan-member")
+        .await
+        .expect("assignment read")
+        .expect("an assignment exists");
+    assert_eq!(
+        assignment.displaced_profile_id.as_deref(),
+        Some("own-tier"),
+        "a profile-less plan records the member's own profile"
+    );
+    let snapshot = policy.snapshot("plan-member").await.expect("snapshot");
+    assert_eq!(
+        snapshot.prepaid_rate_tier(),
+        own_tier,
+        "the member's own profile still supplies the prepaid rate tier"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn updating_a_plan_refreshes_assigned_rules_and_profile() {
+    let fixture = fixture().await;
+    insert_policy_profile(&fixture.database, "operator-profile", "deny").await;
+    insert_policy_profile(&fixture.database, "first-profile", "allow").await;
+    insert_policy_profile(&fixture.database, "second-profile", "deny").await;
+    assign_operator_profile(&fixture.database, "operator-profile").await;
+    let plans = CommercialPlanService::new(fixture.database.clone());
+    let mut initial = plan_definition("editable", 2);
+    initial.policy_profile_id = Some("first-profile".to_owned());
+    plans
+        .create("plan-admin", &initial)
+        .await
+        .expect("plan created");
+    plans
+        .assign("plan-admin", "plan-member", "editable", None)
+        .await
+        .expect("plan assigned");
+
+    let mut updated = plan_definition("editable", 5);
+    updated.policy_profile_id = Some("second-profile".to_owned());
+    plans
+        .update("plan-admin", "editable", &updated)
+        .await
+        .expect("plan updated");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("second-profile"),
+        "updating the plan's profile updates the assigned member"
+    );
+    let assignment = plans
+        .assignment("plan-member")
+        .await
+        .expect("assignment read")
+        .expect("an assignment exists");
+    assert_eq!(
+        assignment.displaced_profile_id.as_deref(),
+        Some("operator-profile")
+    );
+    let rules = UserBudgetService::new(fixture.database.clone())
+        .rules("plan-member")
+        .await
+        .expect("rules");
+    let day = rules
+        .iter()
+        .find(|rule| rule.source == BudgetRuleSource::Plan && rule.window == BudgetWindow::Day)
+        .expect("the plan's day rule is materialized");
+    assert_eq!(
+        day.max_requests,
+        Some(5),
+        "updating the plan's limits updates the assigned member's rule"
+    );
+
+    let mut cleared = updated.clone();
+    cleared.policy_profile_id = None;
+    plans
+        .update("plan-admin", "editable", &cleared)
+        .await
+        .expect("plan profile cleared");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("operator-profile"),
+        "clearing the plan's profile restores the operator's own profile"
+    );
+    let assignment = plans
+        .assignment("plan-member")
+        .await
+        .expect("assignment read")
+        .expect("an assignment exists");
+    assert_eq!(
+        assignment.displaced_profile_id.as_deref(),
+        Some("operator-profile")
+    );
+    plans
+        .unassign("plan-admin", "plan-member")
+        .await
+        .expect("plan cleared");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("operator-profile")
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_operator_profile_assignment_during_a_plan_becomes_the_restored_profile() {
+    let fixture = fixture().await;
+    let policy = ModelPolicyService::new(fixture.database.clone());
+    let own_tier = ProfileRateTier {
+        max_concurrent: Some(3),
+        ..Default::default()
+    };
+    let plan_tier = ProfileRateTier {
+        max_concurrent: Some(5),
+        ..Default::default()
+    };
+    let new_tier = ProfileRateTier {
+        max_concurrent: Some(9),
+        ..Default::default()
+    };
+    policy
+        .create_profile("own-tier", "Own tier", "allow", own_tier, "plan-admin")
+        .await
+        .expect("own profile created");
+    policy
+        .create_profile("plan-tier", "Plan tier", "deny", plan_tier, "plan-admin")
+        .await
+        .expect("plan profile created");
+    policy
+        .create_profile("new-tier", "New tier", "allow", new_tier, "plan-admin")
+        .await
+        .expect("new profile created");
+    policy
+        .assign_profile("plan-member", "own-tier", "plan-admin")
+        .await
+        .expect("own profile assigned");
+    let mut definition = plan_definition("profiled", 2);
+    definition.policy_profile_id = Some("plan-tier".to_owned());
+    let plans = CommercialPlanService::new(fixture.database.clone());
+    plans
+        .create("plan-admin", &definition)
+        .await
+        .expect("plan created");
+    plans
+        .assign("plan-admin", "plan-member", "profiled", None)
+        .await
+        .expect("plan assigned");
+    assert_eq!(
+        policy
+            .snapshot("plan-member")
+            .await
+            .expect("snapshot")
+            .prepaid_rate_tier(),
+        own_tier
+    );
+
+    policy
+        .assign_profile("plan-member", "new-tier", "plan-admin")
+        .await
+        .expect("operator profile reassigned");
+    let assignment = plans
+        .assignment("plan-member")
+        .await
+        .expect("assignment read")
+        .expect("an assignment exists");
+    assert_eq!(
+        assignment.displaced_profile_id.as_deref(),
+        Some("new-tier"),
+        "the operator's latest profile becomes the displaced own profile"
+    );
+    assert_eq!(
+        policy
+            .snapshot("plan-member")
+            .await
+            .expect("snapshot")
+            .prepaid_rate_tier(),
+        new_tier,
+        "the snapshot's member-own tier follows the operator assignment"
+    );
+    plans
+        .unassign("plan-admin", "plan-member")
+        .await
+        .expect("plan cleared");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("new-tier"),
+        "clearing the plan restores the operator's latest profile"
+    );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_legacy_profileless_plan_assignment_keeps_the_operator_profile_and_tier() {
+    let fixture = fixture().await;
+    let policy = ModelPolicyService::new(fixture.database.clone());
+    let own_tier = ProfileRateTier {
+        max_concurrent: Some(4),
+        ..Default::default()
+    };
+    policy
+        .create_profile("own-tier", "Own tier", "allow", own_tier, "plan-admin")
+        .await
+        .expect("own profile created");
+    policy
+        .assign_profile("plan-member", "own-tier", "plan-admin")
+        .await
+        .expect("own profile assigned");
+    let plans = CommercialPlanService::new(fixture.database.clone());
+    plans
+        .create("plan-admin", &plan_definition("legacy", 2))
+        .await
+        .expect("legacy plan created");
+    fixture
+        .database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO user_plan_assignments(
+                    user_id, plan_id, assigned_by, displaced_profile_id)
+                 VALUES ('plan-member', 'legacy', 'plan-admin', NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("legacy assignment inserted");
+    assert_eq!(
+        policy
+            .snapshot("plan-member")
+            .await
+            .expect("snapshot")
+            .prepaid_rate_tier(),
+        own_tier,
+        "a legacy NULL displaced profile falls back to the member's assignment"
+    );
+    plans
+        .unassign("plan-admin", "plan-member")
+        .await
+        .expect("plan cleared");
+    assert_eq!(
+        assigned_profile(&fixture.database, "plan-member")
+            .await
+            .as_deref(),
+        Some("own-tier"),
+        "clearing a legacy profile-less plan preserves the operator profile"
+    );
+    fixture.database.close().await.unwrap();
 }

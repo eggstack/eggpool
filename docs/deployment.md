@@ -1148,8 +1148,8 @@ no score, and the panel says that the sources are hidden rather than showing a z
 
 `/site/models/compare` compares two published models. The page carries two bounded selects over
 the published vocabulary: the visitor chooses the pair, and the default pair is the first two
-published models in the operator's order. A pair naming a model the instance does not publish
-falls back to the default and is never reflected into the page. The comparison's only
+published models in the operator's order. A pair naming a model the instance does not publish,
+or a repeated query key, falls back to the default and is never reflected into the page. The comparison's only
 caller-controlled input is that bounded pair, and the canonical is the unfiltered path, so a
 selected pair never becomes a separately indexed address. Each compared benchmark row names the
 model it belongs to, because the two models may publish the same benchmark. The page runs no

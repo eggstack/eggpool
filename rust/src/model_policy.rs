@@ -806,14 +806,22 @@ impl ModelPolicyService {
             designated_prepaid_profile_id,
             assigned_profile,
             plan_displaced_profile_id,
+            plan_has_policy_profile,
             profile_rate_tiers,
             profile_rules,
             user_overrides,
             instance_denials,
         } = data;
+        let assigned_profile_id = assigned_profile.as_ref().map(|profile| profile.id.clone());
         let member_own_profile_id = match plan_displaced_profile_id {
-            Some(displaced_profile_id) => displaced_profile_id,
-            None => assigned_profile.as_ref().map(|profile| profile.id.clone()),
+            Some(Some(displaced_profile_id)) => Some(displaced_profile_id),
+            // A plan that grants a profile and displaced no operator profile
+            // leaves the member with no own profile.
+            Some(None) if plan_has_policy_profile => None,
+            // A profile-less plan leaves the operator's assignment in place;
+            // a legacy row with a NULL displaced profile falls back to it.
+            Some(None) => assigned_profile_id,
+            None => assigned_profile_id,
         };
         let default_member_rate_tier = default_member_profile_id
             .as_deref()

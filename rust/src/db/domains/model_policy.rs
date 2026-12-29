@@ -211,6 +211,7 @@ pub const fn model_policy_operation_spec(operation: ModelPolicyOperation) -> Ope
                 constraints: &[
                     "user_profile_assignments.user_id unique upsert",
                     "user_profile_assignments user/profile foreign keys",
+                    "user_plan_assignments displaced profile follows the operator assignment",
                     "user_admin_audit insert same transaction",
                 ],
             },
@@ -291,6 +292,7 @@ pub(crate) struct ModelPolicySnapshotData {
     pub designated_prepaid_profile_id: Option<String>,
     pub assigned_profile: Option<StoredPolicyProfile>,
     pub plan_displaced_profile_id: Option<Option<String>>,
+    pub plan_has_policy_profile: bool,
     pub profile_rate_tiers: BTreeMap<String, ProfileRateTier>,
     pub profile_rules: Vec<(String, String)>,
     pub user_overrides: Vec<(String, String)>,
@@ -908,6 +910,12 @@ pub(crate) async fn assign_profile(
                 (&user_id, &profile_id, &actor_id),
             )?;
             connection.execute(
+                "UPDATE user_plan_assignments
+                 SET displaced_profile_id = ?2, updated_at = datetime('now')
+                 WHERE user_id = ?1",
+                (&user_id, &profile_id),
+            )?;
+            connection.execute(
                 "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
                  VALUES (?1, 'assign_profile', 'user', ?2)",
                 (&actor_id, &user_id),
@@ -1056,13 +1064,23 @@ pub(crate) async fn rebuild_snapshot(
                     },
                 )
                 .optional()?;
-            let plan_displaced_profile_id: Option<Option<String>> = connection
+            let plan_assignment: Option<(Option<String>, bool)> = connection
                 .query_row(
-                    "SELECT displaced_profile_id FROM user_plan_assignments WHERE user_id = ?1",
+                    "SELECT a.displaced_profile_id,
+                            EXISTS(SELECT 1 FROM commercial_plans p
+                                   WHERE p.id = a.plan_id
+                                     AND p.policy_profile_id IS NOT NULL)
+                     FROM user_plan_assignments a WHERE a.user_id = ?1",
                     [&user_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
+            let (plan_displaced_profile_id, plan_has_policy_profile) = match plan_assignment {
+                Some((displaced_profile_id, has_policy_profile)) => {
+                    (Some(displaced_profile_id), has_policy_profile)
+                }
+                None => (None, false),
+            };
 
             let mut profile_ids = BTreeSet::new();
             profile_ids.extend(default_member_profile_id.iter().cloned());
@@ -1113,6 +1131,7 @@ pub(crate) async fn rebuild_snapshot(
                 designated_prepaid_profile_id,
                 assigned_profile,
                 plan_displaced_profile_id,
+                plan_has_policy_profile,
                 profile_rate_tiers,
                 profile_rules,
                 user_overrides,

@@ -446,6 +446,34 @@ async fn an_unknown_pair_falls_back_to_the_default_and_is_not_reflected() {
 }
 
 #[tokio::test]
+async fn a_repeated_comparison_identifier_falls_back_to_the_default_pair() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    for model_id in [MODEL_A, MODEL_B] {
+        public_offering::add_model(&database, "operator", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    let app = build_router(app_state(public_config(), database).await);
+
+    // Without duplicate detection the last model_a (model-b) wins and the
+    // resolved pair becomes (model-b, model-a); the documented fallback keeps
+    // the default order (model-a, model-b).
+    let (status, body) = get(
+        &app,
+        "/site/models/compare?model_a=model-a&model_a=model-b&model_b=model-b",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&format!(
+            r#"<th scope="col">{MODEL_A}</th><th scope="col">{MODEL_B}</th>"#
+        )),
+        "a repeated identifier falls back to the default pair: {body}"
+    );
+}
+
+#[tokio::test]
 async fn the_fact_sheet_and_the_benchmark_table_read_the_same_rows() {
     let (_directory, database) = database().await;
     insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
