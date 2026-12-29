@@ -3211,7 +3211,7 @@ fn model_info_sources_check_line(config: &config::Config) -> String {
 
 fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    config.validate_account_credentials()?;
+    config.validate_account_credentials_near(Some(path))?;
     if config.database.backend == config::DatabaseBackend::Postgres
         && let Some(url_env) = config.database.url_env.as_deref()
     {
@@ -3713,7 +3713,7 @@ async fn onboard(path: &Path, args: crate::cli::OnboardArgs) -> Result<(), Boots
     }
     let setup_config = config::Config::from_toml(path).map_err(BootstrapError::from)?;
     setup_config
-        .validate_account_credentials()
+        .validate_account_credentials_near(Some(path))
         .map_err(BootstrapError::from)?;
     if bootstrap_admin {
         let password = admin_password.ok_or_else(|| {
@@ -3828,7 +3828,7 @@ fn onboarding_credential_guidance(existing_server_key: bool, listen: &str) -> St
 async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     validate_root(args.as_root)?;
     let config = config::Config::from_toml(path)?;
-    config.validate_account_credentials()?;
+    config.validate_account_credentials_near(Some(path))?;
     warn_without_accounts(&config);
     // This notice is emitted by the foreground invocation before it detaches,
     // so it reaches an operator on the ordinary, non-verbose serve path.
@@ -3917,7 +3917,7 @@ async fn stop(path: &Path, timeout_seconds: f64) -> Result<(), BootstrapError> {
 async fn restart(path: &Path, timeout_seconds: f64) -> Result<(), BootstrapError> {
     let timeout = lifecycle_timeout(timeout_seconds)?;
     let config = config::Config::from_toml(path)?;
-    config.validate_account_credentials()?;
+    config.validate_account_credentials_near(Some(path))?;
     let outcome = lifecycle::restart(path, &config, timeout, true, |pid| {
         println!("Stopping server (PID {pid})...");
     })
@@ -3940,7 +3940,7 @@ async fn restart_server_inner(
     start_if_missing: bool,
 ) -> Result<bool, BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    config.validate_account_credentials()?;
+    config.validate_account_credentials_near(Some(path))?;
     let outcome = lifecycle::restart(path, &config, timeout, start_if_missing, move |pid| {
         if announce {
             println!("Stopping server (PID {pid})...");
@@ -3992,7 +3992,7 @@ fn whole_seconds(seconds: f64) -> Option<u64> {
 
 async fn rehash(path: &Path, json_output: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    config.validate_account_credentials()?;
+    config.validate_account_credentials_near(Some(path))?;
     let digest = config::content_digest(path)?;
     let response = process_control_client()
         .reload(Some(digest))

@@ -132,13 +132,7 @@ pub fn upstream_env_var(provider_id: &str, account_name: &str) -> String {
 }
 
 pub fn personal_env_path(config_path: &Path) -> PathBuf {
-    if let Some(explicit) = std::env::var_os("EGGPOOL_ENV") {
-        return PathBuf::from(explicit);
-    }
-    config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".env")
+    crate::config::env_file_write_path(config_path)
 }
 
 pub async fn instance_grant(database: &Database) -> Result<GrantEffect, PersonalUpstreamError> {

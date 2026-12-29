@@ -6,7 +6,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -3215,18 +3217,8 @@ pub(crate) fn account_secret_from_env(config_path: Option<&Path>, name: &str) ->
     if let Ok(value) = env::var(name) {
         return Some(value);
     }
-    let mut paths = Vec::new();
-    if let Some(config_path) = config_path
-        && let Some(parent) = config_path.parent()
-    {
-        paths.push(parent.join(".env"));
-    }
-    if let Some(explicit) = env::var_os("EGGPOOL_ENV") {
-        paths.push(PathBuf::from(explicit));
-    }
-    paths
-        .into_iter()
-        .find_map(|path| env_file_assignment(&path, name))
+    let path = resolve_env_path(config_path)?;
+    env_file_assignment(&path, name)
 }
 
 fn env_file_assignment(path: &Path, name: &str) -> Option<String> {
@@ -3960,18 +3952,76 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 pub fn resolve_env_path(config_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(value) = env::var_os("EGGPOOL_ENV").filter(|value| !value.is_empty()) {
-        let path = expand_path(&value.to_string_lossy());
+    let explicit = env::var_os("EGGPOOL_ENV");
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_env_path_with(
+        config_path,
+        explicit.as_deref(),
+        &default_env_path(),
+        &cwd,
+        &home_dir(),
+    )
+}
+
+fn resolve_env_path_with(
+    config_path: Option<&Path>,
+    explicit_env: Option<&OsStr>,
+    default_env: &Path,
+    cwd: &Path,
+    home: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_env_path_from(explicit_env, cwd, home) {
         return path.exists().then_some(path);
     }
     if let Some(config_path) = config_path {
+        let config_path = if config_path.is_absolute() {
+            config_path.to_path_buf()
+        } else {
+            cwd.join(config_path)
+        };
         let path = config_path.parent()?.join(".env");
         if path.exists() {
-            return Some(absolute(path));
+            return Some(path);
         }
     }
-    let path = default_env_path();
-    path.exists().then_some(absolute(path))
+    let path = if default_env.is_absolute() {
+        default_env.to_path_buf()
+    } else {
+        cwd.join(default_env)
+    };
+    path.exists().then_some(path)
+}
+
+/// Resolve the environment file a mutation writes: a non-empty `$EGGPOOL_ENV`
+/// override with `~/` expanded, otherwise the config-adjacent `.env`. The
+/// target need not exist yet.
+pub(crate) fn env_file_write_path(config_path: &Path) -> PathBuf {
+    let explicit = env::var_os("EGGPOOL_ENV");
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    env_file_write_path_with(config_path, explicit.as_deref(), &cwd, &home_dir())
+}
+
+fn env_file_write_path_with(
+    config_path: &Path,
+    explicit_env: Option<&OsStr>,
+    cwd: &Path,
+    home: &Path,
+) -> PathBuf {
+    explicit_env_path_from(explicit_env, cwd, home).unwrap_or_else(|| {
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".env")
+    })
+}
+
+fn explicit_env_path_from(
+    explicit_env: Option<&OsStr>,
+    cwd: &Path,
+    home: &Path,
+) -> Option<PathBuf> {
+    let value = explicit_env.filter(|value| !value.to_string_lossy().trim().is_empty())?;
+    Some(expand_path_from_home(&value.to_string_lossy(), cwd, home))
 }
 
 fn expand_path(value: &str) -> PathBuf {
@@ -3980,9 +4030,13 @@ fn expand_path(value: &str) -> PathBuf {
 }
 
 fn expand_path_from(value: &str, cwd: &Path) -> PathBuf {
+    expand_path_from_home(value, cwd, &home_dir())
+}
+
+fn expand_path_from_home(value: &str, cwd: &Path, home: &Path) -> PathBuf {
     let value = value.strip_prefix("~/").map_or_else(
         || value.to_owned(),
-        |tail| home_dir().join(tail).to_string_lossy().into_owned(),
+        |tail| home.join(tail).to_string_lossy().into_owned(),
     );
     let path = PathBuf::from(value);
     if path.is_absolute() {
@@ -4754,5 +4808,137 @@ mod tests {
             panic!("feature refusal must remain a typed configuration validation error");
         };
         assert!(detail.contains("requires the 'postgres' feature"));
+    }
+
+    #[test]
+    fn env_file_resolution_prefers_override_then_adjacent_then_default() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        let config_path = root.join("config").join("config.toml");
+        let adjacent = root.join("config").join(".env");
+        let default_env = root.join("default").join(".env");
+        let override_env = root.join("override.env");
+        fs::create_dir_all(adjacent.parent().expect("adjacent parent")).expect("config directory");
+        fs::create_dir_all(default_env.parent().expect("default parent"))
+            .expect("default directory");
+        fs::create_dir_all(&cwd).expect("working directory");
+        fs::create_dir_all(&home).expect("home directory");
+        fs::write(&override_env, "OVERRIDE_KEY=override-value\n").expect("override env");
+        fs::write(&adjacent, "ADJACENT_KEY=adjacent-value\n").expect("adjacent env");
+        fs::write(&default_env, "DEFAULT_KEY=default-value\n").expect("default env");
+
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(override_env.as_os_str()),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            Some(override_env.clone())
+        );
+
+        let home_override = home.join("home.env");
+        fs::write(&home_override, "HOME_KEY=home-value\n").expect("home env");
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(OsStr::new("~/home.env")),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            Some(home_override)
+        );
+
+        let relative_override = cwd.join("relative.env");
+        fs::write(&relative_override, "RELATIVE_KEY=relative-value\n").expect("relative env");
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(OsStr::new("relative.env")),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            Some(relative_override)
+        );
+
+        for explicit in [None, Some(OsStr::new("")), Some(OsStr::new(" \t "))] {
+            assert_eq!(
+                resolve_env_path_with(Some(&config_path), explicit, &default_env, &cwd, &home),
+                Some(adjacent.clone())
+            );
+        }
+        assert_eq!(
+            env_file_assignment(&adjacent, "ADJACENT_KEY").as_deref(),
+            Some("adjacent-value")
+        );
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(OsStr::new("missing.env")),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            None
+        );
+
+        fs::remove_file(&adjacent).expect("remove adjacent env");
+        assert_eq!(
+            resolve_env_path_with(Some(&config_path), None, &default_env, &cwd, &home),
+            Some(default_env.clone())
+        );
+        fs::remove_file(&default_env).expect("remove default env");
+        assert_eq!(
+            resolve_env_path_with(Some(&config_path), None, &default_env, &cwd, &home),
+            None
+        );
+        assert_eq!(
+            resolve_env_path_with(None, None, &default_env, &cwd, &home),
+            None
+        );
+    }
+
+    #[test]
+    fn personal_env_write_path_ignores_empty_override_and_expands_home() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        let config_path = root.join("profile").join("config.toml");
+        let adjacent = root.join("profile").join(".env");
+
+        for explicit in [None, Some(OsStr::new("")), Some(OsStr::new(" \t "))] {
+            assert_eq!(
+                env_file_write_path_with(&config_path, explicit, &cwd, &home),
+                adjacent
+            );
+        }
+        assert_eq!(
+            env_file_write_path_with(&config_path, Some(OsStr::new("~/custom.env")), &cwd, &home),
+            home.join("custom.env")
+        );
+        assert_eq!(
+            env_file_write_path_with(
+                &config_path,
+                Some(OsStr::new("relative/custom.env")),
+                &cwd,
+                &home
+            ),
+            cwd.join("relative/custom.env")
+        );
+        let absolute = root.join("absolute.env");
+        assert_eq!(
+            env_file_write_path_with(&config_path, Some(absolute.as_os_str()), &cwd, &home),
+            absolute
+        );
+        assert_eq!(
+            env_file_write_path_with(Path::new("config.toml"), None, &cwd, &home),
+            PathBuf::from(".env")
+        );
     }
 }

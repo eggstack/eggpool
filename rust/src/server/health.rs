@@ -474,12 +474,10 @@ async fn readiness_snapshot(state: &AppState) -> status_service::ReadinessSnapsh
             );
         }
     };
-    let has_credentials = has_loaded_credentials(generation_config);
-    let active_catalog_models = lease
-        .generation()
-        .inference()
-        .router_handle()
-        .catalog_model_count();
+    let router = lease.generation().inference().router_handle();
+    let identities = router.all_account_identities();
+    let has_credentials = has_loaded_credentials(&identities, generation_config);
+    let active_catalog_models = router.catalog_model_count();
     let persisted_models = match db::ModelRepository::new(&state.database).list(None).await {
         Ok(models) => models.len(),
         Err(_) => {
@@ -631,12 +629,13 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
     // Active-generation identity: every configured provider appears exactly
     // once, even when all of its accounts are disabled.
     let mut provider_ids: BTreeSet<String> = config.providers.keys().cloned().collect();
-    for identity in router.all_account_identities() {
+    let identity_list = router.all_account_identities();
+    for identity in &identity_list {
         provider_ids.insert(identity.provider_id.clone());
     }
-    let identities: BTreeMap<String, crate::accounts::AccountIdentity> = router
-        .all_account_identities()
-        .into_iter()
+    let identities: BTreeMap<String, crate::accounts::AccountIdentity> = identity_list
+        .iter()
+        .cloned()
         .map(|identity| (identity.account_name.clone(), identity))
         .collect();
 
@@ -720,7 +719,7 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
     let readiness = status_service::evaluate_readiness(
         config.all_accounts().len(),
         enabled_db_accounts,
-        has_loaded_credentials(config),
+        has_loaded_credentials(&identity_list, config),
         total_models,
         persisted_models,
         database_ok,
@@ -826,7 +825,20 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
     }
 }
 
-pub(super) fn has_loaded_credentials(config: &Config) -> bool {
+pub(super) fn has_loaded_credentials(
+    identities: &[crate::accounts::AccountIdentity],
+    config: &Config,
+) -> bool {
+    if identities
+        .iter()
+        .any(|identity| identity.enabled && identity.has_usable_credentials)
+    {
+        return true;
+    }
+    has_config_or_process_credentials(config)
+}
+
+fn has_config_or_process_credentials(config: &Config) -> bool {
     config.providers.values().any(|provider| {
         let provider_is_anonymous = provider.auth.mode == "none"
             && provider
@@ -847,6 +859,15 @@ pub(super) fn has_loaded_credentials(config: &Config) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use crate::{
+        Config,
+        accounts::{AccountRegistry, CredentialStore},
+        config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
+        db::Account,
+    };
+
     #[test]
     fn status_base_url_brackets_ipv6_hosts() {
         assert_eq!(super::status_base_url("::", 11300), "http://[::]:11300");
@@ -855,5 +876,55 @@ mod tests {
             super::status_base_url("127.0.0.1", 11300),
             "http://127.0.0.1:11300"
         );
+    }
+
+    #[test]
+    fn readiness_accepts_credentials_loaded_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config_path = directory.path().join("config.toml");
+        let env_var = format!("EGGPOOL_READINESS_ENV_FILE_{}", std::process::id());
+        fs::write(
+            directory.path().join(".env"),
+            format!("{env_var}=file-secret-value\n"),
+        )
+        .expect("env file writes");
+
+        let mut config = Config::default();
+        config.providers.insert(
+            "provider-a".to_owned(),
+            ProviderConfig {
+                id: "provider-a".to_owned(),
+                base_url: "https://provider-a.invalid/v1".to_owned(),
+                protocols: vec!["openai".to_owned()],
+                auth: ProviderAuthConfig {
+                    mode: "bearer".to_owned(),
+                    ..ProviderAuthConfig::default()
+                },
+                accounts: vec![AccountConfig {
+                    name: "account-a".to_owned(),
+                    enabled: true,
+                    api_key_env: env_var.clone(),
+                    ..AccountConfig::default()
+                }],
+                ..ProviderConfig::default()
+            },
+        );
+        let rows = [Account {
+            id: 1,
+            name: "account-a".to_owned(),
+            api_key_env: env_var,
+            enabled: true,
+            weight: 1.0,
+            provider_id: "provider-a".to_owned(),
+        }];
+        let credentials = CredentialStore::from_config_near(&config, Some(&config_path));
+        let registry = AccountRegistry::from_config(&config, &rows, &credentials)
+            .expect("registry builds from the env-file credential");
+        let identities: Vec<_> = registry.all().cloned().collect();
+        assert!(
+            !super::has_config_or_process_credentials(&config),
+            "the process environment does not hold the credential"
+        );
+        assert!(super::has_loaded_credentials(&identities, &config));
     }
 }

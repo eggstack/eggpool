@@ -498,7 +498,7 @@ pub fn install_logrotate<R: CommandRunner>(
 
 pub fn validate_config(path: &Path) -> Result<Config, DeployError> {
     let config = Config::from_toml(path)?;
-    config.validate_account_credentials()?;
+    config.validate_account_credentials_near(Some(path))?;
     Ok(config)
 }
 

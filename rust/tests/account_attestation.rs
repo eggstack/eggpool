@@ -9,6 +9,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::{Command, Output},
 };
 
 use eggpool::{
@@ -554,5 +555,93 @@ name = "existing"
     assert!(
         !env_path.exists(),
         "a rejected config path must not leave an env file behind"
+    );
+}
+
+fn check_config_body(env_var: &str) -> String {
+    format!(
+        r#"[deployment]
+profile = "local"
+
+[providers.provider-a]
+id = "provider-a"
+base_url = "https://provider-a.invalid/v1"
+protocols = ["openai"]
+
+[[providers.provider-a.accounts]]
+name = "account-a"
+api_key_env = "{env_var}"
+
+[providers.provider-a.auth]
+mode = "bearer"
+"#
+    )
+}
+
+fn run_check_config(path: &Path, env_var: &str, home: &Path, explicit_env: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eggpool"));
+    command
+        .arg("--config")
+        .arg(path)
+        .arg("check-config")
+        .env_remove(env_var)
+        .env_remove("EGGPOOL_ENV")
+        .env_remove("EGGPOOL_CONFIG")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+        .env("XDG_DATA_HOME", home.join("xdg-data"))
+        .env("XDG_STATE_HOME", home.join("xdg-state"));
+    if let Some(value) = explicit_env {
+        command.env("EGGPOOL_ENV", value);
+    }
+    command.output().expect("check-config runs")
+}
+
+#[test]
+fn check_config_reads_credentials_from_the_adjacent_env_file() {
+    let directory = tempdir().expect("temporary directory");
+    let home = directory.path().join("home");
+    fs::create_dir_all(&home).expect("home directory");
+    let env_var = format!("EGGPOOL_TEST_ADJACENT_ENV_{}", std::process::id());
+    let path = config_path(directory.path(), &check_config_body(&env_var));
+    fs::write(
+        directory.path().join(".env"),
+        format!("{env_var}=adjacent-secret-value\n"),
+    )
+    .expect("adjacent env file writes");
+
+    let output = run_check_config(&path, &env_var, &home, None);
+    assert!(
+        output.status.success(),
+        "check-config failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn check_config_prefers_a_tilde_expanded_env_override_over_the_adjacent_file() {
+    let directory = tempdir().expect("temporary directory");
+    let home = directory.path().join("home");
+    fs::create_dir_all(&home).expect("home directory");
+    let env_var = format!("EGGPOOL_TEST_OVERRIDE_ENV_{}", std::process::id());
+    let path = config_path(directory.path(), &check_config_body(&env_var));
+    fs::write(
+        directory.path().join(".env"),
+        "EGGPOOL_UNRELATED_KEY=adjacent-value\n",
+    )
+    .expect("adjacent env file writes");
+    fs::write(
+        home.join("override.env"),
+        format!("{env_var}=override-secret-value\n"),
+    )
+    .expect("override env file writes");
+
+    let output = run_check_config(&path, &env_var, &home, Some("~/override.env"));
+    assert!(
+        output.status.success(),
+        "check-config failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
