@@ -1386,6 +1386,24 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
     while !entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }
+    // The held worker is parked inside `pause_at`; release the barrier on
+    // unwinding too so a failed assertion reports instead of leaving the
+    // runtime drop waiting for a parked worker.
+    struct BarrierGuard {
+        barrier: Arc<Barrier>,
+        armed: bool,
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.barrier.wait();
+            }
+        }
+    }
+    let mut barrier_guard = BarrierGuard {
+        barrier: Arc::clone(&barrier),
+        armed: true,
+    };
     assert_eq!(supervisor.snapshot().active_jobs, 1);
 
     let waiting = published(&fixture, "c006-capacity-waiting").await;
@@ -1407,7 +1425,11 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
     // The waiting registration is the observable boundary: the second
     // completion parks until the held worker releases its slot.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations == 0 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations == 1 && snapshot.capacity_waits == 1 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1424,6 +1446,7 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
     // neither deleted nor partially terminalized.
     assert_eq!(request_status(&fixture, waiting_request).await, "pending");
 
+    barrier_guard.armed = false;
     barrier.wait();
     held_handle.wait().await.expect("held job completes");
     waiting_task
@@ -1513,7 +1536,11 @@ async fn cancelled_waiting_registration_is_redriven_to_convergence() {
         }
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations == 0 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations == 1 && snapshot.capacity_waits == 1 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1607,6 +1634,24 @@ async fn drain_reports_waiting_completions_instead_of_claiming_quiescence() {
     while !entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }
+    // The held worker is parked inside `pause_at`; release the barrier on
+    // unwinding too so a failed assertion reports instead of leaving the
+    // runtime drop waiting for a parked worker.
+    struct BarrierGuard {
+        barrier: Arc<Barrier>,
+        armed: bool,
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.barrier.wait();
+            }
+        }
+    }
+    let mut barrier_guard = BarrierGuard {
+        barrier: Arc::clone(&barrier),
+        armed: true,
+    };
     let waiting = published(&fixture, "c006-drain-waiting").await;
     let waiting_task = tokio::spawn({
         let supervisor = supervisor.clone();
@@ -1622,7 +1667,11 @@ async fn drain_reports_waiting_completions_instead_of_claiming_quiescence() {
         }
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations == 0 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations == 1 && snapshot.capacity_waits == 1 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1644,6 +1693,7 @@ async fn drain_reports_waiting_completions_instead_of_claiming_quiescence() {
         other => panic!("unexpected drain failure: {other:?}"),
     }
 
+    barrier_guard.armed = false;
     barrier.wait();
     held_handle.wait().await.expect("held job completes");
     waiting_task

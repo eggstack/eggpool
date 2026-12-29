@@ -557,6 +557,86 @@ mod write_path_tests {
         assert!(enqueued, "one crossing raises one request");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_topup_enqueues_at_or_below_the_threshold_including_zero() {
+        let (_directory, database) = migrated_database().await;
+        seed_member_and_plan(&database).await;
+        payment_writes::record_consent(&database, "user-1", "user-1", "census consent")
+            .await
+            .expect("consent records");
+        payment_writes::set_auto_topup(
+            &database,
+            "user-1",
+            true,
+            Some(20_000_000),
+            Some(5_000_000),
+            50_000_000,
+            "user-1",
+        )
+        .await
+        .expect("the preference stores");
+        ledger::apply_adjustment(
+            &database,
+            "user-1",
+            ledger::Bucket::Prepaid,
+            10_000_000,
+            "admin-1",
+            "opening credit",
+        )
+        .await
+        .expect("opening credit posts");
+
+        let steps: [(&str, i64, Option<i64>, bool); 3] = [
+            ("above-threshold", -2_000_000, None, false),
+            ("exact-threshold", -3_000_000, None, true),
+            ("zero-threshold", -5_000_000, Some(0), true),
+        ];
+        for (source_id, amount, new_threshold, expected) in steps {
+            if let Some(threshold) = new_threshold {
+                payment_writes::set_auto_topup(
+                    &database,
+                    "user-1",
+                    true,
+                    Some(20_000_000),
+                    Some(threshold),
+                    50_000_000,
+                    "user-1",
+                )
+                .await
+                .expect("threshold update stores");
+            }
+            let enqueued = database
+                .sql_transaction_by_name(
+                    "billing_payments.maybe_enqueue_topup",
+                    move |connection| {
+                        let posting = ledger::insert_posting(
+                            connection,
+                            "user-1",
+                            ledger::Bucket::Prepaid,
+                            ledger::PostingKind::Usage,
+                            amount,
+                            "request",
+                            source_id,
+                            None,
+                            None,
+                            None,
+                        )?;
+                        payment_writes::maybe_enqueue_topup(
+                            connection, "user-1", posting, 20_000_000, 5_000_000,
+                        )
+                    },
+                )
+                .await
+                .expect("the crossing reads");
+            assert_eq!(enqueued, expected, "{source_id}");
+        }
+        let pending = payment_writes::topup_admin_rows(&database, 10)
+            .await
+            .expect("top-up rows read");
+        assert_eq!(pending.len(), 2, "only the at-or-below crossings enqueue");
+        let _ = database.close().await;
+    }
+
     fn topup_config(url: String) -> crate::config::PaymentsConfig {
         crate::config::PaymentsConfig {
             topup_url: url,

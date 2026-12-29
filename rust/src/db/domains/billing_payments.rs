@@ -404,7 +404,7 @@ pub async fn set_auto_topup(
         .await?
 }
 
-/// Enqueue one top-up when a prepaid debit leaves the bucket under the
+/// Enqueue one top-up when a prepaid debit leaves the bucket at or below the
 /// account's threshold.
 ///
 /// Runs inside the finalization transaction. The crossing is the posting, so a
@@ -458,7 +458,7 @@ pub(crate) fn maybe_enqueue_topup_guarded(
         .auto_topup_threshold_microdollars
         .unwrap_or(default_threshold_microdollars);
     let balance = guard.bucket_balance(connection, Bucket::Prepaid)?;
-    if !crossing_enabled || amount <= 0 || balance >= threshold {
+    if !crossing_enabled || amount <= 0 || balance > threshold {
         return Ok(false);
     }
     let inserted = connection.execute(

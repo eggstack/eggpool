@@ -1075,6 +1075,14 @@ async fn explain_accounts_keeps_an_exact_catalog_id_ending_in_a_provider_name() 
             )?;
             connection.execute(
                 "INSERT INTO models (model_id,protocol,provider_id) VALUES (?1,'openai','fixture')",
+                params![exact_owned.clone()],
+            )?;
+            connection.execute(
+                "INSERT INTO provider_model_metadata (model_id,provider_id,protocol,resolution_status) VALUES (?1,'fixture','openai','resolved')",
+                params![exact_owned.clone()],
+            )?;
+            connection.execute(
+                "INSERT INTO account_models (account_id,model_id,enabled) SELECT id,?1,1 FROM accounts WHERE name = 'fixture-account'",
                 params![exact_owned],
             )?;
             Ok(())

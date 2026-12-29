@@ -311,6 +311,19 @@ impl ModelCatalogCache {
         let accounts = crate::db::AccountRepository::new(database)
             .list_all()
             .await?;
+        self.hydrate_from_db_with_accounts(database, &accounts)
+            .await
+    }
+
+    /// Rehydrate from durable catalog rows using the caller's already-known
+    /// account snapshot. Generation construction supplies its durable account
+    /// projection so hydration does not read a second, possibly stale, account
+    /// snapshot.
+    pub async fn hydrate_from_db_with_accounts(
+        &mut self,
+        database: &Database,
+        accounts: &[crate::db::Account],
+    ) -> Result<usize, CatalogCacheError> {
         let catalog = CatalogRepository::new(database);
         let model_rows = super::read_catalog_models(database).await?;
         let provider_rows = catalog.list_provider_models().await?;
@@ -322,11 +335,17 @@ impl ModelCatalogCache {
                 || account.name.trim().is_empty()
                 || account.provider_id.trim().is_empty()
             {
-                return Err(CatalogCacheError::InvalidProviderId(account.provider_id));
+                return Err(CatalogCacheError::InvalidProviderId(
+                    account.provider_id.clone(),
+                ));
             }
             account_by_id.insert(
                 account.id,
-                (account.name, account.provider_id, account.enabled),
+                (
+                    account.name.clone(),
+                    account.provider_id.clone(),
+                    account.enabled,
+                ),
             );
         }
         for row in model_rows {

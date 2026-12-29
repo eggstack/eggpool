@@ -1699,12 +1699,105 @@ pub async fn execute_stream(
     }
 }
 
+/// Build the generation catalog from the exact durable catalog state using
+/// the durable account snapshot already resolved for this generation, then
+/// seed configured static models additively. Hydration preserves per-account
+/// support, provider metadata, resolution status, and freshness; durable rows
+/// are never fanned out across every account of a provider.
+async fn build_generation_catalog(
+    config: &Config,
+    database: &Database,
+    durable_accounts: &[Account],
+) -> Result<ModelCatalogCache, String> {
+    let mut catalog = ModelCatalogCache::default();
+    catalog.set_config(config);
+    catalog
+        .hydrate_from_db_with_accounts(database, durable_accounts)
+        .await
+        .map_err(|error| format!("inference catalog hydration failed: {error}"))?;
+    let _ = catalog.seed_static_models(config).unwrap_or(0);
+    for (provider_id, provider) in &config.providers {
+        for account in &provider.accounts {
+            catalog.set_account_provider(&account.name, provider_id);
+        }
+    }
+    // Legacy directories can retain durable `models` rows written before
+    // provider metadata existed. Keep those rows routable by the accounts of
+    // their recorded provider, while exact provider/account support rows, when
+    // present, remain authoritative and are never fanned out.
+    let durable_models = crate::db::domains::coordinator_endpoints::durable_models(database)
+        .await
+        .map_err(|error| format!("inference durable model load failed: {error}"))?;
+    let legacy_models: Vec<(String, String, String)> = durable_models
+        .into_iter()
+        .filter(|(model_id, _, provider_id)| {
+            catalog
+                .get_provider_model_entry(model_id, provider_id)
+                .is_none()
+        })
+        .collect();
+    if !legacy_models.is_empty() {
+        let support_rows = crate::db::CatalogRepository::new(database)
+            .list_account_model_support()
+            .await
+            .map_err(|error| format!("inference catalog support load failed: {error}"))?;
+        let account_facts: BTreeMap<i64, (String, String, bool)> = durable_accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.id,
+                    (
+                        account.name.clone(),
+                        account.provider_id.clone(),
+                        account.enabled,
+                    ),
+                )
+            })
+            .collect();
+        let models_with_support: BTreeSet<String> = support_rows
+            .iter()
+            .map(|row| row.model_id.clone())
+            .collect();
+        for (model_id, protocol, provider_id) in &legacy_models {
+            let Some(provider) = config.providers.get(provider_id) else {
+                continue;
+            };
+            let exact_support: BTreeSet<String> = support_rows
+                .iter()
+                .filter(|row| row.enabled && row.model_id == *model_id)
+                .filter_map(|row| {
+                    let (name, provider, enabled) = account_facts.get(&row.account_id)?;
+                    (*enabled && provider == provider_id).then(|| name.clone())
+                })
+                .collect();
+            if exact_support.is_empty() && models_with_support.contains(model_id) {
+                continue;
+            }
+            let mut input = ModelInput::new(model_id.clone());
+            input.protocol = Some(protocol.clone());
+            input.protocol_source = Some("durable".into());
+            input.resolution_status = ProtocolResolutionStatus::Resolved;
+            for account in &provider.accounts {
+                if !exact_support.is_empty() && !exact_support.contains(&account.name) {
+                    continue;
+                }
+                let _ = catalog.seed_from_account(
+                    &account.name,
+                    provider_id,
+                    std::slice::from_ref(&input),
+                );
+            }
+        }
+    }
+    Ok(catalog)
+}
+
 /// Build a production [`InferenceState`] from validated config and open DB.
 ///
-/// Seeds the catalog from static models plus durable model rows, builds the
-/// account registry from durable accounts, and wires the finite/streaming
-/// coordinators with the configured retry budget. Failures to resolve
-/// provider wire profiles are fail-closed.
+/// Hydrates the catalog from durable rows, seeds static models additively,
+/// builds the account registry from durable accounts, and wires the
+/// finite/streaming coordinators with the configured retry budget. Failures to
+/// resolve provider wire profiles are fail-closed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_inference_state_with_shared(
     config: &Config,
@@ -1761,44 +1854,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     };
     let registry = AccountRegistry::from_config(config, &durable_accounts, &credentials)
         .map_err(|error| format!("inference registry failed: {error}"))?;
-    let mut catalog = ModelCatalogCache::default();
-    catalog.set_config(config);
-    let seeded = catalog.seed_static_models(config).unwrap_or(0);
-    let _ = seeded;
-    // Hydrate provider mapping plus any static models for routing.
-    for (provider_id, provider) in &config.providers {
-        for account in &provider.accounts {
-            catalog.set_account_provider(&account.name, provider_id);
-        }
-    }
-    // Seed durable model rows so routing has candidates without refresh.
-    let durable_models: Vec<(String, String, String)> =
-        crate::db::domains::coordinator_endpoints::durable_models(database)
-            .await
-            .unwrap_or_default();
-    // Seed non-destructively: a durable row is stored knowledge, not a live
-    // authoritative observation, so it must not withdraw the account's other
-    // models. An authoritative single-model update would compute
-    // `destructive = true`, drop every other support key, and the next
-    // `persist()` tick would delete those models from SQLite — rewriting
-    // historical usage rows to `__deprecated__` — on every start and reload.
-    // `seed_from_account` unions support instead and records no refresh.
-    for (model_id, protocol, provider_id) in &durable_models {
-        let mut input = ModelInput::new(model_id.clone());
-        input.protocol = Some(protocol.clone());
-        input.protocol_source = Some("durable".into());
-        input.resolution_status = ProtocolResolutionStatus::Resolved;
-        // Attach to every account of the recorded provider.
-        if let Some(provider) = config.providers.get(provider_id) {
-            for account in &provider.accounts {
-                let _ = catalog.seed_from_account(
-                    &account.name,
-                    provider_id,
-                    std::slice::from_ref(&input),
-                );
-            }
-        }
-    }
+    let catalog = build_generation_catalog(config, database, &durable_accounts).await?;
     let mut quotas = Vec::new();
     // The health gate resolves accounts by name and treats an unregistered
     // account as unhealthy, so every routable account is registered here. The
@@ -2580,5 +2636,118 @@ mod backend_busy_mapping_tests {
         let (text, value) = body(ClientSurface::ChatCompletions, &EndpointError::Internal);
         assert!(value["error"].get("code").is_none());
         assert!(!text.contains("service_busy"));
+    }
+}
+
+#[cfg(test)]
+mod catalog_hydration_tests {
+    use super::build_generation_catalog;
+    use crate::config::{AccountConfig, Config, ProviderConfig};
+    use crate::db::sql::params;
+    use crate::db::{Database, DatabaseConfig, MigrationRunner};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generation_catalog_hydrates_exact_support_metadata_and_freshness() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("catalog.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (1, 'account-a', 'KEY_A', 1, 1.0, 'provider-p')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (2, 'account-b', 'KEY_B', 1, 1.0, 'provider-p')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO models (model_id, display_name, protocol, capabilities, source_metadata, protocol_source, first_seen_at, last_seen_at, resolution_status, provider_id) VALUES ('durable-model', 'Durable Model', 'openai', '{\"supports_tools\":true}', '{}', 'refresh', datetime('now'), datetime('now'), 'resolved', 'provider-p')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO provider_model_metadata (model_id, provider_id, display_name, protocol, capabilities, source_metadata, protocol_source, first_seen_at, last_seen_at, resolution_status) VALUES ('durable-model', 'provider-p', 'Provider Model', 'openai', '{\"supports_tools\":true,\"supports_vision\":true}', '{}', 'refresh', datetime('now'), datetime('now'), 'resolved')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO account_models (account_id, model_id, enabled) VALUES (1, 'durable-model', 1)",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO catalog_refresh_state (account_id, provider_id, last_successful_refresh_at, last_outcome, model_count) VALUES (1, 'provider-p', datetime('now'), 'success_authoritative', 1)",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("catalog fixture inserts");
+
+        let mut config = Config::default();
+        let accounts = ["account-a", "account-b"]
+            .into_iter()
+            .map(|name| AccountConfig {
+                name: name.to_owned(),
+                api_key_env: "FIXTURE_KEY".to_owned(),
+                ..AccountConfig::default()
+            })
+            .collect();
+        config.providers.insert(
+            "provider-p".to_owned(),
+            ProviderConfig {
+                id: "provider-p".to_owned(),
+                base_url: "http://127.0.0.1:9000".to_owned(),
+                accounts,
+                ..ProviderConfig::default()
+            },
+        );
+
+        let durable_accounts =
+            crate::db::domains::coordinator_endpoints::durable_accounts(&database)
+                .await
+                .expect("durable accounts read");
+        let catalog = build_generation_catalog(&config, &database, &durable_accounts)
+            .await
+            .expect("generation catalog hydrates");
+
+        assert_eq!(
+            catalog.supporting_accounts("durable-model"),
+            vec!["account-a"],
+            "only the account with durable support may route the model"
+        );
+        assert!(catalog.account_supports_model("account-a", "durable-model"));
+        assert!(!catalog.account_supports_model("account-b", "durable-model"));
+        let provider_model = catalog
+            .get_provider_model_entry("durable-model", "provider-p")
+            .expect("provider metadata is hydrated");
+        assert_eq!(provider_model.protocol.as_deref(), Some("openai"));
+        assert_eq!(provider_model.capabilities.supports_tools, Some(true));
+        assert_eq!(provider_model.capabilities.supports_vision, Some(true));
+        assert_eq!(
+            provider_model.resolution_status,
+            crate::catalog::ProtocolResolutionStatus::Resolved
+        );
+        let model = catalog
+            .get_model("durable-model")
+            .expect("model is hydrated");
+        assert_eq!(model.capabilities.supports_tools, Some(true));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        assert!(catalog.account_model_is_fresh("account-a", 86_400, now));
+        assert!(!catalog.account_model_is_fresh("account-b", 86_400, now));
+        let _ = database.close().await;
     }
 }
