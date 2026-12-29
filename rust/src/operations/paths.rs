@@ -7,6 +7,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -51,7 +52,10 @@ impl PathEnvironment {
         Self {
             home: env::var_os("HOME").map(PathBuf::from),
             cwd: env::current_dir().ok(),
-            eggpool_config: env::var("EGGPOOL_CONFIG").ok().or_else(command_line_config),
+            eggpool_config: select_eggpool_config(
+                command_line_config(),
+                env::var("EGGPOOL_CONFIG").ok(),
+            ),
             eggpool_env: env::var("EGGPOOL_ENV").ok(),
             eggpool_runtime_dir: env::var_os("EGGPOOL_RUNTIME_DIR").map(PathBuf::from),
             eggpool_pid_file: env::var_os("EGGPOOL_PID_FILE").map(PathBuf::from),
@@ -229,15 +233,40 @@ pub fn ensure_parent_dir(path: &Path) -> Result<(), PathError> {
 }
 
 fn command_line_config() -> Option<String> {
-    let mut arguments = env::args_os();
+    command_line_config_from(env::args_os().skip(1))
+}
+
+/// Read the global `--config` value from the process argument list without
+/// clap. Both the separated and `--config=PATH` forms are accepted, matching
+/// the CLI parser; `--` ends option parsing.
+fn command_line_config_from(arguments: impl IntoIterator<Item = OsString>) -> Option<String> {
+    let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
-        if argument == "--config" {
+        let Some(text) = argument.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if text == "--config" {
             return arguments
                 .next()
                 .map(|value| value.to_string_lossy().into_owned());
         }
+        if let Some(value) = text.strip_prefix("--config=") {
+            return Some(value.to_owned());
+        }
     }
     None
+}
+
+fn select_eggpool_config(
+    command_line: Option<String>,
+    environment: Option<String>,
+) -> Option<String> {
+    command_line
+        .filter(|value| !value.is_empty())
+        .or_else(|| environment.filter(|value| !value.trim().is_empty()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -378,7 +407,81 @@ pub(crate) fn ensure_private_directory(path: &Path) -> Result<(), PathError> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
+
+    fn args(arguments: &[&str]) -> Vec<OsString> {
+        arguments
+            .iter()
+            .map(|value| OsString::from(*value))
+            .collect()
+    }
+
+    #[test]
+    fn command_line_config_accepts_separated_and_equals_forms() {
+        assert_eq!(
+            command_line_config_from(args(&["--config", "/etc/eggpool/config.toml"])),
+            Some("/etc/eggpool/config.toml".to_owned())
+        );
+        assert_eq!(
+            command_line_config_from(args(&["--config=/etc/eggpool/config.toml"])),
+            Some("/etc/eggpool/config.toml".to_owned())
+        );
+        assert_eq!(
+            command_line_config_from(args(&["serve", "--config=/tmp/a=b.toml"])),
+            Some("/tmp/a=b.toml".to_owned())
+        );
+        assert_eq!(command_line_config_from(args(&["--config"])), None);
+        assert_eq!(
+            command_line_config_from(args(&["--", "--config", "/ignored"])),
+            None
+        );
+        assert_eq!(
+            command_line_config_from(args(&["--config="])),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn command_line_config_precedes_environment_and_selects_production_paths() {
+        assert_eq!(
+            select_eggpool_config(
+                Some("/cli/config.toml".to_owned()),
+                Some("/env/config.toml".to_owned())
+            ),
+            Some("/cli/config.toml".to_owned())
+        );
+        assert_eq!(
+            select_eggpool_config(Some(String::new()), Some("/env/config.toml".to_owned())),
+            Some("/env/config.toml".to_owned())
+        );
+        assert_eq!(select_eggpool_config(None, Some("   ".to_owned())), None);
+
+        let cli = command_line_config_from(args(&["--config=/etc/eggpool/config.toml"]));
+        let environment = PathEnvironment {
+            home: Some("/root".into()),
+            eggpool_config: select_eggpool_config(cli, Some("/home/user/config.toml".to_owned())),
+            uid: 0,
+            ..PathEnvironment::default()
+        };
+        let paths = RuntimePaths::resolve_with(&environment);
+        assert_eq!(paths.config_path, PathBuf::from("/etc/eggpool/config.toml"));
+        assert_eq!(paths.data_dir, PathBuf::from("/var/lib/eggpool"));
+        assert_eq!(
+            paths.state_dir,
+            PathBuf::from("/var/lib/eggpool/.local/state/eggpool")
+        );
+        assert_eq!(paths.runtime_dir, PathBuf::from("/var/lib/eggpool/runtime"));
+        assert_eq!(
+            paths.pid_file,
+            PathBuf::from("/var/lib/eggpool/.local/state/eggpool/eggpool.pid")
+        );
+        assert_eq!(
+            paths.log_file,
+            PathBuf::from("/var/log/eggpool/eggpool.log")
+        );
+    }
 
     #[test]
     fn ensure_parent_dir_creates_missing_nested_parents() {
