@@ -435,19 +435,32 @@ async fn verification_registration_is_pending_until_the_link_creates_a_default_p
             .contains("https://registration.example.test/site/verify?token=")
     );
     let token = token_from_message(&message);
-    let (selector, digest) = database
+    let (token_id, selector, digest) = database
         .call({
             let selector = token[..16].to_owned();
             move |connection| {
                 connection.query_row(
-                    "SELECT selector, digest FROM email_tokens WHERE selector = ?1",
+                    "SELECT id, selector, digest FROM email_tokens WHERE selector = ?1",
                     [selector],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
                 )
             }
         })
         .await
         .expect("token digest row exists");
+    assert_eq!(token_id.len(), 32, "the token row carries a generated id");
+    assert!(
+        token_id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit()),
+        "the token row id is hexadecimal"
+    );
     assert!(selector == token[..16], "only the lookup prefix is stored");
     assert_eq!(digest.len(), 64);
     assert!(digest != token, "the raw token is not stored");

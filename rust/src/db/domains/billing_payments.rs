@@ -801,6 +801,41 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_checkout_is_not_valid_before_it_is_issued() {
+        let config = config();
+        let now = 1_800_000_000;
+        let parameters = signed(parameters(now), "test-signing-key");
+        assert!(!verify_checkout(&config, &parameters, now - 1));
+        assert!(verify_checkout(&config, &parameters, now));
+    }
+
+    #[test]
+    fn extreme_checkout_bounds_fail_verification_without_overflow() {
+        let config = config();
+        let mut extreme = parameters(0);
+        extreme.issued_at = i64::MIN;
+        extreme.expires_at = i64::MAX;
+        let extreme = signed(extreme, "test-signing-key");
+        assert!(!verify_checkout(&config, &extreme, 0));
+    }
+
+    #[test]
+    fn an_unrepresentable_checkout_expiry_is_refused() {
+        let config = config();
+        assert!(matches!(
+            checkout_url(
+                &config,
+                "account-1",
+                CheckoutPurpose::Topup,
+                "",
+                20_000_000,
+                i64::MAX,
+            ),
+            Err(BillingError::InvalidPayment)
+        ));
+    }
+
+    #[test]
     fn the_canonical_form_is_version_prefixed_and_stable() {
         assert_eq!(
             checkout_payload(

@@ -661,13 +661,14 @@ impl RegistrationService {
         let insert_email = email.clone();
         let insert_normalized_email = normalized_email.clone();
         let insert_hash = password_hash.clone();
-        let token_row = token.as_ref().map(|token| {
-            (
-                random_hex(16).unwrap_or_default(),
+        let token_row = match token.as_ref() {
+            Some(token) => Some((
+                random_hex(16)?,
                 token.selector().to_owned(),
                 token.digest().to_owned(),
-            )
-        });
+            )),
+            None => None,
+        };
         let create_now = !verification;
         let created_user_id = now_user_id.clone();
         let created_username = username.clone();
@@ -733,10 +734,7 @@ impl RegistrationService {
     pub async fn verify(&self, raw_token: &str) -> Result<UserSummary, RegistrationError> {
         let (selector, digest) = split_token(raw_token);
         let user_id = random_hex(16)?;
-        let pending_id = random_hex(16)?;
         let outcome = registration_db::verify(&self.database, selector, digest, user_id).await?;
-
-        let _ = pending_id;
         match outcome {
             LocalOutcome::Created(user) => Ok(user),
             LocalOutcome::UsernameTaken => Err(RegistrationError::UsernameTaken),

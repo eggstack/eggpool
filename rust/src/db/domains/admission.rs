@@ -66,9 +66,11 @@ pub(crate) fn read_with_connection(
         None
     };
     let predicted_source = if accounting {
-        crate::db::domains::funding_source::read_funding_facts_with(connection, user_id)
-            .ok()
-            .map(|facts| crate::billing::funding_source::decide_funding_source(&facts))
+        let facts =
+            crate::db::domains::funding_source::read_funding_facts_with(connection, user_id)?;
+        Some(crate::billing::funding_source::decide_funding_source(
+            &facts,
+        ))
     } else {
         None
     };
@@ -229,6 +231,25 @@ mod tests {
             facts.predicted_source.is_none(),
             "no funding fact is read when accounting is off"
         );
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unreadable_funding_fact_fails_the_read_closed() {
+        let (_directory, database) = migrated_database().await;
+        let service = ModelPolicyService::new(database.clone());
+        database
+            .call(|connection| {
+                connection.execute("DROP TABLE billing_account_settings", [])?;
+                Ok(())
+            })
+            .await
+            .expect("the funding table drops");
+        let error = match read(&service, None, "member-1", true).await {
+            Ok(_) => panic!("an unreadable funding fact refuses the read"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, AdmissionFactsError::Database));
         let _ = database.close().await;
     }
 

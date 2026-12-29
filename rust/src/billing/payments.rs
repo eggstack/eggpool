@@ -174,7 +174,9 @@ pub fn checkout_url(
     {
         return Err(BillingError::InvalidPayment);
     }
-    let expires_at = issued_at + CHECKOUT_LIFETIME_SECONDS;
+    let expires_at = issued_at
+        .checked_add(CHECKOUT_LIFETIME_SECONDS)
+        .ok_or(BillingError::InvalidPayment)?;
     let payload = checkout_payload(
         account_id,
         purpose,
@@ -220,9 +222,13 @@ pub fn verify_checkout(config: &PaymentsConfig, parameters: &CheckoutParameters,
     let Some(key) = config.resolved_signing_key() else {
         return false;
     };
+    let Some(lifetime) = parameters.expires_at.checked_sub(parameters.issued_at) else {
+        return false;
+    };
     if parameters.expires_at <= parameters.issued_at
+        || now < parameters.issued_at
         || now > parameters.expires_at
-        || parameters.expires_at - parameters.issued_at > CHECKOUT_LIFETIME_SECONDS
+        || lifetime > CHECKOUT_LIFETIME_SECONDS
         || parameters.amount_microdollars < 0
     {
         return false;

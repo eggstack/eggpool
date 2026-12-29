@@ -821,7 +821,7 @@ pub(crate) async fn verify(
                         row.get::<_, String>(4)?,
                     ))
                 })
-                .ok();
+                .optional()?;
             let Some((pending_id_stored, username, normalized_username, password_hash, token_id)) =
                 pending
             else {
@@ -886,7 +886,7 @@ pub(crate) async fn resend(
                 .query_row(&pending_query, [&normalized_email], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .ok();
+                .optional()?;
             let Some((pending_id, stored_email)) = pending else {
                 return Ok(None);
             };
@@ -949,7 +949,7 @@ pub(crate) async fn recover(
                 .query_row(&member_query, [&normalized_email], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .ok();
+                .optional()?;
             let Some((user_id, stored_email)) = member else {
                 return Ok(None);
             };
@@ -1101,13 +1101,11 @@ pub(crate) fn create_member_row(
     )?;
     let profile_id: Option<String> = match selected_profile_id {
         Some(profile_id) => Some(profile_id.to_owned()),
-        None => connection
-            .query_row(
-                "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                sql::params![],
-                |row| row.get(0),
-            )
-            .unwrap_or(None),
+        None => connection.query_row(
+            "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
+            sql::params![],
+            |row| row.get(0),
+        )?,
     };
     if let Some(profile_id) = profile_id {
         connection.execute(
@@ -1122,4 +1120,124 @@ pub(crate) fn create_member_row(
         )?;
     }
     Ok(user_id.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{DatabaseConfig, MigrationRunner};
+
+    async fn migrated_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("registration-persistence.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        (directory, database)
+    }
+
+    async fn drop_table(database: &Database, table: &'static str) {
+        database
+            .call(move |connection| {
+                connection.execute(&format!("DROP TABLE {table}"), [])?;
+                Ok(())
+            })
+            .await
+            .expect("the fixture table drops");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn verify_propagates_a_store_failure_instead_of_reporting_an_invalid_token() {
+        let (_directory, database) = migrated_database().await;
+        drop_table(&database, "email_tokens").await;
+        let error = verify(
+            &database,
+            "selector".to_owned(),
+            "digest".to_owned(),
+            "user-id".to_owned(),
+        )
+        .await
+        .expect_err("a store failure is not an invalid token");
+        assert!(!error.to_string().is_empty());
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resend_propagates_a_store_failure_instead_of_reporting_no_pending() {
+        let (_directory, database) = migrated_database().await;
+        drop_table(&database, "pending_registrations").await;
+        let error = resend(
+            &database,
+            "person@example.test".to_owned(),
+            "token-id".to_owned(),
+            "selector".to_owned(),
+            "digest".to_owned(),
+        )
+        .await
+        .expect_err("a store failure is not an absent pending registration");
+        assert!(!error.to_string().is_empty());
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recover_propagates_a_store_failure_instead_of_reporting_an_unknown_address() {
+        let (_directory, database) = migrated_database().await;
+        drop_table(&database, "pending_registrations").await;
+        let error = recover(
+            &database,
+            "person@example.test".to_owned(),
+            "token-id".to_owned(),
+            "selector".to_owned(),
+            "digest".to_owned(),
+        )
+        .await
+        .expect_err("a store failure is not an unknown address");
+        assert!(!error.to_string().is_empty());
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn member_creation_propagates_a_store_failure_and_rolls_back() {
+        let (_directory, database) = migrated_database().await;
+        drop_table(&database, "policy_state").await;
+        let outcome = database
+            .sql_transaction_by_name("test.create_member_row", move |connection| {
+                create_member_row(
+                    connection,
+                    "member-x",
+                    "memberx",
+                    "memberx",
+                    "test-hash",
+                    None,
+                )
+                .map(|_| ())
+            })
+            .await;
+        assert!(
+            outcome.is_err(),
+            "a failed default-profile read refuses member creation"
+        );
+        let members: i64 = database
+            .call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM users WHERE id = 'member-x'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("the member count reads");
+        assert_eq!(members, 0, "the failed transaction rolls the member back");
+        let _ = database.close().await;
+    }
 }
