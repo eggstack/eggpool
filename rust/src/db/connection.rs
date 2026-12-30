@@ -1,5 +1,6 @@
 //! Serialized asynchronous SQLite access.
 
+use std::path::{Path, PathBuf};
 #[cfg(feature = "qualification-dedicated-checkpointer")]
 use std::sync::Mutex;
 #[cfg(feature = "postgres")]
@@ -129,6 +130,9 @@ pub struct DatabaseConfig {
     pub journal_size_limit: Option<u64>,
     /// The environment variable name holding the PostgreSQL connection URL.
     pub url_env: Option<String>,
+    /// The configuration path used to resolve environment-backed references
+    /// from the config-adjacent env file, when known.
+    pub config_path: Option<PathBuf>,
     pub pool_max_connections: u32,
 }
 
@@ -178,6 +182,7 @@ impl Default for DatabaseConfig {
             read_only: false,
             journal_size_limit: None,
             url_env: None,
+            config_path: None,
             pool_max_connections: 8,
         }
     }
@@ -194,8 +199,23 @@ impl From<&crate::config::DatabaseConfig> for DatabaseConfig {
             read_only: false,
             journal_size_limit: config.journal_size_limit,
             url_env: config.url_env.clone(),
+            config_path: None,
             pool_max_connections: config.pool_max_connections,
         }
+    }
+}
+
+impl DatabaseConfig {
+    /// Convert the configuration database section while retaining the
+    /// configuration path needed to resolve the PostgreSQL URL from the
+    /// config-adjacent env file.
+    pub fn from_config_near(
+        config: &crate::config::DatabaseConfig,
+        config_path: Option<&Path>,
+    ) -> Self {
+        let mut converted = Self::from(config);
+        converted.config_path = config_path.map(Path::to_path_buf);
+        converted
     }
 }
 

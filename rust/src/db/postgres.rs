@@ -261,47 +261,62 @@ impl Drop for ReservationGuard<'_> {
     }
 }
 
+/// Resolve and validate the configured PostgreSQL URL from the process
+/// environment and, when a config path is known, the config-adjacent env file.
+/// Every error names the variable and never its value.
+fn resolve_postgres_config(
+    config: &DatabaseConfig,
+) -> Result<tokio_postgres::config::Config, DatabaseError> {
+    let env_name = config
+        .url_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| DatabaseError::Configuration {
+            detail: "database.backend = \"postgres\" requires database.url_env to name the environment variable holding the PostgreSQL connection URL"
+                .to_owned(),
+        })?;
+    let raw = match crate::config::required_secret_from_env(config.config_path.as_deref(), env_name)
+    {
+        Ok(value) => value,
+        Err(crate::config::SecretEnvironmentError::Missing) => {
+            return Err(DatabaseError::Configuration {
+                detail: format!("database.url_env: environment variable {env_name} is not set"),
+            });
+        }
+        Err(crate::config::SecretEnvironmentError::NotUnicode) => {
+            return Err(DatabaseError::Configuration {
+                detail: format!(
+                    "database.url_env: environment variable {env_name} is not valid Unicode"
+                ),
+            });
+        }
+    };
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err(DatabaseError::Configuration {
+            detail: format!("database.url_env: environment variable {env_name} is empty"),
+        });
+    }
+    validate_postgres_url(url).map_err(|error| DatabaseError::Configuration {
+        detail: format!("database.url_env: environment variable {env_name} {error}"),
+    })
+}
+
 impl PostgresPool {
     /// Open the pool and fail closed by establishing the first connection.
     ///
     /// The URL is read from the environment variable named by
-    /// `[database].url_env`. A missing, empty, or unparseable value produces
-    /// a typed configuration error that names the variable and never its
-    /// value.
+    /// `[database].url_env` (or its config-adjacent env file assignment). A
+    /// missing, empty, or unparseable value produces a typed configuration
+    /// error that names the variable and never its value.
     pub(crate) async fn open(config: &DatabaseConfig) -> Result<Arc<Self>, DatabaseError> {
         if config.pool_max_connections == 0 {
             return Err(DatabaseError::Configuration {
                 detail: "database.pool_max_connections must be at least 1".to_owned(),
             });
         }
-        let env_name = config
-            .url_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| DatabaseError::Configuration {
-                detail: "database.backend = \"postgres\" requires database.url_env to name the environment variable holding the PostgreSQL connection URL"
-                    .to_owned(),
-            })?;
-        let raw = std::env::var(env_name).map_err(|error| match error {
-            std::env::VarError::NotPresent => DatabaseError::Configuration {
-                detail: format!("database.url_env: environment variable {env_name} is not set"),
-            },
-            std::env::VarError::NotUnicode(_) => DatabaseError::Configuration {
-                detail: format!(
-                    "database.url_env: environment variable {env_name} is not valid Unicode"
-                ),
-            },
-        })?;
-        let url = raw.trim();
-        if url.is_empty() {
-            return Err(DatabaseError::Configuration {
-                detail: format!("database.url_env: environment variable {env_name} is empty"),
-            });
-        }
-        let parsed = validate_postgres_url(url).map_err(|error| DatabaseError::Configuration {
-            detail: format!("database.url_env: environment variable {env_name} {error}"),
-        })?;
+        let parsed = resolve_postgres_config(config)?;
         let tls = build_tls()?;
         let capacity = usize::try_from(config.pool_max_connections).unwrap_or(usize::MAX);
         let pool = Arc::new(Self {
@@ -580,7 +595,9 @@ mod tests {
     use crate::config::DatabaseBackend;
     use crate::db::{DatabaseConfig, DatabaseError, validate_postgres_url};
 
-    use super::{PoolWaitCounters, PostgresPool, PostgresUrlError, SslMode};
+    use super::{
+        PoolWaitCounters, PostgresPool, PostgresUrlError, SslMode, resolve_postgres_config,
+    };
 
     const POOL_OPEN_URL_ENV: &str = "EGGPOOL_TEST_POSTGRES_URL_VALIDATION_POOL_OPEN";
     const UNSAFE_TCP_URL: &str =
@@ -683,6 +700,44 @@ mod tests {
     }
 
     #[test]
+    fn postgres_url_resolves_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config_path = directory.path().join("config.toml");
+        let env_name = format!("EGGPOOL_TEST_POSTGRES_URL_FILE_{}", std::process::id());
+        std::fs::write(
+            directory.path().join(".env"),
+            format!("{env_name}=postgresql://user-marker:password-marker@host-marker.invalid/eggpool?sslmode=require\n"),
+        )
+        .expect("env file writes");
+        let config = DatabaseConfig {
+            backend: DatabaseBackend::Postgres,
+            url_env: Some(env_name),
+            config_path: Some(config_path),
+            ..DatabaseConfig::default()
+        };
+        let parsed = resolve_postgres_config(&config)
+            .expect("env-file PostgreSQL URL should validate without dialing");
+        assert_eq!(parsed.get_ssl_mode(), SslMode::Require);
+
+        let unresolved = DatabaseConfig {
+            backend: DatabaseBackend::Postgres,
+            url_env: Some(format!(
+                "EGGPOOL_TEST_POSTGRES_URL_ABSENT_{}",
+                std::process::id()
+            )),
+            config_path: None,
+            ..DatabaseConfig::default()
+        };
+        match resolve_postgres_config(&unresolved) {
+            Err(DatabaseError::Configuration { detail }) => {
+                assert!(detail.contains("is not set"), "{detail}");
+                assert!(!detail.contains("postgresql://"), "{detail}");
+            }
+            other => panic!("expected configuration error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn pool_open_rejects_unsafe_tcp_url_before_tls_or_connect() {
         // Scope the URL to an isolated child process rather than mutating the
         // test runner's process-global environment.
@@ -751,6 +806,7 @@ mod tests {
             read_only: false,
             journal_size_limit: None,
             url_env: Some(POOL_OPEN_URL_ENV.to_owned()),
+            config_path: None,
             pool_max_connections: 1,
         };
         match PostgresPool::open(&config).await {

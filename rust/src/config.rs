@@ -3268,17 +3268,48 @@ pub(crate) fn account_secret_from_env(config_path: Option<&Path>, name: &str) ->
     secret_from_env(config_path, name)
 }
 
+/// Why a required secret reference did not resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecretEnvironmentError {
+    /// The name is empty, the process variable is absent, and the env file has
+    /// no assignment for it.
+    Missing,
+    /// The process variable exists but is not valid Unicode and the env file
+    /// has no assignment for it.
+    NotUnicode,
+}
+
+/// Resolve one secret reference from the process environment, then the
+/// resolved env file (see [`resolve_env_path`]). The name is trimmed once here
+/// so every reference has the same tolerance for surrounding whitespace. The
+/// value is never logged.
+pub(crate) fn required_secret_from_env(
+    config_path: Option<&Path>,
+    name: &str,
+) -> Result<String, SecretEnvironmentError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SecretEnvironmentError::Missing);
+    }
+    let process_error = match env::var(name) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if let Some(path) = resolve_env_path(config_path)
+        && let Some(value) = env_file_assignment(&path, name)
+    {
+        return Ok(value);
+    }
+    Err(match process_error {
+        env::VarError::NotUnicode(_) => SecretEnvironmentError::NotUnicode,
+        env::VarError::NotPresent => SecretEnvironmentError::Missing,
+    })
+}
+
 /// Resolve one secret reference from the process environment, then the
 /// resolved env file (see [`resolve_env_path`]). The value is never logged.
 pub(crate) fn secret_from_env(config_path: Option<&Path>, name: &str) -> Option<String> {
-    if name.trim().is_empty() {
-        return None;
-    }
-    if let Ok(value) = env::var(name) {
-        return Some(value);
-    }
-    let path = resolve_env_path(config_path)?;
-    env_file_assignment(&path, name)
+    required_secret_from_env(config_path, name).ok()
 }
 
 fn resolve_static_header_values(
@@ -5341,12 +5372,34 @@ mod tests {
         let config_path = root.join("config.toml");
         fs::write(
             root.join(".env"),
-            "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST=file-secret\n",
+            "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST=file-secret\nEGGPOOL_GENERIC_SECRET_EMPTY=\n",
         )
         .expect("env file writes");
         assert_eq!(
             secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST").as_deref(),
             Some("file-secret")
+        );
+        assert_eq!(
+            secret_from_env(
+                Some(&config_path),
+                "  EGGPOOL_GENERIC_SECRET_RESOLVER_TEST  "
+            )
+            .as_deref(),
+            Some("file-secret"),
+            "the resolver trims a padded reference name"
+        );
+        assert_eq!(
+            required_secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST"),
+            Ok("file-secret".to_owned())
+        );
+        assert_eq!(
+            required_secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_EMPTY"),
+            Ok(String::new()),
+            "an empty assignment stays an empty value, not Missing"
+        );
+        assert_eq!(
+            required_secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_ABSENT"),
+            Err(SecretEnvironmentError::Missing)
         );
         assert_eq!(secret_from_env(Some(&config_path), "   "), None);
     }

@@ -99,6 +99,28 @@ fn unsafe_login_transport_html() -> String {
     session_document("Secure sign-in required", &unsafe_login_transport_body())
 }
 
+/// The outcome of one browser password verification.
+#[derive(Debug)]
+enum PasswordVerification {
+    Verified(crate::identity::UserSummary),
+    Rejected,
+    Unavailable,
+}
+
+/// Classify a password verification result so a backend failure is not
+/// reported as a wrong password and does not consume a sign-in failure.
+fn classify_password_verification(
+    result: Result<Option<crate::identity::UserSummary>, crate::identity::IdentityError>,
+) -> PasswordVerification {
+    match result {
+        Ok(Some(user)) => PasswordVerification::Verified(user),
+        Ok(None) | Err(crate::identity::IdentityError::InvalidUsername) => {
+            PasswordVerification::Rejected
+        }
+        Err(_) => PasswordVerification::Unavailable,
+    }
+}
+
 pub(super) async fn login_submit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -175,34 +197,36 @@ pub(super) async fn login_submit(
         );
     }
 
-    let user = crate::identity::verify_password(&state.database, &form.username, &form.password)
-        .await
-        .ok()
-        .flatten();
-    let Some(user) = user else {
-        if let Some(coordination) = state.coordination.as_ref() {
-            if coordination
-                .record_login_failure(&form.username, peer_ip)
-                .await
-                .is_err()
-            {
-                return sign_in_unavailable(&state).await;
+    let user = match classify_password_verification(
+        crate::identity::verify_password(&state.database, &form.username, &form.password).await,
+    ) {
+        PasswordVerification::Verified(user) => user,
+        PasswordVerification::Unavailable => return sign_in_unavailable(&state).await,
+        PasswordVerification::Rejected => {
+            if let Some(coordination) = state.coordination.as_ref() {
+                if coordination
+                    .record_login_failure(&form.username, peer_ip)
+                    .await
+                    .is_err()
+                {
+                    return sign_in_unavailable(&state).await;
+                }
+            } else {
+                crate::web_session::record_login_failure(&form.username, peer_ip);
             }
-        } else {
-            crate::web_session::record_login_failure(&form.username, peer_ip);
+            state.record_security_event(
+                crate::security_events::SecurityEventCode::SignInFailed,
+                crate::security_events::SecurityEventOutcome::Refused,
+                crate::security_events::SecurityPrincipalKind::Anonymous,
+                None,
+            );
+            return sign_in_failure(
+                &state,
+                StatusCode::UNAUTHORIZED,
+                "Invalid username or password.",
+            )
+            .await;
         }
-        state.record_security_event(
-            crate::security_events::SecurityEventCode::SignInFailed,
-            crate::security_events::SecurityEventOutcome::Refused,
-            crate::security_events::SecurityPrincipalKind::Anonymous,
-            None,
-        );
-        return sign_in_failure(
-            &state,
-            StatusCode::UNAUTHORIZED,
-            "Invalid username or password.",
-        )
-        .await;
     };
     // A successful credential check clears the account's failure bucket, so a
     // run of failures that does not end in a successful sign-in is what
@@ -522,20 +546,22 @@ pub(super) async fn password_change(
         );
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
-    let authenticated = crate::identity::verify_password(
-        &state.database,
-        &principal.username,
-        &form.current_password,
-    )
-    .await
-    .ok()
-    .flatten()
-    .is_some_and(|user| user.id == principal.user_id);
-    if !authenticated {
-        return session_html_response(
-            StatusCode::BAD_REQUEST,
-            account_error_html("Current password is incorrect."),
-        );
+    match classify_password_verification(
+        crate::identity::verify_password(
+            &state.database,
+            &principal.username,
+            &form.current_password,
+        )
+        .await,
+    ) {
+        PasswordVerification::Verified(user) if user.id == principal.user_id => {}
+        PasswordVerification::Verified(_) | PasswordVerification::Rejected => {
+            return session_html_response(
+                StatusCode::BAD_REQUEST,
+                account_error_html("Current password is incorrect."),
+            );
+        }
+        PasswordVerification::Unavailable => return unavailable(),
     }
     match crate::identity::reset_password_from_browser(
         &state.database,
@@ -1719,5 +1745,42 @@ mod tests {
         let document = login_html(None);
         assert!(document.contains("class=\"signin-form\""), "{document}");
         assert!(document.contains("action=\"/login\""), "{document}");
+    }
+
+    #[test]
+    fn password_verification_classifies_backend_failures_as_unavailable() {
+        let user = crate::identity::UserSummary {
+            id: "user-1".to_owned(),
+            username: "admin".to_owned(),
+            role: "admin".to_owned(),
+            state: "active".to_owned(),
+            must_change_password: false,
+        };
+        assert!(matches!(
+            classify_password_verification(Ok(Some(user.clone()))),
+            PasswordVerification::Verified(_)
+        ));
+        assert!(matches!(
+            classify_password_verification(Ok(None)),
+            PasswordVerification::Rejected
+        ));
+        assert!(matches!(
+            classify_password_verification(Err(crate::identity::IdentityError::InvalidUsername)),
+            PasswordVerification::Rejected
+        ));
+        for error in [
+            crate::identity::IdentityError::HashWorker,
+            crate::identity::IdentityError::InvalidHash,
+            crate::identity::IdentityError::Entropy,
+            crate::identity::IdentityError::Database(crate::db::DatabaseError::Closed),
+        ] {
+            assert!(
+                matches!(
+                    classify_password_verification(Err(error)),
+                    PasswordVerification::Unavailable
+                ),
+                "a backend failure is unavailable, not an invalid credential"
+            );
+        }
     }
 }

@@ -409,7 +409,7 @@ async fn build_context(
     let port = config.server.port;
     let host = detect_lan_ip();
     let (mut models, exposure) = if load_catalog {
-        match load_catalog_models(&config).await {
+        match load_catalog_models(&config, Some(config_path)).await {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(error = %error, "catalog unavailable while rendering integration config");
@@ -614,7 +614,7 @@ async fn build_remote_context_from_config(
     // operator supplies the member's personal token separately.
     let auth_configured = true;
     let (mut models, exposure) = if read_catalog {
-        match load_remote_catalog_models(config).await {
+        match load_remote_catalog_models(config, config_path).await {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(error = %error, "catalog unavailable while building remote profile");
@@ -643,8 +643,19 @@ async fn build_remote_context_from_config(
     })
 }
 
+/// Whether a read-only export can take the missing-file shortcut.
+///
+/// The shortcut is SQLite-only: under PostgreSQL, `[database].path` is inert
+/// and an absent local file says nothing about the configured database.
+fn remote_catalog_path_missing(config: &Config) -> bool {
+    config.database.backend == crate::config::DatabaseBackend::Sqlite
+        && config.database.path != ":memory:"
+        && !Config::runtime_path(&config.database.path).is_file()
+}
+
 async fn load_remote_catalog_models(
     config: &Config,
+    config_path: &Path,
 ) -> Result<
     (
         Vec<IntegrationModel>,
@@ -653,13 +664,10 @@ async fn load_remote_catalog_models(
     IntegrationError,
 > {
     // Never create the database file for a read-only export.
-    if config.database.path != ":memory:" {
-        let path = Config::runtime_path(&config.database.path);
-        if !path.is_file() {
-            return Ok((Vec::new(), None));
-        }
+    if remote_catalog_path_missing(config) {
+        return Ok((Vec::new(), None));
     }
-    load_catalog_models(config).await
+    load_catalog_models(config, Some(config_path)).await
 }
 
 /// Build the portable connection profile + `epc1` token for one remote target.
@@ -2236,6 +2244,7 @@ pub fn opencode_lifecycle(
 
 async fn load_catalog_models(
     config: &Config,
+    config_path: Option<&Path>,
 ) -> Result<
     (
         Vec<IntegrationModel>,
@@ -2243,7 +2252,11 @@ async fn load_catalog_models(
     ),
     IntegrationError,
 > {
-    let database = Database::open(crate::db::DatabaseConfig::from(&config.database)).await?;
+    let database = Database::open(crate::db::DatabaseConfig::from_config_near(
+        &config.database,
+        config_path,
+    ))
+    .await?;
     // Best effort: a read-only export may run without a migrated database, in
     // which case the legacy `collapse_models` fallback applies.
     let exposure = crate::routing_policy::RoutingPolicyService::new(database.clone())
@@ -3995,6 +4008,41 @@ mod tests {
             assert!(!rendered.contains("Invoke-Expression"));
             assert!(!rendered.contains("EGGPOOL_API_KEY="));
         }
+    }
+
+    #[test]
+    fn remote_catalog_shortcut_is_sqlite_only() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("missing.sqlite3");
+        let existing = directory.path().join("existing.sqlite3");
+        std::fs::write(&existing, b"").expect("existing SQLite fixture writes");
+        let mut config = Config::default();
+        config.database.path = missing.display().to_string();
+
+        assert!(
+            remote_catalog_path_missing(&config),
+            "a missing SQLite file takes the read-only shortcut"
+        );
+
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        config.database.url_env = Some("EGGPOOL_TEST_REMOTE_CATALOG_URL".to_owned());
+        assert!(
+            !remote_catalog_path_missing(&config),
+            "PostgreSQL must not treat the inert SQLite path as a missing catalog"
+        );
+
+        config.database.backend = crate::config::DatabaseBackend::Sqlite;
+        config.database.path = ":memory:".to_owned();
+        assert!(
+            !remote_catalog_path_missing(&config),
+            "an in-memory SQLite database is never treated as a missing file"
+        );
+
+        config.database.path = existing.display().to_string();
+        assert!(
+            !remote_catalog_path_missing(&config),
+            "an existing SQLite file is opened normally"
+        );
     }
 
     #[tokio::test]

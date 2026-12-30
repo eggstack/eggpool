@@ -1160,6 +1160,25 @@ async fn prepare_startup_database(database: &db::Database) -> Result<String, Ser
     }
 }
 
+/// Build the database configuration for server startup.
+///
+/// SQLite needs its parent directory prepared before opening; under
+/// PostgreSQL `[database].path` is inert, so startup must not create or
+/// inspect it.
+fn startup_database_config(
+    config: &Config,
+    config_path: Option<&Path>,
+) -> Result<db::DatabaseConfig, ServerError> {
+    let mut database_config = db::DatabaseConfig::from_config_near(&config.database, config_path);
+    let database_path = Config::runtime_path(&config.database.path);
+    if config.database.backend == crate::config::DatabaseBackend::Sqlite {
+        crate::operations::paths::ensure_parent_dir(&database_path)
+            .map_err(crate::operations::process::ProcessError::Path)?;
+    }
+    database_config.path = database_path.to_string_lossy().into_owned();
+    Ok(database_config)
+}
+
 /// Start the server through the R002 process/generation factory.  The normal
 /// CLI supplies the file digest and path; the compatibility wrapper above is
 /// used by direct Rust callers that already hold an in-memory config.
@@ -1178,11 +1197,7 @@ pub async fn run_with_digest(
     }
     let address = format!("{}:{}", config.server.host, config.server.port);
 
-    let mut database_config = db::DatabaseConfig::from(&config.database);
-    let database_path = Config::runtime_path(&config.database.path);
-    crate::operations::paths::ensure_parent_dir(&database_path)
-        .map_err(crate::operations::process::ProcessError::Path)?;
-    database_config.path = database_path.to_string_lossy().into_owned();
+    let database_config = startup_database_config(&config, config_path.as_deref())?;
     let database = db::Database::open(database_config).await?;
     let access_state = prepare_startup_database(&database).await?;
     let listener = match TcpListener::bind(&address).await {
@@ -1981,6 +1996,37 @@ mod tests {
         }
         config.providers.insert("provider".to_owned(), provider);
         config
+    }
+
+    #[test]
+    fn startup_database_config_does_not_prepare_an_inert_postgres_sqlite_path() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let blocker = directory.path().join("blocked-parent");
+        std::fs::write(&blocker, b"not a directory").expect("blocker writes");
+        let inert = blocker.join("inert.sqlite3");
+
+        let mut config = Config::default();
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        config.database.url_env = Some("EGGPOOL_TEST_STARTUP_URL".to_owned());
+        config.database.path = inert.display().to_string();
+        let database_config = startup_database_config(&config, None)
+            .expect("PostgreSQL startup must not prepare the inert SQLite path");
+        assert_eq!(
+            database_config.url_env.as_deref(),
+            Some("EGGPOOL_TEST_STARTUP_URL")
+        );
+        assert_eq!(database_config.path, inert.display().to_string());
+
+        config.database.backend = crate::config::DatabaseBackend::Sqlite;
+        let nested = directory.path().join("nested/usage.sqlite3");
+        config.database.path = nested.display().to_string();
+        let database_config =
+            startup_database_config(&config, None).expect("SQLite startup prepares its parent");
+        assert!(
+            nested.parent().expect("parent").is_dir(),
+            "SQLite startup creates the missing parent directory"
+        );
+        assert_eq!(database_config.path, nested.display().to_string());
     }
 
     #[test]

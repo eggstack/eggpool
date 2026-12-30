@@ -126,7 +126,7 @@ async fn audit_export(
     let limit = crate::identity::normalize_audit_limit(args.limit)
         .map_err(|detail| command_error(EXIT_VALIDATION, detail))?;
     let config = config::Config::from_toml(path)?;
-    let database = open_operational_database(&config, true).await?;
+    let database = open_operational_database(&config, path, true).await?;
     let actor = policy_actor_id(&database, &args.actor).await;
     let export = match actor {
         Ok(_) => crate::identity::gateway_audit_export(&database, limit).await,
@@ -146,7 +146,7 @@ async fn settlements_export(
     args: crate::cli::SettlementsExportArgs,
 ) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    let database = open_operational_database(&config, true).await?;
+    let database = open_operational_database(&config, path, true).await?;
     let export = crate::billing::delivery::export_jsonl_range(
         &database,
         args.limit.clamp(1, 2000),
@@ -170,7 +170,7 @@ async fn tariff_export(
     args: crate::cli::TariffExportArgs,
 ) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    let database = open_operational_database(&config, true).await?;
+    let database = open_operational_database(&config, path, true).await?;
     let export = crate::billing::tariff::export_listing_jsonl(&database).await;
     let _ = database.close().await;
     let export = export.map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
@@ -709,14 +709,34 @@ fn refuse_sqlite_only_command(
     Ok(())
 }
 
+/// Whether the caller's SQLite file-existence check should treat the database
+/// as absent without opening it.
+///
+/// `[database].path` is inert under PostgreSQL, so only a SQLite
+/// configuration may short-circuit on a missing local file; a PostgreSQL
+/// configuration must still open the configured database.
+fn sqlite_database_file_absent(config: &config::Config) -> bool {
+    config.database.backend == config::DatabaseBackend::Sqlite
+        && !config::Config::runtime_path(&config.database.path).is_file()
+}
+
+/// The `exists()` variant of `sqlite_database_file_absent` used by the
+/// onboarding preflight, preserving its original SQLite path semantics.
+fn sqlite_database_path_absent(config: &config::Config) -> bool {
+    config.database.backend == config::DatabaseBackend::Sqlite
+        && !config::Config::runtime_path(&config.database.path).exists()
+}
+
 async fn open_maintenance_database(
     config: &config::Config,
+    config_path: &Path,
     require_existing: bool,
 ) -> Result<crate::db::Database, BootstrapError> {
     if config.database.backend == config::DatabaseBackend::Postgres {
         // Fail closed through the PostgreSQL pool. Never resolve, create, or
         // inspect the SQLite path when the selected backend is PostgreSQL.
-        let database_config = crate::db::DatabaseConfig::from(&config.database);
+        let database_config =
+            crate::db::DatabaseConfig::from_config_near(&config.database, Some(config_path));
         return crate::db::Database::open(database_config)
             .await
             .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()));
@@ -739,7 +759,8 @@ async fn open_maintenance_database(
             )
         })?;
     }
-    let mut database_config = crate::db::DatabaseConfig::from(&config.database);
+    let mut database_config =
+        crate::db::DatabaseConfig::from_config_near(&config.database, Some(config_path));
     database_config.path = path.display().to_string();
     crate::db::Database::open(database_config)
         .await
@@ -748,6 +769,7 @@ async fn open_maintenance_database(
 
 async fn open_operational_database(
     config: &config::Config,
+    config_path: &Path,
     require_existing: bool,
 ) -> Result<crate::db::Database, BootstrapError> {
     let path = config::Config::runtime_path(&config.database.path);
@@ -765,7 +787,7 @@ async fn open_operational_database(
             ),
         ));
     }
-    let database = open_maintenance_database(config, require_existing).await?;
+    let database = open_maintenance_database(config, config_path, require_existing).await?;
     let migration_state = match crate::db::MigrationRunner::new(&database).run().await {
         Ok(state) => state,
         Err(error) => {
@@ -785,7 +807,7 @@ async fn open_operational_database(
 async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     let cluster_mode = config.resolved_cluster_mode();
-    let database = open_operational_database(&config, false).await?;
+    let database = open_operational_database(&config, path, false).await?;
     match command {
         crate::cli::UsersCommand::EnableManaged(args) => {
             let actor = policy_actor_id(&database, &args.actor).await?;
@@ -1509,7 +1531,7 @@ async fn accounts(path: &Path, command: crate::cli::AccountsCommand) -> Result<(
                 .model
                 .as_deref()
                 .ok_or_else(|| command_error(EXIT_VALIDATION, "the --model option is required"))?;
-            let database = open_operational_database(&config, false).await?;
+            let database = open_operational_database(&config, path, false).await?;
             let result = crate::operations::operator::explain_accounts_near(
                 &config,
                 Some(path),
@@ -1620,7 +1642,7 @@ fn print_account_explain_human(value: &Value) {
 
 async fn models_refresh(path: &Path) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    let database = open_operational_database(&config, false).await?;
+    let database = open_operational_database(&config, path, false).await?;
     let result = crate::operations::operator::refresh_catalog(&config, path, &database)
         .await
         .map_err(|error| command_error(EXIT_VALIDATION, error));
@@ -1648,7 +1670,7 @@ async fn models_refresh(path: &Path) -> Result<(), BootstrapError> {
 /// durable catalog and policy, so the command and the public pages agree.
 async fn models_offering(path: &Path, json: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    let database = open_operational_database(&config, false).await?;
+    let database = open_operational_database(&config, path, false).await?;
     let result = offering_listing(&config, &database).await;
     let close = database.close().await;
     let listing = result.map_err(|error| command_error(EXIT_VALIDATION, error))?;
@@ -1759,7 +1781,7 @@ async fn modelinfo(
         crate::cli::ModelInfoCommand::HideBenchmarks { json, .. } => *json,
         _ => false,
     };
-    let database = open_operational_database(&config, false).await?;
+    let database = open_operational_database(&config, path, false).await?;
     let result: Result<(&str, Value), String> = async {
         match command {
         crate::cli::ModelInfoCommand::Aliases { model_id, source } => {
@@ -2046,7 +2068,7 @@ fn print_modelinfo_human(kind: &str, value: &Value) {
 
 async fn stats(path: &Path, command: crate::cli::StatsCommand) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    let database = open_operational_database(&config, false).await?;
+    let database = open_operational_database(&config, path, false).await?;
     let json_output = match &command {
         crate::cli::StatsCommand::Transcoding(args) => args.json,
         crate::cli::StatsCommand::ExplainDashboard(args) => args.json,
@@ -2235,7 +2257,7 @@ fn print_cost_changes(value: &Value) {
 
 async fn migrate(path: &Path) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    let database = open_maintenance_database(&config, false).await?;
+    let database = open_maintenance_database(&config, path, false).await?;
     let result = crate::db::MigrationRunner::new(&database).run().await;
     if result.as_ref().is_ok_and(|state| {
         state.applied_this_run.len() == crate::db::MigrationRunner::migrations().len()
@@ -2263,7 +2285,7 @@ async fn migrate(path: &Path) -> Result<(), BootstrapError> {
 async fn vacuum(path: &Path) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
     refuse_sqlite_only_command(&config, "vacuum")?;
-    let database = open_maintenance_database(&config, true).await?;
+    let database = open_maintenance_database(&config, path, true).await?;
     let result = database.vacuum().await;
     let close = database.close().await;
     match (result, close) {
@@ -2284,7 +2306,7 @@ async fn backup(path: &Path, output_dir: Option<PathBuf>) -> Result<(), Bootstra
     if let Some(output_dir) = output_dir {
         service = service.with_output_dir(output_dir);
     }
-    let database = open_maintenance_database(&config, true).await?;
+    let database = open_maintenance_database(&config, path, true).await?;
     let result = service.create(&database).await;
     let close = database.close().await;
     let result = match result {
@@ -2569,7 +2591,7 @@ async fn configsetup(
         ),
     };
 
-    let personal_credential = integration_personal_credential(&pre_mutation_config).await?;
+    let personal_credential = integration_personal_credential(&pre_mutation_config, path).await?;
 
     let mut context = if target == Target::ClaudeCode {
         integrations::build_endpoint_context_with_credential(path, personal_credential.as_deref())
@@ -2678,12 +2700,12 @@ async fn configsetup(
 /// Before identity bootstrap, preserve the legacy shared-key setup contract.
 async fn integration_personal_credential(
     config: &config::Config,
+    config_path: &Path,
 ) -> Result<Option<String>, BootstrapError> {
-    let database_path = config::Config::runtime_path(&config.database.path);
-    if !database_path.is_file() {
+    if sqlite_database_file_absent(config) {
         return Ok(None);
     }
-    let database = open_operational_database(config, true).await?;
+    let database = open_operational_database(config, config_path, true).await?;
     let state = crate::identity::access_state(&database)
         .await
         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()));
@@ -2702,7 +2724,7 @@ async fn integration_personal_credential(
             "managed client setup requires the member's personal token in EGGPOOL_API_KEY; do not use eggpool getkey or the retired shared server key",
         ));
     };
-    let database = open_operational_database(config, true).await?;
+    let database = open_operational_database(config, config_path, true).await?;
     let valid = crate::identity::verify_api_token(&database, &token)
         .await
         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()));
@@ -2718,12 +2740,14 @@ async fn integration_personal_credential(
     Ok(Some(token))
 }
 
-async fn identity_is_initialized(config: &config::Config) -> Result<bool, BootstrapError> {
-    let database_path = config::Config::runtime_path(&config.database.path);
-    if !database_path.is_file() {
+async fn identity_is_initialized(
+    config: &config::Config,
+    config_path: &Path,
+) -> Result<bool, BootstrapError> {
+    if sqlite_database_file_absent(config) {
         return Ok(false);
     }
-    let database = open_operational_database(config, true).await?;
+    let database = open_operational_database(config, config_path, true).await?;
     let state = crate::identity::access_state(&database)
         .await
         .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()));
@@ -3225,7 +3249,8 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     if config.database.backend == config::DatabaseBackend::Postgres
         && let Some(url_env) = config.database.url_env.as_deref()
     {
-        match env::var(url_env) {
+        let url_env = url_env.trim();
+        match config::required_secret_from_env(Some(path), url_env) {
             Ok(value) if !value.trim().is_empty() => {
                 #[cfg(feature = "postgres")]
                 if let Err(error) = crate::db::validate_postgres_url(value.trim()) {
@@ -3241,13 +3266,13 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
                     format!("database.url_env: environment variable {url_env} is empty"),
                 ));
             }
-            Err(env::VarError::NotPresent) => {
+            Err(config::SecretEnvironmentError::Missing) => {
                 return Err(command_error(
                     EXIT_VALIDATION,
                     format!("database.url_env: environment variable {url_env} is not set"),
                 ));
             }
-            Err(env::VarError::NotUnicode(_)) => {
+            Err(config::SecretEnvironmentError::NotUnicode) => {
                 return Err(command_error(
                     EXIT_VALIDATION,
                     format!(
@@ -3535,7 +3560,7 @@ fn which(name: &str) -> Option<PathBuf> {
 
 async fn getkey(path: &Path) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    if identity_is_initialized(&config).await? {
+    if identity_is_initialized(&config, path).await? {
         return Err(command_error(
             EXIT_VALIDATION,
             "the shared server key is retired after administrator initialization; issue a personal credential with `eggpool users token USER`",
@@ -3558,7 +3583,7 @@ async fn getkey(path: &Path) -> Result<(), BootstrapError> {
 
 async fn newkey(path: &Path, show_old: bool, show_secrets: bool) -> Result<(), BootstrapError> {
     let config = config::Config::from_toml(path)?;
-    if identity_is_initialized(&config).await? {
+    if identity_is_initialized(&config, path).await? {
         return Err(command_error(
             EXIT_VALIDATION,
             "the shared server key is retired after administrator initialization; use `eggpool users token USER` for managed access",
@@ -3663,11 +3688,10 @@ async fn onboard(path: &Path, args: crate::cli::OnboardArgs) -> Result<(), Boots
         println!("  Created configuration at {}", path.display());
     }
     let preflight_config = config::Config::from_toml(path).map_err(BootstrapError::from)?;
-    let preflight_database_path = config::Config::runtime_path(&preflight_config.database.path);
-    let (bootstrap_admin, access_state) = if !preflight_database_path.exists() {
+    let (bootstrap_admin, access_state) = if sqlite_database_path_absent(&preflight_config) {
         (true, None)
     } else {
-        let database = open_operational_database(&preflight_config, true).await?;
+        let database = open_operational_database(&preflight_config, path, true).await?;
         let access_state = crate::identity::access_state(&database)
             .await
             .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
@@ -3730,7 +3754,7 @@ async fn onboard(path: &Path, args: crate::cli::OnboardArgs) -> Result<(), Boots
         let password = admin_password.ok_or_else(|| {
             command_error(EXIT_VALIDATION, "administrator password was not collected")
         })?;
-        let database = open_operational_database(&setup_config, false).await?;
+        let database = open_operational_database(&setup_config, path, false).await?;
         let (user, credential) =
             crate::identity::bootstrap_admin(&database, &args.admin_username, &password)
                 .await
@@ -5384,6 +5408,70 @@ mod tests {
             assert_eq!(error.exit_code(), EXIT_VALIDATION);
         }
         assert!(lifecycle_timeout(30.0).is_ok());
+    }
+
+    #[test]
+    fn sqlite_state_prechecks_ignore_the_inert_postgres_database_path() {
+        let directory = tempfile::tempdir().expect("temporary stateless config directory");
+        let missing = directory.path().join("missing.sqlite3");
+        let existing = directory.path().join("existing.sqlite3");
+        fs::write(&existing, b"").expect("existing SQLite fixture writes");
+        let mut config = crate::config::Config::default();
+        config.database.path = missing.display().to_string();
+
+        assert!(
+            super::sqlite_database_file_absent(&config),
+            "a missing SQLite file is absent"
+        );
+        assert!(
+            super::sqlite_database_path_absent(&config),
+            "a missing SQLite path is absent"
+        );
+
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        config.database.url_env = Some("EGGPOOL_TEST_STATE_PRECHECK_URL".to_owned());
+        assert!(
+            !super::sqlite_database_file_absent(&config),
+            "PostgreSQL must not treat the inert SQLite path as a missing database"
+        );
+        assert!(
+            !super::sqlite_database_path_absent(&config),
+            "PostgreSQL must not treat the inert SQLite path as a missing database"
+        );
+
+        config.database.path = existing.display().to_string();
+        config.database.backend = crate::config::DatabaseBackend::Sqlite;
+        assert!(!super::sqlite_database_file_absent(&config));
+        assert!(!super::sqlite_database_path_absent(&config));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn check_config_resolves_the_postgres_url_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let config_path = directory.path().join("config.toml");
+        let env_name = format!(
+            "EGGPOOL_TEST_CHECK_CONFIG_POSTGRES_URL_{}",
+            std::process::id()
+        );
+        let mut config = crate::config::Config::default();
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        config.database.url_env = Some(env_name.clone());
+        fs::write(
+            &config_path,
+            toml::to_string(&config).expect("PostgreSQL config serializes"),
+        )
+        .expect("config fixture writes");
+        fs::write(
+            directory.path().join(".env"),
+            format!(
+                "{env_name}=postgresql://user-marker:password-marker@host-marker.invalid/eggpool?sslmode=require\n"
+            ),
+        )
+        .expect("env fixture writes");
+
+        super::check_config(&config_path, false)
+            .expect("check-config resolves database.url_env from the adjacent env file");
     }
 
     #[cfg(feature = "postgres")]
